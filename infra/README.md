@@ -13,6 +13,8 @@ GitHub 只需要一個 **Actions Variable**，名稱是 `GCP_WIF_PROVIDER`。值
 bash ~/bootstrap.sh setup
 ```
 
+此步驟毋須安裝 Terraform。若舊版腳本曾因為找不到 Terraform 或 `prod/default.tfstate` 而停止，可直接重跑新版，保留現有 bucket。
+
 3. 複製最後一行到 [GitHub → Settings → Secrets and variables → Actions → Variables](https://github.com/charleskan/dragon-poker-agent/settings/variables/actions)，按 **New repository variable**，名稱填 `GCP_WIF_PROVIDER`，值貼上剛才整行。格式如下，專案編號由腳本查找。
 
 ```text
@@ -27,6 +29,8 @@ projects/<專案編號>/locations/global/workloadIdentityPools/drapo-actions/pro
 
 1. 由儲存庫擁有人開啟 [Actions](https://github.com/charleskan/dragon-poker-agent/actions)，選 **Drapo 1 · 預覽變更**，選 `main` 後按 **Run workflow**。在 Summary 核對版本、資源與費用影響，完整差異在執行日誌。沒有變更便可結束。
 2. 同意才按 **Drapo 2 · 確認部署**，選 `main` 並貼上 Summary 的確認碼。這是本次變更的指紋。程式會重新計劃，只套用同一版本、同一專案編號及相同內容的本次計劃。有變動須重新預覽。流程會拒絕刪除、取代及名單以外的資源。
+
+首次預覽會先核對 GCS 版本記錄，只有空白目錄才使用 CI 暫存目錄預覽。首次確認部署由套用身分初始化遠端 state。網絡錯誤、權限不足或只有舊版本時會中止。
 
 首次預覽應有一個 Artifact Registry 映像倉庫、一個禁止公開存取的範本 bucket，以及三個空的 Secret Manager 項目。密鑰內容不會進入 Terraform。儲存、網絡、日誌及 GitHub Actions 分鐘可能計費。
 

@@ -30,18 +30,7 @@ fi
 [[ $(cloud storage buckets describe "$bucket" --raw --format='value(projectNumber)') == "$number" ]] || stop 'State bucket 所屬專案錯誤。'
 cloud storage buckets update "$bucket" --uniform-bucket-level-access --public-access-prevention --versioning
 
-# Seed a brand-new empty backend before the read-only plan job runs.
-# Only a literal backend block is evaluated with the owner's credentials.
-if ! cloud storage objects describe "$bucket/prod/default.tfstate" >/dev/null 2>&1; then
-  temp=$(mktemp -d)
-  export TF_WORKSPACE=default
-  unset TF_DATA_DIR TF_CLI_ARGS TF_CLI_ARGS_init
-  printf '%s\n' 'terraform {' '  backend "gcs" {' '    bucket = "drapo-prod-12345-terraform"' '    prefix = "prod"' '  }' '}' >"$temp/main.tf"
-  terraform -chdir="$temp" init -input=false
-  terraform -chdir="$temp" state pull >/dev/null
-  cloud storage objects describe "$bucket/prod/default.tfstate" >/dev/null
-fi
-
+# Terraform and state creation run only on the CI runner.
 for name in plan apply web worker; do
   cloud iam service-accounts describe "$(email "$name")" >/dev/null 2>&1 ||
     cloud iam service-accounts create "drapo-$name" --display-name="Drapo $name"

@@ -7,11 +7,6 @@ terraform {
       version = "= 8.12.0"
     }
   }
-
-  backend "gcs" {
-    bucket = "drapo-prod-12345-terraform"
-    prefix = "prod"
-  }
 }
 
 locals {

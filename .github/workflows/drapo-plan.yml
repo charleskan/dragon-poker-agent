@@ -34,11 +34,15 @@ jobs:
           }
           echo "PROJECT_NUMBER=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
           terraform -chdir=infra fmt -check -recursive
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
+          token_format: access_token
           project_id: drapo-prod-12345
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: drapo-plan@drapo-prod-12345.iam.gserviceaccount.com
       - name: Preview only
         working-directory: infra
+        env:
+          STATE_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: bash ci.sh plan
