@@ -1,4 +1,4 @@
-"""Bind owner approval to the code, images, secret references, state and exact changes."""
+"""Bind an automatic deployment to its commit, image, secret references and checked changes."""
 import hashlib
 import hmac
 import json
@@ -29,21 +29,27 @@ def runtime(item):
     expected = {"DRAPO_COMPONENT": component, "DRAPO_ORIGIN": ORIGIN}
     secrets = {"DATABASE_URL": "drapo-database-url"}
     if web:
-        if data.get("invoker_iam_disabled") is not False or template["scaling"][0]["min_instance_count"] != 0:
-            raise ValueError("Console 必須啟用 IAM 並可縮減至零。")
+        scale, = template["scaling"]
+        if (data.get("invoker_iam_disabled") is not False or scale.get("min_instance_count") != 0
+                or scale.get("max_instance_count") != 2):
+            raise ValueError("Console 必須啟用 IAM 並限制為零至兩個實例。")
         expected["DRAPO_JOB"] = "drapo-worker"
         secrets.update(DJANGO_SECRET_KEY="drapo-django-secret", DRAPO_INITIAL_ADMIN="drapo-initial-admin")
     else:
         if template.get("task_count") != 1 or template.get("parallelism") != 1:
             raise ValueError("只可啟動單一工作。")
         template, = template["template"]
-        if template.get("max_retries") != 0:
-            raise ValueError("Worker 不可自動重試。")
+        if template.get("max_retries") != 0 or template.get("timeout") != "21600s":
+            raise ValueError("Worker 不可自動重試，每次最多六小時。")
         expected["DRAPO_VISION_MODEL"] = "gemini-3.1-flash-lite"
         secrets["CLOUSD_API_KEY"] = "drapo-clousd-api-key"
     if template.get("service_account") != f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com":
         raise ValueError("執行身份不符。")
     container, = template["containers"]
+    resources, = container["resources"]
+    limits = {"cpu": "1", "memory": "1Gi"} if web else {"cpu": "2", "memory": "4Gi"}
+    if resources.get("limits") != limits or (web and resources.get("cpu_idle") is not True):
+        raise ValueError("運算資源設定與預期不符。")
     image = container["image"]
     if (not re.fullmatch(re.escape(REPO) + r"sha256:[0-9a-f]{64}", image)
             or container.get("command") or container.get("args") or container.get("volume_mounts")):
@@ -86,19 +92,22 @@ def review(plan, sha, number):
 
 
 def main():
+    mode, = sys.argv[1:]
+    if mode not in ("plan", "verify", "apply"):
+        sys.exit("未知計劃步驟。")
     fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"])
-    applying = sys.argv[1] in ("verify", "apply")
-    if applying and not hmac.compare_digest(os.environ.get("APPROVAL", ""), fingerprint):
-        sys.exit("版本或變更內容已改動。請重新執行預覽。")
-    if sys.argv[1] == "verify":
+    if mode == "plan":
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print(f"fingerprint={fingerprint}", file=out)
+            print("changed=" + ("true" if lines else "false"), file=out)
+    elif not lines or not hmac.compare_digest(os.environ.get("EXPECTED_PLAN", ""), fingerprint):
+        sys.exit("計劃已改動或沒有變更，停止套用。可重新執行完整工作流程。")
+    if mode == "verify":
         return
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
         print("### drapo-prod-12345 · 東京", file=out)
         print("版本 " + os.environ["GITHUB_SHA"], file=out)
         print("\n".join(lines) or "沒有變更。", file=out)
-        if lines and not applying:
-            print("\n如同意上述變更，請在「Drapo 2 · 確認部署」輸入以下確認碼。\n", file=out)
-            print(f"\n    {fingerprint}\n", file=out)
 
 
 if __name__ == "__main__":

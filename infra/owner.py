@@ -194,12 +194,12 @@ def main():
     print("只設定 drapo-prod-12345 的 IAM、OIDC、儲存、映像倉庫及密鑰。保留現有預算。")
     print("如未有連線資料，會建立同名 Neon Free 新加坡 PostgreSQL，並保存至 Google Secret Manager。")
     print("啟用 Vertex AI。日後 Worker 判讀新遊戲選單時會傳送裁剪過的標籤到全球端點，可能收費。")
-    print("不部署服務、不啟動手機、不搬移原機帳戶或相片。", flush=True)
+    print("授權指定擁有人更新 main 後由 GitHub 自動部署。設定本身不部署、不開手機或搬移原機資料。", flush=True)
     script = BOOTSTRAP if BOOTSTRAP else Path(__file__).with_name("bootstrap.sh").read_text()
     subprocess.run(["bash", "-c", script, "bootstrap.sh", "setup"], check=True)
     provision()
     print("設定完成。資料庫密碼已由 Neon 產生。初次登入帳戶 admin 的密碼在 Secret Manager 的 drapo-initial-admin。")
-    print("保留目前的 GCP_WIF_PROVIDER。之後只需在 main 執行預覽，再按確認碼部署。")
+    print("保留目前的 GCP_WIF_PROVIDER。擁有人更新 main 後，GitHub 會測試、核對計劃及自動部署。")
 
 
 if __name__ == "__main__":

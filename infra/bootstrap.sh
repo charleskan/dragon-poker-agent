@@ -180,7 +180,7 @@ for key in database-url django-secret clousd-api-key initial-admin; do
     cloud secrets create "drapo-$key" --replication-policy=automatic
 done
 
-# Runtime identities can only be attached by the manually approved deployer.
+# Only the apply identity can attach the runtime identities.
 for identity in web worker; do
   cloud iam service-accounts add-iam-policy-binding "$(email "$identity")" \
     --member="serviceAccount:$(email apply)" --role=roles/iam.serviceAccountUser >/dev/null
@@ -214,12 +214,13 @@ cloud projects add-iam-policy-binding "$project" --condition=None \
 pools=(iam workload-identity-pools)
 cloud "${pools[@]}" describe "$pool" --location=global >/dev/null 2>&1 ||
   cloud "${pools[@]}" create "$pool" --location=global --display-name='Drapo GitHub Actions'
-# Trust only the owner's manual dispatches on main in the original repository.
-wf="$repo/.github/workflows/drapo"
+# Only the owner's main deployments. A job without a deployment environment
+# receives the read-only stage. PR checks never request an ID token.
+wf="$repo/.github/workflows/drapo-apply.yml@refs/heads/main"
 cond="assertion.repository_id=='1497098712' && assertion.repository_owner_id=='71898304' && assertion.actor_id=='71898304'"
-cond+=" && assertion.event_name=='workflow_dispatch' && assertion.ref=='refs/heads/main'"
-cond+=" && assertion.workflow_ref in ['$wf-plan.yml@refs/heads/main','$wf-apply.yml@refs/heads/main']"
-mapping="google.subject=assertion.sub,attribute.stage=assertion.workflow_ref=='$wf-apply.yml@refs/heads/main'?'apply':(assertion.sub.endsWith(':environment:drapo-publish')?'publish':'plan')"
+cond+=" && assertion.ref=='refs/heads/main' && assertion.event_name in ['push','workflow_dispatch']"
+cond+=" && assertion.workflow_ref=='$wf'"
+mapping="google.subject=assertion.sub,attribute.stage=assertion.sub.endsWith(':environment:drapo-publish')?'publish':(assertion.sub.endsWith(':environment:drapo-apply')?'apply':'plan')"
 provider=(github --location=global --workload-identity-pool="$pool")
 op=create-oidc
 if cloud "${pools[@]}" providers describe "${provider[@]}" >/dev/null 2>&1; then op=update-oidc; fi
