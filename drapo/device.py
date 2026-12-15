@@ -98,6 +98,11 @@ class Clousd:
         params = {'_ts': str(time.time_ns() // 1000000)} if method == 'GET' else None
         power_change=method=='POST' and path in (self.path+'/start',self.path+'/stop')
         creating = method == 'POST' and path == '/devices'
+        # The installed-package query is read-only even though the provider
+        # serves it through POST. Never retry a gesture, intent or power change.
+        package_list = method=='POST' and path==self.path+'/action' and payload=={'op':'installed'}
+        screen_read = method=='GET' and path in (self.path+'/observe?w=720&ui=0',
+                                                 self.path+'/observe?w=160&ui=1')
         extra = {}
         if creating:
             if not isinstance(payload,dict) or not payload.get('idempotency_key'):
@@ -110,21 +115,22 @@ class Clousd:
                                         allow_redirects=False, **extra)
                 # A freshly started phone can briefly reject its first screen
                 # request. Only repeat the read, never an input or power job.
-                if (method=='GET' and not attempt and
-                    path==self.path+'/observe?w=720&ui=0' and res.status_code==409):
+                if not attempt and (screen_read or package_list) and res.status_code in (409,502,503,504):
                     time.sleep(2)
-                    params={'_ts':str(time.time_ns()//1000000)}
+                    if screen_read:
+                        params={'_ts':str(time.time_ns()//1000000)}
                     continue
                 break
             except (requests.Timeout,requests.ConnectionError,requests.exceptions.ChunkedEncodingError):
                 # A read can be repeated. Do not replay gestures or power operations.
-                read_only = method=='GET' or (
+                read_only = method=='GET' or package_list or (
                     method=='POST' and path==self.path+'/action' and
                     payload==dict(op='app_info',package=PACKAGE))
                 if not read_only or attempt:
                     raise
                 time.sleep(.75)
-                params={'_ts':str(time.time_ns()//1000000)}
+                if method=='GET':
+                    params={'_ts':str(time.time_ns()//1000000)}
         if creating and res.status_code in (400,401,402,403,404,422,429):
             raise CreationRefused(res.status_code)
         if (method=='POST' and path==self.path+'/start'

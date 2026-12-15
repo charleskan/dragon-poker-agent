@@ -14,7 +14,7 @@ from scripts.play_session import PLAY
 from . import play_account
 from .play_account import Login
 from .play_store import DETAIL, GMS, Installer, Screen, Step, decide, WAIT
-from .tests import fixtures, send, url
+from .tests import fixtures, send
 
 SAMPLE = Login("player@example.invalid", "Example only & 47?= /not-real")
 AUTH = "com.google.android.gms/.auth.uiflows.minutemaid.MinuteMaidActivity"
@@ -213,6 +213,36 @@ class DecisionTests(SimpleTestCase):
         two = password_page()
         two["ui"].append(two["ui"][1])
         self.assertEqual(self.decision(two), WAIT)
+
+    def test_play_welcome_with_a_graphic_logo(self):
+        # Bounds match the observed 1080 x 2400 Play welcome layout. These
+        # localized labels are synthetic. No screen content is in the fixture.
+        for action, caption in (
+            ("Sign in", "Sign in to see your apps"),
+            ("ログイン", "ログインしてアプリを入手"),
+            ("登入", "登入以取得應用程式"),
+            ("登录", "请登录以使用应用"),
+        ):
+            data = page(
+                node("", kind="android.widget.ImageView", click=True, b=[972, 120, 1056, 204]),
+                node(caption, b=[108, 1340, 972, 1438]),
+                node(action, kind="android.widget.Button", click=True, b=[382, 1538, 697, 1633]),
+                pkg=PLAY,
+                activity=".WelcomeActivity",
+            )
+            data["screen"] = dict(w=1080, h=2400)
+            self.assertEqual(self.decision(data), Step("sign_in", (539, 1585)))
+            for changed in (
+                dict(data, package="untrusted"),
+                dict(data, ui=data["ui"][2:]),
+                dict(data, ui=data["ui"] + [dict(data["ui"][2], b=[382, 1680, 697, 1760])]),
+                dict(data, ui=data["ui"] + [dict(field(""), pkg=PLAY)]),
+                dict(data, ui=[dict(data["ui"][1], b=[108, 200, 972, 258]), data["ui"][2]]),
+                dict(data, ui=[data["ui"][1], dict(data["ui"][2], disabled=True)]),
+            ):
+                self.assertEqual(self.decision(changed), WAIT)
+            data["ui"].append(dict(node("2-Step Verification"), pkg=PLAY))
+            self.assertEqual(self.decision(data), Step("verify"))
 
     def test_exact_listing_and_unambiguous_free_install(self):
         for text in ("Install", "インストール", "安裝", "安装"):
@@ -430,6 +460,41 @@ class InstallerTests(SimpleTestCase):
             store.driver(check=stop).run(600)
         self.assertEqual(store.typed, [SAMPLE.email])
 
+    def test_cold_boot_returns_to_launcher_then_reopens_only_the_play_listing(self):
+        store = Store()
+        tree = store.tree
+        intents = []
+
+        def boot():
+            if len(intents) == 1:
+                return page(node("Home"), pkg="com.android.launcher3")
+            return tree()
+
+        call = store.call
+
+        def capture(method, path, payload=None):
+            if payload == DETAIL:
+                intents.append(payload)
+            return call(method, path, payload)
+
+        store.tree = boot
+        store.call = capture
+        store.driver().run(160)
+        self.assertEqual(intents, [DETAIL, DETAIL])
+        self.assertNotIn("manual", store.steps)
+        self.assertEqual(store.typed, [SAMPLE.email, SAMPLE.password])
+        self.assertEqual(store.current, "game")
+
+    def test_temporary_missing_tree_does_not_require_manual_google_login(self):
+        store = Store()
+        tree = store.tree
+        store.tree = lambda: dict(tree(), ui_error="unavailable") if store.clock < 32 else tree()
+        store.driver().run(140)
+        self.assertEqual(sum(payload == DETAIL for _, _, payload in store.calls), 1)
+        self.assertNotIn("manual", store.steps)
+        self.assertEqual(store.typed, [SAMPLE.email, SAMPLE.password])
+        self.assertEqual(store.current, "game")
+
     def test_wrong_application_until_timeout_makes_no_gesture(self):
         store = Store()
         store.current = "other"
@@ -479,9 +544,10 @@ class PlayTransportTests(SimpleTestCase):
 
         driver = store.driver()
         driver.phone = phone
-        with patch("drapo.device.time") as clock, patch.object(
-            phone.http, "request", side_effect=transport
-        ) as transport_spy:
+        with (
+            patch("drapo.device.time") as clock,
+            patch.object(phone.http, "request", side_effect=transport) as transport_spy,
+        ):
             clock.time_ns.side_effect = lambda: int(store.clock * 1e9)
             clock.monotonic.side_effect = lambda: store.clock
             clock.sleep.side_effect = store.pause
@@ -517,6 +583,28 @@ class PlayTransportTests(SimpleTestCase):
                 self.assertEqual(
                     self.submissions, [] if path == "installed" else [SAMPLE.email, SAMPLE.password]
                 )
+
+    def test_safe_reads_recover_from_busy_but_writes_never_replay(self):
+        for method, path, payload, expected in [
+            ("GET", "/observe?w=160&ui=1", None, 2),
+            ("POST", "/action", {"op": "installed"}, 2),
+            ("POST", "/action", DETAIL, 1),
+            ("POST", "/act", {"op": "text", "text": "test-only"}, 1),
+        ]:
+            with self.subTest(path=path, expected=expected), patch("drapo.device.time.sleep"):
+                phone = Clousd("test", "example")
+                phone.http.request = Mock(
+                    side_effect=[
+                        Mock(status_code=409),
+                        Mock(status_code=200, json=lambda: {"ok": True}),
+                    ]
+                )
+                if expected == 2:
+                    self.assertTrue(phone.call(method, phone.path + path, payload)["ok"])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        phone.call(method, phone.path + path, payload)
+                self.assertEqual(phone.http.request.call_count, expected)
 
     def test_stale_password_action_is_not_retried(self):
         store = Store()
@@ -560,9 +648,10 @@ class AccountTests(TestCase):
         self.assertEqual(send(self.admin, self.open, {"open": True}).status_code, 403)
         with self.assertRaises(play_account.ProfileUnavailable):
             play_account.load()
-        with patch("portal.play_account._supported", return_value=True), patch(
-            "portal.play_account.subprocess.Popen"
-        ) as proc:
+        with (
+            patch("portal.play_account._supported", return_value=True),
+            patch("portal.play_account.subprocess.Popen") as proc,
+        ):
             for body in (
                 {"open": 1},
                 {"open": True, "email": SAMPLE.email},
@@ -579,9 +668,10 @@ class AccountTests(TestCase):
     @patch("portal.play_account._window", None)
     @patch("portal.play_account.window_open", lambda: False)
     def test_only_admin_can_open_the_fixed_local_window(self):
-        with patch("portal.play_account._supported", return_value=True), patch(
-            "portal.play_account.subprocess.Popen"
-        ) as proc:
+        with (
+            patch("portal.play_account._supported", return_value=True),
+            patch("portal.play_account.subprocess.Popen") as proc,
+        ):
             proc.return_value.poll.return_value = None
             self.assertEqual(send(self.admin, self.open, {"open": True}).json(), {"opened": True})
             self.assertEqual(send(self.admin, self.open, {"open": True}).status_code, 409)
@@ -589,11 +679,12 @@ class AccountTests(TestCase):
             self.assertEqual(proc.call_args.args[0][1:], ["-m", "scripts.google_play"])
 
     def test_existing_finder_window_is_reported_without_launching_a_duplicate(self):
-        with patch("portal.play_account._supported", return_value=True), patch(
-            "portal.play_account.state", return_value="missing"
-        ), patch("portal.play_account.window_open", return_value=True), patch(
-            "portal.play_account.subprocess.Popen"
-        ) as proc:
+        with (
+            patch("portal.play_account._supported", return_value=True),
+            patch("portal.play_account.state", return_value="missing"),
+            patch("portal.play_account.window_open", return_value=True),
+            patch("portal.play_account.subprocess.Popen") as proc,
+        ):
             self.assertTrue(self.admin.get(self.info).json()["window"])
             self.assertEqual(send(self.admin, self.open, {"open": True}).status_code, 409)
             proc.assert_not_called()
@@ -610,9 +701,10 @@ class AccountTests(TestCase):
             ctypes.memmove(buf, raw, len(raw))
             return len(raw)
 
-        with patch("portal.play_account._supported", return_value=True), patch(
-            "portal.play_account._library"
-        ) as library:
+        with (
+            patch("portal.play_account._supported", return_value=True),
+            patch("portal.play_account._library") as library,
+        ):
             get = library.return_value.drapo_play_read
             get.side_effect = record
             self.assertEqual(play_account.load(), SAMPLE)

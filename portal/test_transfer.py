@@ -577,6 +577,24 @@ class LocalVerification(SimpleTestCase):
             self.assertIn("login_not_tested" if installed else "login_submitted", codes)
             self.assertIn("installation_not_tested" if installed else "installation_tapped", codes)
             self.assertNotIn(SAMPLE.password, str(codes))
+            self.assertNotIn(SAMPLE.email, str(codes))
+            for code in codes:
+                self.assertRegex(code, r"^[a-z_]{1,32}$")
+            acknowledgements = [s for s in codes if s.startswith("ack_")]
+            self.assertEqual(
+                acknowledgements,
+                []
+                if installed
+                else [
+                    "ack_sign_in",
+                    "ack_focus_email",
+                    "ack_email",
+                    "ack_submit_email",
+                    "ack_password",
+                    "ack_submit_password",
+                    "ack_install",
+                ],
+            )
             self.assertEqual(store.typed, [] if installed else [SAMPLE.email, SAMPLE.password])
 
     def test_local_terminal_checks_consent_ownership_and_shutdown(self):
@@ -644,9 +662,58 @@ class LocalVerification(SimpleTestCase):
                 else:
                     run.assert_called_once()
                     last = "check_power" if case == "unconfirmed" else "stopped"
-                    self.assertEqual(events[-4:], ["acquired", "closing", "released", last])
+                    expected = ["acquired"]
+                    if case == "interrupted":
+                        expected.append("stopped_by_interrupted")
+                    expected.extend(["closing", "released", last])
+                    self.assertEqual(events[-len(expected) :], expected)
                 for value in ["test-key", SAMPLE.email, SAMPLE.password]:
                     self.assertNotIn(value, str(events) + str(printed.call_args_list))
+
+    def test_read_only_local_env_no_login_or_power(self):
+        import os
+        import warnings
+        from scripts import verify_play
+        from .test_play import SAMPLE
+
+        label = "Drapo JP " + "0" * 16
+        saved = dict(
+            CLOUSD_API_KEY="test-key",
+            GOOGLE_PLAY_EMAIL=SAMPLE.email,
+            GOOGLE_PLAY_PASSWORD=SAMPLE.password,
+        )
+        with (
+            warnings.catch_warnings(),
+            patch.dict(os.environ, {}, clear=True),
+            patch("os.umask"),
+            patch("django.setup"),
+            patch("sys.argv", ["verify_play", label, "--check-only"]),
+            patch("scripts.play_env.load", return_value=saved.copy()),
+            patch("getpass.getpass", side_effect=AssertionError),
+            patch("builtins.input", side_effect=AssertionError),
+            patch("builtins.print") as output,
+            patch.object(verify_play, "notice") as codes,
+            patch.object(verify_play, "connect") as client,
+            patch.object(verify_play.Probe, "run") as run,
+        ):
+            verify_play.run()
+        client.assert_called_once_with(label, "test-key")
+        client.return_value.lease.assert_not_called()
+        run.assert_not_called()
+        for value in saved.values():
+            self.assertNotIn(value, str(output.call_args_list) + str(codes.call_args_list))
+
+    def test_local_diagnostics_never_report_provider_content(self):
+        from scripts.verify_play import failure_code
+        from .test_play import SAMPLE
+
+        for exc, expected in (
+            (RuntimeError("Clousd HTTP 403 on " + SAMPLE.email), "denied"),
+            (RuntimeError(SAMPLE.password), "provider"),
+            (ValueError(SAMPLE.password), "invalid_response"),
+            (InterruptedError(), "interrupted"),
+        ):
+            self.assertEqual(failure_code(exc), expected)
 
     def test_probe_cannot_attach_or_pick_another_phone(self):
         from scripts.verify_play import connect

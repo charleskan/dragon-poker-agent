@@ -30,6 +30,89 @@ def notice(step):
             pass
 
 
+def failure_code(error):
+    """Classify known failures without propagating URLs, payloads or API messages."""
+    import requests
+    from drapo.device import TemporaryReadError
+    from drapo.registration import Unrecognized
+
+    if isinstance(error, InterruptedError):
+        return "interrupted"
+    if isinstance(error, requests.Timeout):
+        return "timeout"
+    if isinstance(error, requests.ConnectionError):
+        return "connection"
+    if isinstance(error, TemporaryReadError):
+        return "temporary"
+    if isinstance(error, Unrecognized):
+        return "unverified"
+    if isinstance(error, RuntimeError):
+        message = str(error)
+        match = re.match(r"^Clousd HTTP (\d{3}) on ", message)
+        if match:
+            return {
+                "401": "unauthorized",
+                "402": "balance",
+                "403": "denied",
+                "404": "unavailable",
+                "409": "busy",
+                "429": "rate_limit",
+            }.get(match[1], "http")
+        if message.startswith("Cloud rate limit"):
+            return "rate_limit"
+        if message.startswith("Action burst refused"):
+            return "pacing"
+        if message.startswith("Clousd screen changed"):
+            return "stale"
+        if message.startswith("Payment required"):
+            return "balance"
+        return "provider"
+    if isinstance(error, (ValueError, KeyError, TypeError, AttributeError)):
+        return "invalid_response"
+    return "unexpected"
+
+
+def page_flags(screen):
+    """Fixed diagnostics only. Never serialize node labels, identifiers or coordinates."""
+    from portal import play_store as store
+
+    if screen is None:
+        return ("no_store_tree",)
+    flags = ["play_page" if screen.package == store.PLAY else "google_page"]
+    if screen.package == store.GMS:
+        flags.append(
+            "auth_activity" if store.AUTH_ACTIVITY.fullmatch(screen.activity) else "not_auth_activity"
+        )
+    if not screen.nodes:
+        flags.append("empty_tree")
+    for name, words in (
+        ("sign_in", store.LOGIN),
+        ("next", store.NEXT),
+        ("download", store.INSTALL),
+        ("accept", store.AGREE),
+    ):
+        if screen.has(words):
+            flags.append(name + ("_button" if screen.button(words) else "_label"))
+    for name, words in (
+        ("app_title", store.TITLE),
+        ("app_publisher", store.PUBLISHER),
+        ("email_prompt", store.EMAIL),
+        ("password_prompt", store.PASSWORD),
+    ):
+        if screen.has(words):
+            flags.append(name)
+    edits = [n for n in screen.nodes if n.enabled and n.kind == "android.widget.EditText"]
+    if len(edits) == 1:
+        field = edits[0]
+        flags.append("protected_field" if field.password else "plain_field")
+        flags.append("focused" if field.focused else "unfocused")
+        if field.password and "•" in field.labels:
+            flags.append("masked")
+    elif edits:
+        flags.append("multiple_fields")
+    return tuple(flags)
+
+
 class Probe:
     def __init__(self, phone, stop, until, emit=notice):
         self.phone = phone
@@ -73,9 +156,72 @@ class Probe:
 
     def run(self, login):
         from portal.game_transfer import Transfer
-        from portal.play_store import Installer
+        from portal.play_store import Installer, decide
 
-        setup = Installer(
+        emit = self.emit
+
+        class ObservedInstaller(Installer):
+            # All recognition and actions are the production driver's. Only
+            # report transitions between fixed categories, including on failure.
+            previous = ()
+
+            def action(self, payload):
+                try:
+                    return super().action(payload)
+                except Exception as error:
+                    emit(
+                        {
+                            "installed": "read_packages",
+                            "app_info": "read_foreground",
+                            "intent": "open_store",
+                        }.get(payload.get("op"), "store_action")
+                    )
+                    emit("error_" + failure_code(error))
+                    raise
+
+            def observe(self):
+                try:
+                    screen = super().observe()
+                except Exception as error:
+                    emit("read_store")
+                    emit("error_" + failure_code(error))
+                    raise
+                flags = (
+                    self.observation,
+                    *page_flags(screen),
+                    "next_" + decide(screen, self.done, self.login).name,
+                )
+                if flags != self.previous:
+                    for flag in flags:
+                        emit(flag)
+                    self.previous = flags
+                return screen
+
+            def dispatch(self, screen, step):
+                emit("trying_" + step.name)
+                try:
+                    super().dispatch(screen, step)
+                except Exception as error:
+                    emit("error_" + failure_code(error))
+                    raise
+                emit("ack_" + step.name)
+
+        class ObservedTransfer(Transfer):
+            previous = ""
+
+            def observe(self):
+                try:
+                    page = super().observe()
+                except Exception as error:
+                    emit("read_game")
+                    emit("error_" + failure_code(error))
+                    raise
+                if self.previous != page.kind:
+                    emit("game_" + page.kind)
+                    self.previous = page.kind
+                return page
+
+        setup = ObservedInstaller(
             self.phone,
             pause=self.pause,
             check=self.check,
@@ -95,7 +241,7 @@ class Probe:
         else:
             self.emit("login_not_tested")
         self.emit("installation_tapped" if "install" in setup.done else "installation_not_tested")
-        result = Transfer(self, self.until).open_form()
+        result = ObservedTransfer(self, self.until).open_form()
         if result.kind == "home":
             self.emit("already_home")
             print("這部手機已到角色首頁，不會轉移或更改角色。")
@@ -135,7 +281,11 @@ def connect(label, key):
 
 def run():
     os.umask(0o077)
-    if len(sys.argv) != 2 or not sys.stdin.isatty() or not sys.stdout.isatty():
+    check_only = sys.argv[2:] == ["--check-only"]
+    use_file = check_only or sys.argv[2:] == ["--local-env"]
+    if (not use_file and len(sys.argv) != 2) or (
+        not check_only and (not sys.stdin.isatty() or not sys.stdout.isatty())
+    ):
         raise SystemExit("需要獨立互動終端機和一個預留標籤。")
     if os.environ.get("CLOUD_RUN_EXECUTION") or os.environ.get("K_SERVICE"):
         raise SystemExit("此檢查只可在本機執行。")
@@ -159,24 +309,46 @@ def run():
     warnings.simplefilter("error", getpass.GetPassWarning)
     print("Drapo 本機檢查 · 只用", label)
     print("請先在 Drapo 確認此手機已預留給你、沒有其他工作或操作員。")
-    print("帳密不寫檔。Clousd 會處理 Google 登入，帳號可能保留在雲手機。")
+    print("Clousd 會處理 Google 登入，帳號可能保留在雲手機。")
     print("請用遊戲專用 Google 帳號。不要輸入遊戲 Key 或 Password。")
-    notice("awaiting_clousd")
+    if use_file:
+        from scripts import play_env
+
+        try:
+            record = play_env.load(Path("/run/drapo-play.env"))
+        except play_env.ConfigurationError:
+            notice("invalid_env")
+            raise SystemExit("無法確認本機 .env 的三項設定及權限，沒有開機。") from None
+        key = record.pop("CLOUSD_API_KEY")
+        print("已從本機 .env 載入三項設定。")
+        notice("env_loaded")
+    else:
+        notice("awaiting_clousd")
+        key = getpass.getpass("Clousd API key（隱藏輸入）：").strip()
     try:
-        phone = connect(label, getpass.getpass("Clousd API key（隱藏輸入）：").strip())
+        phone = connect(label, key)
     except ValueError:
         notice("target_unconfirmed")
         raise SystemExit("無法核對標籤、專屬手機或關機狀態。沒有開機。") from None
     except Exception:
         notice("connection_failed")
         raise SystemExit("Clousd 連線或授權未通過。請核對 API key、裝置清單和權限。沒有開機。") from None
+    del key
     print("已找到唯一一部指定且已關機的手機。")
-    notice("awaiting_play")
-    email = getpass.getpass("Google Play 電郵（隱藏輸入）：").strip()
-    secret = getpass.getpass("Google Play 密碼（隱藏輸入）：")
-    if secret != getpass.getpass("再次輸入 Google Play 密碼（隱藏輸入）："):
-        notice("password_mismatch")
-        raise SystemExit("兩次密碼不同，沒有開機。")
+    if check_only:
+        notice("stopped")
+        print("唯讀核對完成，沒有開機或測試 Google 登入。")
+        return
+    if use_file:
+        email = record.pop("GOOGLE_PLAY_EMAIL")
+        secret = record.pop("GOOGLE_PLAY_PASSWORD")
+    else:
+        notice("awaiting_play")
+        email = getpass.getpass("Google Play 電郵（隱藏輸入）：").strip()
+        secret = getpass.getpass("Google Play 密碼（隱藏輸入）：")
+        if secret != getpass.getpass("再次輸入 Google Play 密碼（隱藏輸入）："):
+            notice("password_mismatch")
+            raise SystemExit("兩次密碼不同，沒有開機。")
     try:
         login = _parse(dict(email=email, password=secret, standardTerms=False))
     except Exception:
@@ -206,14 +378,20 @@ def run():
                 probe = Probe(phone, stop, until)
                 probe.pause(6)
                 probe.run(login)
-            except Exception:
+            except Exception as error:
                 if stop.is_set():
                     notice("cancelled")
-                elif time.monotonic() >= until:
+                    print("已收到停止要求，正在關機。")
+                    return
+                if time.monotonic() >= until:
                     notice("timed_out")
+                    print("已達測試時限，正在關機。")
+                    return
+                notice("stopped_by_" + failure_code(error))
                 raise
             finally:
                 notice("closing")
+                print("正在關閉指定手機及核對電源狀態，請保留視窗。", flush=True)
     finally:
         try:
             stopped = verify_phone(phone, phone.name, label) and phone.state() == "stopped"

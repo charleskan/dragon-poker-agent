@@ -38,22 +38,26 @@
 
 ### 部署前在 Mac 測試 Google Play
 
-管理員可先用一部已由 Drapo 預留、已關機而且沒有其他工作的專屬手機測試。請在 Mac 自己的 Terminal 從專案根目錄執行，先將最後一行換成 Console 裡完整的預留標籤。測試會使用和正式 Worker 相同的登入、安裝及標題頁辨識程式。它不會連線至 Drapo 資料庫，請勿同時從 Console 或其他地方啟動這部手機。
+管理員可以用一部由 Drapo 預留、已關機而且沒有其他工作的專屬手機。以下指令在 Mac 的專案根目錄執行，需要 Docker Desktop。先把 `label` 換成 Console 顯示的完整預留標籤。不要同時從其他地方啟動或操作這部手機。
 
 ```sh
-docker build --platform linux/amd64 -f Dockerfile.cloud -t drapo-cloud:play-test . &&
-  /usr/bin/caffeinate -i docker run --rm -it --platform linux/amd64 \
-    --log-driver none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    --tmpfs /tmp:rw,nosuid,size=256m \
-    --mount "type=bind,src=$PWD/scripts/verify_play.py,dst=/app/scripts/verify_play.py,readonly" \
-    --entrypoint python drapo-cloud:play-test -m scripts.verify_play \
-    'Drapo JP 請換成預留標籤的十六位識別碼'
+label='Drapo JP 請換成預留標籤的十六位識別碼'
+python3 -I -S -B scripts/play_env.py --configure
+bash scripts/check-play.sh "$label" --check-only
 ```
 
-- 在隱藏提示輸入 Clousd API key 和遊戲專用 Google 帳密。輸入 `START` 才會使用 Clousd 餘額。Google 登入及已安裝程式可能保留在雲手機。這些輸入不會寫入 Drapo Console、鑰匙圈或 Secret Manager。
-- 如遇驗證、同意或其他提示，自己在 [Clousd 控制台](https://clousd.com/app/devices.php) 核對指定手機，完成後按提示在 Terminal 輸入 `GO`。不要把驗證碼或遊戲引繼資料輸入 Terminal。
-- 程式只會開啟遊戲並檢查引繼入口，看到 Key 和 Password 空欄即停。已登入或已安裝的手機可能略過相應步驟，略過的步驟無法驗證。測試上限 10 分鐘，關機另需時間。可用 Ctrl+C 中止，等候關機核對完成。連線中斷時請直接核對 Clousd 電源。
-- 測試和正式設定分開。正式使用時，管理員仍需在雲端 Console 設定專用 Google 帳號。
+- 設定視窗用隱藏輸入將 `CLOUSD_API_KEY`、`GOOGLE_PLAY_EMAIL`、`GOOGLE_PLAY_PASSWORD` 寫到專案根目錄的 `.env`。這是本機明文檔案，權限為 `0600`，已排除於 Git 和 Docker 建置內容。設定工具不會覆寫現有帳密。請勿分享檔案或強制加入 Git。只想本次輸入的話，跳過以上設定並用 `bash scripts/check-play.sh "$label" --prompt`。
+- `--check-only` 會唯讀掛載 `.env` 到本機 Worker 測試容器，核對格式和權限，使用 Clousd key 查詢唯一裝置及關機狀態。這一步不會測試 Google 登入、開機或寫入雲端資料庫。
+
+要實測登入和安裝，請在同一個 Terminal 執行下列指令。只有輸入 `START` 才會開機及使用 Clousd 餘額。
+
+```sh
+bash scripts/check-play.sh "$label"
+```
+
+程式沿用正式 Worker 的商店及遊戲辨識。它會核對商店登入按鈕，在可確認的 Google 登入頁輸入固定帳密，檢查日版遊戲和發行商後按免費安裝，再開啟遊戲。額外驗證或授權需要管理員自行在 [Clousd 控制台](https://clousd.com/app/devices.php) 處理，完成後按提示在 Terminal 輸入 `GO`。請勿在 Terminal 輸入驗證碼或遊戲引繼資料。
+
+測試到達引繼 Key 和 Password 空欄即停。已登入或已安裝的手機可能略過相應步驟，略過的步驟無法驗證。測試上限 10 分鐘，關機另需時間。可用 Ctrl+C 中止，等候關機核對完成。連線中斷時請直接核對 Clousd 電源。Google 登入及已安裝程式可能保留在手機。雲端正式帳號仍需在 Console 設定，本機檔案不會上載到 Secret Manager 或 CI。
 
 ### 新租戶自動建立 Clousd 手機
 
