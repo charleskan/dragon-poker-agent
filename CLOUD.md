@@ -1,5 +1,7 @@
 # 在東京按需執行 Dragon Poker 控制程式
 
+> 這頁只適用於舊版單機 Job。私人 Web 控制台、共用 Worker、Neon 和即場學習請使用 [Drapo 雲端設定](infra/README.md)。
+
 **目前未部署。** Clousd 雲手機獨立保留遊戲資料。這個包讓有權限的 Google Cloud 專案用 [Cloud Run Jobs](https://docs.cloud.google.com/run/docs/create-jobs) 代替 Mac 進行辨識和出牌。每次手動執行才會開始一組有輪數上限的遊戲，沒有排程。Google Cloud 的建置、儲存和執行費與 Clousd 餘額分開計算。
 
 ## 部署前

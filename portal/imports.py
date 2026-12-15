@@ -38,12 +38,16 @@ def occupied():
 
 
 def available():
-    if settings.TESTING:
+    if settings.CLOUD:
+        from .dispatch import devices as worker_devices
+        rows = worker_devices()
+    elif settings.TESTING:
         return {}
-    try:
-        rows = Clousd(api_key()).devices()
-    except Exception:
-        raise Problem("未能讀取 Clousd 裝置清單，請檢查連線。", 502) from None
+    else:
+        try:
+            rows = Clousd(api_key()).devices()
+        except Exception:
+            raise Problem("未能讀取 Clousd 裝置清單，請檢查連線。", 502) from None
     used = occupied()
     pending = set(Tenant.objects.filter(handover__has_key="cloud_key").values_list("label", flat=True))
     names = Counter(item.get("name") for item in rows)
@@ -73,7 +77,7 @@ def available():
 def inventory(provider):
     if provider == "clousd":
         return available()
-    if provider != "adb":
+    if provider != "adb" or settings.CLOUD:
         raise Problem("找不到這個裝置來源。")
     used = occupied()
     try:
@@ -166,7 +170,7 @@ def reserve(request, tid):
             if create:
                 # The public dashboard label and private idempotency key are unrelated.
                 t.handover["cloud_key"] = secrets.token_hex(16)
-                t.handover["managed_play"] = True
+                t.handover["managed_play"] = not settings.CLOUD
             t.provider = data["provider"]
             t.device, t.label = device
             t.enrollee = owner
@@ -259,6 +263,8 @@ def matches_name(im, name):
 
 @api("POST", admin=True, file=True)
 def enrol(request, tid):
+    if settings.CLOUD:
+        raise Problem("請在租戶管理預留手機，再由持有人確認遊戲首頁。")
     t = writable(request, tid, admin=True)
     if t.signature or t.device or t.reserved:
         raise Problem("這個租戶已綁定手機。", 409)
@@ -289,6 +295,8 @@ def enrol(request, tid):
 
 @api("POST", file=True)
 def upload(request, tid):
+    if settings.CLOUD:
+        raise Problem("請使用雲手機同步或掃描活動，雲端不接收私人截圖。")
     t = writable(request, tid)
     if not t.signature or t.reserved:
         raise Problem("請先請管理員綁定角色。", 409)

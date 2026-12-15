@@ -98,6 +98,9 @@ def compact(t, user):
 
 @api()
 def games(request):
+    if settings.CLOUD:
+        from .dispatch import check_heartbeat
+        check_heartbeat()
     user = request.user
     rows = list(visible(user))
     work = {j.tenant_id: j for j in Job.objects.filter(tenant_id__in=[t.pk for t in rows], active=True)}
@@ -161,7 +164,9 @@ def detail(request, tid):
         prefs=prefs,
         catalogue=catalogue(quests),
         activities=t.activities,
-        router={"engine": "local", "codex": can_diagnose, "defaultCodex": can_diagnose and t.original},
+        router=({"engine": "worker", "codex": False, "defaultCodex": False,
+                 "verified": t.transitions.count()} if settings.CLOUD else
+                {"engine": "local", "codex": can_diagnose, "defaultCodex": can_diagnose and t.original}),
         active=job_info(active, admin),
         history=history,
     )
@@ -169,6 +174,9 @@ def detail(request, tid):
 
 @api()
 def progress(request, tid):
+    if settings.CLOUD:
+        from .dispatch import check_heartbeat
+        check_heartbeat()
     t = tenant_for(request, tid)
     latest = t.jobs.first()
     return dict(

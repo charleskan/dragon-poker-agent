@@ -1,5 +1,7 @@
 # Dragon Poker 日版 PvE 助手
 
+要用私人 Console、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。這條路線會按角色從空白記憶開始學習，不需要上載 Mac 的私人範本。
+
 ## 從 Git 取得專案
 
 在裝有 Python 3.11 的 Mac 上，進入儲存庫目錄後可先離線驗證出牌。網頁版和 Mac 文字辨認另需 Xcode Command Line Tools。
@@ -153,7 +155,9 @@ scripts/prepare_phone.py 的 --apply 和 --native 為舊的 ADB 測試路徑，�
 
 只在本機檢查三個已知首頁按鈕和新名稱，保留名稱局部特徵並沿用其餘頁面範本。不會開機、連線、複製帳號、上傳圖片或覆蓋已登記的裝置。若頁面佈局不同，應用該機畫面重新校準。單機 `Farm.command` 始終只用首部測試手機。
 
-### 不依賴 Mac 的部署選項
+### 舊版單獨執行的雲端 Job
+
+以下為早期已校準的手機部署流程。使用 [GitHub Actions + Terraform](infra/README.md) 的專案可略過這節。
 
 已製作[單部測試機的私人部署包](private/dragon-poker-cloud-v2.tar.gz)，可在 [Google Cloud Shell 按說明部署](CLOUD.md)。壓縮檔包含裝置代號及已校準的識別特徵，請保持私有。未包含 API key。若要替已登記的多機組合重新打包，可在 Mac 執行以下指令，輸出到新的檔案。
 

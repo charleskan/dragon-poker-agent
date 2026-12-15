@@ -118,8 +118,11 @@ def session(phone, args, stop):
     if before['balance_cents']<1:
         raise RuntimeError('Clousd 沒有可用餘額，沒有開機或增值。')
     try:
-        args.calibrated=known_route(args.route,phone.name)
-        if getattr(args,'quest',None):
+        if getattr(args, 'visual_route', None) is not None:
+            args.calibrated = args.visual_route
+        else:
+            args.calibrated=known_route(args.route,phone.name)
+        if getattr(args,'quest',None) and getattr(args, 'visual_route', None) is None:
             from drapo.quests import select_route
             args.calibrated=select_route(args.calibrated,args.quest,entry=getattr(args,'quest_entry',None))
             if getattr(args,'identity',None):

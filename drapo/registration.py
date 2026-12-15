@@ -19,7 +19,7 @@ import numpy as np
 from .quests import Quest, ROOT, ROLE, OK, read, select_route, preview_steps
 from .device import Frame, PACKAGE
 from .route import Route
-from .stamina import READER
+from .stamina import text_lines
 
 FOLDER=Path('private/activities')
 PAGES=('event_list','collab','difficulty','depart')
@@ -59,10 +59,9 @@ def load_screen(path):
 def recognize(screen):
     data=cv.imencode('.png',screen)[1].tobytes()
     try:
-        out=subprocess.run([READER],input=data,capture_output=True,timeout=6,check=True)
-        return [dict(r,text=clean(r['text'])) for r in json.loads(out.stdout)]
+        return [dict(r,text=clean(r['text'])) for r in text_lines(data)]
     except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
-        raise Unrecognized('Mac 無法辨認畫面，請核對本機辨認程式。') from exc
+        raise Unrecognized('無法辨認畫面，請核對文字辨認程式。') from exc
 
 
 def active_period(label,now):

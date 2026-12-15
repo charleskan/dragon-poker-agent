@@ -120,6 +120,10 @@ class Job(models.Model):
     result = models.CharField(max_length=20, default="pending")
     detail = models.JSONField(default=dict)
     stop = models.CharField(max_length=12, blank=True)
+    # Web and Cloud Run Jobs live in separate processes. These fields are server-only.
+    options = models.JSONField(default=dict)
+    command = models.CharField(max_length=12, blank=True)
+    execution = models.CharField(max_length=128, blank=True)
     created = models.DateTimeField(default=timezone.now)
     updated = models.DateTimeField(auto_now=True)
 
@@ -143,3 +147,32 @@ class Audit(models.Model):
 
     class Meta:
         ordering = ["-id"]
+
+
+class Dispatch(models.Model):
+    """One row coordinates job admission and read-only device inventory across web replicas."""
+    execution = models.CharField(max_length=128, blank=True)
+    updated = models.DateTimeField(default=timezone.now)
+    inventory_pending = models.BooleanField(default=False)
+    inventory_at = models.DateTimeField(null=True)
+    inventory = models.JSONField(default=list, null=True)
+
+
+class VisualTransition(models.Model):
+    """Confirmed menu transitions. Never store thumbnails or executable commands here."""
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="transitions")
+    scope = models.CharField(max_length=64)
+    cue = models.CharField(max_length=24)
+    action = models.CharField(max_length=24)
+    successor = models.CharField(max_length=24)
+    vector = models.BinaryField()
+    verified = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "scope", "cue", "action", "successor"], name="unique_visual_transition"
+            )
+        ]
+        indexes = [models.Index(fields=["tenant", "-verified"])]
