@@ -1,5 +1,6 @@
 """Account membership is the only way a non-administrator reaches a game."""
 
+import re
 from uuid import uuid4
 
 from django.conf import settings
@@ -65,6 +66,17 @@ class Tenant(models.Model):
         # Older, manually operated devices may already have a human operator
         # in Clousd Team. Never apply a shared login to those reservations.
         return bool(self.cloud_setup and self.handover.get("managed_play") is True)
+
+    @property
+    def can_enable_play(self):
+        # Only our own explicitly manual Cloud Run reservations can be upgraded.
+        # Never infer provenance from a human-readable device label alone.
+        return bool(settings.CLOUD and self.cloud_setup and self.enrollee_id
+                    and self.handover.get("managed_play") is False
+                    and re.fullmatch(r"[0-9a-f]{32}", self.handover["cloud_key"])
+                    and re.fullmatch(r"Drapo JP [0-9a-f]{16}", self.label)
+                    and (self.cloud_setup == "new" or (
+                        self.handover.get("submitted") is True and self.handover.get("started") is True)))
 
     @property
     def reserved(self):

@@ -32,7 +32,7 @@ STEPS = {
     "login": "正在登入 Google Play。",
     "install": "正在從 Google Play 安裝 Dragon Poker。",
     "open": "正在啟動 Dragon Poker 並核對前景程式。",
-    "opened": "已確認 Dragon Poker 在前景，等待管理員完成遊戲引繼。",
+    "opened": "已確認 Dragon Poker 在前景。",
     "verify": "Google 要求額外驗證，等候管理員處理。",
     "consent": "Google 要求確認設定，等候管理員處理。",
     "manual": "未能確認安裝或啟動狀態，等候管理員核對。",
@@ -194,6 +194,36 @@ class Node:
         return any(s in words for s in self.labels)
 
 
+def observation_reason(data):
+    """Keep only fixed categories for boot recovery and local diagnostics."""
+    if not isinstance(data, dict):
+        return "invalid_response"
+    package = data.get("package")
+    if package in ("com.android.launcher3", "com.google.android.apps.nexuslauncher"):
+        return "launcher"
+    if package in (
+        "com.android.systemui",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.google.android.setupwizard",
+    ):
+        return "system_page"
+    if not package:
+        return "no_foreground"
+    if package not in (PLAY, GMS):
+        return "other_app"
+    if data.get("ui_error") or not isinstance(data.get("ui"), list):
+        return "ui_unavailable"
+    if any(
+        isinstance(n, dict)
+        and n.get("pkg") != package
+        and (n.get("focused") or n.get("class") == "android.widget.EditText")
+        for n in data["ui"]
+    ):
+        return "overlay"
+    return "invalid_store_tree"
+
+
 @dataclass(frozen=True, repr=False)
 class Screen:
     package: str
@@ -307,6 +337,43 @@ class Screen:
                     matches.add(n.center)
         return next(iter(matches)) if len(matches) == 1 else None
 
+    def sign_in_button(self):
+        """Official Play sometimes draws its logo without any accessible text."""
+        if self.package != PLAY or any(n.kind == "android.widget.EditText" for n in self.nodes):
+            return None
+        point = self.button(LOGIN)
+        if not point:
+            return None
+        if self.contains(("google play", "play ストア", "play 商店")):
+            return point
+        # The unbranded welcome layout has a short explanatory line immediately
+        # above one enabled native Sign in button. Never infer a tap from a
+        # remembered position or a generic sign-in label in another app.
+        x, y = point
+        buttons = [
+            n
+            for n in self.nodes
+            if n.enabled and n.click and n.kind == "android.widget.Button" and n.has(LOGIN)
+        ]
+        if (
+            len(buttons) != 1
+            or buttons[0].center != point
+            or not 0.4 * self.height < y < 0.87 * self.height
+        ):
+            return None
+        actions = set(buttons[0].labels).intersection(LOGIN)
+        if any(
+            n.enabled
+            and not n.click
+            and n.kind == "android.widget.TextView"
+            and n.box[0] < x < n.box[2]
+            and 0 <= buttons[0].box[1] - n.box[3] <= 0.15 * self.height
+            and any(token in text and token != text for token in actions for text in n.labels)
+            for n in self.nodes
+        ):
+            return point
+        return None
+
     def install_button(self):
         # The app header and its free button must form one compact group at
         # the top of the details page. Ignore recommendations further down.
@@ -359,9 +426,8 @@ def decide(screen, done, login=None):
         if screen.has(TITLE):
             point = screen.install_button()
             return Step("install", point) if point else WAIT
-        if screen.has(LOGIN) and screen.contains(("google play", "play ストア", "play 商店")):
-            return tap(screen, "sign_in", LOGIN)
-        return WAIT
+        point = screen.sign_in_button()
+        return Step("sign_in", point) if point else WAIT
     if screen.package != GMS or not AUTH_ACTIVITY.fullmatch(screen.activity):
         return WAIT
     edits = [n for n in screen.nodes if n.enabled and n.kind == "android.widget.EditText"]
@@ -417,17 +483,21 @@ def decide(screen, done, login=None):
 class Installer:
     """Single-job driver. No repeated submissions on ambiguity or auth failure."""
 
-    def __init__(self, phone, *, pause, check, report, resume, credentials, now=time.monotonic):
+    def __init__(
+        self, phone, *, pause, check, report, resume, credentials, now=time.monotonic, authorize=None
+    ):
         self.phone = phone
         self.pause = pause
         self.check = check
         self.report = report
         self.resume = resume
         self.credentials = credentials
+        self.authorize = authorize
         self.now = now
         self.done = set()
         self.step = None
         self.login = None
+        self.observation = ""
 
     def status(self, step):
         if step != self.step:
@@ -461,11 +531,15 @@ class Installer:
     def observe(self):
         self.guard()
         raw = self.phone.call("GET", self.phone.path + "/observe?w=160&ui=1")
-        return Screen.parse(raw)
+        screen = Screen.parse(raw)
+        self.observation = "ready" if screen else observation_reason(raw)
+        return screen
 
     @sensitive_variables()
     def dispatch(self, screen, step):
         # No value is interpolated into a URL, a shell command or an event.
+        if self.authorize:
+            self.authorize()
         self.guard()
         self.done.add(step.name)
         if step.name in ("email", "password"):
@@ -580,6 +654,8 @@ class Installer:
         last = None
         last_progress = self.now()
         check_install = self.now() + 8
+        boot_reopens = 0
+        booting = True
         while True:
             self.guard()
             if self.now() >= check_install:
@@ -590,13 +666,32 @@ class Installer:
             start = self.now()
             screen = self.observe()
             step = decide(screen, self.done, self.login)
+            if booting:
+                if screen is not None or self.observation not in (
+                    "launcher",
+                    "no_foreground",
+                    "ui_unavailable",
+                ):
+                    booting = False
+                    last_progress = self.now()
+                elif self.now() - last_progress >= 10 and boot_reopens < 2:
+                    # Some Android boots return to the launcher after accepting
+                    # our first market intent. A repeated observation must
+                    # confirm the launcher before reopening this exact listing.
+                    if self.observation == "launcher":
+                        self.pause(1.1)
+                        if self.observe() is None and self.observation == "launcher":
+                            self.pause(0.7)
+                            self.store()
+                    boot_reopens += 1
+                    last = None
+                    last_progress = self.now()
+                    continue
             if step.name == "load":
                 try:
                     self.login = self.credentials()
                 except play_account.ProfileUnavailable:
-                    raise Unrecognized(
-                        "無法使用共用的 Google Play 登入資料，請管理員核對 Mac 鑰匙圈。"
-                    ) from None
+                    raise Unrecognized("未能讀取專用 Google Play 帳號，請管理員核對設定。") from None
                 last = None
                 self.pause(0.8)
                 continue
@@ -616,6 +711,7 @@ class Installer:
                     screen
                     and screen.package == PLAY
                     and "return" not in self.done
+                    and not screen.has(LOGIN)
                     and elapsed >= 6
                     and step.name == "wait"
                     and not screen.has(TITLE)

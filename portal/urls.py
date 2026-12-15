@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import accounts, imports, jobs, play_account, views
+from . import accounts, imports, jobs, play_account, transfer, views
 
 account = "api/games/<uuid:tid>"
 urlpatterns = [
@@ -15,6 +15,7 @@ urlpatterns = [
     path("api/admin", accounts.admin_data),
     path("api/admin/google-play", play_account.info),
     path("api/admin/google-play/open", play_account.configure),
+    path("api/admin/google-play/save", play_account.save_cloud),
     path("api/admin/users", accounts.save_user),
     path("api/admin/games", views.save_game),
     path("api/admin/devices", imports.devices),
@@ -26,7 +27,10 @@ urlpatterns = [
     path(account + "/manual", views.manual),
     path(account + "/enrol", imports.enrol),
     path(account + "/reserve", imports.reserve),
+    path(account + "/enable-play", imports.enable_play),
     path(account + "/ready", jobs.ready),
+    path(account + "/transfer", transfer.challenge),
+    path(account + "/transfer/submit", transfer.submit),
     path(account + "/open-store", jobs.open_store),
     path(account + "/resume-play", jobs.resume_play),
     path(account + "/import", imports.upload),

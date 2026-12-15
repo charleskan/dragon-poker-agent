@@ -17,7 +17,7 @@ const sources={device:'裝置同步',record:'實機紀錄',import:'截圖辨認'
 const actions={preview:'離線試跑',run:'刷關',sync:'同步遊戲',refresh:'查詢裝置',link:'帳號引繼',events:'掃描活動'}
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
 const phases={check:'核對設定',boot:'啟動手機',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',results:'結算中',returned:'回到選單',shutdown:'關機中',off:'已關機',preview:'檢查路線'}
-Object.assign(phases,{handoff:'等候遊戲引繼',provision:'建立 Clousd 手機',play:'設定 Google Play',discover:'掃描活動'})
+Object.assign(phases,{handoff:'等候遊戲引繼',transfer:'核對遊戲畫面',provision:'建立 Clousd 手機',play:'設定 Google Play',discover:'掃描活動'})
 const powers={stopped:'已關機',busy:'使用中',running:'運作中',starting:'開機中',unknown:'待核對',ready:'自管裝置就緒',attached:'已連接 ADB'}
 const store={u:null,csrf:'',games:[],g:null,billing:null,admin:null,tab:'overview',choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sending=false,toastTimer,polling=false,artNum=0,nextPoll
@@ -71,6 +71,8 @@ function message(err){
   else showToast(err.message,true)
 }
 function dismiss(){
+  clearTimeout(modal.expiry)
+  for(const f of modal.querySelectorAll('[data-private]'))f.value=''
   if(modal.open) modal.close()
   delete modal.agentPage
   modal.replaceChildren()
@@ -243,7 +245,8 @@ function render(){
   const body=(!g&&!isSystem())?noGame():({overview,farm,deck,history:historyPage,tenants,users,audit})[store.tab]()
   root.innerHTML=`<div class="layout">${side()}<div class="workspace">${topBar()}<main class="page ${store.tab}">
     ${store.u.needsPassword?`<div class="banner">${ico('key',17)}<span>首次登入，請設定管理員密碼，方便下次登入。</span><button data-act="password">設定密碼 ${ico('next',14)}</button></div>`:''}
-    ${!isSystem()&&g?.active&&store.tab!=='farm'?`<div class="banner running">${ico('play',17)}<span>${e(g.character)} 正在${actions[g.active.action]}，關閉網頁後工作會繼續。</span>${navLink('farm','查看進度')}</div>`:''}
+    ${store.cloud&&!isSystem()&&g?.active?.action==='link'&&store.tab!=='farm'?`<div id="live">${livePanel(g.active)}</div>`:
+    !isSystem()&&g?.active&&store.tab!=='farm'?`<div class="banner running">${ico('play',17)}<span>${e(g.character)} 正在${actions[g.active.action]}，關閉網頁後工作會繼續。</span>${navLink('farm','查看進度')}</div>`:''}
     ${!isSystem()&&g?.reserved&&!g.active?enrolPrompt(g):''}
     ${body}</main></div></div>`
 }
@@ -498,6 +501,79 @@ function playPanel(g,j){
     ${admin&&opened?button('home-ready','已在角色首頁，核對並同步','check','primary',pick('job',j.job)):''}
     <small>設定和引繼合計等候 10 分鐘。逾時會嘗試關機，下次沿用原機。</small></div>`
 }
+function transferPanel(g,j){
+  const step=j.transferStep
+  const status={title:'正在尋找「機種変更はこちらから」',form:'正在核對引繼畫面',input:g.canLink?'請輸入遊戲引繼資料':'等候指定持有人輸入引繼資料',sending:'正在輸入本次引繼資料',checking:'正在核對引繼結果及角色首頁',attention:'等候管理員核對遊戲畫面'}
+  const waiting=step==='input'&&g.canLink
+  const prompt=step==='attention'?(isAdmin()?'請查看遊戲啟動、資源更新或通知提示。請勿代填引繼資料，畫面就緒後會自動繼續。':'請聯絡管理員核對遊戲畫面。'):
+    waiting?'遊戲輸入欄已就緒。請輸入舊手機的引繼 Key 和 Password。切勿輸入 Google 或 Drapo 登入密碼。':
+    step==='input'?'只有今次引繼的指定持有人可以提交。':
+    ['sending','checking'].includes(step)?'已收到本次提交。請勿操作手機或重複提交。':'Drapo 會自動打開引繼表單。請準備好在舊手機取得的資料。'
+  return `<div class="handoff play-setup${step==='attention'?' attention':''}" role="status">
+    <b>${e(status[step]||'準備遊戲引繼')}</b>
+    <p>${prompt}</p>
+    ${waiting?button('transfer','輸入引繼資料','key','primary',pick('job',j.job)):''}
+    ${step==='attention'&&isAdmin()?`<div class="cloud-unit"><span>${ico('phone',16)}${e(g.deviceLabel)}</span>${cloudLink()}</div>`:''}
+    <small>安裝及引繼合計等候 10 分鐘。逾時會嘗試關機，之後可繼續使用原機。</small></div>`
+}
+function canTransfer(g,job){
+  return store.cloud&&g?.canLink&&g.active?.job===job&&!g.active.stopping&&g.active.action==='link'&&
+    g.active.phase==='transfer'&&g.active.transferStep==='input'
+}
+async function transferForm(g,job){
+  if(!canTransfer(g,job))return
+  if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
+  const offer=await api(path(g.id,'transfer'))
+  if(!canTransfer(g,job)||g!==current()||job!==offer.job)throw new Error('工作已更新，請核對引繼進度。')
+  const spki=Uint8Array.from(atob(offer.publicKey),c=>c.charCodeAt(0))
+  const key=await crypto.subtle.importKey('spki',spki,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt'])
+  if(key.algorithm.modulusLength!==3072)throw new Error('無法核對本次加密設定。')
+  const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
+  popup('遊戲引繼 · '+g.character,`<div class="review"><div class="splitline"><span>租戶</span><b>${e(g.name)}</b></div>
+    <div class="splitline"><span>指定角色</span><b>${e(g.character)}</b></div></div>
+    ${label('引繼 Key · PassKey',`<input ${input} autofocus placeholder="舊手機發出的引繼碼">`,'在舊機「メニュー → ヘルプ → 機種変更 → パスキー発行」取得。')}
+    ${label('引繼 Password · 密碼',`<input ${input} placeholder="發出引繼碼時設定的遊戲密碼">`)}
+    ${hint('瀏覽器會為今次工作加密。專屬手機會經 Clousd 輸入資料，Drapo 不會保留可重用的引繼資料。請勿輸入 Google 或 Drapo 密碼。')}
+    <label class="tick"><input type="checkbox" required>我確認資料屬於 ${e(g.character)}，授權送出並完成遊戲換機。舊手機可能無法再登入。</label>`,
+    '加密提交並引繼','transfer')
+  const form=$('#dialog-form')
+  form.autocomplete='off'
+  form.delivery={job,key,token:offer.token,expires:offer.expires}
+  modal.expiry=setTimeout(()=>{
+    if(form===modal.querySelector('form')){dismiss();showToast('引繼輸入已逾時，請查看工作進度。',true)}
+  },Math.max(0,offer.expires*1000-Date.now()))
+}
+async function sendTransfer(form){
+  const g=current(),delivery=form.delivery
+  if(!delivery||g?.id!==form.dataset.tid||!canTransfer(g,delivery.job)||Date.now()>=delivery.expires*1000){
+    dismiss()
+    throw new Error('今次引繼輸入已結束。')
+  }
+  const encoder=new TextEncoder(),fields=[...form.querySelectorAll('[data-private]')]
+  if(!form.reportValidity())return
+  if(fields.length!==2||fields.some(f=>/\s|[\u0000-\u001f\u007f]/u.test(f.value)||encoder.encode(f.value).length>96)){
+    throw new Error('請核對引繼資料，不能包含空白或超過 96 個位元組。')
+  }
+  const label=encoder.encode(`drapo-transfer-v1/${delivery.job}/${delivery.token}`)
+  const data=encoder.encode(JSON.stringify(fields.map(f=>f.value)))
+  for(const f of fields)f.value=''
+  let cipher
+  try{
+    const encrypted=await crypto.subtle.encrypt({name:'RSA-OAEP',label},delivery.key,data)
+    cipher=btoa(String.fromCharCode(...new Uint8Array(encrypted)))
+  }catch{
+    throw new Error('瀏覽器未能加密，沒有提交。請重新輸入。')
+  }finally{data.fill(0)}
+  if(!form.isConnected||g!==current()||!canTransfer(g,delivery.job))throw new Error('引繼已變更，沒有送出。')
+  dismiss()
+  await api(path(g.id,'transfer/submit'),{job:delivery.job,token:delivery.token,cipher,confirmed:true})
+  if(g===current()&&canTransfer(g,delivery.job)){
+    g.active.transferStep='sending'
+    render()
+    showToast('已加密提交，正在等候手機確認。')
+    schedulePoll(350)
+  }
+}
 function handoffPanel(g,j){
   const cloud=!!g.cloudSetup&&isAdmin()
   const storeStep=j.installNeeded?`<p>在 Google Play 登入並安裝 asobism 的「ドラゴンポーカー」。登入後找不到遊戲時可重開商店頁。安裝後如未自動啟動，請按「プレイ」。</p>
@@ -513,11 +589,12 @@ function livePanel(j){
   const g=current(),run=j.action==='run'
   const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(j.started))/1000))
   return `<section class="panel livecard">
-    <div class="section-head"><h2><i class="pulse"></i>${e(logTitle(j))} · ${j.stopping?(j.stopping==='finish'?'本輪後停止':'正在停止'):phases[j.phase]||'準備中'}</h2>
+    <div class="section-head"><h2><i class="pulse"></i>${e(logTitle(j))} · ${j.stopping?(j.stopping==='finish'?'本輪後停止':'正在停止'):j.phase==='transfer'?workPhase(j):phases[j.phase]||'準備中'}</h2>
     ${g.canOperate&&j.action!=='refresh'?`<div class="actions">${run?button('finish','本輪後停止','flag','',dis(j.stopping)):''}
     ${button('stop','立即停止','stop','danger',dis(j.stopping==='stop'))}</div>`:''}</div>
     <div class="facts"><span>${e(g.character)} · ${duration(elapsed)}</span>${run?`<span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span><span>${e(strategyLabel(j.sp))}</span>`:''}</div>
     ${run?`<progress value="${j.done}" max="${j.count}"></progress>`:''}
+    ${store.cloud&&j.action==='link'&&j.phase==='transfer'&&!j.stopping?transferPanel(g,j):''}
     ${j.action==='link'&&g.managedPlay&&['play','handoff'].includes(j.phase)&&!j.stopping?playPanel(g,j):''}
     ${j.action==='link'&&!g.managedPlay&&j.phase==='handoff'&&g.canLink&&!j.stopping?handoffPanel(g,j):''}
     ${routeInfo(j)}
@@ -635,12 +712,16 @@ function logDetail(j){
 }
 function workPhase(job){
   if(job?.stopping)return job.stopping==='finish'?'本輪後停止':'正在停止'
+  if(job?.phase==='transfer'){
+    const title={title:'核對遊戲標題',form:'核對輸入欄',input:'等候持有人提交',sending:'傳送到專屬手機',checking:'核對角色首頁',attention:'等候管理員核對'}
+    return title[job.transferStep]||phases.transfer
+  }
   if(job?.phase==='play'&&playHelp[job.playStep])return '等候管理員核對'
   if(job?.phase==='handoff'&&job.playStep==='opened')return '等候遊戲引繼'
   return phases[job?.phase]||'準備中'
 }
 function needsAdmin(job){
-  return isAdmin()&&!job?.stopping&&((job?.phase==='play'&&!!playHelp[job.playStep])||(job?.phase==='handoff'&&job.playStep==='opened'))
+  return isAdmin()&&!job?.stopping&&((job?.phase==='transfer'&&job.transferStep==='attention')||(job?.phase==='play'&&!!playHelp[job.playStep])||(job?.phase==='handoff'&&job.playStep==='opened'))
 }
 function workBadge(job){
   return badge(workPhase(job),needsAdmin(job)?'amber':'mint')
@@ -695,7 +776,7 @@ function costCalculator(){
   compute()
 }
 function tenants(){
-  return `${header('租戶管理','每個租戶對應一個遊戲角色，獨立儲存狀態、設定及執行紀錄。',(store.cloud?'':button('play-settings','Google Play','key'))+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
+  return `${header('租戶管理','每個租戶對應一個遊戲角色，獨立儲存狀態、設定及執行紀錄。',button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
     <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard">
     <div class="section-head"><h2>${e(g.name)}</h2>${g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
     <div class="who">${gameBadge(g)}<div><b>${e(g.character)}</b><small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
@@ -815,7 +896,7 @@ function advanced(){
   if(store.cloud)return popup('雲端辨認',`<b>角色視覺記憶</b>
     <p>這個角色有 ${number(g.router.verified)} 個已核對步驟。首次遇到新選單時，Worker 會將裁剪後的選單標籤交給 Gemini 全球端點判讀，可能產生費用。每次工作最多呼叫 24 次。</p>
     <p>Worker 會重新核對角色、按鈕和目標關卡。收到操作確認並觀察到預期畫面後，才會將視覺特徵及結果寫入資料庫。</p>
-    <b>OpenCV + Poker Engine</b><p>即時出牌和 SP 在 Worker 內處理。Google Play 登入、遊戲更新和引繼請在手機上完成。</p>`)
+    <b>OpenCV + Poker Engine</b><p>即時出牌和 SP 在 Worker 內處理。首次安裝會使用專用 Google Play 帳號。引繼資料由持有人在 Console 輸入，不會送到視覺模型。</p>`)
   popup('進階工具',`<p>一般同步會自動讀取首頁數值、主卡組、SP 裝備和活動。在無法讀取遊戲時，也可選用以下備用方式。</p>
     <div class="actions">${button('profile-import','匯入角色截圖','upload') }${button('event-import','匯入活動截圖','upload')}</div>
     <div class="divider"></div><b>OpenCV + Poker Engine</b>
@@ -825,14 +906,18 @@ function advanced(){
 }
 function enrolPrompt(g){
   const action=({new:'建立手機並引繼',locate:'核對原有請求',assigned:'繼續引繼'})[g.cloudSetup]||'開始引繼'
-  const notes={new:store.cloud?'確認後以共用餘額建立日本雲手機。請直接在手機上登入 Google Play、安裝遊戲並完成引繼。':'首次確認後，會以共用餘額建立一部日本雲手機，自動登入 Google Play、安裝並啟動日版遊戲。',
+  const notes={new:store.cloud?'確認後以共用餘額建立日本雲手機，自動安裝及開啟遊戲，再在這裡輸入引繼資料。':'首次確認後，會以共用餘額建立一部日本雲手機，自動登入 Google Play、安裝並啟動日版遊戲。',
     locate:isAdmin()?'建立結果待核對。請先在 Clousd 查看同名手機並關機，再核對原有請求。系統不會再建立一部。':'請管理員核對先前的建立結果。重試只會查找同一部手機。',
     assigned:'已保留專屬雲手機。再次開機會沿用已有的安裝及登入狀態。'}
-  const copy=g.canLink?(notes[g.cloudSetup]||'已為此角色預留專屬裝置。請準備好引繼碼和密碼，在遊戲內完成登入。'):g.managedPlay?'等待指定持有人啟動。管理員可在「租戶管理」查看進度及處理引繼。':'請由獲分配的角色持有人在遊戲內完成引繼。'
+  const legacy=store.cloud&&g.cloudSetup&&!g.managedPlay
+  const copy=legacy?'這部手機在舊版預留，請管理員先確認裝置並啟用自動安裝。會沿用原有預留。':
+    g.canLink?(notes[g.cloudSetup]||(store.cloud?'已預留專屬裝置。請準備好引繼碼和密碼，在這裡提交。':'已為此角色預留專屬裝置。請準備好引繼碼和密碼，在遊戲內完成登入。')):
+    store.cloud?'等候指定持有人在 Drapo 完成引繼。':g.managedPlay?'等待指定持有人啟動。管理員可在「租戶管理」查看進度及處理引繼。':'請由獲分配的角色持有人在遊戲內完成引繼。'
   return `<section class="panel onboarding"><div><h2>${e(g.character)} · ${g.moving?'等候換機':'等候引繼'}</h2>
   <p>${e(copy)}</p>${g.setupLabel?`<small>${e(g.setupLabel)}</small>`:''}</div>
   ${g.cloudSetup==='locate'?cloudLink():''}
-  ${g.canLink?button('link',action,'link','primary'):''}</section>`
+  ${legacy&&g.canEnablePlay?button('enable-play','啟用自動安裝','settings','primary'):''}
+  ${g.canLink&&!legacy?button('link',action,'link','primary'):''}</section>`
 }
 function bind(t){
   const id=pick('id',t.id)
@@ -864,8 +949,39 @@ async function refreshProfile(){
     ${button('check-play-settings','重新核對','refresh','narrow')}</div>`
   if(info.window)box.checkTimer=setTimeout(()=>{if(box.isConnected)refreshProfile().catch(message)},2000)
 }
+async function playCloudSettings(){
+  const info=await api('/api/admin/google-play')
+  if(!isAdmin()||!store.cloud)return
+  if(!info.canConfigure)throw new Error('請用 HTTPS 開啟雲端 Drapo。')
+  const saved=info.status==='saved'
+  const field='data-private required autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true"'
+  popup('專用 Google Play 帳號',`<div class="splitline"><b>Secret Manager</b>${badge(saved?'上次儲存 '+date(info.savedAt,true):'尚未經 Console 儲存',saved?'mint':'amber')}</div>
+    <p>新手機安裝日版遊戲時使用。請用可下載日版遊戲、沒有私人資料或付款方式的專用帳號。Google 登入可能保留在雲手機上。</p>
+    ${label('Google Play 電郵',`<input type="email" ${field} maxlength="254" autocomplete="off" autofocus placeholder="game@example.com">`)}
+    ${label('Google Play 密碼',`<input type="password" ${field} maxlength="1024" autocomplete="off">`)}
+    ${label('再次輸入 Google Play 密碼',`<input type="password" ${field} maxlength="1024" autocomplete="off">`)}
+    <label class="tick"><input type="checkbox" data-terms>我已審閱並授權接受標準 Google Play 條款。留空會等候管理員確認。</label>
+    <label class="tick"><input type="checkbox" required data-dedicated>我確認這是所有新手機共用的專用帳號，並只授權指定裝置透過 Clousd 登入。</label>
+    ${hint('儲存會在 Secret Manager 新增版本。Drapo 網頁無法讀回原值，亦不會測試登入、開機或登出舊機。玩家的引繼碼和引繼密碼會另行提交。')}`,
+    saved?'儲存新版本':'儲存帳號','cloud-play','medium')
+  $('#dialog-form').autocomplete='off'
+}
+async function saveCloudPlay(form){
+  if(!isAdmin()||!store.cloud||!form.reportValidity())return
+  const [email,password,again]=form.querySelectorAll('[data-private]')
+  if(password.value!==again.value)throw new Error('兩次輸入的 Google Play 密碼不相同。')
+  const data={email:email.value.trim(),password:password.value,
+    standardTerms:form.querySelector('[data-terms]').checked,dedicated:form.querySelector('[data-dedicated]').checked}
+  for(const f of [email,password,again])f.value=''
+  try{
+    await api('/api/admin/google-play/save',data)
+  }finally{data.email=data.password=''}
+  dismiss()
+  showToast('已儲存到 Secret Manager。首次安裝時會核對登入。')
+}
 function playSettings(){
   if(!isAdmin())return
+  if(store.cloud)return playCloudSettings()
   popup('Google Play 共用帳戶',`${profileBox()}
     <p>新建的專屬 Clousd 手機會自動登入、安裝並啟動「ドラゴンポーカー」。原機、自管 Android 和手動選入的手機不會用到這個帳戶。</p>
     <p>請在 Mac 的設定視窗輸入可取得日版遊戲的專用帳戶。登入資料保存於本機鑰匙圈，使用時經 Clousd 傳到雲手機。</p>
@@ -883,15 +999,15 @@ function cloudSetup(t){
     <input type="hidden" name="provider" value="clousd"><input type="hidden" name="device" value="new">
     <div class="cloud-plan"><div>${ico('phone',23)}<span><b>Clousd · 日本</b><small>Android 14 · 日本住宅網絡</small></span></div>
       ${badge('共用餘額','mint')}</div>
-    ${profileBox()}
-    ${label('啟動持有人',`<select name="owner" required>${users.map(u=>`<option value="${u.id}" ${sel(u.id,store.u.id)}>${e(u.username)}${u.id===store.u.id?'（你）':''}</option>`).join('')}${extra}</select>`,store.cloud?'持有人需要能直接操作專屬手機，完成安裝、引繼及確認首頁。':'持有人可以在 Drapo 啟動設定。只有管理員可以處理手機上的提示及確認引繼。')}
+    ${store.cloud?hint('請先在「租戶管理 → Google Play」儲存專用帳號。開機前 Worker 會核對設定。'):profileBox()}
+    ${label('啟動持有人',`<select name="owner" required>${users.map(u=>`<option value="${u.id}" ${sel(u.id,store.u.id)}>${e(u.username)}${u.id===store.u.id?'（你）':''}</option>`).join('')}${extra}</select>`,store.cloud?'只有這位持有人可以啟動工作和在 Console 提交引繼資料。管理員負責 Google 額外驗證。':'持有人可以在 Drapo 啟動設定。只有管理員可以處理手機上的提示及確認引繼。')}
     <label id="grant-operator" class="tick" hidden><input type="checkbox" name="grantOperator" required disabled>同時授予此成員操作本租戶的權限，包括使用共用餘額開機和刷關。取消預留後仍保留權限，可在「成員與權限」撤銷。</label>
     <ol class="transfer-steps"><li>持有人確認後自動建立及啟動一部新手機，往後沿用。</li>
-    <li>${store.cloud?'持有人直接在手機上登入 Google Play、安裝日版遊戲並完成引繼。':'自動登入 Google Play、安裝及開啟日版遊戲。管理員在遊戲內完成引繼。'}</li>
+    <li>${store.cloud?'Drapo 使用專用 Google Play 帳號安裝遊戲，並選擇「機種変更はこちらから」。持有人在 Console 輸入引繼資料。':'自動登入 Google Play、安裝及開啟日版遊戲。管理員在遊戲內完成引繼。'}</li>
     <li>核對角色首頁後同步資料，完成或逾時會嘗試關機。</li></ol>
     ${hint('預留不扣費。開機參考費用 US$0.24／小時，住宅流量另計 US$2.50／GB。')}`,
     '預留新機','reserve')
-  return refreshProfile()
+  if(!store.cloud)return refreshProfile()
 }
 async function provider(t,source){
   if(source==='clousd')return cloudSetup(t)
@@ -910,7 +1026,7 @@ async function provider(t,source){
     ${t.linked?`<label class="tick"><input required type="checkbox" name="replace">確認為 ${e(t.character)} 換機。引繼開始前可取消預留，完成後舊裝置不會分配給其他人。</label>`:''}
     ${label(local?'自管 Android':'Clousd 手機',`<select name="device" required><option value="">請選擇裝置</option>${response.devices.map(d=>`<option value="${e(d.id)}">${e(d.label)}</option>`).join('')}</select>`)}
     ${label('引繼持有人',`<select name="owner" required><option value="">請選擇有操作權限的成員</option>${users.map(u=>`<option value="${u.id}">${e(u.username)}</option>`).join('')}</select>`)}
-    ${hint('只有指定持有人可以開啟引繼和確認首頁。請勿共用管理員密碼或雲服務金鑰。第一次開啟引繼後，此裝置會保留給這個角色。','warn')}`,'預留裝置','reserve')
+    ${hint('只有指定持有人可以開啟引繼。請勿共用管理員密碼或雲服務金鑰。第一次開啟引繼後，此裝置會保留給這個角色。','warn')}`,'預留裝置','reserve')
 }
 function confirmAction(action){
   const g=current(),run=action==='run',link=action==='link',scan=action==='events',c=store.choice,q=chosen()
@@ -925,17 +1041,19 @@ function confirmAction(action){
     locate?'只會核對上次申請，找到同名且已關機的專屬手機後會按量開機。不會再建立新機。':
     local?'裝置必須已開機。執行時請勿同時操作，結束後裝置仍會運作，VM 可能持續計費。':
     '會使用現有 Clousd 餘額按量開機。結束後會嘗試關機並核對，不會自動增值。'
-  popup(fresh?'建立新手機並引繼':link?'在遊戲內引繼帳號':run?'確認啟動刷關':scan?'只掃描活動':'確認同步遊戲',`<input type="hidden" name="action" value="${action}">
+  popup(fresh?'建立新手機並引繼':link?(store.cloud?'在 Console 引繼帳號':'在遊戲內引繼帳號'):run?'確認啟動刷關':scan?'只掃描活動':'確認同步遊戲',`<input type="hidden" name="action" value="${action}">
     <input type="hidden" name="nonce" value="${crypto.randomUUID()}">
     <div class="review">${summary}</div>
     ${store.cloud?hint('遇到未學過的遊戲選單時，會將裁剪的標籤傳到 Gemini 全球端點，可能另收 API 費用。即時出牌和 SP 在 Worker 內判斷。'):''}
-    ${store.cloud&&link?hint('請直接在雲手機完成登入、安裝及引繼。到達角色首頁並確認後，程式才開始讀取畫面。'):''}
+    ${store.cloud&&link?hint('請先在舊手機準備引繼碼及密碼。Drapo 會在標題頁選「機種変更はこちらから」，再由你在 Console 加密提交。登入及引繼畫面只在 Worker 本地核對。'):''}
     ${link&&g.managedPlay?`${hint(caution,'warn')}
-      ${fresh&&isAdmin()?profileBox():''}
+      ${fresh&&isAdmin()&&!store.cloud?profileBox():''}
       <ol class="transfer-steps"><li>自動登入 Google Play，安裝並啟動日版遊戲。已安裝時直接開啟。</li>
-      <li>管理員處理 Google 額外驗證及遊戲引繼。轉移可能影響舊手機登入。</li>
+      <li>${store.cloud?'Google 若要求額外驗證，會等候管理員處理。請勿把 Google 帳密交給其他人。':'管理員處理 Google 額外驗證及遊戲引繼。'}轉移可能影響舊手機登入。</li>
       <li>最多等候 10 分鐘，完成或逾時會嘗試關機。下次沿用同一部手機。</li></ol>
       <label class="tick"><input type="checkbox" name="direct" required>我同意以共用餘額${fresh?'建立及啟動':'啟動'}此租戶的專屬手機。</label>`:
+    link&&store.cloud?`<p>手動指定的手機須已安裝日版遊戲，Drapo 不會在此手機登入共用 Google 帳號。核對首頁後自動同步。等候上限 10 分鐘。</p>
+      <label class="tick"><input type="checkbox" name="direct" required>我確認這是此角色的專屬手機，已安裝遊戲且沒有其他角色。</label>`:
     link?`<ol class="transfer-steps"><li>舊手機可在「メニュー → ヘルプ → 機種変更を行う → パスキー発行」準備引繼碼和密碼。</li>
       <li>在專屬裝置的遊戲標題頁選「機種変更はこちらから」。只在遊戲內輸入資料，轉移可能影響原手機登入。</li>
       <li>到達角色首頁後，回到網頁確認才會掃描。最多等候 10 分鐘，逾時可重用同一部手機。</li></ol>
@@ -957,7 +1075,7 @@ function confirmAction(action){
     ${!store.cloud&&!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="restartOnError"> 如確認遊戲資料下載失敗，允許重開遊戲一次</label>':''}
     ${fresh?'':`<small>${run?'每輪前會再核對體力。關閉網頁不會停止刷關。':'自動同步不會出發、編輯卡組或更換 SP。'}</small>`}`,
     fresh?'確認建立並開機':locate?'核對後開機':link?'開啟引繼':(local?'確認連線並':'確認開機並')+(run?'刷關':scan?'掃描':'同步'),'confirm')
-  if(fresh&&g.managedPlay&&isAdmin())refreshProfile().catch(message)
+  if(fresh&&g.managedPlay&&isAdmin()&&!store.cloud)refreshProfile().catch(message)
 }
 async function launch(action,revision=current().revision,form=null){
   const g=current(),seq=serial
@@ -1009,6 +1127,8 @@ function manualValues(data){
   return values
 }
 async function submitForm(form){
+  if(form.dataset.form==='transfer')return sendTransfer(form)
+  if(form.dataset.form==='cloud-play')return saveCloudPlay(form)
   const fd=new FormData(form),d=Object.fromEntries(fd)
   const {form:op,tid,rev}=form.dataset
   const revision=Number(rev)
@@ -1060,6 +1180,13 @@ async function submitForm(form){
     return
   }
   if(!tid||tid!==current()?.id||revision!==current().revision)throw new Error('租戶已更新，請重新核對。')
+  if(op==='enable-play'){
+    await api(path(tid,'enable-play'),{revision,dedicated:fd.has('dedicated')})
+    dismiss()
+    await enter(tid,'overview')
+    showToast('已啟用自動安裝，沒有開機。')
+    return
+  }
   if(op==='confirm')return launch(d.action,revision,fd)
   if(op==='manual'){
     await api(path(tid,'manual'),{revision,values:manualValues(d)})
@@ -1118,6 +1245,12 @@ async function handle(b){
       await api('/api/admin/google-play/open',{open:true})
       showToast('請在 Mac 的 Google Play 設定視窗輸入資料。')
       return refreshProfile()
+    }
+    case 'transfer':return transferForm(g,d.job)
+    case 'enable-play':{
+      if(!g.canEnablePlay||!isAdmin()||g.active)return
+      return popup('沿用專屬手機',`<b>${e(g.setupLabel)}</b><p>啟用後，指定持有人可以在 Console 完成引繼。下次開機時如需安裝遊戲，Drapo 會嘗試登入專用 Google Play 帳號。登入可能保留在手機上。</p>
+        <label class="tick"><input type="checkbox" required name="dedicated">此手機只供 ${e(g.character)} 使用，我已核對沒有其他操作員可直接控制。</label>`, '啟用自動安裝','enable-play')
     }
     case 'resume-play':{
       if(!isAdmin()||!g.managedPlay||g.active?.job!==d.job||g.active.phase!=='play'||!playHelp[g.active.playStep])return
@@ -1304,6 +1437,9 @@ async function poll(){
     const info=await api(path(g.id,'progress'))
     if(!fresh())return
     const diff=info.last!==(g.active?.job||g.history[0]?.job||null)
+    const transfer=modal.querySelector('[data-form="transfer"]')?.delivery
+    if(transfer&&(!info.canOperate||!info.active||info.active.stopping||info.active.job!==transfer.job||
+      info.active.phase!=='transfer'||info.active.transferStep!=='input'))dismiss()
     if(g.active&&!info.active){
       if(modal.open)return
       const last=g.active
@@ -1335,6 +1471,7 @@ async function poll(){
     }else if(g?.active&&fresh())showToast('暫時未能取得進度，請核對連線。',true)
   }finally{polling=false}
 }
+window.addEventListener('pagehide',()=>{if(modal.querySelector('[data-private]'))dismiss()})
 window.addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){lastAccountCheck=0;poll()}})
 function schedulePoll(ms){
