@@ -1,0 +1,51 @@
+name: "Drapo 2 · 確認部署"
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "貼上預覽摘要嘅 64 位確認碼。只接受同一個 main 版本同變更內容。"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: drapo-prod-infra
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1497098712' && github.actor_id == '71898304' && github.actor == github.triggering_actor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+      - name: Check inputs
+        run: |
+          [[ "$GCP_WIF_PROVIDER" =~ ^projects/([0-9]+)/locations/global/workloadIdentityPools/drapo-actions/providers/github$ ]] || {
+            echo "請喺 Actions Variables 填入設定腳本顯示嘅 GCP_WIF_PROVIDER"
+            exit 1
+          }
+          echo "PROJECT_NUMBER=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          terraform -chdir=infra fmt -check -recursive
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: drapo-prod-12345
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: drapo-apply@drapo-prod-12345.iam.gserviceaccount.com
+      - name: Check the reviewed plan and apply
+        working-directory: infra
+        env:
+          APPROVAL: ${{ inputs.approval }}
+        run: bash ci.sh apply

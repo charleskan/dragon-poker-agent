@@ -37,3 +37,12 @@ node_modules/
 .pytest_cache/
 .coverage
 .security-scan/
+
+# Terraform and temporary GitHub OIDC files (commit .terraform.lock.hcl).
+**/.terraform/
+*.tfstate*
+*.tfplan
+*.tfvars
+*.tfvars.json
+gha-creds-*.json
+crash*.log
