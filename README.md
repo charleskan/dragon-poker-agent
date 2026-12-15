@@ -1,6 +1,6 @@
 # Dragon Poker 日版 PvE 助手
 
-要用私人 Console、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。這條路線會按角色從空白記憶開始學習，不需要上載 Mac 的私人範本。
+要用 [Drapo Console](https://drapo-web-481892049079.asia-northeast1.run.app/)、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。這條路線會按角色從空白記憶開始學習，不需要上載 Mac 的私人範本。
 
 ## 從 Git 取得專案
 
@@ -31,7 +31,9 @@ Git 保存程式、資料庫結構、兩個辨認模型和操作說明。`privat
 
 網頁版支援在遊戲內引繼及跨裝置換機。引繼完成會同步角色、裝備與可見的限時活動，往後也可「只掃描活動」。活動清單按角色分開，未核對的特殊入口會標示待確認。管理員可在「租戶管理」選 Clousd 或已登記的自管 Android，並按用量試算成本。詳見[時間視窗、本機出牌、Codex 復原與裝置接入](RUNTIME.md)及[W 合體與 SP 策略](PVE.md)。
 
-管理員先在「租戶管理 → Google Play」或 [GooglePlay.command](GooglePlay.command) 設定一個遊戲專用的 Google 帳戶。新增租戶時選「Clousd · 自動建立新手機」，指定持有人後可預留新機。持有人在 Drapo 確認後才會動用共用餘額。新機會嘗試自動登入 Google Play、安裝及啟動日版遊戲，額外驗證及遊戲引繼由管理員處理。普通用戶只使用 Drapo。詳見[新手機操作步驟](WEB.md#新租戶自動建立-clousd-手機)。
+雲端版由管理員在「租戶管理 → Google Play」設定固定帳號。Worker 安裝日版遊戲並選「機種変更はこちらから」，持有人在 Console 加密提交引繼 Key 和 Password。詳見[雲端引繼](WEB.md#雲端-console-引繼)。
+
+Mac 版管理員先在「租戶管理 → Google Play」或 [GooglePlay.command](GooglePlay.command) 設定一個遊戲專用的 Google 帳戶。新增租戶時選「Clousd · 自動建立新手機」，指定持有人後可預留新機。持有人在 Drapo 確認後才會動用共用餘額。新機會嘗試自動登入 Google Play、安裝及啟動日版遊戲，額外驗證及遊戲引繼由管理員處理。普通用戶只使用 Drapo。詳見[新手機操作步驟](WEB.md#新租戶自動建立-clousd-手機)。
 
 ## Mac 選關與刷關
 

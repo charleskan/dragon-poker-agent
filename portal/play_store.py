@@ -32,7 +32,7 @@ STEPS = {
     "login": "正在登入 Google Play。",
     "install": "正在從 Google Play 安裝 Dragon Poker。",
     "open": "正在啟動 Dragon Poker 並核對前景程式。",
-    "opened": "已確認 Dragon Poker 在前景，等待管理員完成遊戲引繼。",
+    "opened": "已確認 Dragon Poker 在前景。",
     "verify": "Google 要求額外驗證，等候管理員處理。",
     "consent": "Google 要求確認設定，等候管理員處理。",
     "manual": "未能確認安裝或啟動狀態，等候管理員核對。",
@@ -417,13 +417,15 @@ def decide(screen, done, login=None):
 class Installer:
     """Single-job driver. No repeated submissions on ambiguity or auth failure."""
 
-    def __init__(self, phone, *, pause, check, report, resume, credentials, now=time.monotonic):
+    def __init__(self, phone, *, pause, check, report, resume, credentials, now=time.monotonic,
+                 authorize=None):
         self.phone = phone
         self.pause = pause
         self.check = check
         self.report = report
         self.resume = resume
         self.credentials = credentials
+        self.authorize = authorize
         self.now = now
         self.done = set()
         self.step = None
@@ -466,6 +468,8 @@ class Installer:
     @sensitive_variables()
     def dispatch(self, screen, step):
         # No value is interpolated into a URL, a shell command or an event.
+        if self.authorize:
+            self.authorize()
         self.guard()
         self.done.add(step.name)
         if step.name in ("email", "password"):
@@ -595,7 +599,7 @@ class Installer:
                     self.login = self.credentials()
                 except play_account.ProfileUnavailable:
                     raise Unrecognized(
-                        "無法使用共用的 Google Play 登入資料，請管理員核對 Mac 鑰匙圈。"
+                        "未能讀取專用 Google Play 帳號，請管理員核對設定。"
                     ) from None
                 last = None
                 self.pause(0.8)

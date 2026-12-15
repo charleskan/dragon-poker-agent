@@ -95,10 +95,25 @@ def devices(request):
 
 
 @api("POST", admin=True)
+@transaction.atomic
+def enable_play(request, tid):
+    t = tenant_for(request, tid, operate=True)
+    check_version(t, request.data.get("revision"))
+    if (not t.can_enable_play or set(request.data) != {"revision", "dedicated"}
+            or request.data["dedicated"] is not True):
+        raise Problem("請先核對這部手機由 Drapo 建立、只供本租戶使用，且已取消其他人的控制權。", 409)
+    t.handover["managed_play"] = True
+    t.revision += 1
+    t.save(update_fields=["handover", "revision"])
+    audit(request.user, "為原有專屬預留啟用 Google Play 自動安裝", t)
+    return {"revision": t.revision}
+
+
+@api("POST", admin=True)
 def reserve(request, tid):
     data = request.data
     if set(data) - {"revision", "device", "provider", "owner", "release", "replace", "grantOperator"}:
-        raise Problem("只接受裝置和操作員資料，請在遊戲內輸入引繼資料。")
+        raise Problem("預留時只接受裝置和操作員資料，請勿提交帳密。")
     release = data.get("release") is True
     replace = data.get("replace") is True
     create = data.get("device") == "new"
@@ -170,7 +185,7 @@ def reserve(request, tid):
             if create:
                 # The public dashboard label and private idempotency key are unrelated.
                 t.handover["cloud_key"] = secrets.token_hex(16)
-                t.handover["managed_play"] = not settings.CLOUD
+                t.handover["managed_play"] = True
             t.provider = data["provider"]
             t.device, t.label = device
             t.enrollee = owner

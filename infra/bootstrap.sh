@@ -175,7 +175,7 @@ fi
   stop 'drapo 倉庫必須啟用 immutable tags，未更改現有標籤。'
 cloud artifacts repositories add-iam-policy-binding drapo --location="$region" \
   --member="serviceAccount:$(email publish)" --role=roles/artifactregistry.writer >/dev/null
-for key in database-url django-secret clousd-api-key initial-admin; do
+for key in database-url django-secret clousd-api-key initial-admin google-play; do
   cloud secrets describe "drapo-$key" >/dev/null 2>&1 ||
     cloud secrets create "drapo-$key" --replication-policy=automatic
 done
@@ -187,12 +187,17 @@ for identity in web worker; do
 done
 
 # Runtime identities read only the secrets attached to their own component.
-for pair in web:django-secret web:database-url web:initial-admin worker:database-url worker:clousd-api-key; do
+for pair in web:django-secret web:database-url web:initial-admin worker:database-url worker:clousd-api-key worker:google-play; do
   identity=${pair%%:*}
   key="drapo-${pair#*:}"
   cloud secrets add-iam-policy-binding "$key" --role=roles/secretmanager.secretAccessor \
     --member="serviceAccount:$(email "$identity")" >/dev/null
 done
+
+# Admins submit the dedicated account through Drapo. Web can add versions to
+# this single secret but cannot fetch any Google Play credentials back.
+cloud secrets add-iam-policy-binding drapo-google-play --role=roles/secretmanager.secretVersionAdder \
+  --member="serviceAccount:$(email web)" >/dev/null
 
 # Vertex uses the worker's ambient service account. No Gemini key in GitHub or Secret Manager.
 vision_permissions=aiplatform.endpoints.predict,serviceusage.services.use

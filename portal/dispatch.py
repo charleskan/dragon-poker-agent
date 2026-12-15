@@ -26,7 +26,7 @@ def _interrupted(row):
     jobs = Job.objects.filter(active=True)
     live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
     Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
-    jobs.update(active=False, result="error", updated=timezone.now(),
+    jobs.update(active=False, result="error", options={}, updated=timezone.now(),
                 detail={"message": "雲端工作中斷，沒有重送。請核對 Clousd 電源狀態。"})
     row.execution = ""
     if row.inventory_pending:
@@ -123,7 +123,11 @@ def stop(job_id, how):
         rows = rows.filter(action="run", stop="")
     elif how != "stop":
         return False
-    return bool(rows.update(stop=how))
+    with transaction.atomic():
+        stopped = rows.update(stop=how)
+        if how == "stop" and stopped:
+            rows.filter(action="link", options__has_key="transfer").update(options={})
+        return bool(stopped)
 
 
 def _can_start(job):
@@ -159,6 +163,14 @@ def _launch(job):
 
     opts = job.options
     try:
+        if job.action == "link" and job.tenant.managed_play and job.tenant.cloud_setup == "new":
+            # Fail before provisioning a billable handset. Existing devices may
+            # already have the game, so only request credentials on a login screen.
+            from . import play_account
+            try:
+                play_account.load()
+            except play_account.ProfileUnavailable:
+                raise Problem("未能讀取 Google Play 專用帳號，請管理員核對 Secret Manager。沒有建立手機。") from None
         if job.action not in ("refresh", "preview"):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
@@ -166,6 +178,7 @@ def _launch(job):
             validate_choice(job.tenant, choice, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
+        runner.execution = job.execution
         job.refresh_from_db(fields=["active", "stop"])
         if not job.active or job.stop:
             raise Problem("已取消工作。")
@@ -212,7 +225,7 @@ def serve(execution, shutdown, *, pause=1):
                     del active[pk]
                     # A runner may fail outside normal error handling. Never reclaim its work.
                     Job.objects.filter(pk=pk, active=True, execution=execution).update(
-                        active=False, result="error", updated=timezone.now(),
+                        active=False, result="error", options={}, updated=timezone.now(),
                         detail={"message": "工作意外結束，請核對手機電源狀態。"})
             with transaction.atomic():
                 row = lock()

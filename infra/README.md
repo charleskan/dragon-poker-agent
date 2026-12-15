@@ -1,4 +1,4 @@
-# Drapo 私人雲端部署
+# Drapo 雲端部署
 
 專案固定為 `drapo-prod-12345`，編號 `481892049079`。Web 和共用 Worker 在東京，Neon Free PostgreSQL 在新加坡。GitHub 使用 OIDC 短期身分。指定擁有人更新 `main` 會觸發自動部署。PR 檢查和一次性設定不會部署。部署只設定服務及工作，不執行 Worker 或開手機。
 
@@ -23,7 +23,7 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 
 ### 密鑰由誰保管
 
-[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存四個密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
+[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存五個密鑰。首四個在 [Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
 
 | 密鑰 | 來源與用途 | 可讀取的執行身分 |
 | --- | --- | --- |
@@ -31,8 +31,21 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 | `drapo-clousd-api-key` | Cloud Shell 隱藏輸入，供手機管理和畫面連線使用 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
 | `drapo-initial-admin` | 腳本隨機產生，只在空白資料庫建立首個管理員 | Web |
+| `drapo-google-play` | 管理員在 Console 儲存，專供安裝遊戲。密鑰值不經 CI 或 Terraform | Worker |
 
-資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
+資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換首四個密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
+
+### 舊專案加入 Google Play 帳號
+
+新版 `setup` 已包含下列設定。舊專案只須由擁有人在 [Cloud Shell](https://shell.cloud.google.com/?project=drapo-prod-12345) 執行一次。密鑰如已存在，請核對名稱並略過第一行。這三行不會輸入帳密或啟動手機。
+
+```sh
+gcloud secrets create drapo-google-play --project=drapo-prod-12345 --replication-policy=automatic
+gcloud secrets add-iam-policy-binding drapo-google-play --project=drapo-prod-12345 --member=serviceAccount:drapo-web@drapo-prod-12345.iam.gserviceaccount.com --role=roles/secretmanager.secretVersionAdder
+gcloud secrets add-iam-policy-binding drapo-google-play --project=drapo-prod-12345 --member=serviceAccount:drapo-worker@drapo-prod-12345.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+```
+
+[這兩個 IAM 角色](https://docs.cloud.google.com/secret-manager/docs/access-control) 都只套用於 `drapo-google-play`。Web 在收到管理員的 HTTPS 提交時處理明文並[新增版本](https://docs.cloud.google.com/secret-manager/docs/reference/rest/v1/projects.secrets/addVersion)，不能從 Secret Manager 讀回帳密。Worker 在建立新機前核對設定，登入時讀取最新版本。更新 Google Play 帳號無須部署，舊手機的登入狀態不會自動改變。新版本不會刪除舊版本，核實後請在 Secret Manager 管理不再使用的版本。
 
 ## 經 GitHub 部署
 
@@ -40,9 +53,9 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 
 1. GitHub Actions 先在無 GCP 權限的工作執行測試。通過後，建置映像並將不可改寫的 commit 標籤發佈至東京 Artifact Registry。Web 和 Worker 共用同一個 digest。
 2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
-3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
-4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
-5. 建立租戶並填遊戲角色名稱。可以先按「檢查記憶」，這只查資料庫。若要實際使用，先在「租戶管理」預留專用手機。由持有人明確確認開機後，在 Clousd 手機自行登入 Google Play、安裝、完成遊戲更新及引繼。進入角色首頁後才按確認。首次實測建議一部手機、一輪、SP 關閉，最後核對裝置是否已關機。
+3. 到 [Drapo Console](https://drapo-web-481892049079.asia-northeast1.run.app/) 登入。此專案由擁有人另行設定 Web 的 `allUsers → roles/run.invoker`，登入頁可公開存取。租戶、帳號、引繼及手機操作仍需 Drapo 登入及授權。這項 IAM 綁定不歸 Terraform 管理。若使用私人入口，可透過 Mac 的 **drapo-console.command** 及有呼叫權限的 gcloud 帳戶開啟本機代理。
+4. 首次使用時在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用 `admin` 登入，立即在個人設定更改密碼。管理員在「租戶管理 → Google Play」儲存可下載日版遊戲的專用 Google 帳號。網頁顯示最近一次成功儲存的時間，實際登入在需要安裝遊戲時才進行。
+5. 建立租戶、填寫遊戲角色名稱及指定持有人，預留一部專用手機。已由 Drapo 自動建立的舊版預留，請在「帳號總覽」核對裝置及控制權後按「啟用自動安裝」。這步沿用原機，不會開機。詳見[玩家引繼](../WEB.md#雲端-console-引繼)。只有持有人確認開機才開始使用 Clousd 餘額。
 
 ### 手動重跑和預覽
 

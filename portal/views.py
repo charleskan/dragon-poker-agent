@@ -75,6 +75,7 @@ def compact(t, user):
         result["managedPlay"] = t.managed_play
         if user.is_superuser:
             result["setupLabel"] = t.label
+            result["canEnablePlay"] = t.can_enable_play
     if user.is_superuser:
         result["deviceLabel"] = t.label
         result["canRelease"] = t.can_release
@@ -117,6 +118,8 @@ def games(request):
             }
             if user.is_superuser and job.action == "link" and job.detail.get("playStep"):
                 row["work"]["playStep"] = job.detail["playStep"]
+            if job.action == "link" and job.detail.get("transferStep"):
+                row["work"]["transferStep"] = job.detail["transferStep"]
         games.append(row)
     result = {"games": games}
     if user.is_superuser:

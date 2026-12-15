@@ -145,6 +145,7 @@ def job_info(job, admin):
         "target",
         "installNeeded",
         "playStep",
+        "transferStep",
     )
     if admin:
         keys += ("balanceChangeCents",)
@@ -316,6 +317,10 @@ class Runner(Panel):
             tone="warn" if step in play_store.ATTENTION else "normal",
         )
 
+    def transfer_step(self, step, message):
+        self.current["transferStep"] = step
+        self.update(message, phase="transfer", tone="warn" if step == "attention" else "normal")
+
     def prepare_play(self, visit, until):
         t = self.tenant
 
@@ -341,6 +346,7 @@ class Runner(Panel):
             report=self.play_step,
             resume=self.play_resume,
             credentials=play_account.load,
+            authorize=visit.delivery.check if settings.CLOUD else None,
         )
         setup.run(until)
 
@@ -423,6 +429,10 @@ class Runner(Panel):
                     events_only=self.action == "events",
                 )
                 args.inspect_account = visit
+                if settings.CLOUD and self.action == "link":
+                    from .transfer import Delivery
+                    visit.delivery = Delivery(t, self.job_id, self.execution)
+                    visit.transfer_step = self.transfer_step
             else:
                 args.snapshot = snapshot
             if settings.CLOUD:
@@ -511,6 +521,8 @@ def persist(job, runner, kind, detail, device, profile):
         changes = dict(detail=detail, updated=timezone.now())
         if final:
             changes.update(active=False, result=detail.get("result", "error"))
+            if settings.CLOUD and job.action == "link":
+                changes.update(options={}, command="")
         if not Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True).update(**changes):
             return
         if job.action != "preview":
@@ -609,6 +621,7 @@ def execute(job, runner, choice):
             active=False,
             result="error",
             detail={**job.detail, "message": "工作中斷，請核對電源狀態。"},
+            options={},
             updated=timezone.now(),
         )
         if job.action in ("sync", "run", "link", "events"):
@@ -664,7 +677,7 @@ def launch(request, tid):
         "agentLimit",
         "createCloud",
     }:
-        raise Problem("不支援這些參數，請只在遊戲內輸入引繼資料。")
+        raise Problem("啟動工作時不接受引繼資料或額外參數。")
     allow_resource = data.get("knownResources", False)
     allow_restart = data.get("restartOnError", False)
     allow_codex = data.get("codexRecovery", False)
@@ -726,9 +739,11 @@ def launch(request, tid):
             elif action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
                 raise Problem("這個租戶未綁定裝置。", 409)
             creating = action == "link" and t.cloud_setup == "new"
+            if settings.CLOUD and action == "link" and t.cloud_setup and not t.managed_play:
+                raise Problem("舊預留需要管理員先確認專屬手機及啟用自動安裝，尚未開機。", 409)
             if data.get("createCloud", False) is not creating:
                 raise Problem("請重新核對是否使用共用餘額建立一部新手機。")
-            if creating and t.managed_play and play_account.state() != "ready":
+            if creating and t.managed_play and not settings.CLOUD and play_account.state() != "ready":
                 raise Problem("請先由管理員在 Mac 設定並解鎖 Google Play 帳戶，尚未建立手機。", 409)
             if action in ("run", "sync", "link", "events"):
                 if data.get("confirmed") is not True:
@@ -825,7 +840,7 @@ def handoff_signal(request, tid, *, signal="home"):
             raise Problem("這個租戶沒有待處理的引繼。", 403)
         if t.managed_play or signal in ("resume", "store"):
             if not request.user.is_superuser:
-                raise Problem("只有管理員可以處理雲手機登入及引繼。", 403)
+                raise Problem("只有管理員可以處理雲手機的 Google Play 驗證。", 403)
         elif t.enrollee_id != request.user.pk:
             raise Problem("只有指定持有人可以操作這次引繼。", 403)
         job = (
@@ -833,15 +848,25 @@ def handoff_signal(request, tid, *, signal="home"):
             .filter(pk=jid, tenant=t, action="link", actor_id=t.enrollee_id, active=True, stop="")
             .first()
         )
-        if settings.CLOUD and job:
-            if (not job.actor.is_active or not allowed(job.actor, t) or job.command
-                    or job.detail.get("phase") != "handoff" or t.managed_play
-                    or signal not in ("home", "store") or (signal == "store" and
-                    (t.cloud_setup != "assigned" or job.detail.get("installNeeded") is not True))):
+        if settings.CLOUD:
+            if (not job or not job.actor.is_active or not allowed(job.actor, t) or job.command
+                    or not job.execution or job.result != "running"):
                 raise Problem("引繼尚未就緒或已結束。", 409)
+            if signal == "resume":
+                if (not t.managed_play or t.cloud_setup != "assigned"
+                        or job.detail.get("phase") != "play"
+                        or job.detail.get("playStep") not in play_store.ATTENTION):
+                    raise Problem("目前沒有等候核對的 Google Play 操作。", 409)
+                note = "管理員確認繼續設定 Google Play"
+            else:
+                if (job.detail.get("phase") != "handoff" or t.managed_play
+                        or signal not in ("home", "store") or (signal == "store" and
+                        (t.cloud_setup != "assigned" or job.detail.get("installNeeded") is not True))):
+                    raise Problem("引繼尚未就緒或已結束。", 409)
+                note = "確認已到遊戲首頁" if signal == "home" else "要求重開遊戲商店"
             job.command = signal
             job.save(update_fields=["command"])
-            audit(request.user, "確認已到遊戲首頁" if signal == "home" else "要求重開遊戲商店", t)
+            audit(request.user, note, t)
             return {"reading": True} if signal == "home" else {"queued": True}
         entry = registry.get(jid)
         if (

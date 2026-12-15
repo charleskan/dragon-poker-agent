@@ -115,7 +115,13 @@ flowchart TD
 | 待引繼 | 已保存裝置識別碼，安裝失敗、逾時或取消後繼續使用這部。啟動後核對電源和標籤，結束時嘗試關機。 |
 | 已綁定 | 角色驗證成功後清除預留資料。後續工作透過原有裝置工作階段開機和關機。 |
 
-#### 固定 Google Play 帳戶
+#### 雲端 Google Play 及遊戲引繼
+
+[固定帳號](portal/play_account.py)由雲端管理員以 HTTPS 送至 Web 並新增 Secret Manager 版本，管理員頁只查最近一次成功寫入的時間。Worker 在新機建立前及登入時讀取設定，商店流程受專屬手機、租戶、工作與操作權限限制。原本的手動預留需要管理員核對專屬使用後才能啟用，手動接入及換機裝置不使用共用登入。
+
+[遊戲引繼](portal/game_transfer.py)共用商店流程的 10 分鐘時限。[本地辨認](portal/transfer_screen.py)使用遊戲套件、連續畫面及兩個已核對的輸入欄。遊戲輸入、Google 畫面和密碼不會進入視覺記憶或模型。只有指定持有人能在工作就緒時向 [引繼端點](portal/transfer.py) 取得臨時公鑰及提交。瀏覽器用 Web Crypto RSA-OAEP、SHA-256 及本次工作識別碼加密兩個值，Worker 私鑰只在記憶體內。PostgreSQL 只暫存公鑰、期限、工作和裝置資料及一次性密文，讀取後或取消時清除。確認送出時，Worker 才透過 Clousd 執行已核對的輸入。斷線、焦點不明、裝置或授權改動會停止，不能保證已由遊戲完成的轉移可逆。成功後沿用原本的首頁及角色名稱雙重核對。
+
+#### Mac 版固定 Google Play 帳戶
 
 [Mac 設定視窗](scripts/PlayAccount.swift)使用本機[鑰匙圈](https://developer.apple.com/documentation/security/updating-and-deleting-keychain-items)。只有本機管理員可以從網站叫出視窗。網頁只查詢設定狀態，密碼不經命令列、環境變數、Django 表單或 SQLite。HTTPS 部署要在執行服務的 Mac 以同一系統使用者登入並執行 [GooglePlay.command](GooglePlay.command)。若伺服器無法取得設定狀態，會在新建手機前拒絕請求。此檢查不會向 Google 測試帳密。
 

@@ -1,6 +1,8 @@
 # Drapo 網頁版
 
-在 Mac 雙擊 [Web.command](Web.command)。網頁服務會在 [127.0.0.1:8731](http://127.0.0.1:8731/) 啟動，並用預設瀏覽器開啟。啟動網站、瀏覽快照、儲存設定和離線試跑都不會開啟雲手機。關閉分頁或登出後，已啟動的工作會繼續。使用 [StopWeb.command](StopWeb.command) 會要求本服務的工作停止，並等候收尾。
+雲端玩家請從 [Drapo Console](https://drapo-web-481892049079.asia-northeast1.run.app/) 登入，參考[雲端 Console 引繼](#雲端-console-引繼)。
+
+本機版在 Mac 雙擊 [Web.command](Web.command)。網頁服務會在 [127.0.0.1:8731](http://127.0.0.1:8731/) 啟動，並用預設瀏覽器開啟。啟動網站、瀏覽快照、儲存設定和離線試跑都不會開啟雲手機。關閉分頁或登出後，已啟動的工作會繼續。使用 [StopWeb.command](StopWeb.command) 會要求本服務的工作停止，並等候收尾。
 
 ## 首次登入及分配權限
 
@@ -15,8 +17,9 @@
 | 手動記錄、匯入截圖、儲存設定、試跑 | 已啟用租戶 | 已授權租戶 | 否 |
 | 同步、啟動、停止工作 | 已啟用租戶 | 已授權租戶 | 否 |
 | 啟動首次設定及引繼 | 獲指定為持有人時 | 獲指定為持有人時 | 否 |
-| 設定共用 Google Play 帳戶 | 在伺服器所在的 Mac | 否 | 否 |
-| 接手新機驗證及確認角色首頁 | 可 | 否 | 否 |
+| 設定共用 Google Play 帳戶 | 雲端 Console 或伺服器所在的 Mac | 否 | 否 |
+| 接手 Google 額外驗證 | 可 | 否 | 否 |
+| 在雲端 Console 提交引繼 Key 和 Password | 獲指定為持有人時 | 獲指定為持有人時 | 否 |
 | 確認手動接入的裝置已到首頁 | 獲指定為持有人時 | 獲指定為持有人時 | 否 |
 | 查看共用餘額、綁定手機、修改上限和權限 | 可 | 否 | 否 |
 | 查看操作紀錄 | 可 | 否 | 否 |
@@ -25,7 +28,36 @@
 
 ## 自己的遊戲帳號及換機
 
+### 雲端 Console 引繼
+
+1. **管理員** 在「租戶管理 → Google Play」輸入固定電郵及密碼。先完成[密鑰授權](infra/README.md#舊專案加入-google-play-帳號)。請使用沒有私人郵件、聯絡人或付款方式的遊戲專用帳號。Google 登入可能保留在所有使用這個帳號的雲手機，請勿把手機控制權交給其他人。只有明確勾選授權才會自動接受標準條款。
+2. **管理員** 建立租戶、登記準確的角色名並指定持有人。舊版由 Drapo 建立的專屬預留可在「帳號總覽 → 啟用自動安裝」確認沿用原機。手動指定的手機須已安裝日版遊戲，不會使用共用 Google 帳號。
+3. **持有人** 先在舊手機的「メニュー → ヘルプ → 機種変更 → パスキー発行」準備 Key 和 Password。回到 Drapo 確認開機及費用。新機會按需要登入 Google Play、安裝及啟動日版遊戲。Google 額外驗證由管理員在手機端處理，完成後按「繼續設定」。
+4. Worker 在遊戲標題頁選「機種変更はこちらから」。待兩個空白欄位核對完成，持有人在「帳號總覽」或「刷關控制」按 **輸入引繼資料**，核對指定角色，填入遊戲 **Key 和 Password**。請勿輸入 Google、Clousd 或 Drapo 帳密。勾選同意後按「加密提交並引繼」會授權 Worker 在遊戲內送出資料及確認換機，舊機可能無法繼續登入。操作人員與 Clousd 能接觸手機上的內容，請只使用受信任的專屬裝置。
+5. 送出後請勿同時操作手機。Drapo 會核對目標角色首頁再同步，安裝及引繼共用 10 分鐘等候時間。如遇無法辨認的提示，管理員可核對更新或通知。已提交而結果不明時請先查核遊戲狀態，系統不會自動重送。完成或逾時會嘗試關機，重試會沿用預留手機。
+
+### 部署前在 Mac 測試 Google Play
+
+管理員可先用一部已由 Drapo 預留、已關機而且沒有其他工作的專屬手機測試。請在 Mac 自己的 Terminal 從專案根目錄執行，先將最後一行換成 Console 裡完整的預留標籤。測試會使用和正式 Worker 相同的登入、安裝及標題頁辨識程式。它不會連線至 Drapo 資料庫，請勿同時從 Console 或其他地方啟動這部手機。
+
+```sh
+docker build --platform linux/amd64 -f Dockerfile.cloud -t drapo-cloud:play-test . &&
+  /usr/bin/caffeinate -i docker run --rm -it --platform linux/amd64 \
+    --log-driver none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    --tmpfs /tmp:rw,nosuid,size=256m \
+    --mount "type=bind,src=$PWD/scripts/verify_play.py,dst=/app/scripts/verify_play.py,readonly" \
+    --entrypoint python drapo-cloud:play-test -m scripts.verify_play \
+    'Drapo JP 請換成預留標籤的十六位識別碼'
+```
+
+- 在隱藏提示輸入 Clousd API key 和遊戲專用 Google 帳密。輸入 `START` 才會使用 Clousd 餘額。Google 登入及已安裝程式可能保留在雲手機。這些輸入不會寫入 Drapo Console、鑰匙圈或 Secret Manager。
+- 如遇驗證、同意或其他提示，自己在 [Clousd 控制台](https://clousd.com/app/devices.php) 核對指定手機，完成後按提示在 Terminal 輸入 `GO`。不要把驗證碼或遊戲引繼資料輸入 Terminal。
+- 程式只會開啟遊戲並檢查引繼入口，看到 Key 和 Password 空欄即停。已登入或已安裝的手機可能略過相應步驟，略過的步驟無法驗證。測試上限 10 分鐘，關機另需時間。可用 Ctrl+C 中止，等候關機核對完成。連線中斷時請直接核對 Clousd 電源。
+- 測試和正式設定分開。正式使用時，管理員仍需在雲端 Console 設定專用 Google 帳號。
+
 ### 新租戶自動建立 Clousd 手機
+
+以下步驟適用於 Mac 本機版。
 
 **管理員只需設定一次。** 在執行 Drapo 的 Mac 進入「租戶管理 → Google Play」，按「在 Mac 設定帳戶」，也可直接打開 [GooglePlay.command](GooglePlay.command)。請在 Mac 視窗輸入可取得日版遊戲的專用 Google 電郵和密碼，勾選使用授權並按「儲存至鑰匙圈」。自動接受登入時的標準條款可另行勾選，預設關閉。儲存只在本機進行，不會嘗試登入或向 Clousd 申請手機。狀態「已設定」只代表找得到本機記錄。
 
@@ -43,7 +75,7 @@
 
 Clousd 已[移除快照功能](https://clousd.com/docs/errors/)。網站沒有複製或重設原機。依照[裝置保留政策](https://clousd.com/docs/manage/)，關機會保存應用和資料，連續關機 30 天可能移到垃圾桶，Reset 則會清除應用和資料。
 
-### 遊戲內引繼及其他已備妥的裝置
+### Mac 版遊戲內引繼及其他已備妥的裝置
 
 1. 如果選用現有裝置，管理員在「租戶管理」選擇「安排引繼」或「換機」，選擇未分配且已關機的 Clousd 手機或已登記的自管 Android，再指定有操作權限的引繼持有人。現有裝置要能直接供該人操作，已安裝日版遊戲且沒有其他角色。預留本身不會開機、租機或搬移資料。
 2. 開機前先準備好引繼碼和密碼。可在舊手機的「メニュー → ヘルプ → 機種変更を行う → パスキー発行」取得，參考[官方頁面中的パスキー發行步驟](https://www.asobism.co.jp/social/dragonpoker/account_info.html)，該頁另有刪除帳號說明，請勿申請刪除。轉移可能影響原手機登入，請先看遊戲提示。現有裝置按「開始引繼」，新建手機直接接續上節。

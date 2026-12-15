@@ -118,6 +118,30 @@ class CloudVisit(Visit):
         frame = self.capture()
         return frame, Labels(frame.image, recognize(frame.image))
 
+    def wait_for_home(self):
+        from django.db import connections
+        from drapo.device import PACKAGE
+        from .game_transfer import Transfer
+
+        until = time.monotonic() + 600
+        try:
+            if self.phone.name != self.delivery.tenant.device or self.router.agent:
+                raise Unrecognized("專屬裝置或引繼工作未能核對。")
+            self.delivery.check()
+            if self.prepare_play:
+                self.prepare_play(self, until)
+            else:
+                # Never use the shared Play profile on a manually selected device.
+                if not self.game_installed():
+                    raise Unrecognized("手動指定的手機須先安裝日版遊戲。沒有提交任何登入資料。")
+                self.pause(.7)
+                self.phone.act(dict(op="open_app", package=PACKAGE))
+                self.pause(2)
+            Transfer(self, until).run()
+        finally:
+            # This phase runs in asyncio.to_thread, separate from the coordinator.
+            connections.close_all()
+
     def bind(self):
         from .imports import matches_name
 

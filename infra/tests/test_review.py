@@ -219,6 +219,10 @@ esac
                           "roles/artifactregistry.writer", "secretmanager.versions.get"):
                 self.assertIn(check, actions)
             self.assertNotIn("drapo-plan.yml", actions)
+            play = [row for row in actions.splitlines() if "add-iam-policy-binding drapo-google-play" in row]
+            self.assertEqual(len(play), 2)
+            self.assertIn("--role=roles/secretmanager.secretAccessor --member=serviceAccount:drapo-worker@", play[0])
+            self.assertIn("--role=roles/secretmanager.secretVersionAdder --member=serviceAccount:drapo-web@", play[1])
             # Existing installations change only these fields. Keep the
             # one-time command and fresh provisioning on the same trust policy.
             docs = (ROOT / "README.md").read_text()
