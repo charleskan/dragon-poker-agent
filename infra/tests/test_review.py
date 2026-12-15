@@ -142,12 +142,13 @@ case "$*" in
 esac
 """)
             cloud.chmod(0o700)
-            env = dict(PATH=directory + ":/usr/bin:/bin", TMPDIR=directory)
+            env = dict(PATH=directory + ":/usr/bin:/bin", TMPDIR=directory, LC_ALL="en_US.UTF-8")
             args = ["bash", "bootstrap.sh", "setup"]
             self.assertNotEqual(subprocess.run(args, input="wrong\n", text=True, cwd=ROOT, env=env,
                                                capture_output=True).returncode, 0)
             self.assertNotIn("services enable", (d / "ops").read_text())
             result = subprocess.run(args, input=PROJECT+"\n", text=True, cwd=ROOT, env=env, check=True, capture_output=True)
+            self.assertIn(f"{PROJECT}（{NUMBER}），步驟 setup", result.stdout)
             self.assertIn("projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/providers/github", result.stdout)
             self.assertIn("GCP_WIF_PROVIDER", result.stdout)
             actions = (d / "ops").read_text()

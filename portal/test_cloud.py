@@ -210,9 +210,8 @@ class LearningTests(TestCase):
 class ClassifierTests(TestCase):
     @patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_VISION_MODEL=MODEL)
     def test_only_enum_and_clipped_labels_cross_boundary(self):
-        import google.auth
         patch_image = np.zeros((16, 64, 3), dtype=np.uint8)
-        with patch.object(google.auth, "default", return_value=(Mock(), None)), patch("requests.post") as post:
+        with patch("portal.visual_memory.vertex_headers", return_value={}), patch("requests.post") as post:
             post.return_value.status_code = 200
             for body, expected in [({"page": "home"}, "home"), ({"page": "home", "x": 10}, "unknown"),
                                    ({"page": "shop"}, "unknown"), (["tap"], "unknown")]:

@@ -44,10 +44,18 @@ PAGES = {
 }
 
 
-def classify(crops):
-    """Send only the prepared label strips. Never accept text commands, points or tools."""
+def vertex_headers():
     import google.auth
     from google.auth.transport.requests import Request
+
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    headers = {}
+    creds.before_request(Request(), "POST", URL, headers)
+    return headers
+
+
+def classify(crops):
+    """Send only the prepared label strips. Never accept text commands, points or tools."""
     import requests
 
     if os.environ.get("DRAPO_COMPONENT") != "worker" or os.environ.get("DRAPO_VISION_MODEL") != MODEL:
@@ -65,10 +73,7 @@ def classify(crops):
         "maxOutputTokens": 128, "thinkingConfig": {"thinkingLevel": "MINIMAL"},
     }
     try:
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        headers = {}
-        creds.before_request(Request(), "POST", URL, headers)
-        response = requests.post(URL, headers=headers, timeout=(4, 12), allow_redirects=False,
+        response = requests.post(URL, headers=vertex_headers(), timeout=(4, 12), allow_redirects=False,
                                  json={"contents": [{"role": "user", "parts": parts}], "generationConfig": config})
         if response.status_code != 200:
             return "unknown"

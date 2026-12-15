@@ -31,10 +31,10 @@ if [[ $1 == budget ]]; then
     HKD) step=39 ;; # Fixed approximation, not a live FX conversion.
     *) stop '只支援 USD 或 HKD，未建立預算。' ;;
   esac
-  echo "將啟用 Cloud Billing Budget API。每月扣除抵免後支出達 $currency $step、$((2*step))、$((4*step))、$((6*step)) 時提醒。"
+  echo "將啟用 Cloud Billing Budget API。每月扣除抵免後支出達 ${currency} ${step}、$((2*step))、$((4*step))、$((6*step)) 時提醒。"
   echo "只寄電郵畀 $project 所有 Project Owner，唔會停止服務或更改 GitHub 權限。"
 fi
-echo "將修改 $project（$number），步驟 $1。請確認呢個係獨立嘅 Drapo 專案。"
+echo "將修改 ${project}（${number}），步驟 ${1}。請確認呢個係獨立嘅 Drapo 專案。"
 read -r -p '輸入完整 Project ID 確認，其他輸入會取消：' answer
 [[ $answer == "$project" ]] || stop '已取消。'
 

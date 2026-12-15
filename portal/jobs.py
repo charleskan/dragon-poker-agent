@@ -503,6 +503,10 @@ def persist(job, runner, kind, detail, device, profile):
     with transaction.atomic():
         # Handoff commands lock the tenant before the job. Use that same order.
         if settings.CLOUD:
+            if final and job.action == "link":
+                # Two simultaneous first links must see one another's character tags.
+                from .dispatch import lock
+                lock()
             Tenant.objects.select_for_update().only("pk").get(pk=job.tenant_id)
         changes = dict(detail=detail, updated=timezone.now())
         if final:
