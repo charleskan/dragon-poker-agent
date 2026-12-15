@@ -1,0 +1,885 @@
+"""One bounded job per tenant in a single local Waitress process.
+
+Database constraints and a device lock protect launch. The web request returns
+a job handle. A separate thread persists progress, keeping ORM writes and any
+potential SQLite wait off the time-critical WebRTC loop.
+"""
+
+from copy import deepcopy
+from pathlib import Path
+from queue import Queue
+from threading import Lock, Thread, Event
+from uuid import UUID
+import os
+import logging
+import json
+import traceback
+
+from django.conf import settings
+from django.db import close_old_connections, connections, transaction
+from django.utils import timezone
+
+from drapo.discovery import available
+from drapo.semantic import Router
+from drapo.quests import CATALOGUE
+from drapo.registration import discover, Unrecognized
+from drapo.stamina import READER
+from scripts.dashboard import Panel, exclusive, keep_awake
+from scripts.farm import options
+from .providers import PROVIDERS
+from .provision import SetupError
+from . import recovery, play_account, play_store
+from .accounts import allowed, audit, tenant_for
+from .game import modes, record, stamp, value
+from .http import Problem, api
+from .identity import Identity
+from .models import Job, Tenant
+from .sync import Visit, Snapshot
+from .update import PACKS
+
+registry = {}
+gate = Lock()
+closing = False
+
+RECOVERY_STATUS = {
+    "checking": "已遮去其他區域，正請 Codex 判讀提示",
+    "loading": "Codex 判斷仍在載入，稍候再讀",
+    "transition": "Codex 判斷正在切換畫面，重新讀取",
+    "notice": "Codex 辨認到公告，請在遊戲內查看",
+    "maintenance": "Codex 辨認到維護提示，請稍後再試",
+    "connection_error": "Codex 辨認到連線錯誤，未按重試",
+    "protected": "可能涉及帳號或交易，沒有操作",
+    "unknown": "Codex 無法辨認提示，沒有操作",
+    "withheld": "未找到適合傳送的提示文字，沒有送出畫面",
+    "busy": "其他工作正在使用 Codex，沒有排隊或送出畫面",
+    "cancelled": "已取消提示判讀",
+    "invalid": "Codex 回覆格式不符，沒有操作",
+    "timeout": "Codex 等候逾時，沒有重試",
+    "unavailable": "無法透過 codex-proxy 完成判讀，沒有重試",
+    "duplicate": "相同提示已處理，不重複請求",
+    "blocked": "建議與畫面類別不符，已攔截",
+    "proposed": "收到操作建議，正在核對新畫面",
+    "target_changed": "按鈕或畫面已改變，未點擊",
+    "superseded": "本機已能處理，已放棄舊建議",
+    "identity_lost": "角色未通過核對，已停止操作",
+    "expired": "回覆超過操作時限，只保留紀錄",
+    "ack": "手機已回覆 Agent 操作，正在核對結果",
+    "ack_unknown": "沒有收到明確的操作回覆，不重送",
+    "unchanged": "點擊後畫面沒有改變，不重送",
+    "changed": "提示已變更，正在核對下一頁",
+    "resumed": "已重新辨認選單，交回本機引擎",
+    "unverified": "尚未核對到操作結果",
+    "guide": "已辨認說明畫面，沒有點擊",
+    "turn": "Agent 沒有選擇牌位",
+    "played": "已核對 Agent 所選的牌已上場",
+}
+
+
+def catalogue_for(t):
+    quests = {k: q for k, q in CATALOGUE.items() if not q.event}
+    checked = list(available(t.folder / "scans", t.activities))
+    quests.update({q.key: q for q in checked})
+    quests.update(
+        {
+            q.key: q
+            for q in discover(t.folder / "activities")
+            if not any((q.jp, q.difficulty, q.until) == (c.jp, c.difficulty, c.until) for c in checked)
+        }
+    )
+    return quests
+
+
+def checked_preferences(runner, profile, scan):
+    prefs = runner.tenant.preferences.copy()
+    if prefs.get("sp") not in modes(profile):
+        prefs["sp"] = "off"
+    prior = runner.quests.get(prefs.get("id"))
+    if scan is not None and prior and prior.scanned:
+
+        def same(q):
+            return (q.jp, q.difficulty, q.stp, q.until) == (
+                prior.jp,
+                prior.difficulty,
+                prior.stp,
+                prior.until,
+            )
+
+        options = [q for q in available(runner.tenant.folder / "scans", scan) if same(q)]
+        if len(options) == 1:
+            prefs["id"] = options[0].key
+    return prefs
+
+
+def job_info(job, admin):
+    if job is None:
+        return None
+    keys = (
+        "id",
+        "count",
+        "sp",
+        "started",
+        "phase",
+        "done",
+        "sent",
+        "verified",
+        "events",
+        "message",
+        "seconds",
+        "power",
+        "victories",
+        "legacy",
+        "hand",
+        "field",
+        "rank",
+        "route",
+        "routes",
+        "recovery",
+        "target",
+        "installNeeded",
+        "playStep",
+    )
+    if admin:
+        keys += ("balanceChangeCents",)
+    data = {k: job.detail[k] for k in keys if k in job.detail}
+    if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
+        q = CATALOGUE[data["id"]]
+        data["target"] = q.title + (" · " + q.difficulty if q.event else "")
+    return dict(
+        data,
+        job=str(job.pk),
+        action=job.action,
+        active=job.active,
+        result=job.result,
+        stopping=job.stop,
+        updated=job.updated.isoformat(),
+    )
+
+
+def validate_choice(t, data, *, live):
+    key = data.get("id")
+    count = data.get("count")
+    sp = data.get("sp")
+    q = catalogue_for(t).get(key) if isinstance(key, str) else None
+    if not q or q.unlock or (live and q.expired()):
+        raise Problem("所選關卡未開放、未解鎖或已截止。")
+    if type(count) != int or not 1 <= count <= t.limit:
+        raise Problem(f"輪數需介乎 1 至 {t.limit}。")
+    if sp not in modes(t.profile):
+        raise Problem("這個角色未確認裝備所需 SP，請先同步角色或選擇只出牌。")
+    return dict(id=q.key, count=count, sp=sp)
+
+
+class Runner(Panel):
+    def __init__(self, tenant, action, allow_resource=False, allow_restart=False, allow_codex=False):
+        self.tenant = tenant
+        self.action = action
+        self.allow_resource = allow_resource
+        self.allow_restart = allow_restart
+        self.updates = Queue()
+        self.profile = tenant.profile
+        self.activities = None
+        self.new_identity = None
+        self.ready = Event()
+        self.store_requested = Event()
+        self.play_resume = Event()
+        self.router = Router(notify=self.routed)
+        super().__init__(self.enqueue, root=tenant.folder / "dashboard")
+        self.allow_codex = (
+            allow_codex
+            and settings.LOCAL
+            and not settings.TESTING
+            and action in ("sync", "events", "run")
+        )
+        self.quests = catalogue_for(tenant)
+        self.device = tenant.phone_state.copy()
+
+    def routed(self, cue, decision, facts):
+        summary = {
+            "cue": cue,
+            "handler": decision.handler,
+            "source": decision.origin,
+            **facts,
+        }
+        self.current["route"] = summary
+        self.current["routes"] = dict(self.router.counts)
+        if self.log:
+            print(json.dumps(dict(utc=stamp(), route=summary)), file=self.log)
+        self.update()
+
+    def configure_agent(self, job, choice, control, limit):
+        if self.allow_codex:
+            self.router.agent = recovery.Agent(
+                self.tenant.folder / "recovery",
+                job.pk,
+                self.action,
+                limit=limit,
+                control=control,
+                report=self.agent_status,
+                cancelled=lambda: self.stop.is_set() or self.finish.is_set(),
+                context={
+                    "quest": choice["id"] if self.action == "run" else None,
+                    "strategy": choice["sp"],
+                    "limit": limit,
+                },
+            )
+
+    def agent_status(self, status):
+        if status == "checking":
+            self.router.counts["codex"] = self.router.agent.calls
+        if status == "ack":
+            self.router.counts["agentInputs"] = self.router.counts.get("agentInputs", 0) + 1
+        self.current["routes"] = dict(self.router.counts)
+        self.current["recovery"] = status
+        self.update(RECOVERY_STATUS[status], tone="good" if status in ("played", "resumed") else "warn")
+
+    def preview(self, key):
+        from drapo.quests import preview_steps, select_route, read
+        from drapo.route import known_route
+        from drapo.window import FrameWindow
+        from time import monotonic
+
+        quest = self.quests[key]
+        route = select_route(known_route("private/pve", "local"), key, preview=True, entry=quest)
+        self.router.window = FrameWindow.menu()
+        for i, (name, cost) in enumerate(preview_steps(route)):
+            if self.stop.is_set():
+                return "stopped", "離線檢查已取消"
+            im = read(route.samples[name])
+            now = monotonic()
+            self.router.window.push(im, at=now, received=now, number=i, sequence=0, cue=name)
+            if self.router.decide(name).handler == "recovery":
+                return "incomplete", "畫面分類不一致，沒有開機。"
+            self.update("辨認到 " + self.page_name(name), phase="preview", tone="good")
+            if not cost:
+                self.update("樣本顯示紅色費用，實跑時再核對體力", tone="warn")
+            self.stop.wait(0.19)
+        if self.stop.is_set():
+            return "stopped", "離線檢查已取消"
+        return (
+            "success",
+            (
+                "離線核對至難度清單，出發頁會在實跑時另行核對。"
+                if quest.scanned
+                else "已核對整條選單路線，沒有開機或出牌"
+            ),
+        )
+
+    def update(self, line="", *, phase=None, tone="normal"):
+        if self.current and self.action in ("run", "preview"):
+            quest = self.quests[self.current["id"]]
+            self.current["target"] = quest.title + (" · " + quest.difficulty if quest.event else "")
+        if self.action in ("link", "sync", "events") and phase == "navigate":
+            phase = "login"
+        super().update(line, phase=phase, tone=tone)
+
+    def enqueue(self, msg):
+        if msg["type"] in ("progress", "end"):
+            summary = msg.get("current") or msg["summary"]
+            self.updates.put((msg["type"], deepcopy(summary), self.device.copy(), self.profile))
+
+    def page_name(self, name):
+        if name in PACKS:
+            return f"已確認下載 {name[5:]} MB 遊戲資源，等待首頁"
+        if name in ("special", "dungeon"):
+            return self.tenant.character + (" · 特別活動" if name == "special" else " · 普通地下城")
+        return super().page_name(name)
+
+    def power_update(self, kind):
+        if kind == "closing":
+            self.update("開機未確認，正在關機及核對裝置", phase="shutdown", tone="warn")
+        elif kind == "waiting":
+            self.update("仍在等待 Clousd 準備手機，沒有重送開機")
+        elif kind == "restoring":
+            self.update("裝置詳情暫時未列出，繼續查詢已接受的開機工作")
+        elif kind == "retry_read":
+            self.update("暫時查不到進度，正在重新查詢原有操作", tone="warn")
+
+    def installation(self, needed):
+        self.current["installNeeded"] = needed
+
+    def play_step(self, step):
+        self.current["playStep"] = step
+        self.update(
+            play_store.STEPS[step],
+            phase="play",
+            tone="warn" if step in play_store.ATTENTION else "normal",
+        )
+
+    def prepare_play(self, visit, until):
+        t = self.tenant
+
+        def check():
+            visit.check()
+            if (
+                self.action != "link"
+                or not t.managed_play
+                or t.cloud_setup != "assigned"
+                or not t.handover.get("submitted")
+                or not t.device
+                or visit.phone.name != t.device
+                or not t.label.startswith("Drapo JP ")
+                or self.router.agent
+            ):
+                raise Unrecognized("未能核對這部專屬手機，沒有繼續登入。")
+
+        check()
+        setup = play_store.Installer(
+            visit.phone,
+            pause=visit.pause,
+            check=check,
+            report=self.play_step,
+            resume=self.play_resume,
+            credentials=play_account.load,
+        )
+        setup.run(until)
+
+    def report(self, **data):
+        if data.get("stopped") == "recovery_unverified":
+            self.reason = "未能確認 Agent 操作的結果，已停止，不會重送。"
+            self.update(self.reason, tone="warn")
+        if data.get("stopped") == "unknown_screen":
+            self.reason = "重讀後仍無法核對畫面，已停止"
+            self.update(self.reason, tone="warn")
+        if "recovery" in data:
+            self.update(
+                {"wait": "等候遊戲載入", "stop": "未知畫面，沒有點擊", "rescan": "正在重讀畫面"}.get(
+                    data["recovery"], "未確認畫面"
+                ),
+                tone="warn",
+            )
+        if "stamina" in data:
+            self.profile = record(
+                self.profile, dict(stp=data["stamina"], capacity=data["capacity"]), "device"
+            )
+        if data.get("page") == "depart" and "stp" in self.profile:
+            self.profile = {**self.profile, "stp": dict(self.profile["stp"], beforeBattle=True)}
+        if data.get("stopped") == "home_unverified":
+            self.reason = "未能核對已登記角色的首頁"
+            data.pop("device", None)
+            if self.log:
+                print(json.dumps(dict(data, utc=stamp())), file=self.log, flush=True)
+            self.update(self.reason, tone="warn")
+            return
+        super().report(**data)
+
+    def live(self, key, count, sp, when):
+        if settings.TESTING:
+            raise RuntimeError("No network in test mode")
+        t = self.tenant
+        identity = Identity(t.signature) if t.signature else None
+        creating = self.action == "link" and t.cloud_setup in ("new", "locate")
+        if (not t.device and not creating) or not t.label:
+            raise RuntimeError("Missing handset")
+        lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
+        with exclusive(lock):
+            provider = PROVIDERS[t.provider](t, self)
+            if self.action == "refresh":
+                return provider.refresh()
+            if not (READER.is_file() and os.access(READER, os.X_OK)):
+                raise RuntimeError("Local Vision reader missing")
+            args = options(count, sp)
+            args.phone_label = t.label
+            args.quest = key
+            args.quest_entry = self.quests[key]
+            args.identity = identity
+            args.status = self.status
+            args.report = self.report
+            args.router = self.router
+            args.finish_round = self.finish
+            args.limit = 10 + count * 38
+            args.seconds = 150 + count * (480 if args.quest_entry.event else 360)
+            args.equipped = [s.get("id") for s in (value(self.profile, "sp") or {}).get("slots", [])]
+            snapshot = Snapshot(identity)
+            visit = None
+            if self.action in ("sync", "events", "link"):
+                visit = Visit(
+                    identity,
+                    self.update,
+                    allow_resource=self.allow_resource,
+                    allow_restart=self.allow_restart,
+                    router=self.router,
+                    folder=t.folder / "scans",
+                    enrol=self.ready if self.action == "link" else None,
+                    cloud_setup=bool(t.cloud_setup) and self.action == "link",
+                    installation=self.installation,
+                    store_requested=self.store_requested,
+                    prepare_play=self.prepare_play if t.managed_play and self.action == "link" else None,
+                    character=t.character,
+                    events_only=self.action == "events",
+                )
+                args.inspect_account = visit
+            else:
+                args.snapshot = snapshot
+            logdir = t.folder / "runs"
+            logdir.mkdir(mode=0o700, exist_ok=True)
+            with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
+                try:
+                    try:
+                        completed = provider.run(args, self.stop)
+                    finally:
+                        if self.router.agent:
+                            self.router.agent.finish()
+                except SetupError as err:
+                    if self.current["phase"] not in ("off", "check"):
+                        self.set_device("unknown", self.device.get("balance"))
+                    return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
+                except Unrecognized as err:
+                    if self.current["phase"] != "off":
+                        raise
+                    if self.stop.is_set():
+                        return "stopped", "已停止同步"
+                    return "incomplete", str(err)
+                except Exception as error:
+                    # Keep class and call site only. API error strings and
+                    # request parameters may include identifiers or secrets.
+                    trace = traceback.extract_tb(error.__traceback__)
+                    branch = [
+                        f"{Path(row.filename).name}/{row.name}/{row.lineno}"
+                        for row in trace
+                        if row.filename.endswith(("device.py", "sync.py", "farm.py", "stream.py"))
+                    ]
+                    print(
+                        json.dumps(dict(utc=stamp(), error=type(error).__name__, steps=branch[-5:])),
+                        file=self.log,
+                        flush=True,
+                    )
+                    raise
+            if visit:
+                if self.stop.is_set() or not completed:
+                    return "stopped", "已停止同步"
+                self.update("已結束裝置操作，正在本機辨認角色資料")
+                try:
+                    readings = visit.read()
+                except Unrecognized as err:
+                    return "incomplete", str(err)
+                if self.stop.is_set():
+                    return "stopped", "已停止同步"
+                if self.action == "link":
+                    self.new_identity = visit.identity
+                prior = {} if self.new_identity and not t.signature else self.profile
+                self.profile = record(prior, readings, "device", visit.at)
+                self.activities = visit.activities
+                note = "已綁定角色，" if self.new_identity else ""
+                if self.action == "events" and not self.activities:
+                    return "incomplete", "未能核對活動清單，保留上次活動紀錄。"
+                note += "已同步角色首頁"
+                if visit.incomplete:
+                    note += "，部分裝備未能讀取，請重新同步"
+                elif self.action != "events":
+                    note += "、主卡組和 SP 裝備"
+                if self.activities:
+                    note += f"。看到 {len(self.activities['rows'])} 個活動，核對到 {len(self.activities['keys'])} 個難度。"
+                else:
+                    note += "。活動清單未能更新。"
+                return "success", note
+            self.profile = snapshot.merge(self.profile)
+            if completed == count:
+                return "success", "已完成 " + str(completed) + " 輪"
+            if self.stop.is_set() or self.finish.is_set():
+                return "stopped", "已依要求停止"
+            return "incomplete", self.reason or "已達本次操作或時間上限"
+
+
+def persist(job, runner, kind, detail, device, profile):
+    final = kind == "end"
+    with transaction.atomic():
+        changes = dict(detail=detail, updated=timezone.now())
+        if final:
+            changes.update(active=False, result=detail.get("result", "error"))
+        if not Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True).update(**changes):
+            return
+        if job.action != "preview":
+            values = {"phone_state": device}
+            if job.action == "link":
+                if not final or changes["result"] != "success":
+                    Tenant.objects.filter(pk=job.tenant_id).update(**values)
+                    return
+                fresh = Tenant.objects.select_related("enrollee").get(pk=job.tenant_id)
+                new = runner.new_identity
+                if (
+                    not new
+                    or runner.stop.is_set()
+                    or not fresh.reserved
+                    or fresh.enrollee_id != job.actor_id
+                    or not fresh.enrollee
+                    or not fresh.enrollee.is_active
+                    or not allowed(fresh.enrollee, fresh)
+                    or fresh.device != runner.tenant.device
+                    or fresh.revision != runner.tenant.revision
+                ):
+                    issue = "授權或裝置已更改，沒有綁定角色。"
+                elif fresh.signature and not Identity(fresh.signature).matches(new.label):
+                    issue = "新裝置上的角色與原登記畫面不符，沒有完成換機。"
+                elif any(
+                    Identity(encoded).matches(new.label)
+                    for encoded in Tenant.objects.exclude(pk=fresh.pk)
+                    .exclude(signature=None)
+                    .values_list("signature", flat=True)
+                ):
+                    issue = "已登記相同的角色畫面，不能重複綁定。"
+                else:
+                    issue = None
+                if issue:
+                    Job.objects.filter(pk=job.pk).update(
+                        result="incomplete", detail={**detail, "result": "incomplete", "message": issue}
+                    )
+                    Tenant.objects.filter(pk=job.tenant_id).update(**values)
+                    return
+                retained = fresh.handover.get("retired", [])
+                if fresh.handover.get("previous"):
+                    retained.append(fresh.handover["previous"]["device"])
+                values.update(
+                    signature=new.raw,
+                    enrollee=None,
+                    revision=fresh.revision + 1,
+                    handover={"retired": retained} if retained else {},
+                )
+                audit(fresh.enrollee, "核對遊戲首頁並綁定角色", fresh)
+            if final and runner.activities is not None and changes["result"] == "success":
+                values.update(activities=runner.activities, revision=runner.tenant.revision + 1)
+            if profile != runner.tenant.profile:
+                values.update(profile=profile)
+                if final:
+                    values["revision"] = runner.tenant.revision + 1
+            if final and "revision" in values:
+                values["preferences"] = checked_preferences(runner, profile, values.get("activities"))
+            Tenant.objects.filter(pk=job.tenant_id).update(**values)
+
+
+def execute(job, runner, choice):
+    close_old_connections()
+
+    def play():
+        try:
+            runner.work(
+                "preview" if job.action == "preview" else "run",
+                choice["id"],
+                choice["count"],
+                choice["sp"],
+            )
+        except Exception:
+            runner.updates.put(("fault", None, None, None))
+        finally:
+            # First-boot records are committed synchronously by the handset worker.
+            connections.close_all()
+
+    worker = Thread(target=play, name="Drapo handset")
+    try:
+        worker.start()
+        while True:
+            kind, data, device, profile = runner.updates.get()
+            if kind == "fault":
+                raise RuntimeError("Worker ended")
+            persist(job, runner, kind, data, device, profile)
+            if kind == "end":
+                break
+    except Exception:
+        runner.stop.set()
+        if worker.ident:
+            worker.join()
+        Job.objects.filter(pk=job.pk, active=True).update(
+            active=False,
+            result="error",
+            detail={**job.detail, "message": "工作中斷，請核對電源狀態。"},
+            updated=timezone.now(),
+        )
+        if job.action in ("sync", "run", "link", "events"):
+            Tenant.objects.filter(pk=job.tenant_id).update(
+                phone_state={"state": "unknown", "time": stamp()}
+            )
+        logging.error("Interrupted web task %s", job.pk)
+    finally:
+        if worker.ident:
+            worker.join()
+        with gate:
+            registry.pop(job.pk, None)
+        connections.close_all()
+
+
+def request_stop(job_id, how):
+    with gate:
+        entry = registry.get(job_id)
+        if not entry:
+            return False
+        runner, thread = entry
+        if how == "stop":
+            runner.stop.set()
+        elif how == "finish" and not runner.stop.is_set() and runner.action == "run":
+            runner.finish.set()
+        else:
+            return False
+        Job.objects.filter(pk=job_id, active=True).update(stop=how)
+        return True
+
+
+@api("POST")
+def launch(request, tid):
+    data = request.data
+    action = data.get("action")
+    if action not in ("refresh", "sync", "run", "preview", "link", "events"):
+        raise Problem("不支援這個操作。")
+    if set(data) - {
+        "action",
+        "id",
+        "count",
+        "sp",
+        "confirmed",
+        "revision",
+        "nonce",
+        "knownResources",
+        "restartOnError",
+        "codexRecovery",
+        "agentActions",
+        "agentLimit",
+        "createCloud",
+    }:
+        raise Problem("不支援這些參數，請只在遊戲內輸入引繼資料。")
+    allow_resource = data.get("knownResources", False)
+    allow_restart = data.get("restartOnError", False)
+    allow_codex = data.get("codexRecovery", False)
+    control = data.get("agentActions", False)
+    limit = data.get("agentLimit", 1)
+    if (
+        type(control) is not bool
+        or type(limit) is not int
+        or not 1 <= limit <= 3
+        or (control or limit != 1)
+        and allow_codex is not True
+    ):
+        raise Problem("請核對 Agent 權限及每次工作的呼叫上限。")
+    if (
+        type(allow_codex) is not bool
+        or allow_codex
+        and (
+            not request.user.is_superuser
+            or not settings.LOCAL
+            or action not in ("sync", "events", "run")
+        )
+    ):
+        raise Problem("只有本機管理員可以在同步、活動掃描或刷關時啟用 Codex。", 403)
+    if (
+        type(allow_resource) != bool
+        or type(allow_restart) != bool
+        or (allow_resource or allow_restart)
+        and (action != "sync" or not request.user.is_superuser)
+    ):
+        raise Problem("只有管理員可以在同步時允許資源下載和下載失敗時重開遊戲。", 403)
+    try:
+        key = UUID(str(data.get("nonce")))
+    except ValueError:
+        raise Problem("請重新提交。") from None
+    with gate:
+        if closing:
+            raise Problem("伺服器正在關閉。", 503)
+        with transaction.atomic():
+            t = tenant_for(request, tid, operate=True)
+            previous = Job.objects.filter(tenant=t, request_key=key).first()
+            if previous:
+                return job_info(previous, request.user.is_superuser)
+            if Job.objects.filter(tenant=t, active=True).exists():
+                raise Problem("這個帳號已有工作正在執行。", 409)
+            if type(data.get("revision")) != int or data["revision"] != t.revision:
+                raise Problem("角色或權限剛更新，請重新核對。", 409)
+            if action == "link":
+                if not t.reserved or not t.label or t.enrollee_id != request.user.pk:
+                    raise Problem("只有獲分配專屬裝置的持有人可開啟引繼。", 403)
+            elif action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
+                raise Problem("這個租戶未綁定裝置。", 409)
+            creating = action == "link" and t.cloud_setup == "new"
+            if data.get("createCloud", False) is not creating:
+                raise Problem("請重新核對是否使用共用餘額建立一部新手機。")
+            if creating and t.managed_play and play_account.state() != "ready":
+                raise Problem("請先由管理員在 Mac 設定並解鎖 Google Play 帳戶，尚未建立手機。", 409)
+            if action in ("run", "sync", "link", "events"):
+                if data.get("confirmed") is not True:
+                    raise Problem("請確認使用這部裝置。")
+                if (
+                    Job.objects.filter(active=True, action__in=("run", "sync", "link", "events")).count()
+                    >= 4
+                ):
+                    raise Problem("已有四部手機運作中，請稍後再試。", 409)
+            choice = (
+                validate_choice(t, data, live=action == "run")
+                if action in ("run", "preview")
+                else dict(id="grass", count=1, sp="off")
+            )
+            runner = Runner(t, action, allow_resource, allow_restart, allow_codex)
+            if action == "link" and not creating:
+                t.handover["started"] = True
+                t.save(update_fields=["handover"])
+            first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
+            job = Job.objects.create(
+                tenant=t,
+                actor=request.user,
+                action=action,
+                request_key=key,
+                result="running",
+                detail=first,
+            )
+            runner.configure_agent(job, choice, control, limit)
+            runner.job_id = job.pk
+            note = (
+                runner.quests[choice["id"]].title
+                if action in ("run", "preview")
+                else " · ".join(
+                    label
+                    for flag, label in (
+                        (allow_resource, "允許一次 20 或 21 MB 資源下載"),
+                        (allow_restart, "下載失敗可重開遊戲一次"),
+                    )
+                    if flag
+                )
+            )
+            if creating:
+                note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
+            if allow_codex:
+                mode = "可操作" if control else "只判讀"
+                note = " · ".join(filter(None, (note, f"Codex {mode}，最多 {limit} 次")))
+            audit(
+                request.user,
+                {
+                    "run": "開始刷關",
+                    "sync": "同步帳號",
+                    "refresh": "查詢手機",
+                    "preview": "離線試跑",
+                    "link": "開啟遊戲引繼",
+                    "events": "掃描活動",
+                }[action],
+                t,
+                note,
+            )
+        thread = Thread(target=execute, args=(job, runner, choice), name="Drapo job")
+        registry[job.pk] = (runner, thread)
+        try:
+            thread.start()
+        except RuntimeError:
+            registry.pop(job.pk, None)
+            Job.objects.filter(pk=job.pk).update(active=False, result="error")
+            raise Problem("未能啟動工作。", 503)
+    return job_info(job, request.user.is_superuser)
+
+
+def handoff_signal(request, tid, *, signal="home"):
+    """The operator starts the job. Only admins can take over a managed phone."""
+    try:
+        jid = UUID(str(request.data["job"]))
+    except ValueError:
+        raise Problem("找不到引繼工作。", 404) from None
+    with gate:
+        t = tenant_for(request, tid, operate=True)
+        if not t.reserved or not t.enrollee_id:
+            raise Problem("這個租戶沒有待處理的引繼。", 403)
+        if t.managed_play or signal in ("resume", "store"):
+            if not request.user.is_superuser:
+                raise Problem("只有管理員可以處理雲手機登入及引繼。", 403)
+        elif t.enrollee_id != request.user.pk:
+            raise Problem("只有指定持有人可以操作這次引繼。", 403)
+        job = (
+            Job.objects.select_related("actor")
+            .filter(pk=jid, tenant=t, action="link", actor_id=t.enrollee_id, active=True, stop="")
+            .first()
+        )
+        entry = registry.get(jid)
+        if (
+            not job
+            or not job.actor.is_active
+            or not allowed(job.actor, t)
+            or job.detail.get("phase") != ("play" if signal == "resume" else "handoff")
+            or not entry
+            or entry[0].stop.is_set()
+            or entry[0].ready.is_set()
+        ):
+            raise Problem("引繼尚未就緒或已結束。", 409)
+        runner = entry[0]
+        if signal == "resume":
+            if (
+                not t.managed_play
+                or t.cloud_setup != "assigned"
+                or runner.play_resume.is_set()
+                or job.detail.get("playStep") not in play_store.ATTENTION
+            ):
+                raise Problem("目前沒有等候核對的 Google Play 操作。", 409)
+            audit(request.user, "管理員確認繼續設定 Google Play", t)
+            runner.play_resume.set()
+            return {"queued": True}
+        if signal == "store":
+            if (
+                t.managed_play
+                or t.cloud_setup != "assigned"
+                or job.detail.get("installNeeded") is not True
+                or runner.store_requested.is_set()
+            ):
+                raise Problem("目前毋須重開商店，請核對雲手機畫面。", 409)
+            audit(request.user, "要求重開日版遊戲的 Google Play 頁面", t)
+            runner.store_requested.set()
+            return {"queued": True}
+        if t.managed_play and job.detail.get("playStep") != "opened":
+            raise Problem("尚未確認遊戲已啟動。", 409)
+        audit(request.user, "確認已到遊戲首頁", t)
+        runner.ready.set()
+    return {"reading": True}
+
+
+@api("POST")
+def ready(request, tid):
+    if set(request.data) != {"job", "home"} or request.data["home"] is not True:
+        raise Problem("請先確認已進入遊戲首頁，切勿在此提交引繼資料。")
+    return handoff_signal(request, tid)
+
+
+@api("POST", admin=True)
+def open_store(request, tid):
+    if set(request.data) != {"job"}:
+        raise Problem("只能重開日版遊戲的商店頁。")
+    return handoff_signal(request, tid, signal="store")
+
+
+@api("POST", admin=True)
+def resume_play(request, tid):
+    if set(request.data) != {"job"}:
+        raise Problem("請直接在 Google 完成驗證，這裡不接收任何登入資料。")
+    return handoff_signal(request, tid, signal="resume")
+
+
+@api("POST")
+def cancel(request, tid):
+    t = tenant_for(request, tid, operate=True)
+    try:
+        job_id = UUID(str(request.data.get("job")))
+    except ValueError:
+        raise Problem("找不到此工作。", 404) from None
+    job = Job.objects.filter(pk=job_id, tenant=t, active=True).first()
+    how = request.data.get("action")
+    if not job:
+        raise Problem("找不到此工作。", 404)
+    if how not in ("stop", "finish") or not request_stop(job.pk, how):
+        raise Problem("工作已結束或不能在本輪後停止。", 409)
+    audit(request.user, "立即停止" if how == "stop" else "本輪後停止", t)
+    return {"stopping": how}
+
+
+def recover():
+    """An exited server never replays a paid request or stops an unrelated phone."""
+    with transaction.atomic():
+        for job in Job.objects.filter(active=True):
+            job.active = False
+            job.result = "error"
+            msg = "上一次工作已中斷。"
+            if job.action in ("run", "sync", "link", "events"):
+                Tenant.objects.filter(pk=job.tenant_id).update(
+                    phone_state={"state": "unknown", "time": stamp()}
+                )
+                msg += "請查看裝置狀態。"
+            job.detail = {**job.detail, "message": msg}
+            job.save()
+
+
+def shutdown():
+    global closing
+    with gate:
+        closing = True
+        items = list(registry.values())
+        for runner, _ in items:
+            runner.stop.set()
+    for _, thread in items:
+        thread.join()

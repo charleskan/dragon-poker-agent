@@ -1,0 +1,145 @@
+"""Account membership is the only way a non-administrator reaches a game."""
+
+from uuid import uuid4
+
+from django.conf import settings
+from django.db import models
+from django.utils import timezone
+
+
+class Tenant(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    name = models.CharField(max_length=48, unique=True)
+    character = models.CharField(max_length=32)
+    enabled = models.BooleanField(default=True)
+    # Empty until explicitly linked by the owner. A device cannot be shared.
+    device = models.CharField(max_length=100, null=True, unique=True)
+    label = models.CharField(max_length=128, blank=True)
+    original = models.BooleanField(default=False)
+    # Full left HUD character name strip only, never an account screenshot.
+    signature = models.BinaryField(null=True)
+    profile = models.JSONField(default=dict)
+    provider = models.CharField(
+        max_length=16, default="clousd", choices=(("clousd", "Clousd"), ("adb", "ADB"))
+    )
+    # A device may be reserved for one operator to finish the official login.
+    # No game credentials or screen recordings are attached to this record.
+    enrollee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pending_phones",
+    )
+    activities = models.JSONField(default=dict)
+    # Server-only replacement metadata. Former handsets stay excluded from the
+    # available pool until an operator has dealt with the original game data.
+    handover = models.JSONField(default=dict)
+    preferences = models.JSONField(default=dict)
+    revision = models.PositiveIntegerField(default=1)
+    limit = models.PositiveSmallIntegerField(default=20)
+    phone_state = models.JSONField(default=dict)
+    created = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def folder(self):
+        return settings.STATE / "tenants" / self.pk.hex
+
+    @property
+    def cloud_setup(self):
+        """A new role has a reservation before Clousd assigns a device ID."""
+        if (
+            self.provider != "clousd"
+            or self.original
+            or self.signature
+            or not self.handover.get("cloud_key")
+            or self.handover.get("previous")
+        ):
+            return ""
+        if self.device:
+            return "assigned"
+        return "locate" if self.handover.get("submitted") else "new"
+
+    @property
+    def managed_play(self):
+        # Older, manually operated devices may already have a human operator
+        # in Clousd Team. Never apply a shared login to those reservations.
+        return bool(self.cloud_setup and self.handover.get("managed_play") is True)
+
+    @property
+    def reserved(self):
+        return bool(
+            self.cloud_setup or (self.device and (not self.signature or self.handover.get("previous")))
+        )
+
+    @property
+    def can_release(self):
+        return self.reserved and not self.handover.get("started")
+
+    class Meta:
+        ordering = ["created"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["original"], condition=models.Q(original=True), name="one_initial_profile"
+            )
+        ]
+
+
+class Membership(models.Model):
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="members")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="memberships"
+    )
+    operate = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["tenant", "user"], name="unique_membership")]
+
+
+class Ticket(models.Model):
+    # Single-use account setup. The actual secret is never stored.
+    digest = models.CharField(max_length=64, primary_key=True)
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    expires = models.DateTimeField()
+    bootstrap = models.BooleanField(default=False)
+
+
+class Throttle(models.Model):
+    digest = models.CharField(max_length=64, primary_key=True)
+    since = models.DateTimeField(default=timezone.now)
+    attempts = models.PositiveSmallIntegerField(default=0)
+
+
+class Job(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.PROTECT, related_name="jobs")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=16)
+    request_key = models.UUIDField(default=uuid4)
+    active = models.BooleanField(default=True)
+    result = models.CharField(max_length=20, default="pending")
+    detail = models.JSONField(default=dict)
+    stop = models.CharField(max_length=12, blank=True)
+    created = models.DateTimeField(default=timezone.now)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant"], condition=models.Q(active=True), name="one_active_job_per_tenant"
+            ),
+            models.UniqueConstraint(fields=["tenant", "request_key"], name="unique_job_nonce"),
+        ]
+        indexes = [models.Index(fields=["tenant", "-created"])]
+
+
+class Audit(models.Model):
+    who = models.CharField(max_length=150)
+    event = models.CharField(max_length=60)
+    tenant = models.ForeignKey(Tenant, null=True, on_delete=models.SET_NULL)
+    note = models.CharField(max_length=140, blank=True)
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]

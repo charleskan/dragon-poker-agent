@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!requirements-stream.txt
+!drapo/
+!drapo/*.py
+!tests/
+!tests/*.py
+!model/
+!model/pve.npz
+!model/skills.npz
+**/__pycache__/

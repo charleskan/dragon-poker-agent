@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-Hant-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Drapo</title>
+  <link rel="stylesheet" href="desk.css">
+  <script defer src="scenes.js"></script>
+  <script defer src="desk.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="brand">
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <rect x="6" y="7" width="23" height="32" rx="5" transform="rotate(-15 17 23)" fill="#357c82"/>
+          <rect x="14" y="5" width="23" height="32" rx="5" transform="rotate(12 26 21)" fill="#63edd0" stroke="#0e1420" stroke-width="2"/>
+          <path d="M26.7 10.8 Q27.3 16.4 32.4 21.8 Q26.8 23.6 23.2 30 Q22.6 23.8 17.8 19.1 Q24 16.2 26.7 10.8" fill="#0e2731"/>
+        </svg>
+        Drapo
+      </div>
+      <nav aria-label="主要功能">
+        <button data-tab="home" aria-current="page"><i data-icon="pad"></i>刷關控制</button>
+        <button data-tab="history"><i data-icon="history"></i>執行紀錄</button>
+      </nav>
+      <div class="account" id="account"></div>
+    </div>
+  </header>
+  <main>
+    <div id="notice" role="alert" hidden></div>
+    <section id="home">
+      <div class="control">
+        <div id="selection"></div>
+        <section class="settings box" id="settings" aria-label="刷關設定"></section>
+      </div>
+      <section class="box activity" id="activity" aria-label="本次執行狀態"></section>
+    </section>
+    <section id="history" hidden></section>
+    <div id="loading"><span class="spin"></span>正在載入本機關卡…</div>
+  </main>
+  <dialog id="review" aria-labelledby="reviewTitle"></dialog>
+  <div id="sr" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>

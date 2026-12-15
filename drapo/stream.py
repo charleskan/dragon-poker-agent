@@ -1,0 +1,742 @@
+"""Low-latency, receive-only WebRTC source. The newest decoded frame replaces the previous one."""
+import asyncio
+from contextlib import asynccontextmanager, AsyncExitStack
+import time
+import secrets
+
+from .device import Frame, PACKAGE
+from .window import FrameWindow
+from .agent_input import Proposal
+
+
+def presentation(video):
+    if getattr(video,"pts",None) is not None and getattr(video,"time_base",None) is not None:
+        return float(video.pts*video.time_base)
+    return None
+
+
+class VideoLost(RuntimeError):
+    """Only a video problem. Never raised to handle an uncertain action."""
+
+
+class SessionGuard:
+    """Abort after a host sleep or large clock adjustment, even if monotonic paused."""
+    def __init__(self, stop, seconds):
+        self.stop=stop
+        self.seconds=seconds
+        self.begin=time.monotonic()
+        self.wall=time.time()
+        self.expired=False
+
+    def is_set(self):
+        elapsed=time.monotonic()-self.begin
+        wall=time.time()-self.wall
+        if max(elapsed,wall)>=self.seconds or abs(elapsed-wall)>4:
+            self.expired=True
+        return self.expired or self.stop.is_set()
+
+
+class Latest:
+    def __init__(self):
+        self.event = asyncio.Event()
+        self.number = 0
+        self.last = None
+        self.error = None
+        self.origin = None
+        self.dropped = 0
+
+    def put(self, frame, now):
+        # Ignore growing playout queues. RTP time is relative, not a capture wall clock.
+        if frame.pts is not None and frame.time_base is not None:
+            offset = now - float(frame.pts * frame.time_base)
+            self.origin = min(self.origin, offset) if self.origin is not None else offset
+            if offset - self.origin > .45:
+                self.dropped += 1
+                return
+        self.last = (frame, now)
+        self.number += 1
+        self.event.set()
+
+    def close(self, error='Live video ended'):
+        self.error = error
+        self.event.set()
+
+    async def get(self, previous, timeout=5.):
+        async def wait():
+            while self.number <= previous and not self.error:
+                self.event.clear()
+                await self.event.wait()
+        await asyncio.wait_for(wait(), timeout=timeout)
+        if self.error:
+            raise VideoLost(self.error)
+        frame, at = self.last
+        if time.monotonic() - at > .45:
+            raise VideoLost('Video stalled')
+        return self.number, frame, at
+
+
+def ice_config(info):
+    from aiortc import RTCConfiguration,RTCIceServer
+    servers = []
+    for item in info.get('ice_servers',[]):
+        urls=item.get('urls') or []
+        if isinstance(urls,str):
+            urls=[urls]
+        urls=[u for u in urls if u.startswith(('turn:','turns:','stun:'))]
+        if urls:
+            servers.append(RTCIceServer(urls=urls, username=item.get('username'),
+                                        credential=item.get('credential')))
+    return RTCConfiguration(iceServers=servers)
+
+
+def video_peer(config):
+    from aiortc import RTCPeerConnection,RTCRtpReceiver
+    pc=RTCPeerConnection(config)
+    transceiver=pc.addTransceiver('video',direction='recvonly')
+    codecs = RTCRtpReceiver.getCapabilities('video').codecs
+    transceiver.setCodecPreferences(sorted(codecs,key=lambda c:c.mimeType!='video/H264'))
+    return pc
+
+
+@asynccontextmanager
+async def connect(phone, *, data_channel=False):
+    if hasattr(type(phone),"video"):
+        async with phone.video() as source:
+            yield source,None
+        return
+    from aiortc import RTCSessionDescription
+    def signal(method, endpoint, payload=None):
+        return phone.call(method, phone.path + endpoint, payload)
+    viewer = 'pve-' + secrets.token_hex(5)
+    info=await asyncio.to_thread(signal,'GET','/ice?viewer='+viewer)
+    pc=video_peer(ice_config(info))
+    latest=Latest()
+    tasks=[]
+    channel=pc.createDataChannel('input') if data_channel else None
+
+    async def drain(track):
+        try:
+            while True:
+                video=await track.recv()
+                latest.put(video,time.monotonic())
+        except Exception as err:
+            latest.close('Video receiver ended: '+type(err).__name__)
+
+    @pc.on('track')
+    def track(track):
+        if track.kind=='video':
+            tasks.append(asyncio.create_task(drain(track)))
+
+    @pc.on('connectionstatechange')
+    def state():
+        if pc.connectionState in ('failed','closed'):
+            latest.close('WebRTC '+pc.connectionState)
+
+    try:
+        await asyncio.wait_for(pc.setLocalDescription(await pc.createOffer()),12.)
+        offer=pc.localDescription
+        response=await asyncio.to_thread(signal,'POST','/stream',
+            dict(type=offer.type,sdp=offer.sdp,viewer=viewer))
+        answer=response.get('answer',response)
+        sdp=answer.get('sdp') if isinstance(answer,dict) else answer
+        if not isinstance(sdp,str) or not sdp.startswith('v=0'):
+            raise RuntimeError('No SDP answer on Clousd stream')
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp,type='answer'))
+        yield latest,channel
+    finally:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks,return_exceptions=True)
+        await pc.close()
+
+
+def as_frame(video, width, height, seq):
+    if (min(video.width,video.height,width,height)<240 or video.height<=video.width or
+            abs(video.height/video.width-height/width)>.03):
+        raise RuntimeError('Video geometry changed')
+    target=min(540,video.width)
+    array=video.reformat(width=target,height=round(target*video.height/video.width),
+                         format='bgr24').to_ndarray()
+    return Frame(array,PACKAGE,width,height,seq)
+
+
+def require_foreground(phone):
+    if hasattr(type(phone),'check_game'):
+        return phone.check_game()
+    # app_info is read-only and does not supersede the session's control sequence.
+    d=phone.call('POST',phone.path+'/action',dict(op='app_info',package=PACKAGE))
+    if d.get('data',{}).get('foreground') is not True:
+        raise RuntimeError('Dragon Poker left the foreground')
+
+
+def verified_menu(phone,identity,image,stop):
+    """One final check before considering a stalled menu for diagnosis."""
+    if stop.is_set() or identity is None or not identity.owns(image):
+        return False
+    require_foreground(phone)
+    return not stop.is_set()
+
+
+def confirm_same(board, page, other, new_page):
+    if board:
+        return bool(other and board.field==other.field and board.hand==other.hand and board.enabled==other.enabled and
+                    abs(board.y-other.y)<=8)
+    return bool(page and page==new_page)
+
+
+def within_turn(age,cue_age,remaining):
+    """Slow network may leave time for an ordinary play on a rechecked hand."""
+    if age>3.6 or cue_age>4.1:
+        return False
+    if age>2.25 or cue_age>2.6:
+        return remaining is not None and remaining>=4
+    if age>1.25:
+        return remaining is not None and remaining>=3
+    return remaining is None or remaining>=2
+
+
+async def guarded_input(phone, action, frame):
+    result=await asyncio.to_thread(phone.act,action,frame=frame)
+    seq=result.get('seq') if isinstance(result,dict) else None
+    if type(seq) is not int or seq<=frame.seq:
+        raise RuntimeError('No new action sequence. Stopping without retry.')
+    return seq
+
+
+def redraw_matches(before,after):
+    """For shuffle 3, require one retained rank and three new ones."""
+    return (before.enabled==after.enabled==(1,2,3,4) and before.field==after.field
+            and abs(before.y-after.y)<=8 and len(set(after.hand))==4
+            and len(set(before.hand)&set(after.hand))==1)
+
+
+async def refresh_hand(phone,latest,number,initial,seq,prior,reader,end,stop,
+                       *,redraw=False,accept=None):
+    """Obtain two new, consistent frames after an acknowledged SP step.
+
+    accept may check a menu or a selection. Unchanged pre-shuffle frames
+    never authorise a swipe. A changed field always ends the attempt.
+    """
+    if stop.is_set() or time.monotonic()>=end:
+        return number,None
+    fence=time.monotonic()
+    await asyncio.to_thread(require_foreground,phone)
+    after=time.monotonic()
+    first=None
+    samples=FrameWindow()
+    until=min(end,after+(1.65 if redraw else 1.))
+    while not stop.is_set() and time.monotonic()<until:
+        try:
+            number,video,at=await latest.get(number,timeout=min(.35,max(.01,until-time.monotonic())))
+        except (asyncio.TimeoutError,VideoLost):
+            break
+        if at<max(fence,after-.12):continue
+        frame=as_frame(video,initial.width,initial.height,seq)
+        board=reader.read(frame.image)
+        if not samples.push(frame.image,at=at,received=time.monotonic(),number=number,
+                            sequence=seq,cue='hand' if board else 'unknown',
+                            key=(board.hand,board.field,board.enabled) if board else (),
+                            pts=presentation(video)):
+            first=None
+            continue
+        if not board:
+            first=None
+            continue
+        if redraw:
+            if prior.field!=board.field or prior.enabled!=board.enabled:
+                break
+            if not redraw_matches(prior,board):
+                first=None
+                continue
+        elif not confirm_same(prior,None,board,None):
+            break
+        if accept and not accept(frame,board):
+            first=None
+            continue
+        if first and not confirm_same(first[2],None,board,None):
+            break
+        if first and at-first[1]>=.065:
+            if at-first[1]>.38:
+                first=None
+            elif (samples.stable(time.monotonic()) and time.monotonic()-at<.28
+                    and time.monotonic()<end and not stop.is_set()):
+                return number,(first[0],frame,board,at)
+        if first is None:first=frame,at,board
+    return number,None
+
+
+async def process(phone, latest, initial, args, stop, *, reopen=None):
+    from .vision import Reader
+    from .runtime import event as default_event, analyze, Gate, Runs
+    from .route import Route
+    reader,gate=Reader(),Gate()
+    router=getattr(args,'router',None)
+    window=FrameWindow()
+    if router:
+        from .semantic import Journey
+        router.window=window
+        Runs=Journey
+    skills=None
+    if getattr(args,'grassland',False) and getattr(args,'skills',True):
+        from .skills import SkillReader
+        skills=SkillReader()
+        if getattr(args,'equipped',None):
+            skills.set_equipped(args.equipped)
+    route=getattr(args,'calibrated',None) or Route(args.route)
+    event=getattr(args,'report',default_event)
+    # For a managed launch, the dungeon button includes a per-role label.
+    # Landing straight in another character's battle must never enable input.
+    runs=Runs(getattr(args,'runs',1),steps=getattr(route,'steps',()),require_home=bool(
+        getattr(args,'grassland',False) and getattr(args,'launch',False)))
+    finish=getattr(args,'finish_round',None)
+    victory=False
+    unreadable=0
+    def finished():
+        return bool(finish and finish.is_set() and not runs.in_battle and not runs.returning)
+    seq=initial.seq
+    if initial.package!=PACKAGE or type(seq) is not int or seq<0:
+        raise RuntimeError('Game observation required before streaming')
+    number=observed=count=skipped=0
+    began=time.monotonic()
+    deadline=began+args.seconds
+    last_progress=time.monotonic()
+    checked=last_progress
+    last_frame=0.
+    pending=None
+    watching=None
+    confirmed=0
+    restarts=past_frames=past_drops=0
+    sp_mode=getattr(args,'sp','off')
+    from .strategies import STRATEGIES
+    strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
+    sp_lock_until=0.
+    unknown_at=None
+    assist=None
+    if (router and router.agent and router.agent.control and skills and args.execute
+            and getattr(args,'identity',None) is not None):
+        from .agent_turn import TurnFallback
+        assist=TurnFallback(router.agent,stop,clock=time.monotonic)
+    def read(video,at,n):
+        frame=as_frame(video,initial.width,initial.height,seq)
+        board=reader.read(frame.image)
+        marker=reader.detail.get('marker',0.)
+        page=route.match(frame) if not board and marker<.58 else None
+        can_play=runs.home_verified and (not runs.steps or runs.in_battle)
+        if router:
+            cue='hand' if board else page[0] if page else 'unknown'
+            key=(board.hand,board.field,board.enabled) if board else (
+                (page[1]['x'],page[1]['y']) if page else ())
+            if not window.push(frame.image,at=at,received=time.monotonic(),number=n,
+                               sequence=seq,cue=cue,key=key,pts=presentation(video)):
+                window.reset()
+                return frame,None,marker,None
+            board,page=router.playing(board,page,can_play)
+        return frame,board if can_play else None,marker,page
+
+    try:
+        while time.monotonic()<deadline and not stop.is_set():
+            if finished():
+                event(device=phone.name,stopped='finish_round',results=runs.finished)
+                break
+            if time.monotonic()-last_progress>=args.idle:
+                event(device=phone.name,stopped=('no_recognized_action' if runs.home_verified
+                                                else 'home_unverified'))
+                break
+            if time.monotonic()-checked>3:
+                await asyncio.to_thread(require_foreground,phone)
+                checked=time.monotonic()
+            timeout=max(.01,min(deadline-time.monotonic(),5 if number else 16))
+            try:
+                number,video,at=await latest.get(number,timeout)
+            except (asyncio.TimeoutError,VideoLost):
+                if time.monotonic()>=deadline or stop.is_set():break
+                # Allow longer sessions to earn a reconnect after healthy playback.
+                budget=2+int((time.monotonic()-began)//180)
+                if not reopen or restarts>=budget or deadline-time.monotonic()<6:
+                    raise RuntimeError('No fresh video frames') from None
+                # Keep action sequence, locks, progress and all time limits.
+                # Never re-open on a failed /act or a lost response.
+                restarts+=1
+                event(device=phone.name,reconnect=restarts)
+                renewed=await reopen()
+                past_frames+=latest.number
+                past_drops+=latest.dropped
+                latest=renewed
+                number=last_frame=0
+                window.reset(time.monotonic(),reconnect=True)
+                if router:
+                    router.reset_unknown()
+                unknown_at=None
+                gate.previous=gate.last_y=None
+                runs.still=runs.since=None
+                continue
+            if at-last_frame<.065:
+                continue
+            if last_frame and at-last_frame>.65:
+                gate.previous=None
+            last_frame=at
+            tick=time.monotonic()
+            frame,board,marker,page=read(video,at,number)
+            observed+=1
+            if (router and window.items and window.items[-1].cue=='unknown' and marker<.58
+                    and not runs.in_battle and not runs.returning):
+                if unknown_at is None:
+                    unknown_at=at
+                elif at-unknown_at>5 and at-last_progress>12:
+                    def verify():
+                        return (args.execute and runs.home_verified and runs.entered_menu
+                                and not runs.permit and not finished() and
+                                verified_menu(phone,getattr(args,'identity',None),frame.image,stop))
+                    plan=await asyncio.to_thread(router.recover,frame.image,verify=verify)
+                    if isinstance(plan,Proposal):
+                        proposal=plan
+                        def known(item):
+                            return bool(reader.read(item.image) or reader.detail.get('marker',0)>=.58
+                                        or route.match(item))
+                        def cancelled():
+                            return (stop.is_set() or finished() or time.monotonic()>=deadline
+                                    or time.monotonic()-last_progress>=args.idle or count>=args.limit)
+                        plan,seq=await asyncio.to_thread(
+                            router.agent.apply_menu,proposal,phone=phone,sequence=seq,
+                            identity=args.identity,cancelled=cancelled,known=known)
+                        if proposal.trace.acknowledged:
+                            count+=1
+                            last_progress=time.monotonic()
+                            if count>=args.limit:
+                                break
+                        if plan=='stop':
+                            event(device=phone.name,stopped='recovery_unverified')
+                            break
+                    event(device=phone.name,recovery=plan)
+                    if plan=='stop':
+                        event(device=phone.name,stopped='unknown_screen')
+                        break
+                    # Keep decoding video while waiting, then fence off every
+                    # frame received before the answer. Never act on it.
+                    if plan=='wait':
+                        until=min(deadline,time.monotonic()+3)
+                        while time.monotonic()<until and not stop.is_set() and not finished():
+                            await asyncio.sleep(.1)
+                    unknown_at=time.monotonic()
+                    window.reset(unknown_at)
+                    gate.previous=gate.last_y=None
+                    continue
+            else:
+                unknown_at=None
+            if runs.steps and runs.in_battle and not board and not victory:
+                outcome=route.outcome(frame)
+                if outcome and router and router.decide(outcome).handler!='results':
+                    outcome=None
+                if outcome=='defeat':
+                    event(device=phone.name,stopped='defeat')
+                    break
+                if outcome=='clear':
+                    victory=True
+                    event(device=phone.name,victory=runs.started)
+            retry=runs.retry_state(page,at)
+            if retry=='exhausted':
+                event(device=phone.name,stopped='login_unavailable')
+                break
+            if retry=='wait' or not runs.allowed(page) or not runs.ready(frame,page,at):
+                page=None
+            played_slot=None
+            if pending:
+                prior,slot,sent_at=pending
+                expired=bool(board and skills and at>sent_at and
+                             confirm_same(prior,None,board,None) and skills.ticks(frame.image,board)==0)
+                if at-sent_at>10 or expired:
+                    event(device=phone.name,play='unverified',slot=slot,
+                          reason='timer_elapsed' if expired else 'no_confirmation')
+                    pending=None
+                    if assist:
+                        assist.result(False)
+                elif at>=sent_at and not board and reader.played(frame.image,prior,slot):
+                    confirmed+=1
+                    played_slot=slot
+                    event(device=phone.name,play='seen_on_field',slot=slot,
+                          after_ack_ms=round(1000*(at-sent_at)))
+                    pending=None
+                    if assist:
+                        assist.result(True,image=frame.image,anchor=prior.y,window=window,
+                                      elapsed=round(1000*(at-sent_at)))
+            if watching:
+                result=watching.update(at,banner=skills.cast_banner(frame.image),
+                                       played_slot=played_slot)
+                if result:
+                    event(device=phone.name,sp_result=result,slot=watching.slot)
+                    watching=None
+            # Menu animations can make the drag prompt disappear briefly.
+            # That must never re-arm the same turn, even across reconnects.
+            if board and at<sp_lock_until:
+                continue
+            ticks=skills.ticks(frame.image,board) if skills and board else None
+            ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            if assist:
+                eligible=(runs.steps and runs.home_verified and runs.started and runs.in_battle
+                          and not victory and not runs.returning and not pending and not watching
+                          and at>=sp_lock_until and count<args.limit)
+                swipe=await assist.observe(
+                    frame=frame,at=at,detail=reader.detail,skills=skills,window=window,gate=gate,
+                    eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,
+                    foreground=require_foreground,reconnects=restarts)
+                if swipe:
+                    seq,partial,slot,details=swipe
+                    count+=1
+                    last_progress=time.monotonic()
+                    pending=partial,slot,last_progress
+                    window.reset(last_progress)
+                    event(device=phone.name,sent=True,**details)
+                    if count>=args.limit:
+                        break
+                    continue
+            if not ready:
+                continue
+            if runs.steps and page and page[0]=='results' and not victory:
+                event(device=phone.name,stopped='clear_unverified')
+                break
+            if runs.returned(page):
+                if getattr(args,'snapshot',None):
+                    args.snapshot(page[0],frame.image)
+                event(device=phone.name,returned=page[0],results=runs.finished)
+                if runs.finished>=runs.limit or finished():
+                    event(device=phone.name,stopped=('run_limit' if runs.finished>=runs.limit else
+                                                    'finish_round'),results=runs.finished)
+                    break
+            read_ms=round((time.monotonic()-tick)*1000,1)
+            budget=(3.6 if ticks is not None and ticks>=4 else 1.25) if board else 2.6
+            if board and runs.in_battle and ticks is not None and ticks>=4:
+                # An observed turn is progress even if its input must be skipped.
+                last_progress=at
+            situation=None
+            if args.execute:
+                check_stp=bool(runs.steps and page and page[0]==runs.steps[-2])
+                funds=None
+                # Confirm the package, then compare a NEW video frame with the original cue.
+                if check_stp:
+                    _,funds=await asyncio.gather(asyncio.to_thread(require_foreground,phone),
+                                                 asyncio.to_thread(route.balance,frame))
+                else:
+                    await asyncio.to_thread(require_foreground,phone)
+                checked=time.monotonic()
+                if checked>=deadline or checked-at>budget or stop.is_set():
+                    gate.unsent(board)
+                    skipped+=1
+                    event(device=phone.name,discarded='late_or_stopped',
+                          elapsed_ms=round(1000*(checked-at)),ticks=ticks)
+                    continue
+                try:
+                    number,video,new_at=await latest.get(number,timeout=.65)
+                    if new_at<checked-.18:
+                        number,video,new_at=await latest.get(number,timeout=.55)
+                except (asyncio.TimeoutError,VideoLost):
+                    gate.unsent(board)
+                    skipped+=1
+                    event(device=phone.name,discarded='missing_confirmation')
+                    continue
+                new,other,_,new_page=read(video,new_at,number)
+                observed+=1
+                # A tutorial hand or particle effect can hide the ranks for a
+                # few frames. Wait briefly only while the cue remains visible.
+                # A different readable state always cancels the original plan.
+                while (board and other is None and new_page is None and
+                       reader.detail.get('marker',0.) >= .58 and
+                       time.monotonic()<min(checked+.43,at+1.1,deadline) and
+                       not stop.is_set()):
+                    try:
+                        number,video,new_at=await latest.get(number,timeout=.15)
+                    except (asyncio.TimeoutError,VideoLost):
+                        break
+                    new,other,_,new_page=read(video,new_at,number)
+                    observed+=1
+                # A slow foreground or STP check may span a discontinuity.
+                # Gather fresh evidence again, never bridge it with an old frame.
+                # At 30/60 fps the next two frames may be <55 ms apart.
+                # Keep sampling within the original budget. Any changed read
+                # cancels the proposal instead of waiting for it to come back.
+                evidence,prior_board=frame,board
+                reacquire_until=min(deadline,at+budget,checked+.5)
+                while (router and confirm_same(board,page,other,new_page)
+                       and not window.stable(time.monotonic())):
+                    remaining=reacquire_until-time.monotonic()
+                    if remaining<=0 or stop.is_set():
+                        break
+                    try:
+                        number,video,new_at=await latest.get(number,timeout=min(.45,remaining))
+                    except (asyncio.TimeoutError,VideoLost):
+                        break
+                    evidence,prior_board=new,other
+                    new,other,_,new_page=read(video,new_at,number)
+                    observed+=1
+                if (not confirm_same(board,page,other,new_page)
+                        or router and not window.stable(time.monotonic())
+                        or not runs.ready(new,new_page,new_at)):
+                    gate.unsent(board)
+                    skipped+=1
+                    event(device=phone.name,discarded='screen_changed')
+                    continue
+                if check_stp:
+                    if not funds or not route.balance_stable(frame,new):
+                        unreadable+=1
+                        if unreadable>=3:
+                            event(device=phone.name,stopped='stp_unverified')
+                            break
+                        gate.unsent(board)
+                        continue
+                    unreadable=0
+                    event(device=phone.name,stamina=int(funds[0]),capacity=int(funds[1]))
+                    if funds[0]<route.quest.stp:
+                        event(device=phone.name,stopped='stp_unavailable')
+                        break
+                    if not (route.cost_ok(page,frame,funds) and route.cost_ok(new_page,new,funds)):
+                        event(device=phone.name,stopped='cost_changed')
+                        break
+                if board and skills and runs.in_battle:
+                    situation=skills.stable(evidence.image,prior_board,new.image,other)
+                    # The first readable ranks often precede the skill badges
+                    # and the SP label by a few frames during the deal.
+                    last_read=skills.read(new.image,other)
+                    slow=time.monotonic()-at>2.25
+                    late_badge=(not situation.sp_ready or situation.skills!=last_read.skills)
+                    if (slow or (late_badge and last_read.sp_ready
+                                and (skills.ticks(new.image,other) or 0)>=4
+                                and time.monotonic()+.20<min(at+budget,deadline))):
+                        try:
+                            n,v,fresh_at=await latest.get(number,timeout=.18)
+                        except (asyncio.TimeoutError,VideoLost):
+                            if slow:
+                                gate.unsent(board)
+                                skipped+=1
+                                event(device=phone.name,discarded='missing_confirmation')
+                                continue
+                        else:
+                            number=n
+                            latest_frame,latest_board,_,_=read(v,fresh_at,n)
+                            observed+=1
+                            if not confirm_same(other,None,latest_board,None):
+                                gate.unsent(board)
+                                skipped+=1
+                                event(device=phone.name,discarded='skill_frame_changed')
+                                continue
+                            situation=skills.stable(new.image,other,latest_frame.image,latest_board)
+                            new,other,new_at=latest_frame,latest_board,fresh_at
+                frame,board,page=new,other,new_page
+                last_frame=new_at
+            info=(analyze(board,args.team,frame.width,frame.height,situation) if board else
+                  dict(page=page[0],action=page[1]))
+            remaining=skills.ticks(frame.image,board) if skills and board else None
+            if situation:
+                info['time_bars']=remaining
+            now=time.monotonic()
+            if (now-last_frame>.35 or now-at>budget or now>=deadline or stop.is_set() or
+                    router and not window.stable(now) or
+                    board and not within_turn(now-at,now-gate.since,remaining)):
+                gate.unsent(board)
+                skipped+=1
+                event(device=phone.name,discarded='late_or_stopped')
+                continue
+            if args.execute:
+                if finished():
+                    event(device=phone.name,stopped='finish_round',results=runs.finished)
+                    break
+                if page and runs.steps and not route.open_for(page[0]):
+                    event(device=phone.name,stopped='quest_closed')
+                    break
+                if (strategy.rules and situation and runs.started
+                        and count+3<=args.limit and gate.since is not None and
+                        remaining is not None and remaining>=5 and
+                        now-gate.since<=1.95 and now+5<deadline):
+                    from .sp_turn import Turn,apply_sp
+                    kind=strategy.choose(board,situation,info)
+                    trigger=kind and skills.trigger(frame.image,frame.width,frame.height)
+                    if trigger:
+                        turn=Turn(number,frame,board,info,last_frame)
+                        end=min(deadline,gate.since+5.65)
+                        ok=await apply_sp(turn,kind,trigger,phone=phone,latest=latest,
+                                          skills=skills,reader=reader,event=event,end=end,stop=stop)
+                        number,frame,board,info,last_frame=turn.number,turn.frame,turn.board,turn.info,turn.at
+                        seq=frame.seq
+                        count+=turn.taps
+                        if turn.taps:
+                            window.reset(time.monotonic())
+                            sp_lock_until=gate.since+10.
+                            last_progress=time.monotonic()
+                        if (not ok or time.monotonic()>=end or stop.is_set() or
+                                time.monotonic()-last_frame>.35):
+                            skipped+=1
+                            if not turn.taps:
+                                gate.unsent(board)
+                                event(device=phone.name,discarded='late_or_stopped')
+                                continue
+                            event(device=phone.name,sp='hand_unconfirmed')
+                            continue
+                if page and getattr(args,'snapshot',None):
+                    args.snapshot(page[0],frame.image)
+                seq=await guarded_input(phone,info['action'],frame)
+                window.reset(time.monotonic())
+            count+=1
+            last_progress=time.monotonic()
+            if args.execute and board and len(board.enabled)==4:
+                if assist:
+                    assist.result(False)
+                pending=board,info['pick']['slot'],last_progress
+                if info.get('absolute_armed'):
+                    from .sp_turn import AbsoluteWatch
+                    watching=AbsoluteWatch(info['pick']['slot'],last_progress)
+            event(device=phone.name,sent=args.execute,read_ms=read_ms,
+                  total_ms=round((last_progress-at)*1000),**info)
+            runs.commit(page)
+            if runs.steps and page and page[0]==runs.confirm:
+                victory=False
+            if count>=args.limit:break
+    finally:
+        if assist:
+            await assist.close()
+        event(device=phone.name,transport=getattr(type(phone),'transport','webrtc'),frames=observed,received=past_frames+latest.number,
+              actions=count,confirmed_cards=confirmed,completed=runs.finished,discarded=skipped,
+              backlog_drops=past_drops+latest.dropped,reconnects=restarts,
+              sent=bool(args.execute and count))
+    return runs.finished
+
+
+async def run_live(phone, args, stop):
+    # Bound startup separately from the playing limit. Never send an input
+    # from a stale session on the first event-loop tick after machine sleep.
+    stop=SessionGuard(stop,args.seconds+180)
+    # Obtain screen geometry and the sequence for the first guarded /act.
+    if args.launch:
+        # A just-booted phone may report running before the launcher is ready.
+        await asyncio.sleep(6)
+        cold=getattr(args,'network_check',False) or getattr(args,'manage',False)
+        if cold and not stop.is_set():
+            # Wait for the phone's existing internet connection before opening
+            # the game. No IPs or other network details are logged.
+            for delay in (0,5,10):
+                await asyncio.sleep(delay)
+                if stop.is_set():return 0
+                check=await asyncio.to_thread(phone.call,'POST',phone.path+'/op',
+                                              dict(op='ip_check',args={}))
+                if check.get('data',{}).get('ok') is True:
+                    break
+            else:
+                raise RuntimeError('Cloud phone network unavailable')
+        if stop.is_set():return 0
+        await asyncio.to_thread(phone.act,dict(op='open_app',package=PACKAGE))
+        # On this phone the title can accept input before the game connection
+        # is usable. Keep the startup allowance outside the battle deadline.
+        for _ in range(75 if cold else 9):
+            if stop.is_set():return 0
+            await asyncio.sleep(1)
+    if stop.is_set():return 0
+    initial=await asyncio.to_thread(phone.observe)
+    if initial.package!=PACKAGE:
+        raise RuntimeError('Start Dragon Poker before live view')
+    if stop.is_set():return 0
+    async with AsyncExitStack() as stack:
+        async def reopen():
+            await stack.aclose()
+            await asyncio.to_thread(require_foreground,phone)
+            source,_=await stack.enter_async_context(connect(phone))
+            return source
+        latest,_=await stack.enter_async_context(connect(phone))
+        return await process(phone,latest,initial,args,stop,reopen=reopen)
