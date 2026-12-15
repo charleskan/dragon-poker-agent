@@ -1,6 +1,7 @@
-"""Exercise deployment approval and the owner setup script without Google credentials."""
+"""Exercise automatic deployments and owner setup without Google credentials."""
 import json
 from io import BytesIO
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -28,22 +29,25 @@ def example():
             secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key")
         for key, name in secrets.items():
             env.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=name, version="1")])]))
+        limits = {"cpu": "1", "memory": "1Gi"} if web else {"cpu": "2", "memory": "4Gi"}
         t = dict(service_account=f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com",
-                 containers=[dict(image=REPO+"sha256:"+"a"*64, env=env)])
+                 containers=[dict(image=REPO+"sha256:"+"a"*64, env=env,
+                                  resources=[dict(cpu_idle=web, limits=limits)])])
         after = dict(project=PROJECT, name="drapo-"+component, location="asia-northeast1",
                      deletion_protection=True, invoker_iam_disabled=False)
         if web:
-            t["scaling"] = [dict(min_instance_count=0)]
+            t["scaling"] = [dict(min_instance_count=0, max_instance_count=2)]
             after["template"] = [t]
         else:
             t["max_retries"] = 0
+            t["timeout"] = "21600s"
             after["template"] = [dict(task_count=1, parallelism=1, template=[t])]
         return dict(address=address, type="google_cloud_run_v2_service" if web else "google_cloud_run_v2_job",
                     change=dict(actions=["create"], after=after))
     return {"resource_changes": [resource(WEB), resource(WORKER)]}
 
 
-class Approval(unittest.TestCase):
+class AutoApply(unittest.TestCase):
     def test_code_binds_actual_changes_and_commit(self):
         plan = example()
         fingerprint = review(plan, "one", NUMBER)[0]
@@ -69,6 +73,21 @@ class Approval(unittest.TestCase):
         with self.assertRaises(ValueError):
             review(plan, "one", NUMBER)
 
+    def test_reject_expanded_cost_and_runtime_settings(self):
+        for path, key, value in [
+            ((0, "scaling", 0), "max_instance_count", 5),
+            ((0, "containers", 0, "resources", 0), "cpu_idle", False),
+            ((1, "template", 0), "timeout", "36000s"),
+            ((1, "template", 0, "containers", 0, "resources", 0), "limits", {"cpu": "8", "memory": "32Gi"}),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                plan = example()
+                target = plan["resource_changes"][path[0]]["change"]["after"]["template"][0]
+                for link in path[1:]:
+                    target = target[link]
+                target[key] = value
+                review(plan, "one", NUMBER)
+
     def test_state_lookup(self):
         def responses(*pages):
             replies = iter(pages)
@@ -88,10 +107,10 @@ class Approval(unittest.TestCase):
         with self.assertRaises(PermissionError):
             check_state("test", denied)
 
-    def test_preview_and_approval_on_clean_runner(self):
+    def test_plan_outputs_and_apply_on_clean_runner(self):
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
-            for filename in ("ci.sh", "review.py", "backend.tf", "versions.tf",
+            for filename in ("ci.sh", "current-main.sh", "review.py", "backend.tf", "versions.tf",
                              ".terraform.lock.hcl"):
                 shutil.copy(ROOT / filename, d)
             (d / "runtime").mkdir()
@@ -104,24 +123,58 @@ echo "$1 $target" >> "$RUNNER_TEMP/calls"
 if [[ "$1" == show ]]; then cat "$RUNNER_TEMP/payload"; fi
 """)
             tf.chmod(0o700)
+            gh = d / "gh"
+            gh.write_text("""#!/bin/bash
+[[ "$1 $2" == 'api repos/charleskan/dragon-poker-agent/branches/main' ]] || exit 1
+echo "$TEST_MAIN"
+""")
+            gh.chmod(0o700)
             (d / "payload").write_text(json.dumps(example()))
-            env = dict(PATH=directory + ":/usr/bin:/bin", GITHUB_SHA="one", PROJECT_NUMBER=NUMBER,
+            sha = "a"*40
+            env = dict(PATH=directory + ":/usr/bin:/bin", GITHUB_SHA=sha, PROJECT_NUMBER=NUMBER,
                        GITHUB_STEP_SUMMARY=str(d / "summary"), RUNNER_TEMP=directory,
-                       TEST_STATE="new", APPROVAL="0"*64)
+                       TEST_STATE="new", TEST_MAIN=sha, GITHUB_OUTPUT=str(d / "output"))
             def run(mode):
                 (d / "calls").write_text("")
                 r = subprocess.run(["bash", "ci.sh", mode], cwd=d, env=env, capture_output=True)
                 return r.returncode, (d / "calls").read_text().splitlines()
             self.assertEqual(run("plan"), (0, ["init local", "validate local", "plan local", "show local"]))
+            def outputs():
+                return dict(line.split("=", 1) for line in (d / "output").read_text().splitlines())
+            self.assertEqual(outputs(), {"fingerprint": review(example(), sha, NUMBER)[0], "changed": "true"})
+            self.assertNotIn(outputs()["fingerprint"], (d / "summary").read_text())
+            self.assertNotEqual(run("apply")[0], 0)
+            env["EXPECTED_PLAN"] = "0"*64
             code, calls = run("apply")
             self.assertNotEqual(code, 0)
             self.assertNotIn("apply gcs", calls)
             self.assertNotIn("init gcs", calls)
-            env["APPROVAL"] = review(example(), "one", NUMBER)[0]
+            env["EXPECTED_PLAN"] = outputs()["fingerprint"]
             self.assertEqual(run("apply"), (0, ["init local", "validate local", "plan local", "show local",
                                                  "init gcs", "validate gcs", "plan gcs", "show gcs", "apply gcs"]))
             env["TEST_STATE"] = "existing"
             self.assertEqual(run("plan"), (0, ["init gcs", "validate gcs", "plan gcs", "show gcs"]))
+            self.assertEqual(run("apply"), (0, ["init gcs", "validate gcs", "plan gcs", "show gcs", "apply gcs"]))
+            env["TEST_MAIN"] = "b"*40
+            code, calls = run("apply")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("apply gcs", calls)
+            env["TEST_MAIN"] = sha
+            updated = example()
+            updated["resource_changes"][0]["change"]["actions"] = ["update"]
+            (d / "payload").write_text(json.dumps(updated))
+            code, calls = run("apply")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("apply gcs", calls)
+            for item in updated["resource_changes"]:
+                item["change"]["actions"] = ["no-op"]
+            (d / "payload").write_text(json.dumps(updated))
+            self.assertEqual(run("plan")[0], 0)
+            self.assertEqual(outputs()["changed"], "false")
+            env["EXPECTED_PLAN"] = outputs()["fingerprint"]
+            code, calls = run("apply")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("apply gcs", calls)
 
     def test_bootstrap_limits_the_github_identities(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -158,7 +211,22 @@ esac
                         "secretmanager.versions.access", "run.jobs.runWithOverrides", "run jobs execute"):
                 self.assertNotIn(bad, actions)
             for check in ("assertion.actor_id=='71898304'", "assertion.repository_id=='1497098712'",
-                          "assertion.event_name=='workflow_dispatch'", "drapo-apply.yml@refs/heads/main",
+                          "assertion.repository_owner_id=='71898304'", "assertion.ref=='refs/heads/main'",
+                          "assertion.event_name in ['push','workflow_dispatch']",
+                          "assertion.workflow_ref=='charleskan/dragon-poker-agent/.github/workflows/drapo-apply.yml@refs/heads/main'",
                           "/attribute.stage/plan", "/attribute.stage/apply", "/attribute.stage/publish",
-                          "environment:drapo-publish", "roles/artifactregistry.writer", "secretmanager.versions.get"):
+                          "environment:drapo-publish')?'publish'", "environment:drapo-apply')?'apply':'plan'",
+                          "roles/artifactregistry.writer", "secretmanager.versions.get"):
                 self.assertIn(check, actions)
+            self.assertNotIn("drapo-plan.yml", actions)
+            # Existing installations change only these fields. Keep the
+            # one-time command and fresh provisioning on the same trust policy.
+            docs = (ROOT / "README.md").read_text()
+            upgrade = "gcloud iam workload-identity-pools providers update-oidc "
+            cmd = upgrade + docs.split(upgrade, 1)[1].split("\n```", 1)[0]
+            flags = shlex.split(cmd.replace("\\\n", " "))[6:]
+            self.assertEqual(flags[:3], ["--project=drapo-prod-12345", "--location=global",
+                                         "--workload-identity-pool=drapo-actions"])
+            self.assertEqual(len(flags), 5)
+            for flag in flags[3:]:
+                self.assertIn(flag, actions)

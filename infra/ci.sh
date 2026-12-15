@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 case "${1:-}" in
   plan) ;;
-  apply) [[ ${APPROVAL:-} =~ ^[0-9a-f]{64}$ ]] || { echo '確認碼格式錯誤。'; exit 1; } ;;
+  apply) [[ ${EXPECTED_PLAN:-} =~ ^[0-9a-f]{64}$ ]] || { echo '缺少同一次執行的計劃摘要。'; exit 1; } ;;
   *) exit 2 ;;
 esac
 : "${GITHUB_SHA:?}" "${GITHUB_STEP_SUMMARY:?}" "${RUNNER_TEMP:?}" "${PROJECT_NUMBER:?}"
@@ -22,7 +22,7 @@ function review_plan() {
   terraform show -json "$plan" | python3 review.py "$mode"
 }
 
-# Even init can write an empty GCS state. Verify the first approval using the
+# Even init can write an empty GCS state. Verify the first plan using the
 # same local backend as preview before touching the remote backend on apply.
 if [[ $state == new ]]; then
   preview=$(mktemp -d "$RUNNER_TEMP/drapo-preview.XXXXXXXX")
@@ -30,7 +30,7 @@ if [[ $state == new ]]; then
     if [[ $file != backend.tf ]]; then cp "$file" "$preview/"; fi
   done
   cp -R .terraform.lock.hcl runtime review.py "$preview/"
-  echo '首次預覽使用臨時空白狀態。確認部署先會建立遠端 state。' >> "$GITHUB_STEP_SUMMARY"
+  echo '首次計劃使用臨時空白狀態。核對成功後才會初始化遠端 state。' >> "$GITHUB_STEP_SUMMARY"
   if [[ $1 == plan ]]; then
     cd "$preview"
     review_plan plan -lock=false
@@ -40,6 +40,8 @@ if [[ $state == new ]]; then
 fi
 if [[ $1 == apply ]]; then
   review_plan apply -lock-timeout=90s
+  bash current-main.sh
+  unset GH_TOKEN
   terraform apply -input=false -lock-timeout=90s -no-color "$plan"
   echo 'Terraform 已套用。沒有執行雲手機工作。' >> "$GITHUB_STEP_SUMMARY"
 else
