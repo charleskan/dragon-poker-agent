@@ -11,16 +11,128 @@ function cloud() { gcloud --project="$project" --quiet "$@"; }
 function email() { printf 'drapo-%s@%s.iam.gserviceaccount.com' "$1" "$project"; }
 function stop() { printf '%s\n' "$*" >&2; exit 1; }
 
-if [[ ${1:-} != setup ]]; then
-  echo '在 Google Cloud Shell 執行 bash bootstrap.sh setup 即可設定 GitHub 授權。'
+if [[ ${1:-} != setup && ${1:-} != budget ]]; then
+  echo '在 Google Cloud Shell 執行 bash bootstrap.sh setup 設定 GitHub 授權，或用 bash bootstrap.sh budget 單獨設定電郵提醒。'
   exit 0
 fi
 number=$(cloud projects describe "$project" --format='value(projectNumber)')
 [[ $number =~ ^[0-9]+$ ]] || stop '找不到專案編號。'
 [[ $(cloud billing projects describe "$project" --format='value(billingEnabled)') =~ ^[Tt]rue$ ]] || stop '請先核對獨立專案嘅計費設定。'
+if [[ $1 == budget ]]; then
+  account=$(cloud billing projects describe "$project" --format='value(billingAccountName)')
+  [[ $account =~ ^billingAccounts/[A-Za-z0-9-]+$ ]] || stop '找不到專案連結嘅計費帳戶。'
+  currency=$(cloud billing accounts describe "${account#billingAccounts/}" --format='value(currencyCode)' || true)
+  if [[ -z $currency ]]; then
+    # Project owners may have project budget access without billing account read access.
+    read -r -p '未能讀取帳單幣別。請按帳單輸入 USD 或 HKD，Google 會核對幣別：' currency
+  fi
+  case "$currency" in
+    USD) step=5 ;;
+    HKD) step=39 ;; # Fixed approximation, not a live FX conversion.
+    *) stop '只支援 USD 或 HKD，未建立預算。' ;;
+  esac
+  echo "將啟用 Cloud Billing Budget API。每月扣除抵免後支出達 $currency $step、$((2*step))、$((4*step))、$((6*step)) 時提醒。"
+  echo "只寄電郵畀 $project 所有 Project Owner，唔會停止服務或更改 GitHub 權限。"
+fi
 echo "將修改 $project（$number），步驟 $1。請確認呢個係獨立嘅 Drapo 專案。"
 read -r -p '輸入完整 Project ID 確認，其他輸入會取消：' answer
 [[ $answer == "$project" ]] || stop '已取消。'
+
+if [[ $1 == budget ]]; then
+  cloud services enable billingbudgets.googleapis.com
+  # The REST API supports project-owner recipients and project-scoped listing.
+  # Keep this a single upload for Cloud Shell. Never pass a token on the command line.
+  python3 - "$project" "$number" "$account" "$currency" "$step" <<'PY'
+import json
+import math
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+project, number, account, currency, step = sys.argv[1:]
+scope = "projects/" + number
+endpoint = f"https://billingbudgets.googleapis.com/v1/{account}/budgets"
+token = subprocess.check_output(
+    ["gcloud", "--project=" + project, "--quiet", "auth", "print-access-token"], text=True
+).strip()
+fractions = [i / 6 for i in (1, 2, 4, 6)]
+budget = {
+    "displayName": f"Drapo monthly email ({project})",
+    "budgetFilter": {"projects": [scope], "calendarPeriod": "MONTH",
+                     "creditTypesTreatment": "INCLUDE_ALL_CREDITS"},
+    "amount": {"specifiedAmount": {"currencyCode": currency, "units": str(6 * int(step))}},
+    "thresholdRules": [{"thresholdPercent": p, "spendBasis": "CURRENT_SPEND"} for p in fractions],
+    "notificationsRule": {"enableProjectLevelRecipients": True, "disableDefaultIamRecipients": True},
+}
+
+
+def request(url, body=None):
+    headers = {"Authorization": "Bearer " + token, "X-Goog-User-Project": project,
+               "Content-Type": "application/json"}
+    req = Request(url, headers=headers, data=json.dumps(body).encode() if body else None)
+    # Enabling the API can take a moment. Retry only reads, never a creation.
+    for delay in (3, 6, 12, 0):
+        try:
+            with urlopen(req, timeout=30) as response:
+                return json.load(response)
+        except HTTPError as error:
+            try:
+                info = json.load(error).get("error", {})
+            except ValueError:
+                info = {}
+            if body is None and delay and any(
+                    d.get("reason") == "SERVICE_DISABLED" for d in info.get("details", [])):
+                time.sleep(delay)
+                continue
+            sys.exit(f"Google Budget API 回應 {error.code}，未能確認設定。{info.get('message', error.reason)}")
+        except (URLError, TimeoutError, ValueError):
+            sys.exit("未能確認設定。請稍後重跑，腳本會先檢查現有預算。")
+
+
+def matches(item):
+    filt = item.get("budgetFilter", {})
+    money = item.get("amount", {}).get("specifiedAmount", {})
+    mail = item.get("notificationsRule", {})
+    rules = item.get("thresholdRules", [])
+    return (
+        item.get("displayName") == budget["displayName"] and "spendCap" not in item
+        and filt.get("projects") in ([scope], ["projects/" + project])
+        and filt.get("calendarPeriod", "MONTH") == "MONTH"
+        and filt.get("creditTypesTreatment", "INCLUDE_ALL_CREDITS") == "INCLUDE_ALL_CREDITS"
+        and not any(filt.get(k) for k in ("services", "labels", "subaccounts", "resourceAncestors", "customPeriod"))
+        and money.get("currencyCode") == currency and money.get("units") == str(6 * int(step))
+        and not money.get("nanos") and mail.get("enableProjectLevelRecipients") is True
+        and mail.get("disableDefaultIamRecipients") is True
+        and not mail.get("pubsubTopic") and not mail.get("monitoringNotificationChannels")
+        and len(rules) == len(fractions)
+        and all(r.get("spendBasis", "CURRENT_SPEND") == "CURRENT_SPEND" for r in rules)
+        and all(math.isclose(a, b, abs_tol=1e-7)
+                for a, b in zip(sorted(r.get("thresholdPercent", -1) for r in rules), fractions))
+    )
+
+
+query = {"scope": scope}
+found = []
+while True:
+    page = request(endpoint + "?" + urlencode(query))
+    found.extend(b for b in page.get("budgets", []) if b.get("displayName") == budget["displayName"])
+    if not page.get("nextPageToken"):
+        break
+    query["pageToken"] = page["nextPageToken"]
+if found:
+    if len(found) != 1 or not matches(found[0]):
+        sys.exit("有同名預算但設定不同或重複。請檢查 Budgets & alerts，現有預算未改動。")
+    print("已確認現有電郵提醒設定，毋須重複建立。")
+else:
+    if not matches(request(endpoint, budget)):
+        sys.exit("Google 已接受建立要求，但回傳設定不符。請檢查 Budgets & alerts。")
+    print("已建立並核對 Drapo 每月電郵提醒。")
+PY
+  exit 0
+fi
 
 cloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
   run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com secretmanager.googleapis.com

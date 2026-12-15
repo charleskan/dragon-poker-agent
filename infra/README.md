@@ -23,6 +23,25 @@ projects/<專案編號>/locations/global/workloadIdentityPools/drapo-actions/pro
 
 如已由專案管理員按這份腳本建立信任關係，直接做第 3 步。任意其他專案的 provider 或 GitHub 的 OIDC token 都無法代替此路徑。Google 權限傳播可能需時，如遇剛建立的身分尚未生效，稍後用同一份腳本重試。
 
+## 單獨啟用每月電郵提醒
+
+在 [Cloud Shell](https://shell.cloud.google.com/?project=drapo-prod-12345) 上載最新的 [bootstrap.sh](bootstrap.sh)。如果檔名是 `drapo-bootstrap.sh`，執行以下指令。若使用原檔名，將指令中的檔名換成 `bootstrap.sh`。
+
+```bash
+bash ~/drapo-bootstrap.sh budget
+```
+
+核對專案、幣別和門檻後，輸入 `drapo-prod-12345` 確認。腳本會啟用 Cloud Billing Budget API，只為這個專案建立一份每月預算。此步驟獨立於 `setup` 和 Terraform，使用執行者的 Google 權限，無須給 GitHub 計費權限。
+
+| 帳單幣別 | 扣除抵免後的每月實際支出提醒門檻 |
+| --- | --- |
+| USD | 5、10、20、30 |
+| HKD | 39、78、156、234（固定約數，沒有自動換匯） |
+
+若無法讀取幣別，請按帳單選 USD 或 HKD，Google 會在建立時驗證。其他幣別會中止。腳本會先查詢專案的現有預算，遇到同名預算只會核對設定，不會覆寫或重複建立。可以在 Google Cloud Console 的 **Billing → Budgets & alerts** 核對 `Drapo monthly email (drapo-prod-12345)`。
+
+Google 會在支出達到門檻時寄電郵給這個專案的所有 **Project Owner**。帳單資料可能延遲數小時。提醒不會停機或限制支出，亦不包括 Clousd 收費。詳見 [Cloud Billing 電郵收件人](https://docs.cloud.google.com/billing/docs/how-to/budgets-notification-recipients)及 [Budget API 費用](https://docs.cloud.google.com/billing/docs/how-to/budget-api-setup)。
+
 ## 部署時只用 GitHub
 
 手動流程須先進入預設分支 `main`。合併本身不會套用 Terraform。
@@ -36,7 +55,7 @@ projects/<專案編號>/locations/global/workloadIdentityPools/drapo-actions/pro
 
 ## 權限與停用
 
-- `bootstrap.sh` 只供擁有人執行。它啟用 API，建立獨立的版本化 Terraform state bucket、角色及四個服務帳戶，再建立專用 Google Workload Identity Pool 和 GitHub OIDC provider。不要在這個 pool 新增其他 provider。
+- `bootstrap.sh setup` 只供擁有人執行。它啟用 API，建立獨立的版本化 Terraform state bucket、角色及四個服務帳戶，再建立專用 Google Workload Identity Pool 和 GitHub OIDC provider。不要在這個 pool 新增其他 provider。
 - Google 信任條件只接受倉庫 ID `1497098712`、擁有人及執行者 ID `71898304`、`main` 和兩個指定的手動 workflow。PR 檢查沒有 Google 憑證。預覽只讀資源及 state，套用可管理專用 bucket 的 state 物件，有建立指定類別基礎資源及更新 Cloud Run 的權限。兩者均無修改 IAM、讀取密鑰值或執行手機 Job 的直接權限。
 - 套用身分可以指定 Web 及 Worker 兩個運行帳戶。部署程式能間接使用運行帳戶的權限，請保護 main，審閱 workflow、映像及 Terraform 變更後才確認。確認碼用於偵測變更，不代表另一位審批人。
 - Web 只獲 Django 及資料庫密鑰讀取權，另有本專案的 `run.jobs.run` 權限，適用於專案內所有 Job。請只在此專案放置 Drapo 工作。Worker 只獲資料庫、Clousd 密鑰及私人範本讀取權。只在 Secret Manager 內建立密鑰版本。
