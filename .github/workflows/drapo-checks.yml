@@ -3,6 +3,15 @@ on:
   pull_request:
     paths:
       - "infra/**"
+      - "portal/**"
+      - "scripts/**"
+      - "drapo/**"
+      - "tests/**"
+      - "desktop/scenes.js"
+      - "model/**"
+      - "manage.py"
+      - "Dockerfile.cloud*"
+      - "requirements*.txt"
       - ".github/workflows/drapo-*.yml"
 permissions:
   contents: read
@@ -28,3 +37,38 @@ jobs:
           bash -n bootstrap.sh
           bash -n ci.sh
           python3 -m unittest discover -s tests
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: drapo
+          POSTGRES_USER: drapo_test
+          POSTGRES_PASSWORD: isolated-ci-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U drapo_test -d drapo"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test web, engine, worker and PostgreSQL without provider accounts
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/appenv"
+          source "$RUNNER_TEMP/appenv/bin/activate"
+          python -m pip install --only-binary=:all: -r requirements-cloud.txt
+          python -m pip check
+          node --check portal/static/app.js
+          python manage.py makemigrations --check --dry-run
+          python -m unittest discover -s tests
+          python -m unittest discover -s scripts
+          python manage.py test portal --noinput
+          DJANGO_SETTINGS_MODULE=portal.qa_settings DRAPO_TEST_PASSWORD=isolated-ci-test python manage.py test portal --noinput
+      - name: Test the deployment image locally
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile.cloud -t drapo-cloud:check .
+          bash infra/smoke.sh

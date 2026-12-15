@@ -201,17 +201,23 @@ def active_tab(im, sp=False):
     return matches[0] if len(matches) == 1 else None
 
 
-def sp_data(im):
+def sp_data(im, *, live=False):
     tab = active_tab(im, True)
     if tab is None:
         raise Unrecognized("未能確認主 SP 卡組編號。")
-    reference = sample("spLatest")
+    reference = None if live else sample("spLatest")
     ys = (304, 479, 654, 830, 1005)
     labels = read_rows([im[y - 3 : y + 20, 142:396] for y in ys])
+    checks = read_rows([im[y - 6 : y + 25, 130:402] for y in ys], threshold=168) if live else []
     slots = []
     for i, (y, name) in enumerate(zip(ys, labels)):
         row = {"slot": i + 1, "id": "unknown", "name": None}
-        if similarity(im, reference, (30, 1016, 68, 39)) > 0.94 and i == 4 and not name:
+        if live:
+            if name and clean(name).upper() == clean(checks[i]).upper():
+                for key, expected in SKILL_NAMES.items():
+                    if clean(name).upper() == clean(expected).upper():
+                        row.update(id=key, name=expected)
+        elif similarity(im, reference, (30, 1016, 68, 39)) > 0.94 and i == 4 and not name:
             row.update(id="empty", name="未裝備")
         else:
             for j, refy in enumerate(ys[:4]):
@@ -322,12 +328,12 @@ def split_card(above, below):
     return dict(name=name, rarity=rarity, thumb=thumbnail(art), review=True, partial=True)
 
 
-def deck_data(images):
+def deck_data(images, *, locate=None):
     seen = {}
     tabs = set()
     for im in images:
         tabs.add(active_tab(im))
-        for k, y in markers(im).items():
+        for k, y in (locate or markers)(im).items():
             if k not in seen or abs(645 - y) < abs(645 - seen[k][1]):
                 seen[k] = (im, y)
     if None in tabs or len(tabs) != 1 or not seen:

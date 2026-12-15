@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 import json
+import os
 import re
 import subprocess
 
@@ -9,6 +10,20 @@ import cv2 as cv
 import numpy as np
 
 READER=Path('Drapo.app/Contents/MacOS/ReadText')
+
+
+def reader_available(reader=READER):
+    binary = Path('/usr/bin/tesseract') if os.getenv('DRAPO_COMPONENT') else reader
+    return binary.is_file() and os.access(binary, os.X_OK)
+
+
+def text_lines(data, *, digits=False, reader=READER):
+    if os.getenv('DRAPO_COMPONENT'):
+        from .linux_ocr import read
+        return read(data, digits=digits)
+    args = [reader, '--digits'] if digits else [reader]
+    out = subprocess.run(args, input=data, capture_output=True, timeout=1.8 if digits else 6, check=True)
+    return json.loads(out.stdout)
 
 
 def strip(image):
@@ -51,8 +66,7 @@ def read_strip(part, reader):
                     (910,175),interpolation=cv.INTER_CUBIC) for v in views]
     data=cv.imencode('.png',np.vstack(rows))[1].tobytes()
     try:
-        out=subprocess.run([reader,'--digits'],input=data,capture_output=True,timeout=1.8,check=True)
-        return parse(json.loads(out.stdout))
+        return parse(text_lines(data, digits=True, reader=reader))
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
         return None
 

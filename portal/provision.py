@@ -193,7 +193,7 @@ class FirstBoot:
         if t.cloud_setup == "locate":
             return self.locate(args)
         # Check local inputs and account availability before any billable request.
-        args.calibrated = select_route(
+        args.calibrated = getattr(args, "visual_route", None) or select_route(
             known_route(args.route, "local"), args.quest, entry=args.quest_entry
         )
         before = self.account.call("GET", "/balance")

@@ -1,4 +1,4 @@
-"""One bounded job per tenant in a single local Waitress process.
+"""One bounded job per tenant across local threads or Cloud Run processes.
 
 Database constraints and a device lock protect launch. The web request returns
 a job handle. A separate thread persists progress, keeping ORM writes and any
@@ -10,7 +10,6 @@ from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread, Event
 from uuid import UUID
-import os
 import logging
 import json
 import traceback
@@ -23,7 +22,7 @@ from drapo.discovery import available
 from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
-from drapo.stamina import READER
+from drapo.stamina import READER, reader_available
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -77,6 +76,10 @@ RECOVERY_STATUS = {
 
 def catalogue_for(t):
     quests = {k: q for k, q in CATALOGUE.items() if not q.event}
+    if settings.CLOUD:
+        from .cloud_vision import event_quests
+        quests.update((q.key, q) for q in event_quests(t.activities))
+        return quests
     checked = list(available(t.folder / "scans", t.activities))
     quests.update({q.key: q for q in checked})
     quests.update(
@@ -104,7 +107,12 @@ def checked_preferences(runner, profile, scan):
                 prior.until,
             )
 
-        options = [q for q in available(runner.tenant.folder / "scans", scan) if same(q)]
+        if settings.CLOUD:
+            from .cloud_vision import event_quests
+            entries = event_quests(scan)
+        else:
+            entries = available(runner.tenant.folder / "scans", scan)
+        options = [q for q in entries if same(q)]
         if len(options) == 1:
             prefs["id"] = options[0].key
     return prefs
@@ -233,6 +241,9 @@ class Runner(Panel):
         self.update(RECOVERY_STATUS[status], tone="good" if status in ("played", "resumed") else "warn")
 
     def preview(self, key):
+        if settings.CLOUD:
+            from .cloud_vision import preview
+            return preview(self.tenant, self.quests[key])
         from drapo.quests import preview_steps, select_route, read
         from drapo.route import known_route
         from drapo.window import FrameWindow
@@ -375,7 +386,7 @@ class Runner(Panel):
             provider = PROVIDERS[t.provider](t, self)
             if self.action == "refresh":
                 return provider.refresh()
-            if not (READER.is_file() and os.access(READER, os.X_OK)):
+            if not reader_available(READER):
                 raise RuntimeError("Local Vision reader missing")
             args = options(count, sp)
             args.phone_label = t.label
@@ -389,10 +400,14 @@ class Runner(Panel):
             args.limit = 10 + count * 38
             args.seconds = 150 + count * (480 if args.quest_entry.event else 360)
             args.equipped = [s.get("id") for s in (value(self.profile, "sp") or {}).get("slots", [])]
-            snapshot = Snapshot(identity)
+            visit_type = Visit
+            if settings.CLOUD:
+                from .cloud_visit import CloudVisit
+                visit_type = CloudVisit
+            snapshot = Snapshot(identity, verified=settings.CLOUD)
             visit = None
             if self.action in ("sync", "events", "link"):
-                visit = Visit(
+                visit = visit_type(
                     identity,
                     self.update,
                     allow_resource=self.allow_resource,
@@ -410,6 +425,9 @@ class Runner(Panel):
                 args.inspect_account = visit
             else:
                 args.snapshot = snapshot
+            if settings.CLOUD:
+                from .cloud_vision import connect
+                visit = connect(self, args, visit)
             logdir = t.folder / "runs"
             logdir.mkdir(mode=0o700, exist_ok=True)
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
@@ -447,7 +465,7 @@ class Runner(Panel):
             if visit:
                 if self.stop.is_set() or not completed:
                     return "stopped", "已停止同步"
-                self.update("已結束裝置操作，正在本機辨認角色資料")
+                self.update("已結束裝置操作，正在辨認角色資料")
                 try:
                     readings = visit.read()
                 except Unrecognized as err:
@@ -483,6 +501,9 @@ class Runner(Panel):
 def persist(job, runner, kind, detail, device, profile):
     final = kind == "end"
     with transaction.atomic():
+        # Handoff commands lock the tenant before the job. Use that same order.
+        if settings.CLOUD:
+            Tenant.objects.select_for_update().only("pk").get(pk=job.tenant_id)
         changes = dict(detail=detail, updated=timezone.now())
         if final:
             changes.update(active=False, result=detail.get("result", "error"))
@@ -544,6 +565,9 @@ def persist(job, runner, kind, detail, device, profile):
             if final and "revision" in values:
                 values["preferences"] = checked_preferences(runner, profile, values.get("activities"))
             Tenant.objects.filter(pk=job.tenant_id).update(**values)
+            if (settings.CLOUD and final and changes["result"] in ("success", "incomplete")
+                    and getattr(runner, "memory", None) and not runner.stop.is_set()):
+                runner.memory.flush()
 
 
 def execute(job, runner, choice):
@@ -597,6 +621,9 @@ def execute(job, runner, choice):
 
 
 def request_stop(job_id, how):
+    if settings.CLOUD:
+        from .dispatch import stop
+        return stop(job_id, how)
     with gate:
         entry = registry.get(job_id)
         if not entry:
@@ -637,6 +664,8 @@ def launch(request, tid):
     allow_resource = data.get("knownResources", False)
     allow_restart = data.get("restartOnError", False)
     allow_codex = data.get("codexRecovery", False)
+    if settings.CLOUD and (allow_resource or allow_restart or allow_codex):
+        raise Problem("雲端工作不支援 Mac 專用的下載、重開或 Codex 選項。")
     control = data.get("agentActions", False)
     limit = data.get("agentLimit", 1)
     if (
@@ -668,11 +697,18 @@ def launch(request, tid):
         key = UUID(str(data.get("nonce")))
     except ValueError:
         raise Problem("請重新提交。") from None
+    if settings.CLOUD:
+        from . import dispatch
+        dispatch.check_heartbeat()
     with gate:
         if closing:
             raise Problem("伺服器正在關閉。", 503)
         with transaction.atomic():
+            if settings.CLOUD:
+                dispatch.lock()
             t = tenant_for(request, tid, operate=True)
+            if settings.CLOUD and t.provider != "clousd":
+                raise Problem("雲端只支援 Clousd 手機。")
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 return job_info(previous, request.user.is_superuser)
@@ -703,7 +739,8 @@ def launch(request, tid):
                 if action in ("run", "preview")
                 else dict(id="grass", count=1, sp="off")
             )
-            runner = Runner(t, action, allow_resource, allow_restart, allow_codex)
+            if not settings.CLOUD:
+                runner = Runner(t, action, allow_resource, allow_restart, allow_codex)
             if action == "link" and not creating:
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
@@ -713,13 +750,16 @@ def launch(request, tid):
                 actor=request.user,
                 action=action,
                 request_key=key,
-                result="running",
+                result="pending" if settings.CLOUD else "running",
+                options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision)
+                if settings.CLOUD else {},
                 detail=first,
             )
-            runner.configure_agent(job, choice, control, limit)
-            runner.job_id = job.pk
+            if not settings.CLOUD:
+                runner.configure_agent(job, choice, control, limit)
+                runner.job_id = job.pk
             note = (
-                runner.quests[choice["id"]].title
+                catalogue_for(t)[choice["id"]].title
                 if action in ("run", "preview")
                 else " · ".join(
                     label
@@ -748,6 +788,16 @@ def launch(request, tid):
                 t,
                 note,
             )
+            if settings.CLOUD and action == "preview":
+                from .cloud_vision import preview
+                job.result, message = preview(t, catalogue_for(t)[choice["id"]])
+                job.active = False
+                job.detail.update(phase="preview", message=message)
+                job.save(update_fields=["active", "result", "detail", "updated"])
+                return job_info(job, request.user.is_superuser)
+        if settings.CLOUD:
+            dispatch.wake()
+            return job_info(job, request.user.is_superuser)
         thread = Thread(target=execute, args=(job, runner, choice), name="Drapo job")
         registry[job.pk] = (runner, thread)
         try:
@@ -765,7 +815,7 @@ def handoff_signal(request, tid, *, signal="home"):
         jid = UUID(str(request.data["job"]))
     except ValueError:
         raise Problem("找不到引繼工作。", 404) from None
-    with gate:
+    with gate, transaction.atomic():
         t = tenant_for(request, tid, operate=True)
         if not t.reserved or not t.enrollee_id:
             raise Problem("這個租戶沒有待處理的引繼。", 403)
@@ -775,10 +825,20 @@ def handoff_signal(request, tid, *, signal="home"):
         elif t.enrollee_id != request.user.pk:
             raise Problem("只有指定持有人可以操作這次引繼。", 403)
         job = (
-            Job.objects.select_related("actor")
+            Job.objects.select_related("actor").select_for_update(of=("self",))
             .filter(pk=jid, tenant=t, action="link", actor_id=t.enrollee_id, active=True, stop="")
             .first()
         )
+        if settings.CLOUD and job:
+            if (not job.actor.is_active or not allowed(job.actor, t) or job.command
+                    or job.detail.get("phase") != "handoff" or t.managed_play
+                    or signal not in ("home", "store") or (signal == "store" and
+                    (t.cloud_setup != "assigned" or job.detail.get("installNeeded") is not True))):
+                raise Problem("引繼尚未就緒或已結束。", 409)
+            job.command = signal
+            job.save(update_fields=["command"])
+            audit(request.user, "確認已到遊戲首頁" if signal == "home" else "要求重開遊戲商店", t)
+            return {"reading": True} if signal == "home" else {"queued": True}
         entry = registry.get(jid)
         if (
             not job

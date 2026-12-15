@@ -134,7 +134,8 @@ PY
   exit 0
 fi
 
-cloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
+[[ $number == 481892049079 ]] || stop 'Drapo 專案編號不符，已取消。'
+cloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com aiplatform.googleapis.com \
   run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com secretmanager.googleapis.com
 if ! cloud storage buckets describe "$bucket" >/dev/null 2>&1; then
   cloud storage buckets create "$bucket" --location="$region" --uniform-bucket-level-access --public-access-prevention
@@ -143,16 +144,18 @@ fi
 cloud storage buckets update "$bucket" --uniform-bucket-level-access --public-access-prevention --versioning
 
 # Terraform and state creation run only on the CI runner.
-for name in plan apply web worker; do
+for name in plan apply publish web worker; do
   cloud iam service-accounts describe "$(email "$name")" >/dev/null 2>&1 ||
     cloud iam service-accounts create "drapo-$name" --display-name="Drapo $name"
 done
-read_permissions='resourcemanager.projects.get,serviceusage.services.use,run.services.get,run.jobs.get,run.operations.get,storage.buckets.get,artifactregistry.repositories.get,secretmanager.secrets.get'
-write_permissions='artifactregistry.repositories.create,storage.buckets.create,secretmanager.secrets.create,artifactregistry.repositories.downloadArtifacts,run.jobs.create,run.jobs.update,run.services.create,run.services.update'
+read_permissions='resourcemanager.projects.get,serviceusage.services.use,run.services.get,run.jobs.get,run.operations.get,artifactregistry.tags.get,secretmanager.versions.get'
+write_permissions='artifactregistry.repositories.downloadArtifacts,run.jobs.create,run.jobs.update,run.services.create,run.services.update'
 function ci_role() {
   local name="$1" role="drapo_$1"
   if ! cloud iam roles describe "$role" >/dev/null 2>&1; then
     cloud iam roles create "$role" --title="Drapo $name" --permissions="$2" --stage=GA >/dev/null
+  else
+    cloud iam roles update "$role" --permissions="$2" --stage=GA >/dev/null
   fi
   cloud projects add-iam-policy-binding "$project" --condition=None \
     --member="serviceAccount:$(email "$name")" --role="projects/$project/roles/$role" >/dev/null
@@ -162,25 +165,45 @@ function ci_role() {
 ci_role plan "$read_permissions" objectViewer
 ci_role apply "$read_permissions,$write_permissions" objectAdmin
 
+# These owner-managed resources must exist before CI builds or resolves a release.
+if ! cloud artifacts repositories describe drapo --location="$region" >/dev/null 2>&1; then
+  cloud artifacts repositories create drapo --location="$region" --repository-format=docker --immutable-tags
+fi
+[[ $(cloud artifacts repositories describe drapo --location="$region" --format='value(format)') == DOCKER ]] ||
+  stop '請核對 drapo Docker 倉庫。'
+[[ $(cloud artifacts repositories describe drapo --location="$region" --format='value(dockerConfig.immutableTags)') =~ ^[Tt]rue$ ]] ||
+  stop 'drapo 倉庫必須啟用 immutable tags，未更改現有標籤。'
+cloud artifacts repositories add-iam-policy-binding drapo --location="$region" \
+  --member="serviceAccount:$(email publish)" --role=roles/artifactregistry.writer >/dev/null
+for key in database-url django-secret clousd-api-key initial-admin; do
+  cloud secrets describe "drapo-$key" >/dev/null 2>&1 ||
+    cloud secrets create "drapo-$key" --replication-policy=automatic
+done
+
 # Runtime identities can only be attached by the manually approved deployer.
 for identity in web worker; do
   cloud iam service-accounts add-iam-policy-binding "$(email "$identity")" \
     --member="serviceAccount:$(email apply)" --role=roles/iam.serviceAccountUser >/dev/null
 done
 
-# Grant access by future resource name without giving GitHub IAM policy write access.
-for pair in web:django-secret web:database-url worker:database-url worker:clousd-api-key; do
+# Runtime identities read only the secrets attached to their own component.
+for pair in web:django-secret web:database-url web:initial-admin worker:database-url worker:clousd-api-key; do
   identity=${pair%%:*}
   key="drapo-${pair#*:}"
-  base="projects/$number/secrets/$key"
-  cloud projects add-iam-policy-binding "$project" --role=roles/secretmanager.secretAccessor \
-    --member="serviceAccount:$(email "$identity")" \
-    --condition="title=$identity-$key,expression=resource.name=='$base' || resource.name.startsWith('$base/versions/')" >/dev/null
+  cloud secrets add-iam-policy-binding "$key" --role=roles/secretmanager.secretAccessor \
+    --member="serviceAccount:$(email "$identity")" >/dev/null
 done
-base="projects/_/buckets/$project-profiles"
-cloud projects add-iam-policy-binding "$project" --role=roles/storage.objectViewer \
-  --member="serviceAccount:$(email worker)" \
-  --condition="title=drapo-profiles,expression=resource.name=='$base' || resource.name.startsWith('$base/objects/')" >/dev/null
+
+# Vertex uses the worker's ambient service account. No Gemini key in GitHub or Secret Manager.
+vision_permissions=aiplatform.endpoints.predict,serviceusage.services.use
+if cloud iam roles describe drapo_vision >/dev/null 2>&1; then
+  cloud iam roles update drapo_vision --permissions="$vision_permissions" --stage=GA >/dev/null
+else
+  cloud iam roles create drapo_vision --title='Drapo menu classification' \
+    --permissions="$vision_permissions" --stage=GA >/dev/null
+fi
+cloud projects add-iam-policy-binding "$project" --condition=None \
+  --member="serviceAccount:$(email worker)" --role="projects/$project/roles/drapo_vision" >/dev/null
 
 # Dedicated project: only drapo-worker belongs here. No overrides, no job updates.
 cloud iam roles describe drapo_dispatch >/dev/null 2>&1 ||
@@ -196,15 +219,15 @@ wf="$repo/.github/workflows/drapo"
 cond="assertion.repository_id=='1497098712' && assertion.repository_owner_id=='71898304' && assertion.actor_id=='71898304'"
 cond+=" && assertion.event_name=='workflow_dispatch' && assertion.ref=='refs/heads/main'"
 cond+=" && assertion.workflow_ref in ['$wf-plan.yml@refs/heads/main','$wf-apply.yml@refs/heads/main']"
-mapping="google.subject=assertion.sub,attribute.stage=assertion.workflow_ref=='$wf-apply.yml@refs/heads/main'?'apply':'plan'"
+mapping="google.subject=assertion.sub,attribute.stage=assertion.workflow_ref=='$wf-apply.yml@refs/heads/main'?'apply':(assertion.sub.endsWith(':environment:drapo-publish')?'publish':'plan')"
 provider=(github --location=global --workload-identity-pool="$pool")
 op=create-oidc
 if cloud "${pools[@]}" providers describe "${provider[@]}" >/dev/null 2>&1; then op=update-oidc; fi
 cloud "${pools[@]}" providers "$op" "${provider[@]}" --issuer-uri=https://token.actions.githubusercontent.com \
   --attribute-mapping="$mapping" --attribute-condition="$cond" >/dev/null
-for name in plan apply; do
+for name in plan apply publish; do
   cloud iam service-accounts add-iam-policy-binding "$(email "$name")" --role=roles/iam.workloadIdentityUser \
     --member="principalSet://iam.googleapis.com/projects/$number/locations/global/workloadIdentityPools/$pool/attribute.stage/$name" >/dev/null
 done
-echo '完成。到 https://github.com/charleskan/dragon-poker-agent/settings/variables/actions 新增 GCP_WIF_PROVIDER'
+echo 'GitHub 授權設定完成。請保留與以下路徑相符的 Actions Variable GCP_WIF_PROVIDER。'
 echo "projects/$number/locations/global/workloadIdentityPools/$pool/providers/github"

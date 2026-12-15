@@ -10,7 +10,7 @@ from django.contrib.auth import authenticate, login, logout, update_session_auth
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
@@ -48,7 +48,10 @@ def allowed(user, t):
 
 
 def tenant_for(request, tid, *, operate=False):
-    t = visible(request.user).filter(pk=tid).first()
+    qs = visible(request.user)
+    if connection.in_atomic_block:
+        qs = qs.select_for_update(of=("self",))
+    t = qs.filter(pk=tid).first()
     if not t:
         raise Problem("找不到此遊戲帳號。", 404)
     if operate and not allowed(request.user, t):
@@ -84,7 +87,10 @@ def public_user(u):
 
 def auth_state(request):
     user = request.user
-    return {"csrf": get_token(request), "user": public_user(user) if user.is_authenticated else None}
+    data = {"csrf": get_token(request), "user": public_user(user) if user.is_authenticated else None}
+    if settings.CLOUD:
+        data["cloud"] = True
+    return data
 
 
 @api(public=True)
@@ -100,7 +106,7 @@ def throttle(request, key):
         Throttle.objects.filter(since__lt=now - timedelta(minutes=10)).delete()
         for label, limit in (("addr:" + ip, 80), ("account:" + key.lower(), 10)):
             identifier = salted_hmac("drapo.login", label, algorithm="sha256").hexdigest()
-            counter, _ = Throttle.objects.get_or_create(digest=identifier)
+            counter, _ = Throttle.objects.select_for_update().get_or_create(digest=identifier)
             if counter.attempts >= limit:
                 raise Problem("嘗試次數過多，請稍後再試。", 429)
             counter.attempts += 1
@@ -140,7 +146,7 @@ def redeem(request):
     check = throttle(request, "ticket-" + digest(key))
     with transaction.atomic():
         invitation = (
-            Ticket.objects.select_related("user")
+            Ticket.objects.select_related("user").select_for_update()
             .filter(digest=digest(key), expires__gt=timezone.now(), user__is_active=True)
             .first()
         )
@@ -238,7 +244,7 @@ def save_user(request):
         else:
             if type(ident) != int or ident == request.user.pk:
                 raise Problem("請在個人設定管理自己的帳號。")
-            u = User.objects.filter(pk=ident).first()
+            u = User.objects.select_for_update().filter(pk=ident).first()
             if not u:
                 raise Problem("找不到成員。", 404)
         if d.get("role") not in ("admin", "user") or type(d.get("active")) != bool:

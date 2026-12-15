@@ -592,8 +592,9 @@ class Visit:
 class Snapshot:
     """Keep only the first home and most recent menu, in memory, off the turn path."""
 
-    def __init__(self, identity):
+    def __init__(self, identity, *, verified=False):
         self.identity = identity
+        self.verified = verified
         self.home = None
         self.latest = None
 
@@ -608,7 +609,8 @@ class Snapshot:
     def merge(self, profile):
         if self.home:
             image, at = self.home
-            if page(image, self.identity) == "home":
+            home = self.identity.owns(image) if self.verified else page(image, self.identity) == "home"
+            if home:
                 try:
                     profile = record(profile, header(image, True), "device", at)
                 except Unrecognized:

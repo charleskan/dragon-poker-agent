@@ -9,25 +9,25 @@ variable "region" { type = string }
 variable "repo" { type = string }
 variable "web_account" { type = string }
 variable "worker_account" { type = string }
-variable "profiles" { type = string }
+locals {
+  origin = "https://drapo-web-481892049079.asia-northeast1.run.app"
+  image  = "${var.repo}/app@${var.release.digest}"
+}
+
 variable "release" {
   type = object({
-    web_digest     = string
-    worker_digest  = string
-    origin         = string
+    digest         = string
+    admin_version  = number
     db_version     = number
     django_version = number
     clousd_version = number
   })
   validation {
-    condition = alltrue([
-      for d in [var.release.web_digest, var.release.worker_digest] :
-      can(regex("^sha256:[0-9a-f]{64}$", d))
-      ]) && can(regex("^https://[a-z0-9.-]+$", var.release.origin)) && alltrue([
-      for n in [var.release.db_version, var.release.django_version, var.release.clousd_version] :
+    condition = can(regex("^sha256:[0-9a-f]{64}$", var.release.digest)) && alltrue([
+      for n in [var.release.db_version, var.release.django_version, var.release.clousd_version, var.release.admin_version] :
       n >= 1 && floor(n) == n
     ])
-    error_message = "Use immutable sha256 digests, a single HTTPS origin and numeric secret versions."
+    error_message = "Use an immutable sha256 digest and positive numeric secret versions."
   }
 }
 
@@ -44,13 +44,21 @@ resource "google_cloud_run_v2_job" "worker" {
       max_retries     = 0
       timeout         = "21600s"
       containers {
-        image = "${var.repo}/worker@${var.release.worker_digest}"
+        image = local.image
         resources {
           limits = { cpu = "2", memory = "4Gi" }
         }
         env {
-          name  = "DRAPO_ROUTE_BUCKET"
-          value = var.profiles
+          name  = "DRAPO_COMPONENT"
+          value = "worker"
+        }
+        env {
+          name  = "DRAPO_ORIGIN"
+          value = local.origin
+        }
+        env {
+          name  = "DRAPO_VISION_MODEL"
+          value = "gemini-3.1-flash-lite"
         }
         dynamic "env" {
           for_each = {
@@ -88,15 +96,19 @@ resource "google_cloud_run_v2_service" "web" {
       max_instance_count = 2
     }
     containers {
-      image = "${var.repo}/web@${var.release.web_digest}"
+      image = local.image
       ports { container_port = 8080 }
       resources {
         limits   = { cpu = "1", memory = "1Gi" }
         cpu_idle = true
       }
       env {
+        name  = "DRAPO_COMPONENT"
+        value = "web"
+      }
+      env {
         name  = "DRAPO_ORIGIN"
-        value = var.release.origin
+        value = local.origin
       }
       env {
         name  = "DRAPO_JOB"
@@ -104,8 +116,9 @@ resource "google_cloud_run_v2_service" "web" {
       }
       dynamic "env" {
         for_each = {
-          DATABASE_URL      = ["drapo-database-url", var.release.db_version]
-          DJANGO_SECRET_KEY = ["drapo-django-secret", var.release.django_version]
+          DATABASE_URL        = ["drapo-database-url", var.release.db_version]
+          DJANGO_SECRET_KEY   = ["drapo-django-secret", var.release.django_version]
+          DRAPO_INITIAL_ADMIN = ["drapo-initial-admin", var.release.admin_version]
         }
         content {
           name = env.key

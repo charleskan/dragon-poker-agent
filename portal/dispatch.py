@@ -1,0 +1,257 @@
+"""Web-to-worker handoff. PostgreSQL is authoritative across Cloud Run instances.
+
+One dispatcher holds the admission row during transitions, never while waiting on
+the API, OCR or the game. No command-line overrides or arbitrary payloads cross
+the Cloud Run API. A lost execution is failed closed, not automatically replayed.
+"""
+from datetime import timedelta
+import os
+import signal
+from threading import Event, Thread
+from time import monotonic, sleep
+
+from django.db import close_old_connections, connections, transaction
+from django.utils import timezone
+
+from .accounts import allowed
+from .http import Problem
+from .models import Dispatch, Job, Tenant
+
+
+def lock():
+    return Dispatch.objects.select_for_update().get_or_create(pk=1)[0]
+
+
+def _interrupted(row):
+    jobs = Job.objects.filter(active=True)
+    live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
+    Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
+    jobs.update(active=False, result="error", updated=timezone.now(),
+                detail={"message": "雲端工作中斷，沒有重送。請核對 Clousd 電源狀態。"})
+    row.execution = ""
+    if row.inventory_pending:
+        row.inventory = None
+        row.inventory_at = timezone.now()
+        row.inventory_pending = False
+    row.save()
+
+
+def check_heartbeat():
+    if Dispatch.objects.filter(pk=1, updated__lt=timezone.now()-timedelta(minutes=3)).exclude(execution="").exists():
+        with transaction.atomic():
+            row = lock()
+            if row.execution and row.updated < timezone.now() - timedelta(minutes=3):
+                _interrupted(row)
+
+
+def invoke():
+    """One authenticated POST to the fixed Job URL. Never retry an ambiguous POST."""
+    import google.auth
+    from google.auth.transport.requests import Request
+    import requests
+
+    target = os.environ["DRAPO_JOB"]
+    if target != "drapo-worker":
+        raise ValueError("Unexpected job")
+    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    headers = {}
+    url = ("https://run.googleapis.com/v2/projects/drapo-prod-12345/"
+           f"locations/asia-northeast1/jobs/{target}:run")
+    credentials.before_request(Request(), "POST", url, headers)
+    response = requests.post(url, headers=headers, json={}, timeout=(5, 15), allow_redirects=False)
+    if response.status_code not in (200, 201, 202) or not response.json().get("name"):
+        raise RuntimeError("Cloud Run did not acknowledge dispatch")
+
+
+def wake():
+    with transaction.atomic():
+        row = lock()
+        if row.execution or not (row.inventory_pending or Job.objects.filter(active=True, execution="").exists()):
+            return
+        row.execution = "starting"
+        row.updated = timezone.now()
+        start = row.updated
+        row.save(update_fields=["execution", "updated"])
+    try:
+        invoke()
+    except Exception:
+        with transaction.atomic():
+            row = lock()
+            if row.execution != "starting" or row.updated != start:
+                # The worker already acquired the lease before the HTTP reply.
+                return
+            _interrupted(row)
+        raise Problem("未能啟動雲端工作，請核對 Cloud Run Job。", 503) from None
+
+
+def devices():
+    """Request filtered inventory through the worker. Never expose the API key to web."""
+    check_heartbeat()
+    with transaction.atomic():
+        row = lock()
+        if row.inventory_at and row.inventory is not None and row.inventory_at > timezone.now()-timedelta(seconds=20):
+            return row.inventory
+        row.inventory_pending = True
+        row.save(update_fields=["inventory_pending"])
+    wake()
+    until = monotonic() + 45
+    while monotonic() < until:
+        sleep(1)
+        row = Dispatch.objects.get(pk=1)
+        if not row.inventory_pending:
+            if row.inventory is None:
+                raise Problem("雲端未能讀取 Clousd 手機清單。", 502)
+            return row.inventory
+    raise Problem("雲端工作仍在啟動，請稍後再查看手機清單。", 503)
+
+
+def read_inventory():
+    from drapo.device import Clousd, api_key
+
+    try:
+        rows = Clousd(api_key()).devices()
+        # Omit provider metadata, network details, session URLs and any credentials.
+        return [{k: r[k] for k in ("name", "label", "kind", "state", "stored") if k in r}
+                for r in rows]
+    except Exception:
+        return None
+
+
+def stop(job_id, how):
+    rows = Job.objects.filter(pk=job_id, active=True)
+    if how == "finish":
+        rows = rows.filter(action="run", stop="")
+    elif how != "stop":
+        return False
+    return bool(rows.update(stop=how))
+
+
+def _can_start(job):
+    t = job.tenant
+    return (not job.stop and job.actor and job.actor.is_active and allowed(job.actor, t)
+            and t.provider == "clousd" and t.revision == job.options.get("revision")
+            and (job.action != "link" or (t.reserved and t.enrollee_id == job.actor_id)))
+
+
+def _claim(execution, capacity):
+    claimed = []
+    if not capacity:
+        return claimed
+    for job in (Job.objects.select_for_update(of=("self",)).select_related("tenant", "actor")
+                .filter(execution="", active=True, result="pending").order_by("created")):
+        if not _can_start(job):
+            job.active = False
+            job.result = "stopped"
+            job.detail["message"] = "已取消或授權已變更，未啟動手機。"
+        else:
+            job.execution = execution
+            job.result = "running"
+            claimed.append(job)
+        job.save(update_fields=["active", "execution", "result", "detail", "updated"])
+        if len(claimed) == capacity:
+            break
+    return claimed
+
+
+def _launch(job):
+    from .jobs import Runner, execute, validate_choice
+    from .cloud_vision import prepare
+
+    opts = job.options
+    try:
+        if job.action not in ("refresh", "preview"):
+            prepare(job.tenant)
+        choice = {k: job.detail[k] for k in ("id", "count", "sp")}
+        if job.action in ("run", "preview"):
+            validate_choice(job.tenant, choice, live=job.action == "run")
+        runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
+        runner.job_id = job.pk
+        job.refresh_from_db(fields=["active", "stop"])
+        if not job.active or job.stop:
+            raise Problem("已取消工作。")
+        thread = Thread(target=execute, args=(job, runner, choice), name="Drapo cloud job")
+        thread.start()
+        return runner, thread
+    except Exception as error:
+        reason = error.message if isinstance(error, Problem) else "未能載入雲端工作，沒有開機。"
+        Job.objects.filter(pk=job.pk, active=True).update(
+            active=False, result="error", detail={**job.detail, "message": reason}, updated=timezone.now())
+        return None
+
+
+def _commands(active, execution):
+    # Only the coordinator polls PostgreSQL. No database round trip on the frame path.
+    rows = Job.objects.filter(pk__in=active, execution=execution, active=True)
+    for pk, stop_request, command in rows.values_list("pk", "stop", "command"):
+        runner, _ = active[pk]
+        if stop_request == "stop":
+            runner.stop.set()
+        elif stop_request == "finish":
+            runner.finish.set()
+        if command and not stop_request and rows.filter(pk=pk, command=command, stop="").update(command=""):
+            {"home": runner.ready, "store": runner.store_requested, "resume": runner.play_resume}[command].set()
+
+
+def serve(execution, shutdown, *, pause=1):
+    if not execution or execution == "starting":
+        raise ValueError("Missing execution ID")
+    with transaction.atomic():
+        row = lock()
+        if row.execution != "starting":
+            return
+        row.execution = execution
+        row.updated = timezone.now()
+        row.save(update_fields=["execution", "updated"])
+    active = {}
+    until = monotonic() + 21600 - 120  # reserve cleanup time before Cloud Run SIGTERM
+    try:
+        while not shutdown.is_set() and monotonic() < until:
+            close_old_connections()
+            for pk, (_, thread) in list(active.items()):
+                if not thread.is_alive():
+                    del active[pk]
+                    # A runner may fail outside normal error handling. Never reclaim its work.
+                    Job.objects.filter(pk=pk, active=True, execution=execution).update(
+                        active=False, result="error", updated=timezone.now(),
+                        detail={"message": "工作意外結束，請核對手機電源狀態。"})
+            with transaction.atomic():
+                row = lock()
+                if row.execution != execution:
+                    return
+                pending = _claim(execution, max(0, 4-len(active)))
+                inventory = row.inventory_pending
+                if not pending and not inventory and not active:
+                    row.execution = ""
+                    row.save(update_fields=["execution"])
+                    return
+                if row.updated < timezone.now() - timedelta(seconds=10):
+                    row.updated = timezone.now()
+                    row.save(update_fields=["updated"])
+            for job in pending:
+                if shutdown.is_set():
+                    break
+                entry = _launch(job)
+                if entry:
+                    active[job.pk] = entry
+            if active:
+                _commands(active, execution)
+            if inventory:
+                Dispatch.objects.filter(pk=1, execution=execution).update(
+                    inventory=read_inventory(), inventory_pending=False, inventory_at=timezone.now())
+            shutdown.wait(pause)
+    finally:
+        for runner, _ in active.values():
+            runner.stop.set()
+        for _, thread in active.values():
+            thread.join()
+        with transaction.atomic():
+            row = lock()
+            if row.execution == execution:
+                _interrupted(row)
+        connections.close_all()
+
+
+def main():
+    shutdown = Event()
+    signal.signal(signal.SIGTERM, lambda *_: shutdown.set())
+    serve(os.environ["CLOUD_RUN_EXECUTION"], shutdown)

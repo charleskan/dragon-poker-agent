@@ -120,7 +120,7 @@ async function api(url,body){
   }
   return d
 }
-function session(d){store.u=d.user;store.csrf=d.csrf}
+function session(d){store.u=d.user;store.csrf=d.csrf;store.cloud=!!d.cloud}
 function passField(name,labelText,old=false){
   return label(labelText,`<input type="password" name="${name}" required ${old?'':'minlength="12"'} maxlength="128" autocomplete="${old?'current-password':'new-password'}" placeholder="${old?'輸入密碼':'最少 12 個字元'}">`)
 }
@@ -420,7 +420,7 @@ function choicePanel(){
   if(!g.active&&store.filter==='event'&&!q?.event)return `<section class="panel plan">${cardHead('本次設定')}${emptyRow('未有可核對的活動難度。請先同步遊戲，或切換至普通關卡。')}
     ${button('category','查看普通關卡','arrow','wide',pick('value','normal'))}</section>`
   const stp=value('stp'),cost=q.stp*c.count
-  const problem=q.expired?'活動已截止，只可試跑。':!g.linked?'租戶未綁定手機，可先離線檢查關卡。':
+  const problem=q.expired?'活動已截止，只可試跑。':!g.linked?(store.cloud?'請先綁定角色，系統會在實際操作時學習選單。':'租戶未綁定手機，可先離線檢查關卡。'):
     stp!=null&&stp<cost?'上次記錄的體力可能不足。每輪出發前會再核對，不會用龍石補充。':''
   const locked=!g.canOperate||!!g.active
   return `<section class="panel plan">
@@ -434,8 +434,9 @@ function choicePanel(){
     <div class="splitline"><small>上次體力</small><span>${number(stp)} / ${number(value('capacity'))}</span></div>
     <div class="divider"></div><div class="splitline"><b>SP 策略</b>${navLink('deck','查看裝備')}</div>
     ${strategyOptions(g,c,locked)}
+    ${store.cloud?`<div class="splitline"><small>角色視覺記憶</small><span>${number(g.router.verified)} 個已核對步驟</span></div>`:''}
     ${problem?hint(problem):''}
-    ${g.canOperate?`<div class="planbuttons">${button('run','啟動刷關','play','primary wide',dis(!g.linked||q.expired||locked))}${button('preview','離線試跑','eye','wide',dis(locked))}</div><small class="center">試跑只檢查選單路線，無需開機。</small>`:''}</section>`
+    ${g.canOperate?`<div class="planbuttons">${button('run','啟動刷關','play','primary wide',dis(!g.linked||q.expired||locked))}${button('preview',store.cloud?'檢查記憶':'離線試跑','eye','wide',dis(locked))}</div><small class="center">${store.cloud?'只查已核對的步驟，不啟動手機或呼叫模型。':'試跑只檢查選單路線，無需開機。'}</small>`:''}</section>`
 }
 function farm(){
   const g=current()
@@ -468,9 +469,10 @@ function routeInfo(j){
   const r=j.route
   if(!r)return ''
   const names={login:'登入',lobby:'角色首頁',events:'活動與選關',inventory:'卡組與 SP',results:'結算',battle:'對局',loading:'載入中',recovery:'重新觀察'}
-  const source=r.source==='local'?(r.handler==='battle'?'OpenCV · Poker Engine':'本機畫面辨認'):r.source?.startsWith('systemone')?'System One（舊紀錄）':r.source==='disagreement'?'判斷不一致':'本機視覺規則'
+  const source=r.source==='local'?(r.handler==='battle'?'OpenCV · Poker Engine':store.cloud?'Worker 畫面核對':'本機畫面辨認'):r.source?.startsWith('systemone')?'System One（舊紀錄）':r.source==='disagreement'?'判斷不一致':'本機視覺規則'
   return `<div class="route-info"><b>${e(names[r.handler]||'待確認')}</b><span>${source}</span>${r.frames?`<span>連續 ${number(r.frames)} 幀 · ${number(r.span)} ms</span>`:''}
     ${j.routes?.recovery?`<span>重新觀察 ${number(j.routes.recovery)} 次</span>`:''}
+    ${store.cloud?`<span>記憶命中 ${number(j.routes?.memory||0)} 次 · Gemini ${number(j.routes?.vision||0)} 次</span>`:''}
     ${j.routes?.codex?`<span>Codex ${number(j.routes.codex)} 次 · 操作回覆 ${number(j.routes.agentInputs||0)} 次</span>${isAdmin()?button('recoveries','查看決策','book','quiet',pick('job',j.job)):''}`:''}</div>`
 }
 function cloudLink(){
@@ -693,7 +695,7 @@ function costCalculator(){
   compute()
 }
 function tenants(){
-  return `${header('租戶管理','每個租戶對應一個遊戲角色，獨立儲存狀態、設定及執行紀錄。',button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
+  return `${header('租戶管理','每個租戶對應一個遊戲角色，獨立儲存狀態、設定及執行紀錄。',(store.cloud?'':button('play-settings','Google Play','key'))+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
     <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard">
     <div class="section-head"><h2>${e(g.name)}</h2>${g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
     <div class="who">${gameBadge(g)}<div><b>${e(g.character)}</b><small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
@@ -810,6 +812,10 @@ function importDialog(kind){
 }
 function advanced(){
   const g=current()
+  if(store.cloud)return popup('雲端辨認',`<b>角色視覺記憶</b>
+    <p>這個角色有 ${number(g.router.verified)} 個已核對步驟。首次遇到新選單時，Worker 會將裁剪後的選單標籤交給 Gemini 全球端點判讀，可能產生費用。每次工作最多呼叫 24 次。</p>
+    <p>Worker 會重新核對角色、按鈕和目標關卡。收到操作確認並觀察到預期畫面後，才會將視覺特徵及結果寫入資料庫。</p>
+    <b>OpenCV + Poker Engine</b><p>即時出牌和 SP 在 Worker 內處理。Google Play 登入、遊戲更新和引繼請在手機上完成。</p>`)
   popup('進階工具',`<p>一般同步會自動讀取首頁數值、主卡組、SP 裝備和活動。在無法讀取遊戲時，也可選用以下備用方式。</p>
     <div class="actions">${button('profile-import','匯入角色截圖','upload') }${button('event-import','匯入活動截圖','upload')}</div>
     <div class="divider"></div><b>OpenCV + Poker Engine</b>
@@ -819,7 +825,7 @@ function advanced(){
 }
 function enrolPrompt(g){
   const action=({new:'建立手機並引繼',locate:'核對原有請求',assigned:'繼續引繼'})[g.cloudSetup]||'開始引繼'
-  const notes={new:'首次確認後，會以共用餘額建立一部日本雲手機，自動登入 Google Play、安裝並啟動日版遊戲。',
+  const notes={new:store.cloud?'確認後以共用餘額建立日本雲手機。請直接在手機上登入 Google Play、安裝遊戲並完成引繼。':'首次確認後，會以共用餘額建立一部日本雲手機，自動登入 Google Play、安裝並啟動日版遊戲。',
     locate:isAdmin()?'建立結果待核對。請先在 Clousd 查看同名手機並關機，再核對原有請求。系統不會再建立一部。':'請管理員核對先前的建立結果。重試只會查找同一部手機。',
     assigned:'已保留專屬雲手機。再次開機會沿用已有的安裝及登入狀態。'}
   const copy=g.canLink?(notes[g.cloudSetup]||'已為此角色預留專屬裝置。請準備好引繼碼和密碼，在遊戲內完成登入。'):g.managedPlay?'等待指定持有人啟動。管理員可在「租戶管理」查看進度及處理引繼。':'請由獲分配的角色持有人在遊戲內完成引繼。'
@@ -835,10 +841,11 @@ function bind(t){
     <div class="provider-list">
     ${!t.linked?button('provider','Clousd · 自動建立新手機','plus','primary wide',id+' '+pick('provider','clousd')):''}
     ${button('provider','Clousd · 選擇已關機的手機','phone','wide',id+' '+pick('provider','existing'))}
-    ${button('provider','自管 Android · 選擇 ADB 裝置','settings','wide',id+' '+pick('provider','adb'))}</div>
+    ${store.cloud?'':button('provider','自管 Android · 選擇 ADB 裝置','settings','wide',id+' '+pick('provider','adb'))}</div>
     ${hint('預留不會開機或扣費。選用現有裝置時，請確認已安裝日版遊戲且沒有其他角色。')}`)
 }
 function profileBox(){
+  if(store.cloud)return ''
   return '<div class="play-profile" data-profile="play" role="status">正在核對 Google Play 設定…</div>'
 }
 async function refreshProfile(){
@@ -877,10 +884,10 @@ function cloudSetup(t){
     <div class="cloud-plan"><div>${ico('phone',23)}<span><b>Clousd · 日本</b><small>Android 14 · 日本住宅網絡</small></span></div>
       ${badge('共用餘額','mint')}</div>
     ${profileBox()}
-    ${label('啟動持有人',`<select name="owner" required>${users.map(u=>`<option value="${u.id}" ${sel(u.id,store.u.id)}>${e(u.username)}${u.id===store.u.id?'（你）':''}</option>`).join('')}${extra}</select>`,'持有人可以在 Drapo 啟動設定。只有管理員可以處理手機上的提示及確認引繼。')}
+    ${label('啟動持有人',`<select name="owner" required>${users.map(u=>`<option value="${u.id}" ${sel(u.id,store.u.id)}>${e(u.username)}${u.id===store.u.id?'（你）':''}</option>`).join('')}${extra}</select>`,store.cloud?'持有人需要能直接操作專屬手機，完成安裝、引繼及確認首頁。':'持有人可以在 Drapo 啟動設定。只有管理員可以處理手機上的提示及確認引繼。')}
     <label id="grant-operator" class="tick" hidden><input type="checkbox" name="grantOperator" required disabled>同時授予此成員操作本租戶的權限，包括使用共用餘額開機和刷關。取消預留後仍保留權限，可在「成員與權限」撤銷。</label>
     <ol class="transfer-steps"><li>持有人確認後自動建立及啟動一部新手機，往後沿用。</li>
-    <li>自動登入 Google Play、安裝及開啟日版遊戲。管理員在遊戲內完成引繼。</li>
+    <li>${store.cloud?'持有人直接在手機上登入 Google Play、安裝日版遊戲並完成引繼。':'自動登入 Google Play、安裝及開啟日版遊戲。管理員在遊戲內完成引繼。'}</li>
     <li>核對角色首頁後同步資料，完成或逾時會嘗試關機。</li></ol>
     ${hint('預留不扣費。開機參考費用 US$0.24／小時，住宅流量另計 US$2.50／GB。')}`,
     '預留新機','reserve')
@@ -921,6 +928,8 @@ function confirmAction(action){
   popup(fresh?'建立新手機並引繼':link?'在遊戲內引繼帳號':run?'確認啟動刷關':scan?'只掃描活動':'確認同步遊戲',`<input type="hidden" name="action" value="${action}">
     <input type="hidden" name="nonce" value="${crypto.randomUUID()}">
     <div class="review">${summary}</div>
+    ${store.cloud?hint('遇到未學過的遊戲選單時，會將裁剪的標籤傳到 Gemini 全球端點，可能另收 API 費用。即時出牌和 SP 在 Worker 內判斷。'):''}
+    ${store.cloud&&link?hint('請直接在雲手機完成登入、安裝及引繼。到達角色首頁並確認後，程式才開始讀取畫面。'):''}
     ${link&&g.managedPlay?`${hint(caution,'warn')}
       ${fresh&&isAdmin()?profileBox():''}
       <ol class="transfer-steps"><li>自動登入 Google Play，安裝並啟動日版遊戲。已安裝時直接開啟。</li>
@@ -944,8 +953,8 @@ function confirmAction(action){
         </div>
         <small>經 codex-proxy 把遮罩後的提示${run?'或牌點':''}傳給 OpenAI，使用 Codex 額度。可操作模式能點擊已核對的提示按鈕${run?'，或在同一回合仍有時間時出牌':''}。操作過程會記錄在本機。</small>
       </div></section>`:''}
-    ${!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="knownResources"> 如出現已核對的 20 或 21 MB 遊戲資源提示，允許本次下載一次</label>':''}
-    ${!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="restartOnError"> 如確認遊戲資料下載失敗，允許重開遊戲一次</label>':''}
+    ${!store.cloud&&!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="knownResources"> 如出現已核對的 20 或 21 MB 遊戲資源提示，允許本次下載一次</label>':''}
+    ${!store.cloud&&!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="restartOnError"> 如確認遊戲資料下載失敗，允許重開遊戲一次</label>':''}
     ${fresh?'':`<small>${run?'每輪前會再核對體力。關閉網頁不會停止刷關。':'自動同步不會出發、編輯卡組或更換 SP。'}</small>`}`,
     fresh?'確認建立並開機':locate?'核對後開機':link?'開啟引繼':(local?'確認連線並':'確認開機並')+(run?'刷關':scan?'掃描':'同步'),'confirm')
   if(fresh&&g.managedPlay&&isAdmin())refreshProfile().catch(message)
@@ -963,6 +972,12 @@ async function launch(action,revision=current().revision,form=null){
   }
   const result=await api(path(g.id,'launch'),body)
   if(seq!==serial)return
+  if(!result.active){
+    dismiss()
+    await enter(g.id,'farm',{same:true})
+    showToast(result.message||'已檢查記憶',result.result==='error')
+    return
+  }
   g.active=result
   if(store.games.find(i=>i.id===g.id))store.games.find(i=>i.id===g.id).busy=action
   dismiss()
@@ -1326,8 +1341,15 @@ function schedulePoll(ms){
   clearTimeout(nextPoll)
   nextPoll=setTimeout(tick,ms)
 }
+let lastUse=Date.now()
+function resumeConsole(){
+  if(store.cloud&&Date.now()-lastUse>60000){lastAccountCheck=0;schedulePoll(200)}
+  lastUse=Date.now()
+}
+for(const event of ['pointerdown','keydown','focus'])window.addEventListener(event,resumeConsole)
 async function tick(){
-  await poll()
-  schedulePoll(current()?.active?1100:5500)
+  const live=current()?.active||store.games.some(t=>t.busy)
+  if(!store.cloud||live||Date.now()-lastUse<60000)await poll()
+  schedulePoll(current()?.active?1100:store.cloud&&!live?15000:5500)
 }
 start().then(tick)

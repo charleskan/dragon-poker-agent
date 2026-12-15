@@ -284,6 +284,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if getattr(args,'equipped',None):
             skills.set_equipped(args.equipped)
     route=getattr(args,'calibrated',None) or Route(args.route)
+    learning=getattr(args,'visual_route',None)
+    outcome_task=None
+    if learning and (not router or learning is not route):
+        raise RuntimeError('Visual route requires a session window')
     event=getattr(args,'report',default_event)
     # For a managed launch, the dungeon button includes a per-role label.
     # Landing straight in another character's battle must never enable input.
@@ -365,6 +369,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 latest=renewed
                 number=last_frame=0
                 window.reset(time.monotonic(),reconnect=True)
+                if learning:
+                    learning.reset()
+                    if outcome_task:
+                        outcome_task.cancel()
+                        outcome_task=None
+                    runs.permit=False
+                    if not (runs.in_battle or runs.returning):
+                        runs.home_verified=runs.entered_menu=False
                 if router:
                     router.reset_unknown()
                 unknown_at=None
@@ -379,7 +391,29 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
-            if (router and window.items and window.items[-1].cue=='unknown' and marker<.58
+            if learning and window.items:
+                if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
+                    learning.observed(window.items[-1].cue)
+                if outcome_task and (board or marker>=.58 or outcome_task.done()):
+                    if not outcome_task.done():
+                        outcome_task.cancel()
+                    elif not board and marker<.58 and runs.in_battle and not victory:
+                        learning.outcome_label=outcome_task.result()
+                    outcome_task=None
+                if not board and not page and marker<.58 and learning.ready(window,time.monotonic(),runs):
+                    if runs.in_battle and not victory:
+                        if not outcome_task and not learning.outcome_label:
+                            outcome_task=asyncio.create_task(asyncio.to_thread(learning.read_outcome,frame))
+                    else:
+                        def cancelled_probe():
+                            return stop.is_set() or finished() or time.monotonic()>=deadline
+                        await asyncio.to_thread(learning.probe,frame,runs,victory,
+                                                lambda: require_foreground(phone),cancelled_probe)
+                        # Discard all frames received before the classification finished.
+                        window.reset(time.monotonic())
+                        gate.previous=gate.last_y=None
+                        continue
+            if (router and not learning and window.items and window.items[-1].cue=='unknown' and marker<.58
                     and not runs.in_battle and not runs.returning):
                 if unknown_at is None:
                     unknown_at=at
@@ -673,6 +707,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
                 seq=await guarded_input(phone,info['action'],frame)
+                if learning and page:
+                    learning.acknowledge(page)
                 window.reset(time.monotonic())
             count+=1
             last_progress=time.monotonic()
@@ -690,6 +726,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 victory=False
             if count>=args.limit:break
     finally:
+        if outcome_task:
+            outcome_task.cancel()
         if assist:
             await assist.close()
         event(device=phone.name,transport=getattr(type(phone),'transport','webrtc'),frames=observed,received=past_frames+latest.number,
