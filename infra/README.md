@@ -19,16 +19,19 @@ python3 ~/drapo-setup.py
 projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/providers/github
 ```
 
+6. 首次部署前，請按 [VMOS 設定](VMOS.md) 建立 Worker 的 VMOS 專用密鑰版本。Cloud Shell 腳本會建立密鑰容器及存取權。
+
 設定可重跑。若 Neon 已有同名專案，請先核對是自己上次建立的專用資料庫，再輸入它的 Neon project ID。重名、區域不符、清單不完整或密鑰最新版本停用時會停止。已啟用的版本會保留。腳本使用 Cloud Shell 內置的 Python 和 gcloud，Terraform 只在 GitHub Actions 執行。
 
 ### 密鑰由誰保管
 
-[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存四個密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
+[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存五個密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
 
 | 密鑰 | 來源與用途 | 可讀取的執行身分 |
 | --- | --- | --- |
 | `drapo-database-url` | Neon 產生的直接連線網址，包含主機、資料庫、帳戶和密碼。使用 TLS 驗證伺服器及 channel binding | Web、Worker |
 | `drapo-clousd-api-key` | Cloud Shell 隱藏輸入，供手機管理和畫面連線使用 | Worker |
+| `drapo-vmos-credentials` | [VMOS 操作員設定](VMOS.md)，使用本機受保護的憑證檔、備份 ID 及授權的日租機指紋 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
 | `drapo-initial-admin` | 腳本隨機產生，只在空白資料庫建立首個管理員 | Web |
 
@@ -42,7 +45,7 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
 3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
 4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
-5. 建立租戶並填遊戲角色名稱。可以先按「檢查記憶」，這只查資料庫。若要實際使用，先在「租戶管理」預留專用手機。由持有人明確確認開機後，在 Clousd 手機自行登入 Google Play、安裝、完成遊戲更新及引繼。進入角色首頁後才按確認。首次實測建議一部手機、一輪、SP 關閉，最後核對裝置是否已關機。
+5. 建立租戶並填寫遊戲角色名稱。可先檢查記憶，或在「租戶管理」預留專用手機。選 [VMOS](VMOS.md) 時核對原機或明確確認一次日租。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
 
 ### 手動重跑和預覽
 
@@ -67,7 +70,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 - [OIDC 信任](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines) 限定倉庫 ID `1497098712`、擁有人及執行者 ID `71898304`、`main` 的 `drapo-apply.yml` 及 `push` 或 `workflow_dispatch` 事件。PR 及測試工作沒有 GCP 憑證。`drapo-publish` 環境使用 `publish` 身分，限於指定映像倉庫。`plan` 只讀取 metadata 及 state。`drapo-apply` 環境使用 `apply` 身分，可寫入 state、建立或更新 Cloud Run，並附加兩個執行身分。**有部署權的程式能間接使用執行身分的權限**，請保護 main 和審核 Dockerfile、workflow 及應用程式。
 - [Terraform](main.tf) 只建立 `drapo-web` 服務和 `drapo-worker` Job。第一次預覽先檢查 GCS 版本，確認空白後用暫存狀態。首次套用會先核對自動產生的計劃摘要，才初始化 `gs://drapo-prod-12345-terraform/prod/default.tfstate`。只有舊版本、鎖定檔或權限錯誤時不會當成全新環境。
 - Web 啟動時透過 PostgreSQL advisory lock 執行 Django migrations，完成後才接受連線。Web 在專用專案獲授 `run.jobs.run`，程式只呼叫固定的 `drapo-worker`，不能覆寫 Job 參數。此角色套用在專案層級，請避免在同一專案建立無關 Job。
-- Web 不會直接連 Clousd。讀取可用裝置會喚起 Worker，只回傳過濾後的清單。工作、停止指令和心跳經 PostgreSQL 傳遞。單次執行最多同時服務四部手機，沒有待辦時退出，不會定時開機。保留既有的六小時 Job 時限，提前兩分鐘預留清理時間。中斷的工作不會自動重送，請在 Clousd 核對電源。
+- Web 不會直接連 Clousd 或 VMOS。讀取可用裝置會喚起 Worker，只回傳過濾後的清單。工作、停止指令和心跳經 PostgreSQL 傳遞。單次執行最多同時服務四部手機，沒有待辦時退出，不會定時開機。保留既有的六小時 Job 時限，提前兩分鐘預留清理時間。中斷的工作不會自動重送，請在 Clousd 核對電源。
 
 ## 選單如何學習
 

@@ -21,10 +21,11 @@ variable "release" {
     db_version     = number
     django_version = number
     clousd_version = number
+    vmos_version   = number
   })
   validation {
     condition = can(regex("^sha256:[0-9a-f]{64}$", var.release.digest)) && alltrue([
-      for n in [var.release.db_version, var.release.django_version, var.release.clousd_version, var.release.admin_version] :
+      for n in [var.release.db_version, var.release.django_version, var.release.clousd_version, var.release.vmos_version, var.release.admin_version] :
       n >= 1 && floor(n) == n
     ])
     error_message = "Use an immutable sha256 digest and positive numeric secret versions."
@@ -62,8 +63,9 @@ resource "google_cloud_run_v2_job" "worker" {
         }
         dynamic "env" {
           for_each = {
-            DATABASE_URL   = ["drapo-database-url", var.release.db_version]
-            CLOUSD_API_KEY = ["drapo-clousd-api-key", var.release.clousd_version]
+            DATABASE_URL     = ["drapo-database-url", var.release.db_version]
+            CLOUSD_API_KEY   = ["drapo-clousd-api-key", var.release.clousd_version]
+            VMOS_CREDENTIALS = ["drapo-vmos-credentials", var.release.vmos_version]
           }
           content {
             name = env.key

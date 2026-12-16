@@ -26,7 +26,7 @@ def example():
             secrets.update(DJANGO_SECRET_KEY="drapo-django-secret", DRAPO_INITIAL_ADMIN="drapo-initial-admin")
         else:
             env.append(dict(name="DRAPO_VISION_MODEL", value="gemini-3.1-flash-lite"))
-            secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key")
+            secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key", VMOS_CREDENTIALS="drapo-vmos-credentials")
         for key, name in secrets.items():
             env.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=name, version="1")])]))
         limits = {"cpu": "1", "memory": "1Gi"} if web else {"cpu": "2", "memory": "4Gi"}

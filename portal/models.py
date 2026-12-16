@@ -20,7 +20,7 @@ class Tenant(models.Model):
     signature = models.BinaryField(null=True)
     profile = models.JSONField(default=dict)
     provider = models.CharField(
-        max_length=16, default="clousd", choices=(("clousd", "Clousd"), ("adb", "ADB"))
+        max_length=16, default="clousd", choices=(("clousd", "Clousd"), ("vmos", "VMOSCloud"), ("adb", "ADB"))
     )
     # A device may be reserved for one operator to finish the official login.
     # No game credentials or screen recordings are attached to this record.
@@ -61,6 +61,33 @@ class Tenant(models.Model):
         return "locate" if self.handover.get("submitted") else "new"
 
     @property
+    def vmos_setup(self):
+        if self.provider != "vmos" or not (self.handover.get("vmos") and
+                                           (not self.signature or self.handover.get("previous"))):
+            return ""
+        lease = self.handover["vmos"]
+        if lease.get("imported"):
+            return "existing"
+        if lease.get("restored"):
+            return "assigned"
+        if lease.get("clone_sent"):
+            return "restoring" if lease.get("batch") else "uncertain"
+        return "locate" if lease.get("submitted") else "new"
+
+    @property
+    def can_switch_vmos(self):
+        """Only park an unlinked Clousd reservation. Never release an old device into the pool."""
+        return bool(self.provider == "clousd" and self.reserved and not self.signature and
+                    not self.original and not self.handover.get("previous") and
+                    (self.can_release and not self.handover.get("submitted") or
+                     self.device and self.phone_state.get("state") == "stopped"))
+
+    @property
+    def check_old_phone(self):
+        return bool(self.provider == "clousd" and self.device and self.reserved and not self.signature
+                    and not self.original and not self.handover.get("previous") and not self.can_switch_vmos)
+
+    @property
     def managed_play(self):
         # Older, manually operated devices may already have a human operator
         # in Clousd Team. Never apply a shared login to those reservations.
@@ -69,12 +96,12 @@ class Tenant(models.Model):
     @property
     def reserved(self):
         return bool(
-            self.cloud_setup or (self.device and (not self.signature or self.handover.get("previous")))
+            self.cloud_setup or self.vmos_setup or (self.device and (not self.signature or self.handover.get("previous")))
         )
 
     @property
     def can_release(self):
-        return self.reserved and not self.handover.get("started")
+        return self.reserved and (not self.handover.get("started") or self.vmos_setup == "existing")
 
     class Meta:
         ordering = ["created"]
@@ -156,6 +183,9 @@ class Dispatch(models.Model):
     inventory_pending = models.BooleanField(default=False)
     inventory_at = models.DateTimeField(null=True)
     inventory = models.JSONField(default=list, null=True)
+    vmos_pending = models.BooleanField(default=False)
+    vmos_at = models.DateTimeField(null=True)
+    vmos_inventory = models.JSONField(null=True)
 
 
 class VisualTransition(models.Model):

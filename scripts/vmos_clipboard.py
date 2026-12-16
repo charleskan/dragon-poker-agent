@@ -8,7 +8,8 @@ import struct
 import subprocess
 import time
 
-from scripts.vmos_trial import require
+from scripts.vmos_android import child_env
+from portal.vmos import require
 
 SERVER = Path("/trial/scrcpy-server-v3.3.3")
 DIGEST = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0"
@@ -39,8 +40,9 @@ class Paste:
 
 
 @contextmanager
-def clipboard(phone):
-    require(sha256(SERVER.read_bytes()).hexdigest()==DIGEST)
+def clipboard(phone, server=None):
+    server = server or SERVER
+    require(sha256(server.read_bytes()).hexdigest()==DIGEST)
     phone.check_game()
     scid = f"{secrets.randbelow(2**31):08x}"
     remote = "/data/local/tmp/drapo-"+scid+".jar"
@@ -48,13 +50,13 @@ def clipboard(phone):
     proc = None
     local = None
     try:
-        phone.cmd("push",str(SERVER),remote)
+        phone.cmd("push",str(server),remote)
         local = phone.cmd("forward","tcp:0","localabstract:scrcpy_"+scid).strip().decode()
         proc = subprocess.Popen([*base,"shell","CLASSPATH="+remote,"app_process","/",
             "com.genymobile.scrcpy.Server","3.3.3","scid="+scid,"tunnel_forward=true",
             "video=false","audio=false","control=true","clipboard_autosync=false",
             "send_device_meta=false","send_dummy_byte=true","power_on=false","cleanup=false"],
-            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=child_env())
         for _ in range(18):
             time.sleep(.45)
             require(proc.poll() is None)
@@ -71,5 +73,5 @@ def clipboard(phone):
                 proc.terminate()
                 proc.wait(timeout=3)
         if local:
-            subprocess.run([*base,"forward","--remove","tcp:"+local],capture_output=True,timeout=6)
+            subprocess.run([*base,"forward","--remove","tcp:"+local],capture_output=True,timeout=6,env=child_env())
         phone.cmd("shell","rm","-f",remote)

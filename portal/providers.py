@@ -19,6 +19,7 @@ from drapo.stream import run_live
 from scripts.farm import session
 from scripts.play_session import verify_phone
 from .provision import FirstBoot
+from .vmos_runtime import VMOS
 
 
 @dataclass(frozen=True)
@@ -139,4 +140,4 @@ class Attached:
             self.runner.update("已釋放 ADB 連線，自管裝置仍在運作", phase="off")
 
 
-PROVIDERS = {"clousd": OnDemand, "adb": Attached}
+PROVIDERS = {"clousd": OnDemand, "vmos": VMOS, "adb": Attached}

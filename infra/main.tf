@@ -6,6 +6,7 @@ variable "release" {
     db_version     = number
     django_version = number
     clousd_version = number
+    vmos_version   = number
     admin_version  = number
   })
 }

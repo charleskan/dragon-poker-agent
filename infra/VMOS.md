@@ -1,8 +1,36 @@
-# VMOSCloud 接入準備
+# 正式控制台的 VMOSCloud 手機
 
-2026-12-16 香港時間。基準為 [東京部署 49515310705](https://github.com/charleskan/dragon-poker-agent/actions/runs/49515310705) 的 `c744e5e`。GitHub 的 apply 成功，當時 Web 首頁回傳 200，未認證的 /healthz 回傳 404。本機 gcloud 授權已失效，仍要核對實際服務流量、Worker 映像及執行身分。[PR #3](https://github.com/charleskan/dragon-poker-agent/pull/3) 的 Play 與引繼變更仍在草稿分支。
+管理員在「租戶管理 → 安排引繼」選「VMOSCloud · 香港 V08」。新租戶也可在「裝置安排」選 VMOS。原有 Clousd 工作保留在原供應商。未綁定的預留在舊工作結束、核對關機後可按「改用 VMOS」。伺服器會保留舊裝置，不會清除、轉給其他租戶或自動重跑。已綁定角色請用「換機」，只接受原角色的名牌。
 
-目前有唯讀預檢及一次性的本機 Docker 測試流程。既有 Cloud Run 工作不會調用 VMOSCloud。沒有變更 Terraform、正式資料表、工作排程或正式供應商選單。
+## 預留和使用
+
+- **接回已引繼的原機**只列出已核對付款憑據、設備、建立與到期時間的香港 V08。請先核對角色及到期時間。禁止在原機執行購買、還原或再次引繼。到達遊戲首頁後按「核對並同步」。若 OCR 讀不清首次登記的名字，指定管理員須按遊戲名牌逐字輸入，Worker 會再讀兩次名牌。名牌不符請停止工作。已綁定及換機時不能用手動輸入取代原名牌。
+- **新租 V08** 會先核對已指定的 NoNotify 備份、庫存、報價及餘額。管理員確認後只租一部香港 Android 13 V08，US$1、24 小時、不續租。只允許將已核對的備份還原至該訂單獲派的新子機。備份有專用 Google 登入，只限授權的租戶使用。
+- **引繼**可自行在 VMOSCloud 操作。啟用加密引繼時，Worker 核對兩個空白欄後才接受資料。只填遊戲引繼 Key 和 Password。每個工作使用獨立 RSA-OAEP 金鑰，瀏覽器只提交密文，私鑰留在 Worker 記憶體。輸入透過核對雜湊的 scrcpy 元件，貼上後清空剪貼簿，輸入法仍可能留有紀錄。請勿在聊天、命令或日誌中提供密碼。手動接管期間停止讀取畫面。
+- **下載與刷關**需分別確認。只會按一次已核對的 923 MB 下載和已識別的免費登入提示。其他畫面請在原機處理。綁定不會出發。主控台的刷關、同步、活動掃描沿用指定裝置，VMOS 的初始草原另有 V08 選單與體力檢查。串流由 Worker 處理，映像只包含通用按鈕及標題特徵。
+- **期限**工作結束時嘗試關閉 ADB，日租繼續至到期。請在到期前自行安排角色轉出。母機備份不含子機登入後的遊戲進度。
+
+## 中斷與回復
+
+按「繼續原工作」時，只以原訂單編號查詢。查不到回覆也不會重送付款。已送出還原時只查原批次，若批次編號遺失須到 VMOSCloud 核對，禁止再次覆寫。引繼和下載送出前先寫入紀錄。中斷後先核對原機及 ADB，再按已確認的遊戲進度繼續。服務不會自動改用 Clousd、刪機或增加租期。四個並發位置各用獨立的本機連接埠和暫存目錄。
+
+## 正式專案設定
+
+Google Cloud 專案管理員先完成 [IAM 設定](README.md)，再由已登入 gcloud 的可信任電腦執行一次下列命令。要匯入已核對的舊機才加上 `--reconcile private/vmos-e2e`。命令拒絕覆寫任何已存在的版本。
+
+```sh
+python -m infra.vmos_owner --key-file "$HOME/.config/dragon-poker-agent/vmos.env"
+```
+
+專用 Secret Manager 密鑰 `drapo-vmos-credentials` 包含 API 憑證、備份 ID 及允許接回的原機指紋。只有 Worker 獲授讀取權。CI 解析版本編號，Terraform 明確指定版本，Web 只請 Worker 傳回過濾後的選項。輪換時要保留尚在使用的備份與原機指紋。停用供應商前先停止新工作並核對已啟動的租期。
+
+部署後可由有權覆寫 Cloud Run Job 參數的管理員執行下列唯讀檢查。檢查不領取佇列工作、不連接手機，也不執行訂單、還原或遊戲操作。
+
+```sh
+gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=vmos-check --wait
+```
+
+以下保留早期本機驗證紀錄，測試指令只適用於隔離的操作員環境。
 
 ## 2026-12-16 香港時間 21:43 的實機結果
 
@@ -81,12 +109,8 @@ python -m unittest discover -s tests
 
 測試機的 Gboard 注音佈局會把 ADB 模擬按鍵轉為注音符號。`cmd clipboard help` 也沒有實作。這次透過已驗證的 [scrcpy 3.3.3 server](https://github.com/Genymobile/scrcpy/blob/v3.3.3/doc/build.md#prebuilt-server) 寫入剪貼簿及貼上。檔案只存於本機私人目錄，每次連線會核對官方雜湊。透過本機 SSH 轉發的 ADB 臨時執行，關閉畫面、聲音及剪貼簿自動同步。每次貼上後發送空字串覆蓋當前內容，不能保證清除每個輸入法的歷史紀錄。完成後中斷轉發，移除臨時元件，關閉該機 ADB。
 
-## 上線前驗收順序
+## 驗證範圍
 
-1. **既有子機與畫面。** 最初的標題樣本為 720×1280。本次子機實際為 720×1600，續跑保持原尺寸。輸入座標以 1080×2400 表示，原生 H.264 串流為 540×1200，實測約每秒 29 幀。這是本機接收幀率。東京 Worker 到手機的端到端延遲、重連及多機並發仍待驗證。
-2. **持有人與憑證。** 月機備份含 Google 登入。只允許持有人指定的租戶使用，先在伺服器端綁定租戶、備份 ID、設備及訂單。備份名稱只用於查詢。Worker 金鑰需放在專用 Secret Manager 版本，Web 不可讀。上線前同步修改 infra/runtime/main.tf、release.py、review.py、IAM 和部署測試。不得將 Google 密碼或角色引繼資料傳入一般命令或日誌。
-3. **日租子機。** 只可將香港 V08 還原至相同規格的 V08。月租與日租曾同為 configId 4。T04 計時機是不同規格。日後下單前重新確認費用與授權，每筆預留使用唯一且持久的 customOrderNo、autoRenew=false。下單結果不明先回查訂單。只允許覆寫該訂單分配的空白子機，禁止選中母機、其他租戶或歷史裝置。等待批次和單機成功後，另核對 padStatus=10 且 online=1。不可單憑批次完成發送操作。記錄租期並避免自動重購。
-4. **角色交接。** 從桌面啟動 jp.co.asobism.drapoker。檢查通知請求和「機種変更はこちらから」，到達空白兩欄後交由持有人操作。此前驗證用的是 Game-Test，最新 NoNotify 未再次還原。不得假設登入永遠有效。持有人操作期間停止截圖。完成後核對正確角色再執行遊戲工作。
-5. **接入與回退。** 在 portal/models.py、imports.py、providers.py、dispatch.py、jobs.py 及前端補齊相同的供應商與授權檢查，保留租戶 revision 和裝置鎖。先在一個指定租戶驗證，預設關閉。測試停止、超時、重啟、重送、租期結束、四機並發和跨租戶拒絕。失敗時停止新增派工，逐筆核對執行中訂單和到期時間，不自動轉往 Clousd 或刪機。main 推送會自動部署。
+本機重播使用先前保存的畫面，不能量度東京 Worker 在真實網絡的延遲。新租機、Clipboard 輸入、轉移和關卡消耗均需另外授權。執行唯讀檢查不會代替這些實機測試。
 
 [官方 API 文件](https://cloud.vmoscloud.com/vmoscloud/doc/zh/server/OpenAPI.html) · [計價文件](https://cloud.vmoscloud.com/vmoscloud/doc/zh/server/pricing-and-billing.html)

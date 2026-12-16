@@ -145,6 +145,9 @@ def job_info(job, admin):
         "target",
         "installNeeded",
         "playStep",
+        "transferStep",
+        "alreadySent",
+        "checkDownload",
     )
     if admin:
         keys += ("balanceChangeCents",)
@@ -378,7 +381,10 @@ class Runner(Panel):
             raise RuntimeError("No network in test mode")
         t = self.tenant
         identity = Identity(t.signature) if t.signature else None
-        creating = self.action == "link" and t.cloud_setup in ("new", "locate")
+        if t.provider == "vmos":
+            from .vmos_route import V08Identity
+            identity = V08Identity(t.signature) if t.signature else None
+        creating = self.action == "link" and (t.cloud_setup or t.vmos_setup) in ("new", "locate")
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -404,7 +410,13 @@ class Runner(Panel):
             if settings.CLOUD:
                 from .cloud_visit import CloudVisit
                 visit_type = CloudVisit
+                if t.provider == "vmos":
+                    from .vmos_visit import VmosVisit
+                    visit_type = VmosVisit
             snapshot = Snapshot(identity, verified=settings.CLOUD)
+            if t.provider == "vmos":
+                from .vmos_route import V08Snapshot
+                snapshot = V08Snapshot(identity, verified=True)
             visit = None
             if self.action in ("sync", "events", "link"):
                 visit = visit_type(
@@ -422,6 +434,8 @@ class Runner(Panel):
                     character=t.character,
                     events_only=self.action == "events",
                 )
+                if t.provider == "vmos":
+                    visit.runner = self
                 args.inspect_account = visit
             else:
                 args.snapshot = snapshot
@@ -511,6 +525,8 @@ def persist(job, runner, kind, detail, device, profile):
         changes = dict(detail=detail, updated=timezone.now())
         if final:
             changes.update(active=False, result=detail.get("result", "error"))
+            if job.tenant.provider == "vmos":
+                changes["options"] = {}
         if not Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True).update(**changes):
             return
         if job.action != "preview":
@@ -553,11 +569,19 @@ def persist(job, runner, kind, detail, device, profile):
                 retained = fresh.handover.get("retired", [])
                 if fresh.handover.get("previous"):
                     retained.append(fresh.handover["previous"]["device"])
+                handover = {"retired": retained} if retained else {}
+                if "parked" in fresh.handover:
+                    handover["parked"] = fresh.handover["parked"]
+                if fresh.provider == "vmos":
+                    lease = fresh.handover["vmos"]
+                    handover["vmos"] = {key: lease[key] for key in
+                                        ("imported", "expires", "order", "assigned", "restored", "batch", "template")
+                                        if key in lease}
                 values.update(
                     signature=new.raw,
                     enrollee=None,
                     revision=fresh.revision + 1,
-                    handover={"retired": retained} if retained else {},
+                    handover=handover,
                 )
                 audit(fresh.enrollee, "核對遊戲首頁並綁定角色", fresh)
             if final and runner.activities is not None and changes["result"] == "success":
@@ -608,7 +632,7 @@ def execute(job, runner, choice):
         Job.objects.filter(pk=job.pk, active=True).update(
             active=False,
             result="error",
-            detail={**job.detail, "message": "工作中斷，請核對電源狀態。"},
+            detail={**job.detail, "message": "工作中斷，請核對電源及連線狀態。"}, options={},
             updated=timezone.now(),
         )
         if job.action in ("sync", "run", "link", "events"):
@@ -663,6 +687,9 @@ def launch(request, tid):
         "agentActions",
         "agentLimit",
         "createCloud",
+        "rentVmos",
+        "vmosTransfer",
+        "vmosDownload",
     }:
         raise Problem("不支援這些參數，請只在遊戲內輸入引繼資料。")
     allow_resource = data.get("knownResources", False)
@@ -711,8 +738,10 @@ def launch(request, tid):
             if settings.CLOUD:
                 dispatch.lock()
             t = tenant_for(request, tid, operate=True)
-            if settings.CLOUD and t.provider != "clousd":
-                raise Problem("雲端只支援 Clousd 手機。")
+            if settings.CLOUD and t.provider not in ("clousd", "vmos"):
+                raise Problem("雲端只支援 Clousd 及 VMOS 手機。")
+            if t.provider == "vmos" and not settings.CLOUD:
+                raise Problem("VMOS 只可由雲端 Worker 處理。")
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 return job_info(previous, request.user.is_superuser)
@@ -723,8 +752,31 @@ def launch(request, tid):
             if action == "link":
                 if not t.reserved or not t.label or t.enrollee_id != request.user.pk:
                     raise Problem("只有獲分配專屬裝置的持有人可開啟引繼。", 403)
+            elif action == "refresh" and settings.CLOUD and request.user.is_superuser and t.check_old_phone:
+                # A cancelled Clousd setup can lose its power acknowledgement.
+                # Permit a read, never another boot, before offering VMOS.
+                pass
             elif action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
                 raise Problem("這個租戶未綁定裝置。", 409)
+            vm_link = action == "link" and t.provider == "vmos"
+            if vm_link and (not request.user.is_superuser or not t.vmos_setup):
+                raise Problem("只有已指定的管理員可開啟 VMOS 引繼。", 403)
+            if vm_link and t.vmos_setup == "uncertain":
+                raise Problem("還原結果未明，請核對 VMOSCloud 原批次。沒有重送。", 409)
+            rent = vm_link and t.vmos_setup == "new"
+            automatic, download = data.get("vmosTransfer", False), data.get("vmosDownload", False)
+            if data.get("rentVmos", False) is not rent:
+                raise Problem("請明確確認以 US$1 租用 VMOS 香港 V08 一天，不續租。")
+            if (type(automatic) is not bool or type(download) is not bool or
+                    (automatic or download) and (not vm_link or t.vmos_setup == "existing") or
+                    automatic and t.handover.get("vmos", {}).get("transfer_sent") or
+                    download and t.handover.get("vmos", {}).get("download_sent")):
+                raise Problem("請重新核對 VMOS 引繼及下載授權。")
+            if t.provider == "vmos" and action != "preview":
+                from django.utils.dateparse import parse_datetime
+                until = t.handover.get("vmos", {}).get("expires")
+                if until and parse_datetime(until) <= timezone.now():
+                    raise Problem("此 VMOS 租期已結束，沒有續租或建立其他裝置。", 409)
             creating = action == "link" and t.cloud_setup == "new"
             if data.get("createCloud", False) is not creating:
                 raise Problem("請重新核對是否使用共用餘額建立一部新手機。")
@@ -745,7 +797,7 @@ def launch(request, tid):
             )
             if not settings.CLOUD:
                 runner = Runner(t, action, allow_resource, allow_restart, allow_codex)
-            if action == "link" and not creating:
+            if action == "link" and not creating and not rent:
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
@@ -755,8 +807,9 @@ def launch(request, tid):
                 action=action,
                 request_key=key,
                 result="pending" if settings.CLOUD else "running",
-                options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision)
-                if settings.CLOUD else {},
+                options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
+                             **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
+                                if vm_link else {})) if settings.CLOUD else {},
                 detail=first,
             )
             if not settings.CLOUD:
@@ -776,6 +829,12 @@ def launch(request, tid):
             )
             if creating:
                 note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
+            if vm_link:
+                note = "VMOS · 已確認日租 US$1，不續租" if rent else "VMOS · 沿用原機"
+                if automatic:
+                    note += " · 允許一次加密引繼"
+                if download:
+                    note += " · 允許一次已核對的 923 MB 下載"
             if allow_codex:
                 mode = "可操作" if control else "只判讀"
                 note = " · ".join(filter(None, (note, f"Codex {mode}，最多 {limit} 次")))

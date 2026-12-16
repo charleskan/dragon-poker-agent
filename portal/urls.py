@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import accounts, imports, jobs, play_account, views
+from . import accounts, imports, jobs, play_account, views, vmos_delivery
 
 account = "api/games/<uuid:tid>"
 urlpatterns = [
@@ -27,6 +27,10 @@ urlpatterns = [
     path(account + "/enrol", imports.enrol),
     path(account + "/reserve", imports.reserve),
     path(account + "/ready", jobs.ready),
+    path(account + "/role", vmos_delivery.role),
+    path(account + "/role/confirm", vmos_delivery.confirm_role),
+    path(account + "/transfer", vmos_delivery.challenge),
+    path(account + "/transfer/submit", vmos_delivery.submit),
     path(account + "/open-store", jobs.open_store),
     path(account + "/resume-play", jobs.resume_play),
     path(account + "/import", imports.upload),

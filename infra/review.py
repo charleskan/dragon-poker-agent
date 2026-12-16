@@ -43,6 +43,7 @@ def runtime(item):
             raise ValueError("Worker 不可自動重試，每次最多六小時。")
         expected["DRAPO_VISION_MODEL"] = "gemini-3.1-flash-lite"
         secrets["CLOUSD_API_KEY"] = "drapo-clousd-api-key"
+        secrets["VMOS_CREDENTIALS"] = "drapo-vmos-credentials"
     if template.get("service_account") != f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com":
         raise ValueError("執行身份不符。")
     container, = template["containers"]

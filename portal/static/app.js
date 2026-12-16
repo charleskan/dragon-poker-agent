@@ -17,8 +17,8 @@ const sources={device:'裝置同步',record:'實機紀錄',import:'截圖辨認'
 const actions={preview:'離線試跑',run:'刷關',sync:'同步遊戲',refresh:'查詢裝置',link:'帳號引繼',events:'掃描活動'}
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
 const phases={check:'核對設定',boot:'啟動手機',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',results:'結算中',returned:'回到選單',shutdown:'關機中',off:'已關機',preview:'檢查路線'}
-Object.assign(phases,{handoff:'等候遊戲引繼',provision:'建立 Clousd 手機',play:'設定 Google Play',discover:'掃描活動'})
-const powers={stopped:'已關機',busy:'使用中',running:'運作中',starting:'開機中',unknown:'待核對',ready:'自管裝置就緒',attached:'已連接 ADB'}
+Object.assign(phases,{role:'核對角色名稱',rent:'核對 VMOS 日租',restore:'還原 VMOS 備份',transfer:'遊戲引繼',handoff:'等候遊戲引繼',provision:'建立 Clousd 手機',play:'設定 Google Play',discover:'掃描活動'})
+const powers={leased:'日租中',connecting:'連線中',stopped:'已關機',busy:'使用中',running:'運作中',starting:'開機中',unknown:'待核對',ready:'自管裝置就緒',attached:'已連接 ADB'}
 const store={u:null,csrf:'',games:[],g:null,billing:null,admin:null,tab:'overview',choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sending=false,toastTimer,polling=false,artNum=0,nextPoll
 const isAdmin=()=>store.u?.role==='admin'
@@ -71,6 +71,8 @@ function message(err){
   else showToast(err.message,true)
 }
 function dismiss(){
+  clearTimeout(modal.expiry)
+  for(const f of modal.querySelectorAll('[data-private]'))f.value=''
   if(modal.open) modal.close()
   delete modal.agentPage
   modal.replaceChildren()
@@ -218,6 +220,10 @@ function side(){
 }
 function phoneStatus(t){
   const state=t.phone?.state||'unknown'
+  if(t.provider==='vmos'){
+    const stateLabel=Date.parse(t.leaseUntil)<=Date.now()?'已到期':t.reserved?({new:'待確認日租',locate:'待核對訂單',restoring:'還原中',uncertain:'請核對還原',existing:'待接回原機'})[t.vmosSetup]||'待核對角色':powers[state]||'待核對'
+    return badge('VMOS · '+stateLabel,t.linked&&state==='leased'&&stateLabel!=='已到期'?'mint':'amber')
+  }
   if(t.cloudSetup==='new')return badge('待建立新機','amber')
   if(t.cloudSetup==='locate')return badge('待核對新機','amber')
   if(t.reserved)return badge('待引繼','amber')
@@ -245,6 +251,10 @@ function render(){
     ${store.u.needsPassword?`<div class="banner">${ico('key',17)}<span>首次登入，請設定管理員密碼，方便下次登入。</span><button data-act="password">設定密碼 ${ico('next',14)}</button></div>`:''}
     ${!isSystem()&&g?.active&&store.tab!=='farm'?`<div class="banner running">${ico('play',17)}<span>${e(g.character)} 正在${actions[g.active.action]}，關閉網頁後工作會繼續。</span>${navLink('farm','查看進度')}</div>`:''}
     ${!isSystem()&&g?.reserved&&!g.active?enrolPrompt(g):''}
+    ${store.cloud&&isAdmin()&&store.tab==='overview'&&g?.enabled&&!g.linked&&!g.reserved&&!g.active?`<section class="panel onboarding"><div><h2>為 ${e(g.character)} 安排手機</h2><p>可選已預裝日版遊戲的香港 V08，或使用現有 Clousd 流程。</p></div>
+      ${button('link-phone','選擇裝置來源','phone','',pick('id',g.id))}
+      ${button('provider','使用 VMOS','phone','primary',pick('id',g.id)+' '+pick('provider','vmos'))}</section>`:''}
+    ${store.cloud&&g?.linked&&g.provider==='vmos'&&store.tab==='overview'?hint('VMOS 香港 V08 · '+vmosTime(g)+'。不會自動續租，請提早安排轉出。','warn'):''}
     ${body}</main></div></div>`
 }
 function noGame(){
@@ -498,7 +508,148 @@ function playPanel(g,j){
     ${admin&&opened?button('home-ready','已在角色首頁，核對並同步','check','primary',pick('job',j.job)):''}
     <small>設定和引繼合計等候 10 分鐘。逾時會嘗試關機，下次沿用原機。</small></div>`
 }
+const vmosLink=()=>'<a class="btn clousd-console" href="https://cloud.vmoscloud.com/" target="_blank" rel="noopener noreferrer">開啟 VMOSCloud '+ico('arrow',16)+'</a>'
+function switchVmos(t){
+  return store.cloud&&isAdmin()&&t.canSwitchVmos&&t.enabled?
+    button('provider','改用 VMOS','phone','primary',pick('id',t.id)+' '+pick('provider','vmos')+' '+dis(t.busy||t.active)):''
+}
+function vmosTime(t){
+  if(!t.leaseUntil)return '24 小時 · 不續租'
+  const time=new Date(t.leaseUntil).toLocaleString('zh-HK',{timeZone:'Asia/Hong_Kong',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
+  return '香港時間 '+time+(Date.parse(t.leaseUntil)<=Date.now()?' 已到期':' 到期')
+}
+function vmosPrompt(g){
+  const status=g.vmosSetup
+  const blocked=status==='uncertain'||Date.parse(g.leaseUntil)<=Date.now()
+  const notes={
+    new:'預裝日版 Dragon Poker。首次確認後才會扣款 US$1。請提前準備遊戲引繼資料。',
+    locate:'核對已送出的訂單，繼續同一部日租機。不會重複扣款。',
+    restoring:'已送出還原請求。繼續核對原批次，不會再次還原。',
+    uncertain:'還原結果未明，請先在 VMOSCloud 核對原批次。已停止派工。',
+    existing:'沿用已引繼的原機，只核對角色和同步資料。不會再次引繼或還原。',
+    assigned:'使用已還原的專屬手機，繼續引繼或核對遊戲首頁。'
+  }
+  return `<section class="panel onboarding"><div><h2>${e(g.character)} · VMOS 香港 V08</h2>
+    <p>${e(g.canLink?notes[status]:'等待指定的管理員完成角色綁定。')}</p>
+    <small>${e(vmosTime(g))} · 請在租期結束前安排角色轉出</small></div>
+    ${g.canLink&&!blocked?button('link',status==='new'?'核對日租安排':status==='existing'?'接回原機':'繼續原工作','link','primary'):''}
+    ${g.canLink&&blocked?vmosLink():''}</section>`
+}
+async function vmosSetup(t){
+  if(!isAdmin()||!store.cloud||!t||t.busy)return
+  const switching=!!t.canSwitchVmos
+  popup('VMOSCloud · 香港 V08',`<p role="status">正在由東京 Worker 核對已授權的原機、備份和日租報價…</p>
+    ${hint('查詢期間不會下單、開啟 ADB 或更改原機。')}`)
+  const panel=$('#dialog-form')
+  const {devices,offer}=await api('/api/admin/devices?provider=vmos')
+  if(!panel.isConnected||panel!==$('#dialog-form'))return
+  const ready=offer?.available&&offer.price===100
+  const rows=devices.map(d=>`<label class="vm-option"><input type="radio" required name="device" value="${e(d.id)}">
+    <span><b>接回已引繼的原機</b><small>${e(d.label)} · 不再扣費</small></span></label>`).join('')
+  const state=!offer?'備份或報價未能核對，暫停新租。':!offer.stock?'香港 V08 暫時缺貨。':!ready?'VMOS 餘額不足，不會自動增值。':''
+  const device=`<label class="vm-option"><input type="radio" required name="device" value="new" ${dis(!ready)}>
+    <span><b>新租 V08 · 24 小時 · US$1</b><small>Android 13 · 還原已預裝遊戲的母機備份 · 不續租</small></span></label>`
+  popup('VMOSCloud · '+t.name,`<input type="hidden" name="target" value="${e(t.id)}">
+    <input type="hidden" name="revision" value="${t.revision}"><input type="hidden" name="provider" value="vmos">
+    <input type="hidden" name="owner" value="${store.u.id}">
+    ${t.linked?'<input type="hidden" name="replace" value="yes">':''}
+    <div class="cloud-plan"><div>${ico('phone',23)}<span><b>香港 V08 · ${e(t.character)}</b><small>持有人 · ${e(store.u.username)}</small></span></div>
+    ${offer?`<span>VMOS 餘額 US$${(offer.balance/100).toFixed(2)}</span>`:''}</div>
+    <div class="vm-choices">${device}${rows}</div>
+    ${state?hint(state,'warn'):''}
+    ${switching?`<label class="tick"><input name="switchVmos" type="checkbox" required>保留原有 Clousd 手機「${e(t.deviceLabel||t.setupLabel)}」，將此租戶的裝置預留改為 VMOS。原機不會被清除或轉給別人。</label>`:''}
+    ${t.linked?hint('請先從原機取得引繼資料。換機過程會暫停刷關，只有同一角色能完成綁定。','warn'):''}
+    ${hint('這一步只預留裝置。新租機須在下一步確認費用。選擇原機前，請核對角色及到期時間。')}`,
+    ready||devices.length?'預留 VMOS 手機':'','reserve')
+}
+function vmosHandoff(g,j){
+  const prior=j.alreadySent||g.vmosSetup==='existing'||!g.canTransfer
+  return `<div class="handoff">
+    <b>${prior?'核對 VMOS 原機角色':'在 VMOS 專屬手機完成引繼'}</b>
+    <div class="cloud-unit"><span>${ico('phone',17)}VMOS 香港 V08 · ${e(vmosTime(g))}</span>${vmosLink()}</div>
+    <p>${prior?'請直接進入已引繼角色的遊戲首頁。不要再次送出引繼。':'請在日版遊戲標題頁選「機種変更はこちらから」，在遊戲內完成引繼。'}等候期間暫停讀取畫面。看見 ${e(g.character)} 的首頁${j.checkDownload?'或已引繼後的 923 MB 下載提示':''}後再確認。限時 10 分鐘。</p>
+    ${button('home-ready',j.checkDownload?'已完成引繼，核對遊戲畫面':'已在角色首頁，核對並同步','check','primary',pick('job',j.job))}</div>`
+}
+function vmosConfirmation(g,link){
+  const fresh=link&&g.vmosSetup==='new'
+  return `${link&&g.canTransfer?`<label class="tick"><input type="checkbox" name="vmosTransfer" checked>核對遊戲的空白引繼欄後，讓我在本頁加密提交引繼資料。取消勾選可自行在 VMOSCloud 操作。</label>`:''}
+    ${link&&g.canDownload?`<label class="tick"><input type="checkbox" name="vmosDownload">允許一次已核對的 923 MB 下載及領取已識別的免費登入獎勵。</label>`:''}
+    ${link&&g.vmosSetup==='existing'?hint('已引繼原機只會核對角色。請在 VMOSCloud 將遊戲停在正確角色首頁。'):''}
+    <label class="tick"><input type="checkbox" name="${fresh?'rentVmos':'useVmos'}" required>${fresh?
+      '我確認以 VMOS 餘額 US$1 租用一部香港 V08，還原專用備份，不續租。':
+      '我確認沿用這部專屬 VMOS 手機，不會建立其他手機。'}</label>`
+}
+async function checkRole(g,job){
+  if(!isAdmin()||!g.canLink||g.active?.phase!=='role'||g.active.job!==job)return
+  const offer=await api(path(g.id,'role'))
+  if(g!==current()||job!==offer.job)return
+  popup('核對遊戲角色',`<p>請照下方遊戲名牌輸入完整角色名。只有與租戶登記完全相同，且再次核對原機畫面後，才會綁定。</p>
+    <img class="vm-tag" src="data:image/png;base64,${e(offer.tag)}" alt="遊戲角色名牌">
+    ${label('遊戲顯示的角色名稱','<input name="character" autocomplete="off" required maxlength="32" spellcheck="false">')}
+    <input type="hidden" name="token" value="${e(offer.token)}"><input type="hidden" name="job" value="${e(job)}">
+    ${hint('若角色不符或名牌不清楚，請關閉並停止工作。','warn')}`,'核對名稱','role')
+  modal.expiry=setTimeout(()=>dismiss(),Math.max(0,offer.expires*1000-Date.now()))
+}
+function canTransfer(g,job){
+  return store.cloud&&isAdmin()&&g?.provider==='vmos'&&g.canLink&&g.active?.job===job&&!g.active.stopping&&g.active.action==='link'&&
+    g.active.phase==='transfer'&&g.active.transferStep==='input'
+}
+async function transferForm(g,job){
+  if(!canTransfer(g,job))return
+  if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
+  const offer=await api(path(g.id,'transfer'))
+  if(!canTransfer(g,job)||g!==current()||job!==offer.job)throw new Error('工作已更新，請核對引繼進度。')
+  const spki=Uint8Array.from(atob(offer.publicKey),c=>c.charCodeAt(0))
+  const key=await crypto.subtle.importKey('spki',spki,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt'])
+  if(key.algorithm.modulusLength!==3072)throw new Error('無法核對本次加密設定。')
+  const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
+  popup('遊戲引繼 · '+g.character,`<div class="review"><div class="splitline"><span>租戶</span><b>${e(g.name)}</b></div>
+    <div class="splitline"><span>指定角色</span><b>${e(g.character)}</b></div></div>
+    ${label('引繼 Key · PassKey',`<input ${input} autofocus placeholder="舊手機發出的引繼碼">`,'在舊機「メニュー → ヘルプ → 機種変更 → パスキー発行」取得。')}
+    ${label('引繼 Password · 密碼',`<input ${input} placeholder="發出引繼碼時設定的遊戲密碼">`)}
+    ${hint('瀏覽器會為今次工作加密。只送至這次 VMOS Worker，貼上後會清空剪貼簿。輸入法仍可能留下歷史紀錄。請勿輸入 Google 或 Drapo 密碼。')}
+    <label class="tick"><input type="checkbox" required>我確認資料屬於 ${e(g.character)}，授權送出並完成遊戲換機。舊手機可能無法再登入。</label>`,
+    '加密提交並引繼','transfer')
+  const form=$('#dialog-form')
+  form.autocomplete='off'
+  form.delivery={job,key,token:offer.token,expires:offer.expires}
+  modal.expiry=setTimeout(()=>{
+    if(form===modal.querySelector('form')){dismiss();showToast('引繼輸入已逾時，請查看工作進度。',true)}
+  },Math.max(0,offer.expires*1000-Date.now()))
+}
+async function sendTransfer(form){
+  const g=current(),delivery=form.delivery
+  if(!delivery||g?.id!==form.dataset.tid||!canTransfer(g,delivery.job)||Date.now()>=delivery.expires*1000){
+    dismiss()
+    throw new Error('今次引繼輸入已結束。')
+  }
+  const encoder=new TextEncoder(),fields=[...form.querySelectorAll('[data-private]')]
+  if(!form.reportValidity())return
+  if(fields.length!==2||fields.some(f=>!/^[!-~]{1,96}$/.test(f.value))){
+    throw new Error('請核對引繼資料，限 1 至 96 個半形英數或符號，不可含空白。')
+  }
+  const label=encoder.encode(`drapo-transfer-v1/${delivery.job}/${delivery.token}`)
+  const data=encoder.encode(JSON.stringify(fields.map(f=>f.value)))
+  for(const f of fields)f.value=''
+  let cipher
+  try{
+    const encrypted=await crypto.subtle.encrypt({name:'RSA-OAEP',label},delivery.key,data)
+    cipher=btoa(String.fromCharCode(...new Uint8Array(encrypted)))
+  }catch{
+    throw new Error('瀏覽器未能加密，沒有提交。請重新輸入。')
+  }finally{data.fill(0)}
+  if(!form.isConnected||g!==current()||!canTransfer(g,delivery.job))throw new Error('引繼已變更，沒有送出。')
+  dismiss()
+  await api(path(g.id,'transfer/submit'),{job:delivery.job,token:delivery.token,cipher,confirmed:true})
+  if(g===current()&&canTransfer(g,delivery.job)){
+    g.active.transferStep='sending'
+    render()
+    showToast('已加密提交，正在等候手機確認。')
+    schedulePoll(350)
+  }
+}
 function handoffPanel(g,j){
+  if(g.provider==='vmos')return vmosHandoff(g,j)
   const cloud=!!g.cloudSetup&&isAdmin()
   const storeStep=j.installNeeded?`<p>在 Google Play 登入並安裝 asobism 的「ドラゴンポーカー」。登入後找不到遊戲時可重開商店頁。安裝後如未自動啟動，請按「プレイ」。</p>
       ${button('open-store','重開商店頁','refresh','narrow',pick('job',j.job))}`:''
@@ -513,16 +664,19 @@ function livePanel(j){
   const g=current(),run=j.action==='run'
   const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(j.started))/1000))
   return `<section class="panel livecard">
-    <div class="section-head"><h2><i class="pulse"></i>${e(logTitle(j))} · ${j.stopping?(j.stopping==='finish'?'本輪後停止':'正在停止'):phases[j.phase]||'準備中'}</h2>
+    <div class="section-head"><h2><i class="pulse"></i>${e(logTitle(j))} · ${j.stopping?(j.stopping==='finish'?'本輪後停止':'正在停止'):g.provider==='vmos'&&j.phase==='off'?'已關閉 ADB':phases[j.phase]||'準備中'}</h2>
     ${g.canOperate&&j.action!=='refresh'?`<div class="actions">${run?button('finish','本輪後停止','flag','',dis(j.stopping)):''}
     ${button('stop','立即停止','stop','danger',dis(j.stopping==='stop'))}</div>`:''}</div>
     <div class="facts"><span>${e(g.character)} · ${duration(elapsed)}</span>${run?`<span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span><span>${e(strategyLabel(j.sp))}</span>`:''}</div>
     ${run?`<progress value="${j.done}" max="${j.count}"></progress>`:''}
+    ${store.cloud&&isAdmin()&&j.action==='link'&&g.provider==='clousd'?hint('這次工作使用 Clousd。若要改用 VMOS，請先停止工作並等候關機，再於帳號總覽選「改用 VMOS」。'):''}
     ${j.action==='link'&&g.managedPlay&&['play','handoff'].includes(j.phase)&&!j.stopping?playPanel(g,j):''}
+    ${g.canLink&&isAdmin()&&j.phase==='role'&&!j.stopping?`<div class="handoff"><b>請核對遊戲角色名牌</b><p>首次綁定需要確認顯示名稱。請在三分鐘內完成。</p>${button('role-check','核對角色名稱','check','primary',pick('job',j.job))}</div>`:''}
+    ${canTransfer(g,j.job)?`<div class="handoff"><b>已核對 VMOS 上的空白引繼欄</b><p>只接受這次工作的加密提交。限時 10 分鐘。</p>${button('transfer','填寫遊戲引繼資料','key','primary',pick('job',j.job))}</div>`:''}
     ${j.action==='link'&&!g.managedPlay&&j.phase==='handoff'&&g.canLink&&!j.stopping?handoffPanel(g,j):''}
     ${routeInfo(j)}
     ${eventStream(j,4)}
-    <p class="fine">關閉瀏覽器後工作仍會繼續。${['run','sync','link','events'].includes(j.action)?g.provider==='adb'?'完成後只會釋放連線，自管裝置不會關機。':'結束時會嘗試關機並核對電源。':''}</p>
+    <p class="fine">關閉瀏覽器後工作仍會繼續。${['run','sync','link','events'].includes(j.action)?g.provider==='vmos'?'工作結束時會關閉 ADB。日租機保留至到期，不會續租。':g.provider==='adb'?'完成後只會釋放連線，自管裝置不會關機。':'結束時會嘗試關機並核對電源。':''}</p>
     </section>`
 }
 function logTable(rows,simple=false){
@@ -704,11 +858,13 @@ function tenants(){
     ${g.busy?`<button type="button" class="tenant-task" data-act="view-task" data-id="${e(g.id)}">
       <i class="pulse"></i>${e(actions[g.busy])}${g.busy==='run'?' · '+number(g.work?.done)+' / '+number(g.work?.count)+' 輪':''}
       <span>${needsAdmin(g.work)?'前往處理':'查看進度'} ${ico('next',14)}</span></button>`:''}
-    <p class="device">${ico('phone',15)}${g.deviceLabel?(g.provider==='adb'?'自管 ADB':'Clousd')+' · '+e(g.deviceLabel):'尚未指定裝置'}</p>
+    <p class="device">${ico('phone',15)}${g.deviceLabel?(g.provider==='vmos'?'VMOSCloud':g.provider==='adb'?'自管 ADB':'Clousd')+' · '+e(g.deviceLabel):'尚未指定裝置'}</p>
     <div class="actions">${button('view-game','查看帳號','arrow','',pick('id',g.id))}
       ${button('edit-game','設定','settings','quiet',pick('id',g.id)+' '+dis(g.busy))}
       ${!g.linked&&!g.reserved&&g.enabled?button('link-phone','安排引繼','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
       ${g.linked&&g.enabled?button('link-phone','換機','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
+      ${switchVmos(g)}
+      ${g.checkOldPhone?button('check-old','核對 Clousd 電源','refresh','',pick('id',g.id)+' '+dis(g.busy)):''}
       ${g.canRelease&&g.enabled?button('release','取消預留','close','quiet',pick('id',g.id)+' '+dis(g.busy)):''}</div>
     </section>`).join('')||emptyRow('未有租戶')}</div>`
 }
@@ -722,7 +878,7 @@ function users(){
     <div class="grants">${u.role==='admin'?badge('管理員','amethyst'):u.tenants.map(m=>badge((store.games.find(g=>g.id===m.id)?.name||'—')+(m.operate?' · 操作':' · 只讀'),m.operate?'mint':'')).join('')}</div>
     ${u.active?(u.needsPassword?badge('待設定密碼','amber'):badge('已啟用','mint')):badge('已停用')}
     ${u.id===store.u.id?iconBtn('account','settings','個人設定'):iconBtn('edit-user','edit','編輯 '+u.username,pick('id',u.id))}</div>`).join('')}</section>
-    ${hint('可操作的成員能使用共用 Clousd 餘額啟動已綁定的手機。只讀成員可以查看遊戲資料及執行紀錄。')}`
+    ${hint('可操作的成員能啟動已綁定的手機。新租 VMOS 手機只限管理員確認。只讀成員可以查看遊戲資料及執行紀錄。')}`
 }
 function audit(){
   return `${header('操作紀錄','最近 70 項登入、權限及遊戲操作。',button('reload','重新載入','refresh'))}
@@ -753,7 +909,7 @@ function gameForm(t){
     ${label('遊戲角色名稱',`<input name="character" value="${e(t?.character)}" maxlength="32" required ${t?'readonly':''}>`,'需與遊戲首頁相同。建立後角色固定，其他帳號請另建租戶。')}
     ${label('每次最多刷幾輪',`<input type="number" name="limit" value="${t?.limit||20}" min="1" max="20" required>`)}
     <label class="tick"><input type="checkbox" name="enabled" ${!t||t.enabled?'checked':''}> 啟用租戶</label>
-    ${!t?label('裝置安排','<select name="setup"><option value="later">稍後安排</option><option value="clousd">Clousd · 自動建立新手機</option></select>','選 Clousd 後可指定引繼持有人。首次確認開機才會使用共用餘額。'):''}`,t?'儲存設定':'建立租戶','game')
+    ${!t?label('裝置安排','<select name="setup"><option value="later">稍後安排</option>'+(store.cloud?'<option value="vmos">VMOSCloud · 香港 V08 · 已預裝遊戲</option>':'')+'<option value="clousd">Clousd · 自動建立新手機</option></select>','可在下一步核對裝置。只預留不會扣款。'):''}`,t?'儲存設定':'建立租戶','game')
 }
 function userForm(u){
   const admin=u?.role==='admin'
@@ -772,7 +928,7 @@ function userForm(u){
     ${u?`<label class="tick"><input type="checkbox" name="active" ${u.active?'checked':''}> 啟用帳號</label>
        <label class="tick"><input type="checkbox" name="reset"> 重設密碼並產生新邀請</label>
        <small>停用、重設密碼或更改角色會令舊登入失效。移除操作權限也會要求停止相應工作。</small>`:''}
-    ${hint('「可操作」包括以現有 Clousd 餘額開機。請只授權給信任的成員。')}`,u?'儲存權限':'建立邀請','user','medium')
+    ${hint('「可操作」包括啟動已綁定的 VMOS 手機或以 Clousd 餘額開機。請只授權給信任的成員。')}`,u?'儲存權限':'建立邀請','user','medium')
 }
 function invite(d){
   const local=location.hostname==='127.0.0.1'
@@ -824,22 +980,26 @@ function advanced(){
     ${isAdmin()?button('recoveries','查看 Agent 紀錄','book','wide'):''}`)
 }
 function enrolPrompt(g){
+  if(g.provider==='vmos')return vmosPrompt(g)
   const action=({new:'建立手機並引繼',locate:'核對原有請求',assigned:'繼續引繼'})[g.cloudSetup]||'開始引繼'
   const notes={new:store.cloud?'確認後以共用餘額建立日本雲手機。請直接在手機上登入 Google Play、安裝遊戲並完成引繼。':'首次確認後，會以共用餘額建立一部日本雲手機，自動登入 Google Play、安裝並啟動日版遊戲。',
     locate:isAdmin()?'建立結果待核對。請先在 Clousd 查看同名手機並關機，再核對原有請求。系統不會再建立一部。':'請管理員核對先前的建立結果。重試只會查找同一部手機。',
     assigned:'已保留專屬雲手機。再次開機會沿用已有的安裝及登入狀態。'}
   const copy=g.canLink?(notes[g.cloudSetup]||'已為此角色預留專屬裝置。請準備好引繼碼和密碼，在遊戲內完成登入。'):g.managedPlay?'等待指定持有人啟動。管理員可在「租戶管理」查看進度及處理引繼。':'請由獲分配的角色持有人在遊戲內完成引繼。'
   return `<section class="panel onboarding"><div><h2>${e(g.character)} · ${g.moving?'等候換機':'等候引繼'}</h2>
-  <p>${e(copy)}</p>${g.setupLabel?`<small>${e(g.setupLabel)}</small>`:''}</div>
+  <p>${e(g.checkOldPhone?'請先在 Clousd 確認原機已關機，再核對電源，即可改用 VMOS。':copy)}</p>${g.setupLabel?`<small>${e(g.setupLabel)}</small>`:''}</div>
   ${g.cloudSetup==='locate'?cloudLink():''}
-  ${g.canLink?button('link',action,'link','primary'):''}</section>`
+  ${switchVmos(g)}
+  ${g.checkOldPhone?button('refresh','核對 Clousd 關機狀態','refresh'):''}
+  ${g.canLink?button('link',g.canSwitchVmos?'繼續 Clousd 引繼':action,'link',g.canSwitchVmos?'':'primary'):''}</section>`
 }
 function bind(t){
   const id=pick('id',t.id)
   popup((t.linked?'安排換機 · ':'安排引繼 · ')+t.name,`<p>為 ${e(t.character)} 預留一部專屬裝置。每部手機只會分配給一個租戶。</p>
     ${t.linked?hint('請先從舊裝置取得引繼資料。預留後本租戶會暫停刷關，直至新裝置核對通過。預留本身不會轉移遊戲資料。','warn'):''}
     <div class="provider-list">
-    ${!t.linked?button('provider','Clousd · 自動建立新手機','plus','primary wide',id+' '+pick('provider','clousd')):''}
+    ${store.cloud?button('provider','VMOSCloud · 香港 V08 · 已預裝遊戲','phone','primary wide',id+' '+pick('provider','vmos')):''}
+    ${!t.linked?button('provider','Clousd · 自動建立新手機','plus',store.cloud?'wide':'primary wide',id+' '+pick('provider','clousd')):''}
     ${button('provider','Clousd · 選擇已關機的手機','phone','wide',id+' '+pick('provider','existing'))}
     ${store.cloud?'':button('provider','自管 Android · 選擇 ADB 裝置','settings','wide',id+' '+pick('provider','adb'))}</div>
     ${hint('預留不會開機或扣費。選用現有裝置時，請確認已安裝日版遊戲且沒有其他角色。')}`)
@@ -894,6 +1054,7 @@ function cloudSetup(t){
   return refreshProfile()
 }
 async function provider(t,source){
+  if(source==='vmos')return vmosSetup(t)
   if(source==='clousd')return cloudSetup(t)
   if(source==='existing')source='clousd'
   const seq=serial,local=source==='adb'
@@ -915,22 +1076,24 @@ async function provider(t,source){
 function confirmAction(action){
   const g=current(),run=action==='run',link=action==='link',scan=action==='events',c=store.choice,q=chosen()
   if(!g||g.active||!g.canOperate||(link?!g.canLink:!g.linked)||(run&&!q))return
+  const vm=g.provider==='vmos',rent=vm&&link&&g.vmosSetup==='new'
   const local=g.provider==='adb',fresh=link&&g.cloudSetup==='new',locate=link&&g.cloudSetup==='locate'
   const line=(k,v)=>`<div class="splitline"><span>${e(k)}</span><b>${e(v)}</b></div>`
-  const summary=line('租戶',g.name)+line('遊戲角色',g.character)+line('裝置',local?'自管 Android · ADB':fresh?'Clousd · 日本 Android 14':'Clousd · 按量計費')+
+  const summary=line('租戶',g.name)+line('遊戲角色',g.character)+line('裝置',vm?'VMOS · 香港 V08 · Android 13':local?'自管 Android · ADB':fresh?'Clousd · 日本 Android 14':'Clousd · 按量計費')+
+    (vm?line('租期',vmosTime(g)):'')+
     (link&&g.setupLabel?line('手機名稱',g.setupLabel):'')+
     (run?line('目標關卡',stageName(q))+line('輪數',c.count+' 輪')+line('預計體力',q.stp*c.count+' STP')+line('SP 策略',strategyLabel(c.sp)):
       line('同步範圍',scan?'只讀首頁和活動，不開啟卡組':'首頁、主卡組、SP 裝備、活動'))
-  const caution=fresh?'從共用餘額扣款，參考費用 US$0.24／小時。日本住宅流量另計 US$2.50／GB，包括首次下載遊戲。不會自動增值。':
+  const caution=vm?(rent?'首次確認才會扣款 US$1，租用一部 24 小時 V08 並還原已預裝遊戲的備份。原機不會被改動。':'不會重複下單或自動續租。工作結束會關閉 ADB，請在到期前安排角色轉出。'):fresh?'從共用餘額扣款，參考費用 US$0.24／小時。日本住宅流量另計 US$2.50／GB，包括首次下載遊戲。不會自動增值。':
     locate?'只會核對上次申請，找到同名且已關機的專屬手機後會按量開機。不會再建立新機。':
     local?'裝置必須已開機。執行時請勿同時操作，結束後裝置仍會運作，VM 可能持續計費。':
     '會使用現有 Clousd 餘額按量開機。結束後會嘗試關機並核對，不會自動增值。'
-  popup(fresh?'建立新手機並引繼':link?'在遊戲內引繼帳號':run?'確認啟動刷關':scan?'只掃描活動':'確認同步遊戲',`<input type="hidden" name="action" value="${action}">
+  popup(rent?'確認 VMOS 日租與引繼':vm&&link?'接回 VMOS 專屬手機':fresh?'建立新手機並引繼':link?'在遊戲內引繼帳號':run?'確認啟動刷關':scan?'只掃描活動':'確認同步遊戲',`<input type="hidden" name="action" value="${action}">
     <input type="hidden" name="nonce" value="${crypto.randomUUID()}">
     <div class="review">${summary}</div>
     ${store.cloud?hint('遇到未學過的遊戲選單時，會將裁剪的標籤傳到 Gemini 全球端點，可能另收 API 費用。即時出牌和 SP 在 Worker 內判斷。'):''}
-    ${store.cloud&&link?hint('請直接在雲手機完成登入、安裝及引繼。到達角色首頁並確認後，程式才開始讀取畫面。'):''}
-    ${link&&g.managedPlay?`${hint(caution,'warn')}
+    ${store.cloud&&link&&!vm?hint('請直接在雲手機完成登入、安裝及引繼。到達角色首頁並確認後，程式才開始讀取畫面。'):''}
+    ${vm?vmosConfirmation(g,link):link&&g.managedPlay?`${hint(caution,'warn')}
       ${fresh&&isAdmin()?profileBox():''}
       <ol class="transfer-steps"><li>自動登入 Google Play，安裝並啟動日版遊戲。已安裝時直接開啟。</li>
       <li>管理員處理 Google 額外驗證及遊戲引繼。轉移可能影響舊手機登入。</li>
@@ -956,7 +1119,7 @@ function confirmAction(action){
     ${!store.cloud&&!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="knownResources"> 如出現已核對的 20 或 21 MB 遊戲資源提示，允許本次下載一次</label>':''}
     ${!store.cloud&&!run&&!link&&!scan&&isAdmin()?'<label class="tick"><input type="checkbox" name="restartOnError"> 如確認遊戲資料下載失敗，允許重開遊戲一次</label>':''}
     ${fresh?'':`<small>${run?'每輪前會再核對體力。關閉網頁不會停止刷關。':'自動同步不會出發、編輯卡組或更換 SP。'}</small>`}`,
-    fresh?'確認建立並開機':locate?'核對後開機':link?'開啟引繼':(local?'確認連線並':'確認開機並')+(run?'刷關':scan?'掃描':'同步'),'confirm')
+    rent?'確認租用 · US$1':vm?(link?'連接 VMOS':run?'確認刷關':scan?'確認掃描':'確認同步'):fresh?'確認建立並開機':locate?'核對後開機':link?'開啟引繼':(local?'確認連線並':'確認開機並')+(run?'刷關':scan?'掃描':'同步'),'confirm')
   if(fresh&&g.managedPlay&&isAdmin())refreshProfile().catch(message)
 }
 async function launch(action,revision=current().revision,form=null){
@@ -966,6 +1129,11 @@ async function launch(action,revision=current().revision,form=null){
   const codexRecovery=!!form?.has('codexRecovery')
   const body={...(['run','preview'].includes(action)?store.choice:{}),action,revision,nonce,confirmed:['run','sync','link','events'].includes(action),knownResources,restartOnError,codexRecovery}
   if(action==='link'&&g.cloudSetup==='new')body.createCloud=true
+  if(action==='link'&&g.provider==='vmos'){
+    body.rentVmos=!!form?.has('rentVmos')
+    body.vmosTransfer=!!form?.has('vmosTransfer')
+    body.vmosDownload=!!form?.has('vmosDownload')
+  }
   if(codexRecovery){
     body.agentActions=form.get('agentMode')==='act'
     body.agentLimit=Number(form.get('agentLimit'))
@@ -1009,6 +1177,7 @@ function manualValues(data){
   return values
 }
 async function submitForm(form){
+  if(form.dataset.form==='transfer')return sendTransfer(form)
   const fd=new FormData(form),d=Object.fromEntries(fd)
   const {form:op,tid,rev}=form.dataset
   const revision=Number(rev)
@@ -1029,6 +1198,7 @@ async function submitForm(form){
     if(d.id){payload.id=d.id;payload.revision=Number(d.revision)}
     const saved=await api('/api/admin/games',payload)
     await enter(saved.id,'tenants')
+    if(!d.id&&d.setup==='vmos'&&saved.enabled&&current()?.id===saved.id)return vmosSetup(current())
     if(!d.id&&d.setup==='clousd'&&saved.enabled&&current()?.id===saved.id)return cloudSetup(current())
     showToast(d.id?'租戶設定已更新。':!saved.enabled?'已建立停用的租戶。啟用後可安排引繼。':'已建立租戶，可開始記錄角色狀態。')
     return
@@ -1048,8 +1218,14 @@ async function submitForm(form){
   }
   if(op==='reserve'||op==='release'){
     const body=op==='release'?{release:true}:{device:d.device,owner:Number(d.owner),provider:d.provider,replace:fd.has('replace')}
+    if(op==='reserve'&&fd.has('switchVmos'))body.switchVmos=true
     if(op==='reserve'&&d.device==='new'&&fd.has('grantOperator'))body.grantOperator=true
     await api(path(d.target,'reserve'),{...body,revision:Number(d.revision)})
+    if(op==='reserve'&&d.provider==='vmos'){
+      await enter(d.target,'overview')
+      if(current()?.id===d.target&&current()?.canLink)return confirmAction('link')
+      return
+    }
     if(op==='reserve'&&d.device==='new'&&Number(d.owner)===store.u.id){
       await enter(d.target,'overview')
       if(current()?.id===d.target&&current()?.cloudSetup==='new')return confirmAction('link')
@@ -1060,6 +1236,12 @@ async function submitForm(form){
     return
   }
   if(!tid||tid!==current()?.id||revision!==current().revision)throw new Error('租戶已更新，請重新核對。')
+  if(op==='role'){
+    await api(path(tid,'role/confirm'),d)
+    dismiss()
+    schedulePoll(350)
+    return
+  }
   if(op==='confirm')return launch(d.action,revision,fd)
   if(op==='manual'){
     await api(path(tid,'manual'),{revision,values:manualValues(d)})
@@ -1105,6 +1287,12 @@ async function handle(b){
     case 'new-game': return gameForm()
     case 'edit-game': return gameForm(store.games.find(t=>t.id===d.id))
     case 'link-phone': return bind(store.games.find(t=>t.id===d.id))
+    case 'check-old':
+      await enter(d.id,'overview')
+      if(current()?.id===d.id&&current().checkOldPhone)return launch('refresh')
+      return
+    case 'role-check':return checkRole(g,d.job)
+    case 'transfer':return transferForm(g,d.job)
     case 'provider':return provider(store.games.find(t=>t.id===d.id),d.provider)
     case 'release':{
       const t=store.games.find(t=>t.id===d.id)
@@ -1304,6 +1492,8 @@ async function poll(){
     const info=await api(path(g.id,'progress'))
     if(!fresh())return
     const diff=info.last!==(g.active?.job||g.history[0]?.job||null)
+    if(modal.querySelector('.vm-tag')&&(info.active?.phase!=='role'||info.active?.stopping||info.active?.job!==g.active?.job))dismiss()
+    if(modal.querySelector('[data-private]')&&(!info.active||info.active.stopping||info.active.phase!=='transfer'||info.active.transferStep!=='input'||info.active.job!==g.active?.job))dismiss()
     if(g.active&&!info.active){
       if(modal.open)return
       const last=g.active
@@ -1313,6 +1503,7 @@ async function poll(){
     }else if(info.active){
       const was=g.active
       g.active=info.active
+      if(g.provider==='vmos'&&info.leaseUntil){g.leaseUntil=info.leaseUntil;g.vmosSetup=info.vmosSetup}
       if(info.phone){
         g.phone=info.phone
         const oldPower=$('.phone-wrap .power')

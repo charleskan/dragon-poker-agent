@@ -86,9 +86,29 @@ def inventory(provider):
         raise Problem("請檢查自管裝置清單格式及檔案權限。", 409) from None
 
 
+def vmos_inventory():
+    if not settings.CLOUD:
+        raise Problem("VMOS 手機只可由雲端 Worker 處理。")
+    from .dispatch import vmos_catalogue
+    result = vmos_catalogue()
+    used = occupied()
+    choices = {
+        salted_hmac("drapo.vmos", d["key"], algorithm="sha256").hexdigest(): d
+        for d in result["devices"] if d["key"] not in used
+    }
+    return choices, result.get("offer")
+
+
 @api(admin=True)
 def devices(request):
     provider = request.GET.get("provider", "clousd")
+    if provider == "vmos":
+        choices, offer = vmos_inventory()
+        return {
+            "devices": [dict(id=k, label=v["label"], expires=v["expires"], provider="vmos")
+                        for k, v in choices.items()],
+            "offer": {k: offer[k] for k in ("price", "balance", "stock", "available")} if offer else None,
+        }
     return {
         "devices": [dict(id=k, label=v[1], provider=provider) for k, v in inventory(provider).items()]
     }
@@ -97,20 +117,28 @@ def devices(request):
 @api("POST", admin=True)
 def reserve(request, tid):
     data = request.data
-    if set(data) - {"revision", "device", "provider", "owner", "release", "replace", "grantOperator"}:
+    if set(data) - {"revision", "device", "provider", "owner", "release", "replace", "grantOperator", "switchVmos"}:
         raise Problem("只接受裝置和操作員資料，請在遊戲內輸入引繼資料。")
     release = data.get("release") is True
     replace = data.get("replace") is True
     create = data.get("device") == "new"
+    vmos = data.get("provider") == "vmos"
+    switch = data.get("switchVmos", False)
+    if type(switch) != bool or switch and (not vmos or release or replace):
+        raise Problem("請重新確認裝置切換。")
+    if vmos and (not settings.CLOUD or data.get("owner") != request.user.pk or release):
+        raise Problem("只有本次管理員可在雲端綁定 VMOS 手機。", 403)
     grant = data.get("grantOperator", False)
-    if type(grant) is not bool or grant and not create:
+    if type(grant) is not bool or grant and (not create or vmos):
         raise Problem("請核對新手機持有人的操作權限。")
-    if create and (data.get("provider") != "clousd" or replace or release):
+    if create and not vmos and (data.get("provider") != "clousd" or replace or release):
         raise Problem("只有未綁定的新租戶可以選擇自動建立 Clousd 手機。")
 
     def valid(t):
         if release:
             return not replace and t.can_release
+        if switch:
+            return t.can_switch_vmos
         if replace:
             return bool(t.signature and t.device and not t.reserved)
         return not (t.device or t.signature or t.original or t.reserved)
@@ -122,14 +150,31 @@ def reserve(request, tid):
     if not release:
         if type(data.get("owner")) != int or type(data.get("device")) != str:
             raise Problem("請選擇有操作權限的使用者和專屬裝置。")
-        device = (
-            (None, "Drapo JP " + secrets.token_hex(8))
-            if create
-            else inventory(data.get("provider")).get(data["device"])
-        )
+        if vmos:
+            choices, offer = vmos_inventory()
+            if create:
+                if not offer or not offer["available"] or offer["price"] != 100:
+                    raise Problem("VMOS 備份、庫存或餘額不足，未預留新機。", 409)
+                device = (None, "VMOS · 香港 V08 · " + secrets.token_hex(3))
+                lease = {"order": "dp" + secrets.token_hex(16), "template": offer["template"]}
+            else:
+                selected = choices.get(data["device"])
+                if not selected:
+                    raise Problem("未能核對專屬 VMOS 日租機，請重新整理。", 409)
+                device = (selected["key"], selected["label"])
+                lease = {"imported": True, "expires": selected["expires"]}
+        else:
+            device = (
+                (None, "Drapo JP " + secrets.token_hex(8))
+                if create
+                else inventory(data.get("provider")).get(data["device"])
+            )
         if not device:
             raise Problem("沒有此可用的裝置，請重新核對。", 409)
     with transaction.atomic():
+        if settings.CLOUD:
+            from .dispatch import lock
+            lock()
         t = tenant_for(request, tid, operate=True)
         check_version(t, data.get("revision"))
         if not valid(t):
@@ -145,6 +190,9 @@ def reserve(request, tid):
             t.handover.pop("cloud_key", None)
             t.handover.pop("managed_play", None)
             t.handover.pop("submitted", None)
+            t.handover.pop("vmos", None)
+            if previous.get("vmos"):
+                t.handover["vmos"] = previous["vmos"]
         else:
             owner = User.objects.filter(pk=data["owner"], is_active=True).first()
             if grant:
@@ -162,12 +210,24 @@ def reserve(request, tid):
                 raise Problem("請選擇獲授權操作此租戶的使用者。", 403)
             if device[0] in occupied():
                 raise Problem("此裝置已有其他角色或已預留。", 409)
+            if switch:
+                # An installation may have progressed farther than the dashboard knows.
+                # Park the old phone permanently, including its label, without deleting or wiping it.
+                if t.device:
+                    t.handover.setdefault("retired", []).append(t.device)
+                    t.handover.setdefault("parked", []).append({"label": t.label, "provider": t.provider})
+                for key in ("cloud_key", "submitted", "managed_play"):
+                    t.handover.pop(key, None)
+                audit(request.user, "保留未綁定的 Clousd 手機並切換至 VMOS", t)
             if replace:
-                t.handover["previous"] = dict(
-                    device=t.device, label=t.label, provider=t.provider, phone_state=t.phone_state
-                )
+                previous = dict(device=t.device, label=t.label, provider=t.provider, phone_state=t.phone_state)
+                if "vmos" in t.handover:
+                    previous["vmos"] = t.handover.pop("vmos")
+                t.handover["previous"] = previous
             t.handover["started"] = False
-            if create:
+            if vmos:
+                t.handover["vmos"] = lease
+            elif create:
                 # The public dashboard label and private idempotency key are unrelated.
                 t.handover["cloud_key"] = secrets.token_hex(16)
                 t.handover["managed_play"] = not settings.CLOUD
@@ -181,8 +241,8 @@ def reserve(request, tid):
         t.revision += 1
         t.save()
         event = (
-            "預留全新 Clousd 手機"
-            if create
+            "預留 VMOS 香港 V08"
+            if vmos else "預留全新 Clousd 手機" if create
             else "取消預留" if release else "預留換機裝置" if replace else "預留引繼裝置"
         )
         audit(request.user, event, t)

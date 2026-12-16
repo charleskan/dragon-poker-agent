@@ -1,0 +1,239 @@
+"""VMOS handoff and resume with bounded, verified UI operations."""
+import asyncio
+from base64 import b64encode
+import secrets
+import time
+
+import cv2 as cv
+from django.db import connections, transaction
+
+from drapo.registration import Unrecognized, recognize
+from drapo.stream import SessionGuard, require_foreground
+from .cloud_visit import CloudVisit
+from .game import stamp
+from .menus import Labels
+from .models import Job
+from .transfer_screen import rectangles
+from .vmos_panels import BUTTONS, header_image, seen
+from .vmos_route import V08Identity, fraction, identify
+from .vmos_transfer import Transfer
+
+
+class VmosLabels(Labels):
+    def home(self):
+        if seen(self.image, "home"):
+            return {"dungeon": (88, 966), "special": (266, 966), "cards": (225, 1145)}
+        return super().home()
+
+
+class VmosVisit(CloudVisit):
+    async def __call__(self, phone, args, stop):
+        budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
+        self.guard = SessionGuard(stop, budget)
+        self.cancel, self.phone, self.args = stop, phone, args
+        self.sequence = None
+        self.deck, self.sp = [], None
+        return await asyncio.to_thread(self._run)
+
+    def _run(self):
+        try:
+            return self.session()
+        finally:
+            connections.close_all()
+
+    def tap(self, frame, point):
+        self.check()
+        if not point or frame.seq != self.sequence or time.monotonic() - frame.captured > 8:
+            raise Unrecognized("未確認 VMOS 目前的按鈕，已停止。")
+        require_foreground(self.phone)
+        self.check()
+        reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame)
+        if not isinstance(reply, dict) or reply.get("seq", -1) <= frame.seq:
+            raise Unrecognized("未收到 VMOS 操作確認，沒有重送。")
+        self.sequence = reply["seq"]
+        self.pause(1.3)
+
+    def screen(self):
+        frame = self.capture()
+        # A full home contains a shop shortcut. Verify the three known home
+        # controls directly, without OCR of account data or promotional banners.
+        rows = [] if seen(frame.image, "home") else recognize(frame.image)
+        return frame, VmosLabels(frame.image, rows)
+
+    def manual(self, reason):
+        self.rental.update()
+        self.runner.current.pop("transferStep", None)
+        self.runner.current["checkDownload"] = self.runner.vmos_download
+        self.runner.current["alreadySent"] = bool(self.rental.lease.get("transfer_sent"))
+        self.update(reason + " 等候期間暫停讀取畫面，請在 VMOSCloud 核對原機。", phase="handoff")
+        end = min(time.monotonic() + 600, self.args.vmos_until)
+        while not self.enrol.wait(.25):
+            self.check()
+            if time.monotonic() >= end:
+                raise Unrecognized("已到等候上限，請稍後接續同一部 VMOS 手機。")
+        self.rental.update()
+        self.update("已收到持有人確認，正在核對遊戲畫面。", phase="login")
+        self.sequence = None
+
+    def advance(self):
+        """Only after owner confirmation or a verified transfer. No form or other prompt is tapped."""
+        sent = set()
+        end = min(self.args.vmos_until, time.monotonic() + 1200)
+        previous = None
+        unknown_since = time.monotonic()
+        while time.monotonic() < end:
+            frame = self.capture()
+            im = frame.image
+            if seen(im, "home"):
+                return
+            if rectangles(im):
+                raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
+            matches = [kind for kind in BUTTONS if seen(im, kind)]
+            if len(matches) != 1:
+                if time.monotonic() - unknown_since > (420 if "download" in sent else 55):
+                    raise Unrecognized("未能核對下一個畫面，請直接在 VMOSCloud 查看原機。")
+                previous = None
+                self.pause(3)
+                continue
+            kind, = matches
+            if kind != previous:
+                previous = kind
+                self.pause(.6)
+                continue
+            if kind in sent:
+                raise Unrecognized("相同提示仍在畫面上，沒有重送。")
+            if kind != "title" and not self.runner.vmos_download:
+                raise Unrecognized("請直接在 VMOSCloud 處理登入提示。")
+            if kind == "download":
+                self.rental.update(download_sent=True, event="確認一次已核對的 923 MB 資源下載")
+                self.update("已核對 923 MB 下載提示，正在等候遊戲資料。", phase="download")
+            else:
+                self.rental.update()
+            self.tap(frame, BUTTONS[kind])
+            sent.add(kind)
+            previous = None
+            unknown_since = time.monotonic()
+        raise Unrecognized("VMOS 遊戲載入已達等候上限。")
+
+    def confirm_tag(self, tag):
+        """A first registration can require the assigned admin to transcribe the actual HUD.
+
+        This is never called for replacements or for any subsequent operation.
+        The strip is removed when the worker consumes the response or loses its lease.
+        """
+        self.rental.update()
+        runner = self.runner
+        until = min(time.monotonic() + 180, self.args.vmos_until)
+        token = secrets.token_hex(16)
+        rows = Job.objects.filter(pk=runner.job_id, execution=runner.execution)
+        with transaction.atomic():
+            job = rows.select_for_update().get(active=True, stop="")
+            job.options["roleCheck"] = dict(token=token, tag=b64encode(tag.raw).decode("ascii"),
+                                            revision=runner.tenant.revision, device=runner.tenant.device,
+                                            expires=time.time()+until-time.monotonic())
+            job.save(update_fields=["options"])
+        try:
+            self.update("角色名稱未能自動辨認。請核對遊戲顯示的名稱。", phase="role")
+            while time.monotonic() < until:
+                self.pause(1)
+                options = rows.filter(active=True, stop="").values_list("options", flat=True).first()
+                check = (options or {}).get("roleCheck", {})
+                if check.get("token") != token:
+                    break
+                if check.get("approved") is True:
+                    self.rental.update()
+                    return
+            raise Unrecognized("未能確認角色名稱，沒有綁定。")
+        finally:
+            with transaction.atomic():
+                job = rows.select_for_update().first()
+                if job and job.options.pop("roleCheck", None):
+                    job.save(update_fields=["options"])
+
+    def home_pair(self):
+        first = self.capture()
+        self.pause(.35)
+        second = self.capture()
+        if not all(seen(f.image, "home") for f in (first, second)):
+            raise Unrecognized("請停在指定角色的遊戲首頁。")
+        tag = self.identity or V08Identity.capture(first.image)
+        if not all(tag.owns(f.image) for f in (first, second)):
+            raise Unrecognized("角色畫面與原有登記不符，沒有繼續。")
+        return tag, first, second
+
+    def bind(self):
+        from .imports import matches_name
+
+        self.pause(2)
+        automatic = self.runner.vmos_transfer
+        if automatic:
+            try:
+                Transfer(self).run()
+            except Unrecognized:
+                self.check()
+                if self.runner.current.get("transferStep") or self.rental.lease.get("transfer_sent"):
+                    raise
+                automatic = False
+        if not automatic:
+            self.manual("請在 VMOS 原機完成遊戲登入，核對指定角色後確認。")
+        if automatic or self.runner.vmos_download:
+            try:
+                self.advance()
+            except Unrecognized:
+                self.check()
+                self.runner.vmos_download = False
+                self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
+        tag, first, second = self.home_pair()
+        if self.identity is None and not all(matches_name(header_image(f.image), self.character)
+                                             for f in (first, second)):
+            self.confirm_tag(tag)
+        self.identity = tag
+        self.rental.update()
+        _, _, fresh = self.home_pair()
+        self.remember(fresh)
+
+    def remember(self, frame):
+        self.images = [frame.image]
+        self.at = stamp()
+        self.window.reset(time.monotonic())
+        self.update("已核對 VMOS 專屬角色首頁。", phase="login")
+
+    def login(self):
+        self.pause(2)
+        frame = self.capture()
+        page = identify(frame.image)
+        if page and page[0] in ("everyone", "stage", "area", "scroll") and self.identity.owns(frame.image):
+            # The home shortcut is the same on these verified menus. Check twice.
+            self.pause(.4)
+            follow = self.capture()
+            if identify(follow.image) != page or not self.identity.owns(follow.image):
+                raise Unrecognized("選單或角色已改變。")
+            self.tap(follow, (44, 1145))
+            self.pause(2)
+        elif seen(frame.image, "title"):
+            self.pause(.4)
+            follow = self.capture()
+            if not seen(follow.image, "title"):
+                raise Unrecognized("遊戲標題頁已改變。")
+            self.tap(follow, BUTTONS["title"])
+            self.pause(7)
+        _, _, fresh = self.home_pair()
+        self.remember(fresh)
+
+    def read(self):
+        if not self.images:
+            raise Unrecognized("沒有核對到 VMOS 首頁。")
+        raw = self.images
+        self.images = [header_image(raw[0])]
+        try:
+            result = super().read()
+        except Unrecognized:
+            result = {}
+        finally:
+            self.images = raw
+        value = fraction(raw[0])
+        if value:
+            result.update(stp=value[0], capacity=value[1])
+        if not result:
+            raise Unrecognized("VMOS 首頁資料未能辨認。")
+        return result

@@ -26,6 +26,9 @@ scripts/**
 !scripts/farm.py
 !scripts/play_session.py
 !scripts/google_play.py
+!scripts/vmos_android.py
+!scripts/vmos_clipboard.py
+!scripts/vmos_askpass
 !desktop/
 desktop/**
 !desktop/scenes.js
@@ -33,4 +36,5 @@ desktop/**
 model/**
 !model/pve.npz
 !model/skills.npz
+!model/vmos_labels.json
 **/__pycache__/
