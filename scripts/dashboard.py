@@ -410,7 +410,9 @@ class Panel:
             result,message='error',describe_error(e)
             if mode=='run' and d['phase'] not in ('off','check'):
                 self.set_device('unknown')
-                if not isinstance(e,StartRejected) and getattr(getattr(self,'tenant',None),'provider',None)!='adb':
+                if getattr(getattr(self,'tenant',None),'provider',None)=='vmos':
+                    message='VMOS 工作中斷，請在 VMOSCloud 核對原機及 ADB 狀態。'
+                elif not isinstance(e,StartRejected) and getattr(getattr(self,'tenant',None),'provider',None)!='adb':
                     message+='。未核對關機，請查看 Clousd 裝置頁'
         # A failed pre-flight can have a cached "stopped" from a previous run.
         # Never present that stale value as a shutdown verified this time.

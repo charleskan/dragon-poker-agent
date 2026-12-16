@@ -33,7 +33,7 @@ def main():
     component = os.environ.get("DRAPO_COMPONENT")
     if component not in ("web", "worker") or os.environ.get("DRAPO_TESTING"):
         raise RuntimeError("Expected a production component")
-    worker_keys = ("CLOUSD_API_KEY", "VMOS_ACCESS_KEY", "VMOS_SECRET_KEY")
+    worker_keys = ("CLOUSD_API_KEY", "VMOS_ACCESS_KEY", "VMOS_SECRET_KEY", "VMOS_CREDENTIALS")
     if (component == "web" and any(k in os.environ for k in worker_keys) or
             component == "worker" and any(k in os.environ for k in ("DRAPO_INITIAL_ADMIN", "DJANGO_SECRET_KEY"))):
         raise RuntimeError("Mixed credential scopes")
@@ -41,6 +41,12 @@ def main():
     import django
     django.setup()
     if component == "worker":
+        if sys.argv[1:] == ["vmos-check"]:
+            from .vmos_runtime import check_worker
+            check_worker()
+            return
+        if sys.argv[1:]:
+            raise RuntimeError("Unknown worker command")
         from . import dispatch
         dispatch.main()
         return

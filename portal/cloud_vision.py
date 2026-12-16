@@ -203,7 +203,11 @@ class CloudRoute:
 
 def connect(runner, args, visit):
     runner.memory = memory = Memory(runner.tenant, runner.router.counts)
-    args.visual_route = args.calibrated = CloudRoute(memory, args.identity, args.quest_entry)
+    route = CloudRoute
+    if runner.tenant.provider == "vmos":
+        from .vmos_route import V08Route
+        route = V08Route
+    args.visual_route = args.calibrated = route(memory, args.identity, args.quest_entry)
     if visit:
         visit.memory = memory
     return visit

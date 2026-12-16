@@ -26,13 +26,17 @@ def _interrupted(row):
     jobs = Job.objects.filter(active=True)
     live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
     Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
-    jobs.update(active=False, result="error", updated=timezone.now(),
-                detail={"message": "雲端工作中斷，沒有重送。請核對 Clousd 電源狀態。"})
+    jobs.update(active=False, result="error", options={}, updated=timezone.now(),
+                detail={"message": "雲端工作中斷，沒有重送。請核對原機的電源及連線狀態。"})
     row.execution = ""
     if row.inventory_pending:
         row.inventory = None
         row.inventory_at = timezone.now()
         row.inventory_pending = False
+    if row.vmos_pending:
+        row.vmos_inventory = None
+        row.vmos_at = timezone.now()
+        row.vmos_pending = False
     row.save()
 
 
@@ -66,7 +70,7 @@ def invoke():
 def wake():
     with transaction.atomic():
         row = lock()
-        if row.execution or not (row.inventory_pending or Job.objects.filter(active=True, execution="").exists()):
+        if row.execution or not (row.inventory_pending or row.vmos_pending or Job.objects.filter(active=True, execution="").exists()):
             return
         row.execution = "starting"
         row.updated = timezone.now()
@@ -105,6 +109,42 @@ def devices():
     raise Problem("雲端工作仍在啟動，請稍後再查看手機清單。", 503)
 
 
+def vmos_catalogue():
+    """The two provider caches and failure signals cannot satisfy each other's requests."""
+    check_heartbeat()
+    with transaction.atomic():
+        row = lock()
+        if (row.vmos_inventory is not None and row.vmos_at and
+                row.vmos_at > timezone.now() - timedelta(seconds=20)):
+            return row.vmos_inventory
+        row.vmos_pending = True
+        row.save(update_fields=["vmos_pending"])
+    wake()
+    until = monotonic() + 65
+    while monotonic() < until:
+        sleep(1)
+        row = Dispatch.objects.get(pk=1)
+        if not row.vmos_pending:
+            if row.vmos_inventory is None:
+                raise Problem("未能讀取 VMOSCloud，沒有租機。請核對 Worker 的 VMOS 設定。", 502)
+            return row.vmos_inventory
+    raise Problem("仍在核對 VMOS 庫存，請稍後再試。", 503)
+
+
+def read_vmos(execution):
+    from .vmos_runtime import Client
+
+    try:
+        try:
+            result = Client.worker().catalogue()
+        except Exception:
+            result = None
+        Dispatch.objects.filter(pk=1, execution=execution, vmos_pending=True).update(
+            vmos_inventory=result, vmos_pending=False, vmos_at=timezone.now())
+    finally:
+        connections.close_all()
+
+
 def read_inventory():
     from drapo.device import Clousd, api_key
 
@@ -129,7 +169,10 @@ def stop(job_id, how):
 def _can_start(job):
     t = job.tenant
     return (not job.stop and job.actor and job.actor.is_active and allowed(job.actor, t)
-            and t.provider == "clousd" and t.revision == job.options.get("revision")
+            and t.provider in ("clousd", "vmos") and t.revision == job.options.get("revision")
+            and (t.provider != "vmos" or (bool(t.handover.get("vmos"))
+                 and (job.action != "link" or job.actor.is_superuser)
+                 and job.options.get("rentVmos", False) is (job.action == "link" and t.vmos_setup == "new")))
             and (job.action != "link" or (t.reserved and t.enrollee_id == job.actor_id)))
 
 
@@ -166,6 +209,9 @@ def _launch(job):
             validate_choice(job.tenant, choice, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
+        runner.execution = job.execution
+        runner.vmos_transfer = opts.get("vmosTransfer") is True
+        runner.vmos_download = opts.get("vmosDownload") is True
         job.refresh_from_db(fields=["active", "stop"])
         if not job.active or job.stop:
             raise Problem("已取消工作。")
@@ -203,6 +249,7 @@ def serve(execution, shutdown, *, pause=1):
         row.updated = timezone.now()
         row.save(update_fields=["execution", "updated"])
     active = {}
+    catalogue = None
     until = monotonic() + 21600 - 120  # reserve cleanup time before Cloud Run SIGTERM
     try:
         while not shutdown.is_set() and monotonic() < until:
@@ -212,7 +259,7 @@ def serve(execution, shutdown, *, pause=1):
                     del active[pk]
                     # A runner may fail outside normal error handling. Never reclaim its work.
                     Job.objects.filter(pk=pk, active=True, execution=execution).update(
-                        active=False, result="error", updated=timezone.now(),
+                        active=False, result="error", options={}, updated=timezone.now(),
                         detail={"message": "工作意外結束，請核對手機電源狀態。"})
             with transaction.atomic():
                 row = lock()
@@ -220,7 +267,8 @@ def serve(execution, shutdown, *, pause=1):
                     return
                 pending = _claim(execution, max(0, 4-len(active)))
                 inventory = row.inventory_pending
-                if not pending and not inventory and not active:
+                vmos = row.vmos_pending
+                if not pending and not inventory and not active and not vmos:
                     row.execution = ""
                     row.save(update_fields=["execution"])
                     return
@@ -235,6 +283,10 @@ def serve(execution, shutdown, *, pause=1):
                     active[job.pk] = entry
             if active:
                 _commands(active, execution)
+            if vmos and (catalogue is None or not catalogue.is_alive()):
+                # Slow inventory HTTP calls must not delay job cancellation or heartbeats.
+                catalogue = Thread(target=read_vmos, args=(execution,), name="VMOS inventory")
+                catalogue.start()
             if inventory:
                 Dispatch.objects.filter(pk=1, execution=execution).update(
                     inventory=read_inventory(), inventory_pending=False, inventory_at=timezone.now())
@@ -244,6 +296,8 @@ def serve(execution, shutdown, *, pause=1):
             runner.stop.set()
         for _, thread in active.values():
             thread.join()
+        if catalogue:
+            catalogue.join()
         with transaction.atomic():
             row = lock()
             if row.execution == execution:

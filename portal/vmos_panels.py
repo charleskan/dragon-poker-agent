@@ -1,0 +1,116 @@
+"""Layout checks for the dedicated HK Android 13 V08 (720x1600, normalized to 540x1200).
+
+Only non-personal button and heading fingerprints are packaged. No character,
+balance, account, party, card or full screenshot is part of the calibration.
+"""
+from functools import lru_cache
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
+
+import cv2 as cv
+import numpy as np
+
+from drapo.stamina import recognize
+from .menus import normalize
+
+# Each cue needs every region, in the same frame. Regions on either side of a
+# changing banner/number deliberately exclude the dynamic content.
+BOXES = {
+    "home": ((20, 950, 146, 39), (198, 939, 140, 46), (190, 1130, 66, 33)),
+    "everyone": ((125, 288, 267, 40), (108, 421, 305, 39), (53, 557, 412, 43)),
+    "areas": ((280, 118, 176, 51), (51, 209, 158, 35), (67, 670, 127, 25)),
+    "beginner": ((270, 1026, 103, 21), (270, 1048, 82, 25)),
+    "stage": ((270, 201, 111, 48), (273, 273, 154, 22), (273, 273, 33, 22),
+              (334, 321, 143, 24), (368, 322, 14, 21)),
+    "depart": ((178, 164, 183, 28), (356, 651, 108, 52), (207, 206, 126, 26), (222, 655, 102, 48)),
+    "clear": ((61, 422, 419, 44), (174, 422, 163, 44)),
+    "results": ((34, 156, 99, 22), (165, 1100, 208, 47), (266, 529, 138, 24)),
+    "title": ((272, 670, 189, 24), (86, 580, 327, 84)),
+    "bonus": ((305, 715, 184, 31), (44, 140, 449, 47), (160, 215, 143, 31)),
+    "reward": ((73, 418, 390, 61), (155, 516, 206, 92), (155, 618, 201, 90), (149, 759, 235, 83)),
+    "ticket": ((80, 515, 379, 25), (90, 461, 345, 48), (155, 565, 241, 86),
+               (251, 622, 47, 26), (150, 708, 231, 83)),
+    "notice": ((118, 391, 291, 111), (120, 668, 277, 129), (473, 353, 42, 41)),
+    "reminder": ((180, 520, 178, 23), (138, 559, 267, 88), (219, 656, 108, 51)),
+    "milestone": ((225, 520, 90, 25), (152, 570, 235, 65), (220, 657, 104, 49)),
+}
+# The data download is stricter. Hash the exact approved text, including the
+# entire size row (923 MB), title, Cancel and OK. One changed digit is a miss.
+DOWNLOAD = ((134, 484, 270, 77), (299, 622, 103, 49), (184, 575, 178, 33),
+            (127, 624, 111, 48), (208, 438, 133, 23))
+BUTTONS = {"title": (250, 622), "download": (350, 647), "bonus": (397, 730), "reward": (266, 800),
+           "ticket": (265, 749), "notice": (494, 373), "reminder": (273, 681), "milestone": (272, 682)}
+
+
+def crop(im, box):
+    x, y, w, h = box
+    return im[y:y+h, x:x+w]
+
+
+def digest(im):
+    return sha256(b"".join(crop(im, b).tobytes() for b in DOWNLOAD)).hexdigest()
+
+
+def feature(region):
+    """Directional differences plus brightness and contrast. No recoverable label pixels."""
+    gray = cv.cvtColor(region, cv.COLOR_BGR2GRAY)
+    small = cv.resize(gray, (17, 9), interpolation=cv.INTER_AREA).astype(np.int16)
+    edge = np.concatenate((np.diff(small, axis=1)[:-1], np.diff(small, axis=0)[:, :-1]))
+    bits = np.packbits(np.stack((edge > 7, edge < -7))).tobytes().hex()
+    return [*map(round, cv.mean(region)[:3]), round(gray.std()), bits]
+
+
+@lru_cache(maxsize=1)
+def patterns():
+    return json.loads((Path(__file__).resolve().parents[1] / "model/vmos_labels.json").read_text())
+
+
+def same(a, b):
+    return (max(abs(a[i] - b[i]) for i in range(4)) < 13 and
+            (int(a[4], 16) ^ int(b[4], 16)).bit_count() <= 34)
+
+
+def seen(im, name):
+    if im.shape != (1200, 540, 3):
+        return False
+    if name == "download":
+        return digest(im) == patterns()["download"]
+    boxes, expected = BOXES[name], patterns()[name]
+    return bool(boxes and len(boxes) == len(expected) and
+                all(same(feature(crop(im, box)), ref) for box, ref in zip(boxes, expected)))
+
+
+def header_image(image):
+    im = normalize(image)
+    aligned = im.copy()
+    aligned[:100] = im[9:109]
+    aligned[35:55, 18:126] = im[43:63, 18:126]
+    return aligned
+
+
+def fraction(image):
+    """Use multiple reads on the actual STP strip. Never infer a balance from a full bar."""
+    im = header_image(image)
+    value = recognize(im)
+    if value:
+        return value
+    part = im[72:89, 280:394].min(axis=2)
+    found = []
+    for threshold in (158, 160, 163):
+        mask = np.uint8(part >= threshold) * 255
+        x, y, w, h = cv.boundingRect(mask)
+        if not (38 <= w <= 110 and 11 <= h <= 16):
+            continue
+        large = cv.resize(255-mask[y:y+h, x:x+w], None, fx=7, fy=7, interpolation=cv.INTER_CUBIC)
+        data = cv.copyMakeBorder(large, 35, 35, 35, 35, cv.BORDER_CONSTANT, value=255)
+        reply = subprocess.run(["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "8",
+                                "-c", "tessedit_char_whitelist=0123456789/"],
+                               input=cv.imencode(".png", data)[1].tobytes(), capture_output=True, timeout=3,
+                               check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1"})
+        match = re.fullmatch(rb"(0|[1-9]\d{0,3})/([1-9]\d{1,3})", reply.stdout.strip())
+        if match:
+            found.append(tuple(map(int, match.groups())))
+    return found[0] if len(found) == 3 and len(set(found)) == 1 else None

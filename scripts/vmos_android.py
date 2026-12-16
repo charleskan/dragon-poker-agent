@@ -1,21 +1,49 @@
-"""ADB forwarding in a dedicated container, only for the freshly ordered device."""
+"""Short-lived, loopback-only VMOS tunnels for local trials and Cloud Run workers."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import ipaddress
 import os
 from pathlib import Path
 import re
+from queue import LifoQueue
 import subprocess
 import tempfile
 import threading
 import time
 
 from drapo.adb_runtime import Android
-from scripts.vmos_trial import require
+from portal.vmos import require
+
+
+_ports = LifoQueue()
+for _port in range(18575, 18571, -1):
+    _ports.put(_port)
+_adb_start = threading.Lock()
+
+
+@contextmanager
+def local_port():
+    port = _ports.get_nowait()
+    try:
+        yield port
+    finally:
+        _ports.put(port)
+
+
+def child_env():
+    return {k: os.environ[k] for k in ("HOME", "LANG", "PATH", "TMPDIR") if k in os.environ}
 
 
 class V08(Android):
     """Pipe Android's native H.264 output to the existing newest-frame loop."""
+
+    deadline = None
+
+    def cmd(self, *args):
+        if self.deadline and time.monotonic() >= self.deadline:
+            raise TimeoutError("VMOS lease ending")
+        return subprocess.run([self.bin, "-s", self.name, *map(str, args)],
+                              capture_output=True, check=True, timeout=8, env=child_env()).stdout
 
     @asynccontextmanager
     async def video(self):
@@ -29,7 +57,7 @@ class V08(Android):
         proc = subprocess.Popen(
             [self.bin, "-s", self.name, "exec-out", "screenrecord", "--output-format=h264",
              "--size", "540x1200", "--bit-rate", "5000000", "--time-limit", "175", "-"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=child_env(),
         )
         finished = threading.Event()
 
@@ -81,7 +109,7 @@ class V08(Android):
             proc.stdout.close()
 
 
-def tunnel_args(info, pad):
+def tunnel_args(info, pad, port_local=18572, known_hosts="/trial/known_hosts"):
     if isinstance(info, list):
         info, = info
     require(info["padCode"] == pad and info["enable"] is True)
@@ -94,28 +122,31 @@ def tunnel_args(info, pad):
     require(ipaddress.IPv4Address(host).is_global and 0 < int(port) <= 65535 and
             0 < int(target) <= 65535 and re.fullmatch(r"[!-~]{8,4096}", info["key"]))
     return (["ssh", "-F", "/dev/null", "-N", "-T", "-o", "ExitOnForwardFailure=yes",
-             "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/trial/known_hosts",
+             "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}",
              "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PreferredAuthentications=password",
              "-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=12",
-             "-o", "ServerAliveInterval=15", "-p", port, "-L", f"127.0.0.1:18572:{remote}:{target}",
+             "-o", "ServerAliveInterval=15", "-p", port, "-L", f"127.0.0.1:{port_local}:{remote}:{target}",
              user+"@"+host], info["key"])
 
 
 def adb(*args):
-    return subprocess.run(["adb", *args], check=True, capture_output=True, timeout=14).stdout
+    return subprocess.run(["adb", *args], check=True, capture_output=True, timeout=14, env=child_env()).stdout
 
 
 @contextmanager
-def tunnel(info, pad):
-    args, secret = tunnel_args(info, pad)
-    serial = "127.0.0.1:18572"
-    with tempfile.TemporaryDirectory() as folder:
+def tunnel(info, pad, *, production=False):
+    with local_port() as port, tempfile.TemporaryDirectory() as folder:
+        hosts = str(Path(folder)/"known_hosts") if production else "/trial/known_hosts"
+        args, secret = tunnel_args(info, pad, port, hosts)
+        serial = f"127.0.0.1:{port}"
+        with _adb_start:
+            adb("start-server")
         key = Path(folder)/"key"
         key.write_text(secret+"\n")
         helper = Path(__file__).with_name("vmos_askpass")
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, start_new_session=True,
-                                env=dict(os.environ, SSH_ASKPASS=str(helper),VMOS_SSH_PASSFILE=str(key),
+                                env=dict(child_env(), SSH_ASKPASS=str(helper),VMOS_SSH_PASSFILE=str(key),
                                          SSH_ASKPASS_REQUIRE="force", DISPLAY=":0"))
         try:
             for _ in range(15):
@@ -147,19 +178,23 @@ def tunnel(info, pad):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            subprocess.run(["adb","disconnect",serial],timeout=8,capture_output=True)
+            proc.stderr.close()
+            subprocess.run(["adb","disconnect",serial],timeout=8,capture_output=True,env=child_env())
 
 
 @contextmanager
-def connect(trial, report, *, preserve_geometry=False):
+def connect(trial, report, *, preserve_geometry=False, production=False):
     trial.ready()
     pad = trial.pad
     report("正在為已核對的 V08 建立專用 ADB 連線。")
     try:
         trial.post("openOnlineAdb", padCodes=[pad], openStatus=1)
-        time.sleep(4)
-        info = trial.post("adb", padCode=pad, enable=True, expireMinutes=1440)
-        with tunnel(info,pad) as phone:
+        if production:
+            require(not trial.stop.wait(4))
+        else:
+            time.sleep(4)
+        info = trial.post("adb", padCode=pad, enable=True, expireMinutes=360 if production else 1440)
+        with tunnel(info, pad, production=production) as phone:
             phone.pin()
             report("正在核對遊戲安裝狀態和 720 × 1600 畫面。")
             if not preserve_geometry and not phone.cmd("shell","wm","size").strip().endswith(b"720x1600"):
@@ -167,7 +202,8 @@ def connect(trial, report, *, preserve_geometry=False):
             time.sleep(3)
             phone.ready()
             require(phone.size == (720,1600))
-            phone.image()
+            if not production:
+                phone.image()
             yield phone
     finally:
         try:

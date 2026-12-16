@@ -1,0 +1,439 @@
+"""Offline VMOS production contracts, including the real web-to-worker queue."""
+import base64
+from datetime import timedelta
+import json
+import os
+from threading import Event
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+import cv2 as cv
+import numpy as np
+from django.db import transaction
+from django.test import TestCase, TransactionTestCase, override_settings
+from django.utils import timezone
+
+from drapo.registration import Unrecognized
+from scripts.vmos_android import connect, local_port
+from . import dispatch, jobs
+from .imports import occupied
+from .models import Audit, Dispatch, Job, Tenant
+from .providers import PROVIDERS
+from .provision import SetupError
+from .tests import fixtures, launch_data, send, synthetic_identity, url
+from .views import compact
+from .vmos import DayOffer, InventoryError, device_key
+from .vmos_delivery import Delivery
+from .vmos_panels import BOXES, patterns, seen
+from .vmos_route import V08Identity
+from .vmos_runtime import Client, Rental, VMOS, daily, expiry
+
+DEVICES = "/api/admin/devices?provider=vmos"
+
+
+def pad(code="authorized-child", **changes):
+    start = int(time.time()) * 1000
+    return dict(dict(userId=101, padCode=code, equipmentId="eq-" + code, createTime=start,
+                     signExpirationTime=start+86400000, configId=4, configName="V08", androidVersion="13",
+                     shareStatus="not_sharing", authorizeStatus="unauthorized", countryCode="HK",
+                     isTrialEquipment=False, monthTransferSwitch=False, status=1), **changes)
+
+
+class Offline(Client):
+    def __init__(self):
+        super().__init__("unused", "synthetic")
+        self.child = pad()
+        self.imports = {device_key(self.child)}
+        self.backup = "backup-never-in-ui"
+        self.master = pad("master", signExpirationTime=self.child["signExpirationTime"]+86400000*29)
+        self.other = pad("other")
+        self.rows = [self.master, self.child, self.other]
+        self.created = pad("new")
+        self.price = 100
+        self.submissions = []
+        self.lost_order = self.lost_restore = self.lost_ack = False
+        self.recovery = 0
+        self.stop = Mock(is_set=lambda: False, wait=lambda seconds: False)
+
+    def _request(self, *args):
+        raise AssertionError("unexpected provider call")
+
+    def verify_backup(self, name):
+        return self.backup
+
+    def day_offer(self):
+        return DayOffer(13, self.price, 540, True)
+
+    def lookup(self, order):
+        self.recovery += 1
+        if self.lost_order:
+            raise InventoryError()
+        return dict(customOrderNo=order, orders=[dict(goodNum=1, payPrice=100, orderStatus=1)],
+                    equipmentList=[{"equipmentId": self.created["equipmentId"], "padCode": self.created["padCode"]}])
+
+    def post(self, name, **data):
+        if name == "userPadList":
+            return self.rows
+        if name == "padDetails":
+            return {"pageData": [dict(padCode=data["padCodes"][0], padStatus=10, online=1)]}
+        if name == "createMoneyOrder":
+            self.submissions.append((name, data))
+            self.rows.append(self.created)
+            if self.lost_ack or self.lost_order:
+                raise InventoryError()
+            return self.lookup(data["customOrderNo"])
+        if name == "clonePadBackup":
+            self.submissions.append((name, data))
+            if self.lost_restore:
+                raise InventoryError()
+            return {"batchId": "original-batch"}
+        if name == "queryBackupBatch" and data == {"batchId": "original-batch"}:
+            return dict(taskStatus=2, successCount=1,
+                        items=[dict(status=2, padCode=self.created["padCode"], backupId=self.backup)])
+        raise AssertionError(name)
+
+
+class Contracts(TestCase):
+    def test_credentials_worker_only(self):
+        config = json.dumps(dict(access="account", secret="secret", backup="backup", imports=[]))
+        with patch.dict(os.environ, DRAPO_COMPONENT="web", DRAPO_TESTING="", VMOS_CREDENTIALS=config):
+            with self.assertRaises(InventoryError):
+                Client.worker()
+            from .cloud import main
+            with self.assertRaisesRegex(RuntimeError, "Mixed credential scopes"):
+                main()
+        with patch.dict(os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=config):
+            self.assertEqual(Client.worker().backup, "backup")
+        self.assertIs(PROVIDERS["vmos"], VMOS)
+
+    def test_only_pinned_unshared_daily_on_same_lease(self):
+        c = Offline()
+        row, = c.catalogue()["devices"]
+        self.assertEqual(row["key"], device_key(c.child))
+        for key, value in dict(isTrialEquipment=True, shareStatus="shared", authorizeStatus="authorized",
+                               configId=3, configName="T04", countryCode="JP", monthTransferSwitch=True,
+                               androidVersion="14", signExpirationTime=1).items():
+            self.assertFalse(daily(dict(c.child, **{key: value})))
+        for k in ("userId", "padCode", "equipmentId", "createTime", "signExpirationTime"):
+            self.assertNotEqual(device_key(c.child), device_key(dict(c.child, **{k: "changed"})))
+        c.price = 101
+        self.assertIsNone(c.catalogue()["offer"])
+        self.assertEqual(len(c.catalogue()["devices"]), 1)
+        c.rows.append(dict(c.child, padCode="conflict"))
+        with self.assertRaises(InventoryError):
+            c.catalogue()
+
+    def test_failed_connection_still_closes_both_adb_endpoints(self):
+        client = Mock(pad="only-this-child")
+        client.stop.wait.return_value = False
+        client.post.side_effect = [None, InventoryError(), None, None]
+        with self.assertRaises(InventoryError), connect(client, Mock(), production=True):
+            self.fail("failed ADB must not yield a device")
+        self.assertEqual(client.post.call_args_list, [
+            call("openOnlineAdb", padCodes=[client.pad], openStatus=1),
+            call("adb", padCode=client.pad, enable=True, expireMinutes=360),
+            call("adb", padCode=client.pad, enable=False),
+            call("openOnlineAdb", padCodes=[client.pad], openStatus=0),
+        ])
+
+    def test_independent_loopbacks_and_no_blank_cue(self):
+        with local_port() as a, local_port() as b, local_port() as c, local_port() as d:
+            self.assertEqual(len({a, b, c, d}), 4)
+        with local_port() as again:
+            self.assertIn(again, (a, b, c, d))
+        self.assertEqual(set(patterns()), set(BOXES) | {"download"})
+        image = np.zeros((1200, 540, 3), np.uint8)
+        self.assertFalse(any(seen(image, kind) for kind in patterns()))
+        with self.assertRaises(Unrecognized):
+            V08Identity.capture(image)
+        expected = synthetic_identity()
+        image[43:63, 18:126] = cv.cvtColor(expected.label, cv.COLOR_GRAY2BGR)
+        self.assertTrue(V08Identity(expected.raw).owns(image))
+        self.assertFalse(V08Identity(expected.raw).owns(np.roll(image, 9, axis=0)))
+
+
+@override_settings(CLOUD=True, LOCAL=False)
+class ConsoleTests(TestCase):
+    def setUp(self):
+        fixtures(self)
+        self.cloud = Offline()
+        self.inventory = self.enterContext(patch("portal.dispatch.vmos_catalogue", side_effect=self.cloud.catalogue))
+        self.invoke = self.enterContext(patch("portal.dispatch.invoke"))
+
+    def reserve(self, existing=False, tenant=None, **kw):
+        t = tenant or self.t
+        option = self.admin.get(DEVICES).json()["devices"][0]["id"] if existing else "new"
+        body = dict(revision=t.revision, owner=self.owner.pk, provider="vmos", device=option)
+        response = send(self.admin, url(t, "reserve"), {**body, **kw})
+        t.refresh_from_db()
+        return response
+
+    def start(self, **opts):
+        data = launch_data(self.t, "link", confirmed=True, rentVmos=self.t.vmos_setup == "new", **opts)
+        response = send(self.admin, url(self.t, "launch"), data)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(send(self.admin, url(self.t, "launch"), data).json()["job"], response.json()["job"])
+        with transaction.atomic():
+            job, = dispatch._claim("offline", 4)
+        self.t.refresh_from_db()
+        runner = SimpleNamespace(stop=self.cloud.stop, action="link", job_id=job.pk, update=Mock(),
+                                 tenant=self.t, new_identity=synthetic_identity(), activities=None, quests={})
+        return job, Rental(self.t, runner, self.cloud)
+
+    def test_admin_only_opaque_inventory(self):
+        self.assertEqual(self.client.get(DEVICES).status_code, 403)
+        self.inventory.assert_not_called()
+        response = self.admin.get(DEVICES)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["devices"]), 1)
+        self.assertEqual(response.json()["offer"]["price"], 100)
+        for text in (self.cloud.backup, "master", "template", "equipmentId",
+                     self.cloud.child["padCode"], device_key(self.cloud.child)):
+            self.assertNotIn(text, str(response.json()))
+        self.assertEqual(self.reserve(owner=self.u.pk).status_code, 403)
+        self.assertEqual(self.reserve(device=device_key(self.cloud.other)).status_code, 409)
+        self.assertFalse(self.t.reserved)
+
+    def test_switch_preserves_stopped_clousd_and_reservation_does_not_charge(self):
+        self.t.device, self.t.label = "old", "old-clousd"
+        self.t.handover = {"cloud_key": "original", "started": True, "submitted": True}
+        self.t.save()
+        self.assertTrue(compact(self.t, self.owner)["canSwitchVmos"])
+        self.assertEqual(self.reserve().status_code, 409)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="link")
+        self.assertEqual(self.reserve(switchVmos=True).status_code, 409)
+        job.active = False
+        job.save()
+        self.t.phone_state = {"state": "unknown"}
+        self.t.save()
+        self.assertEqual(self.reserve(switchVmos=True).status_code, 409)
+        self.t.phone_state = {"state": "stopped"}
+        self.t.save()
+        self.assertEqual(self.reserve(switchVmos=True).status_code, 200)
+        self.assertEqual(self.t.vmos_setup, "new")
+        self.assertIn("old", occupied())
+        self.assertFalse(self.t.cloud_setup)
+        self.assertNotIn("cloud_key", self.t.handover)
+        self.assertFalse(self.cloud.submissions)
+        self.invoke.assert_not_called()
+        self.assertEqual(send(self.admin, url(self.t, "reserve"),
+                              dict(release=True, revision=self.t.revision)).status_code, 200)
+        self.assertIn("old", occupied())
+
+    def test_existing_never_orders_clones_or_transfers(self):
+        self.assertEqual(self.reserve(True).status_code, 200)
+        self.assertEqual(self.t.vmos_setup, "existing")
+        self.assertFalse(self.admin.get(DEVICES).json()["devices"])
+        for extra in ({"rentVmos": True}, {"vmosTransfer": True}, {"vmosDownload": True}, {"createCloud": True}):
+            data = launch_data(self.t, "link", confirmed=True, **extra)
+            self.assertEqual(send(self.admin, url(self.t, "launch"), data).status_code, 400)
+        job, rental = self.start()
+        rental.prepare()
+        self.assertFalse(self.cloud.submissions)
+        self.assertEqual(self.cloud.pad, self.cloud.child["padCode"])
+        self.assertEqual(self.admin.get(url(self.t, "transfer")).status_code, 409)
+        self.assertEqual(send(self.admin, url(self.t, "open-store"), {"job": str(job.pk)}).status_code, 409)
+        original = dict(self.t.handover["vmos"])
+        jobs.persist(job, rental.runner, "end", {"result": "success"}, {"state": "leased"}, self.t.profile)
+        self.t.refresh_from_db()
+        self.assertFalse(self.t.reserved)
+        self.assertEqual(self.t.handover["vmos"], original)
+        self.assertTrue(self.t.signature)
+        self.assertNotIn(self.t.device, str(self.client.get(url(self.t)).json()))
+
+    def test_worker_only_sets_geometry_once_on_an_acknowledged_restore(self):
+        self.assertEqual(self.reserve().status_code, 200)
+        _, rental = self.start()
+        runner = rental.runner
+        runner.set_device = Mock()
+        worker = VMOS(self.t, runner)
+        args = SimpleNamespace(inspect_account=Mock())
+        with patch.object(Client, "worker", return_value=self.cloud), \
+                patch("scripts.vmos_android.connect") as tunnel, patch.object(worker, "session", return_value=0):
+            self.assertEqual(worker.run(args, runner.stop), 0)
+            self.assertEqual(worker.run(args, runner.stop), 0)
+        self.assertEqual(tunnel.call_args_list, [
+            call(self.cloud, runner.update, preserve_geometry=False, production=True),
+            call(self.cloud, runner.update, preserve_geometry=True, production=True),
+        ])
+        self.assertEqual([name for name, data in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"])
+        self.assertEqual(runner.set_device.call_args, call("leased"))
+
+    def test_launch_requires_admin_and_separate_rental_consent(self):
+        self.assertEqual(self.reserve().status_code, 200)
+        for opts in ({}, {"rentVmos": 1}, {"rentVmos": True, "createCloud": True}, {"vmosTransfer": "yes"}):
+            data = launch_data(self.t, "link", confirmed=True, **opts)
+            self.assertEqual(send(self.admin, url(self.t, "launch"), data).status_code, 400)
+        data = launch_data(self.t, "link", confirmed=True, rentVmos=True)
+        self.assertEqual(send(self.client, url(self.t, "launch"), data).status_code, 403)
+        self.assertEqual(send(self.admin, url(self.t, "launch"), data).status_code, 200)
+        Job.objects.update(options={"revision": self.t.revision, "rentVmos": False})
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("denied", 4))
+        self.assertFalse(self.cloud.submissions)
+
+    def test_recover_lost_reply_and_preserve_lease(self):
+        self.reserve()
+        self.cloud.lost_ack = True
+        job, rental = self.start(vmosTransfer=True, vmosDownload=True)
+        rental.prepare()
+        self.assertEqual(self.t.vmos_setup, "assigned")
+        self.assertEqual(self.t.device, device_key(self.cloud.created))
+        self.assertFalse(self.t.can_release)
+        self.assertEqual(self.cloud.recovery, 1)
+        rental.prepare()
+        order, clone = self.cloud.submissions
+        self.assertFalse(order[1]["autoRenew"])
+        self.assertEqual(order[1]["goodNum"], 1)
+        self.assertEqual(clone[1]["pads"], [{"padCode": self.cloud.created["padCode"]}])
+        rental.update(transfer_sent=True)
+        rental.update(download_sent=True)
+        for name in ("transfer_sent", "download_sent"):
+            with self.assertRaises(SetupError):
+                rental.update(**{name: True})
+        jobs.persist(job, rental.runner, "end", {"result": "success"}, {"state": "leased"}, self.t.profile)
+        self.t.refresh_from_db()
+        self.assertTrue(self.t.signature)
+        self.assertFalse(self.t.vmos_setup)
+        self.assertEqual(self.t.handover["vmos"]["assigned"], self.t.device)
+        self.assertNotIn("prior", self.t.handover["vmos"])
+
+    def test_lost_order_never_reposted_after_restart(self):
+        self.reserve()
+        self.cloud.lost_order = True
+        job, rental = self.start()
+        with self.assertRaises(SetupError):
+            rental.prepare()
+        job.active = False
+        job.save()
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.vmos_setup, "locate")
+        self.cloud.lost_order = False
+        _, resumed = self.start()
+        resumed.prepare()
+        self.assertEqual([k for k, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"])
+
+    def test_missing_restore_ack_blocks_overwrite(self):
+        self.reserve()
+        self.cloud.lost_restore = True
+        _, rental = self.start()
+        with self.assertRaises(InventoryError):
+            rental.prepare()
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.vmos_setup, "uncertain")
+        with self.assertRaises(SetupError):
+            rental.prepare()
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_wrong_equipment_and_revocation_fail_closed(self):
+        self.reserve()
+        job, rental = self.start()
+        self.cloud.created["equipmentId"] = self.cloud.master["equipmentId"]
+        with self.assertRaises(InventoryError):
+            rental.prepare()
+        self.assertEqual(len(self.cloud.submissions), 1)
+        Job.objects.filter(pk=job.pk).update(stop="stop")
+        with self.assertRaises(SetupError):
+            rental.prepare()
+        self.assertEqual(len(self.cloud.submissions), 1)
+
+    def test_offer_or_binding_changes_block_without_fallback(self):
+        self.reserve()
+        _, rental = self.start()
+        self.cloud.backup = "changed"
+        with self.assertRaises(SetupError):
+            rental.prepare()
+        self.assertEqual(self.cloud.submissions, [])
+
+    def test_lease_timeout_and_refused_template(self):
+        self.reserve(True)
+        lease = self.t.handover["vmos"]
+        lease["expires"] = (timezone.now() - timedelta(seconds=1)).isoformat()
+        self.t.save()
+        result = send(self.admin, url(self.t, "launch"), launch_data(self.t, "link", confirmed=True))
+        self.assertEqual(result.status_code, 409)
+        self.invoke.assert_not_called()
+
+    def test_owner_only_challenge_real_oaep_and_cleanup(self):
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        self.reserve()
+        job, rental = self.start(vmosTransfer=True)
+        rental.prepare()
+        delivery = Delivery(self.t, job.pk, job.execution)
+
+        def ready():
+            Job.objects.filter(pk=job.pk).update(detail={"phase": "transfer", "transferStep": "input"})
+
+        def respond(_):
+            self.assertEqual(self.client.get(url(self.t, "transfer")).status_code, 403)
+            self.assertNotEqual(self.admin.get(url(self.other, "transfer")).status_code, 200)
+            data = self.admin.get(url(self.t, "transfer")).json()
+            key = serialization.load_der_public_key(base64.b64decode(data["publicKey"]))
+            token = data["token"]
+            cipher = key.encrypt(b'["example-key","test-pass"]', padding.OAEP(
+                mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
+                label=f"drapo-transfer-v1/{job.pk}/{token}".encode()))
+            body = dict(job=str(job.pk), token=token, confirmed=True, cipher=base64.b64encode(cipher).decode())
+            endpoint = url(self.t, "transfer/submit")
+            self.assertEqual(send(self.admin, endpoint, {**body, "password": "denied"}).status_code, 400)
+            self.assertEqual(send(self.admin, endpoint, body).status_code, 200)
+            self.assertEqual(send(self.admin, endpoint, body).status_code, 409)
+            self.assertNotIn(token, str(self.admin.get(url(self.t, "progress")).json()))
+
+        with override_settings(COMPONENT="worker"):
+            values = delivery.receive(time.monotonic()+120, respond, ready)
+        self.assertEqual(values, ["example-key", "test-pass"])
+        job.refresh_from_db()
+        self.assertNotIn("transfer", job.options)
+        self.assertNotIn("test-pass", str(Audit.objects.all().values_list("note", flat=True)))
+
+    def test_first_tag_transcription_requires_exact_role_and_live_admin(self):
+        self.reserve(True)
+        job, rental = self.start()
+        job.detail = {"phase": "role"}
+        job.options["roleCheck"] = dict(token="test", expires=time.time()+60, device=self.t.device,
+                                        revision=self.t.revision, tag="placeholder")
+        job.save()
+        self.assertEqual(self.client.get(url(self.t, "role")).status_code, 403)
+        self.assertEqual(self.admin.get(url(self.t, "role")).status_code, 200)
+        endpoint = url(self.t, "role/confirm")
+        body = dict(token="test", job=str(job.pk), character="wrong")
+        self.assertEqual(send(self.admin, endpoint, body).status_code, 400)
+        body.update(character=self.t.character)
+        self.assertEqual(send(self.admin, endpoint, body).status_code, 200)
+        self.assertEqual(send(self.admin, endpoint, body).status_code, 409)
+        with transaction.atomic():
+            dispatch._interrupted(dispatch.lock())
+        job.refresh_from_db()
+        self.assertEqual(job.options, {})
+
+
+@override_settings(CLOUD=True, LOCAL=False)
+class VMOSWorkerTests(TransactionTestCase):
+    def test_real_dispatch_inventory_and_refresh_avoid_clousd(self):
+        fixtures(self)
+        cloud = Offline()
+        self.t.device = device_key(cloud.child)
+        self.t.label = "VMOS"
+        self.t.signature = synthetic_identity().raw
+        self.t.provider = "vmos"
+        self.t.handover = {"vmos": {"imported": True, "expires": expiry(cloud.child)}}
+        self.t.save()
+        with patch("portal.dispatch.invoke"), patch("portal.providers.Clousd") as clousd, \
+                patch("portal.vmos_runtime.Client.worker", return_value=cloud):
+            response = send(self.admin, url(self.t, "launch"), launch_data(self.t, "refresh"))
+            self.assertEqual(response.status_code, 200)
+            Dispatch.objects.update(vmos_pending=True, inventory=[{"name": "unchanged"}])
+            with override_settings(TESTING=False):
+                dispatch.serve("offline-check", Event(), pause=.05)
+            row = Dispatch.objects.get()
+            self.assertEqual(row.inventory, [{"name": "unchanged"}])
+            self.assertFalse(row.vmos_pending)
+            self.assertEqual(row.vmos_inventory["offer"]["price"], 100)
+            self.assertEqual(Job.objects.get().result, "success")
+            self.assertEqual(dispatch.vmos_catalogue(), row.vmos_inventory)
+            clousd.assert_not_called()
+            self.assertFalse(cloud.submissions)

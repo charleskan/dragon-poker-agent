@@ -75,7 +75,17 @@ def compact(t, user):
         result["managedPlay"] = t.managed_play
         if user.is_superuser:
             result["setupLabel"] = t.label
+    if t.provider == "vmos":
+        lease = t.handover.get("vmos", {})
+        result["leaseUntil"] = lease.get("expires")
+        if user.is_superuser or result["canLink"]:
+            result["vmosSetup"] = t.vmos_setup
+            result["canTransfer"] = bool(t.vmos_setup and not lease.get("imported") and not lease.get("transfer_sent"))
+            result["canDownload"] = bool(t.vmos_setup and not lease.get("imported") and not lease.get("download_sent"))
+            result["setupLabel"] = t.label
     if user.is_superuser:
+        result["canSwitchVmos"] = settings.CLOUD and t.can_switch_vmos
+        result["checkOldPhone"] = settings.CLOUD and t.check_old_phone
         result["deviceLabel"] = t.label
         result["canRelease"] = t.can_release
         result["enrollee"] = t.enrollee_id
@@ -181,6 +191,8 @@ def progress(request, tid):
     latest = t.jobs.first()
     return dict(
         revision=t.revision,
+        **({"leaseUntil": t.handover.get("vmos", {}).get("expires"),
+            "vmosSetup": t.vmos_setup} if t.provider == "vmos" and request.user.is_superuser else {}),
         canOperate=allowed(request.user, t),
         phone={k: t.phone_state[k] for k in ("state", "time") if k in t.phone_state},
         last=str(latest.pk) if latest else None,

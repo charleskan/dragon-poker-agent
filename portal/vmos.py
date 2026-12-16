@@ -1,5 +1,6 @@
-"""Read-only VMOSCloud inventory for the operator and a future cloud worker."""
+"""Read-only VMOSCloud inventory for the operator and the cloud worker."""
 import hashlib
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -9,6 +10,18 @@ import requests
 
 class InventoryError(RuntimeError):
     pass
+
+
+def require(value):
+    if not value:
+        raise InventoryError("VMOSCloud verification failed")
+
+
+def device_key(row):
+    """Stable for one rental only. Never include account or pad IDs in dashboard data."""
+    values = [row[k] for k in ("userId", "padCode", "equipmentId", "createTime", "signExpirationTime")]
+    require(all(values))
+    return "vmos-" + hashlib.sha256(json.dumps(list(map(str, values))).encode()).hexdigest()
 
 
 def _one(items, description):

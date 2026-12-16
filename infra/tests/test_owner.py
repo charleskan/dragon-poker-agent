@@ -123,7 +123,7 @@ class Release(unittest.TestCase):
             self.assertIn(name, release.SECRET_NAMES.values())
             return dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/23", state="ENABLED")
         data = release.release(sha, "ephemeral", fetch)
-        self.assertEqual(data, dict(digest=digest, db_version=23, django_version=23, admin_version=23, clousd_version=23))
+        self.assertEqual(data, dict(digest=digest, db_version=23, django_version=23, admin_version=23, clousd_version=23, vmos_version=23))
         def disabled(url, token):
             return {**fetch(url, token), "state": "DISABLED"}
         with self.assertRaises(ValueError):

@@ -11,6 +11,7 @@ PROJECT = "drapo-prod-12345"
 NUMBER = "481892049079"
 PACKAGE = "locations/asia-northeast1/repositories/drapo/packages/app"
 SECRET_NAMES = {"db_version": "drapo-database-url", "clousd_version": "drapo-clousd-api-key",
+                "vmos_version": "drapo-vmos-credentials",
                 "django_version": "drapo-django-secret", "admin_version": "drapo-initial-admin"}
 
 
