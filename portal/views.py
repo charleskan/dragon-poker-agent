@@ -4,16 +4,19 @@ from pathlib import Path
 from uuid import UUID
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.db import transaction
+from django.db.models import F, OuterRef, Subquery
 from django.http import HttpResponse
 from django.utils.crypto import salted_hmac
 
 from scripts.dashboard import catalogue, cents
-from .accounts import allowed, audit, tenant_for, text, visible
+from .accounts import allowed, audit, auth_state, tenant_for, text, visible
+from .audience import PHASES
 from .game import modes, record, value, strategies
 from .http import Problem, api, error
 from .jobs import catalogue_for, job_info, validate_choice
-from .models import Job, Tenant
+from .models import Job, Membership, Tenant
 
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
@@ -21,6 +24,9 @@ ASSETS = {
     "style.css": (STATIC / "style.css", "text/css"),
     "app.js": (STATIC / "app.js", "text/javascript"),
     "icons.js": (STATIC / "icons.js", "text/javascript"),
+    "admin.js": (STATIC / "admin.js", "text/javascript"),
+    "views.js": (STATIC / "views.js", "text/javascript"),
+    "hero.svg": (STATIC / "hero.svg", "image/svg+xml"),
     "scenes.js": (settings.BASE_DIR / "desktop/scenes.js", "text/javascript"),
     "mark.svg": (STATIC / "mark.svg", "image/svg+xml"),
 }
@@ -51,37 +57,73 @@ def check_version(t, revision):
         raise Problem("此租戶有工作執行中，請等候完成。", 409)
 
 
-def compact(t, user):
-    p = t.profile
-    phone = {k: t.phone_state[k] for k in ("state", "time") if k in t.phone_state}
-    result = dict(
-        id=str(t.pk),
-        name=t.name,
-        character=t.character,
-        enabled=t.enabled,
-        linked=bool(t.signature and t.device and t.label and not t.reserved),
-        provider=t.provider,
-        reserved=t.reserved,
-        moving=bool(t.handover.get("previous")),
-        canLink=bool(t.reserved and t.enrollee_id == user.pk and allowed(user, t)),
-        canOperate=allowed(user, t),
-        revision=t.revision,
-        limit=t.limit,
-        phone=phone,
-        **{k: value(p, k) for k in ("level", "stp", "capacity", "stones")},
-    )
-    if t.cloud_setup and (user.is_superuser or result["canLink"]):
-        result["cloudSetup"] = t.cloud_setup
-        result["managedPlay"] = t.managed_play
-        if user.is_superuser:
-            result["setupLabel"] = t.label
+STATS = ("level", "stp", "capacity", "stones")
+
+
+def _projection(user, *, latest=False):
+    """One permissions-aware query for all cards, independent of tenant count."""
+    rows = visible(user)
+    if not user.is_superuser:
+        access = Membership.objects.filter(tenant_id=OuterRef("pk"), user=user, operate=True)
+        rows = rows.annotate(_operator_membership_id=Subquery(access.values("pk")[:1]))
+    if latest:
+        jobs = Job.objects.filter(tenant_id=OuterRef("pk"))
+        rows = rows.annotate(_last=Subquery(jobs.values("pk")[:1])).defer("activities", "preferences")
+        # Don't read and decode every card thumbnail on each battle update.
+        if not user.is_superuser:
+            rows = rows.defer("profile").annotate(**{
+                "_stat_" + key: F("profile__" + key + "__value") for key in STATS
+            })
+    return rows
+
+
+def _can_operate(t, user):
+    if user.is_superuser:
+        return t.enabled
+    if hasattr(t, "_operator_membership_id"):
+        return bool(t.enabled and t._operator_membership_id)
+    return allowed(user, t)
+
+
+def _binding(t, user, current_job=None):
+    can = _can_operate(t, user)
+    if settings.CLOUD and t.provider == "vmos":
+        from .vmos_access import can_link
+        can_link_now = can and can_link(user, t, current_job=current_job)
+    else:
+        can_link_now = bool(can and t.reserved and t.enrollee_id == user.pk
+                            and (user.is_superuser or not settings.CLOUD))
+    result = {"canOperate": can, "canLink": can_link_now}
     if t.provider == "vmos":
         lease = t.handover.get("vmos", {})
-        result["leaseUntil"] = lease.get("expires")
-        if user.is_superuser or result["canLink"]:
-            result["vmosSetup"] = t.vmos_setup
-            result["canTransfer"] = bool(t.vmos_setup and not lease.get("imported") and not lease.get("transfer_sent"))
-            result["canDownload"] = bool(t.vmos_setup and not lease.get("imported") and not lease.get("download_sent"))
+        result["canTransfer"] = bool(can_link_now and not lease.get("imported") and not lease.get("transfer_sent"))
+        if user.is_superuser:
+            result.update(leaseUntil=lease.get("expires"), vmosSetup=t.vmos_setup,
+                          canDownload=bool(t.vmos_setup and not lease.get("imported") and not lease.get("download_sent")))
+    return result
+
+
+def _phone(t):
+    return {k: t.phone_state[k] for k in ("state", "time") if k in t.phone_state}
+
+
+def compact(t, user, current_job=None):
+    summary = hasattr(t, "_stat_level")
+    stats = {k: getattr(t, "_stat_" + k) if summary else value(t.profile, k) for k in STATS}
+    result = dict(
+        id=str(t.pk), name=t.name if user.is_superuser or not settings.CLOUD else t.character,
+        character=t.character, enabled=t.enabled,
+        linked=bool(t.signature and t.device and t.label and not t.reserved),
+        reserved=t.reserved, moving=bool(t.handover.get("previous")),
+        revision=t.revision, limit=t.limit,
+        **_binding(t, user, current_job),
+        **stats,
+    )
+    if user.is_superuser or not settings.CLOUD:
+        result.update(phone=_phone(t), provider=t.provider)
+        if t.cloud_setup and (user.is_superuser or result["canLink"]):
+            result.update(cloudSetup=t.cloud_setup, managedPlay=t.managed_play)
+        if user.is_superuser and (t.cloud_setup or t.provider == "vmos"):
             result["setupLabel"] = t.label
     if user.is_superuser:
         result["canSwitchVmos"] = settings.CLOUD and t.can_switch_vmos
@@ -89,54 +131,68 @@ def compact(t, user):
         result["deviceLabel"] = t.label
         result["canRelease"] = t.can_release
         result["enrollee"] = t.enrollee_id
+        lease = t.handover.get("vmos", {})
+        result["canSponsor"] = settings.CLOUD and not t.original and t.enabled
+        result["grantUntil"] = (lease.get("grant", {}).get("until")
+                                if not lease.get("submitted") else None)
+        p = t.profile
         deck = value(p, "deck") or {}
         sp = value(p, "sp") or {}
         cards = deck.get("slots", [])
-        # The multi-account view only needs text. Keep card images in detail.
         result["loadout"] = {
-            "deck": deck.get("index"),
-            "named": sum(bool(card.get("name")) for card in cards),
+            "deck": deck.get("index"), "named": sum(bool(card.get("name")) for card in cards),
             "review": sum(bool(card.get("review")) for card in cards),
             "ace": cards[0].get("name") if cards else None,
-            "sp": sp.get("index"),
-            "skills": [s.get("name") for s in sp.get("slots", [])],
-            "stpAt": p.get("stp", {}).get("at"),
-            "beforeBattle": p.get("stp", {}).get("beforeBattle", False),
+            "sp": sp.get("index"), "skills": [s.get("name") for s in sp.get("slots", [])],
+            "stpAt": p.get("stp", {}).get("at"), "beforeBattle": p.get("stp", {}).get("beforeBattle", False),
         }
     return result
 
 
-@api()
-def games(request):
-    if settings.CLOUD:
-        from .dispatch import check_heartbeat
-        check_heartbeat()
-    user = request.user
-    rows = list(visible(user))
-    work = {j.tenant_id: j for j in Job.objects.filter(tenant_id__in=[t.pk for t in rows], active=True)}
-    games = []
+def _cards(user, *, latest=False):
+    rows = list(_projection(user, latest=latest))
+    if not user.is_superuser and any("grant" in t.handover.get("vmos", {}) for t in rows):
+        admins = set(User.objects.filter(is_active=True, is_superuser=True).values_list("pk", flat=True))
+        for tenant in rows:
+            tenant._active_admin_ids = admins
+    # Never read encrypted handoff data (Job.options) for cards, streams or history.
+    work = {j.tenant_id: j for j in Job.objects.filter(
+        tenant_id__in=[t.pk for t in rows], active=True).defer("options")}
+    cards = []
     for t in rows:
         job = work.get(t.pk)
-        row = dict(compact(t, user), busy=job.action if job else None)
+        row = dict(compact(t, user, job), busy=job.action if job else None)
         if job:
+            phase = job.detail.get("phase", "check")
+            if settings.CLOUD and not user.is_superuser:
+                phase = PHASES.get(phase, phase)
             row["work"] = {
-                "phase": job.detail.get("phase", "check"),
-                "stopping": job.stop,
-                "done": job.detail.get("done", 0),
+                "phase": phase, "stopping": job.stop, "done": job.detail.get("done", 0),
                 "count": job.detail.get("count"),
             }
             if user.is_superuser and job.action == "link" and job.detail.get("playStep"):
                 row["work"]["playStep"] = job.detail["playStep"]
-        games.append(row)
-    result = {"games": games}
+        cards.append(row)
+    result = {"games": cards}
     if user.is_superuser:
-        latest = max(
+        recent = max(
             (t.phone_state for t in rows if cents(t.phone_state.get("balance")) is not None),
-            key=lambda state: state.get("time", ""),
-            default={},
+            key=lambda state: state.get("time", ""), default={},
         )
-        result["billing"] = {"balance": latest.get("balance"), "time": latest.get("time")}
-    return result
+        result["billing"] = {"balance": recent.get("balance"), "time": recent.get("time")}
+    return result, rows, work
+
+
+def _check_worker():
+    if settings.CLOUD:
+        from .dispatch import check_heartbeat
+        check_heartbeat()
+
+
+@api()
+def games(request):
+    _check_worker()
+    return _cards(request.user)[0]
 
 
 def preferences(t):
@@ -149,55 +205,91 @@ def preferences(t):
     )
 
 
-@api()
-def detail(request, tid):
+def _detail(t, user):
     from . import recovery
 
-    t = tenant_for(request, tid)
-    admin = request.user.is_superuser
+    admin = user.is_superuser
     can_diagnose = admin and settings.LOCAL and recovery.executable() is not None
-    recent = list(t.jobs.all()[:41])
+    recent = list(t.jobs.defer("options")[:41])
     active = next((j for j in recent if j.active), None)
     history = [job_info(j, admin) for j in recent if not j.active][:40]
     quests = catalogue_for(t)
     prefs = preferences(t)
     saved = quests.get(prefs["id"])
     if not saved or saved.expired() or saved.unlock:
-        # A different event must never inherit a saved route, budget or SP strategy.
-        # Preserve the stored preference in case a later scan can resolve it.
         prefs = dict(id=None, count=1, sp="off")
-    return dict(
-        compact(t, request.user),
-        profile=t.profile,
-        modes=modes(t.profile),
-        strategies=strategies(t.profile),
-        prefs=prefs,
-        catalogue=catalogue(quests),
-        activities=t.activities,
-        router=({"engine": "worker", "codex": False, "defaultCodex": False,
-                 "verified": t.transitions.count()} if settings.CLOUD else
-                {"engine": "local", "codex": can_diagnose, "defaultCodex": can_diagnose and t.original}),
-        active=job_info(active, admin),
-        history=history,
+    result = dict(
+        compact(t, user, active), profile=t.profile,
+        modes=modes(t.profile), strategies=strategies(t.profile), prefs=prefs,
+        catalogue=catalogue(quests), activities=t.activities,
+        active=job_info(active, admin), history=history,
     )
+    if not settings.CLOUD:
+        result["router"] = {"engine": "local", "codex": can_diagnose,
+                            "defaultCodex": can_diagnose and t.original}
+    elif admin:
+        result["router"] = {"engine": "worker", "codex": False, "defaultCodex": False,
+                            "verified": t.transitions.count()}
+    return result
+
+
+def _selected(rows, game):
+    return next((t for t in rows if str(t.pk) == str(game)), None)
+
+
+def _one(user, tid):
+    t = _projection(user).filter(pk=tid).first()
+    if t is None:
+        raise Problem("找不到此遊戲帳號。", 404)
+    return t
+
+
+@api()
+def detail(request, tid):
+    return _detail(_one(request.user, tid), request.user)
+
+
+@api(public=True)
+def console(request):
+    """Hydrate an authorized console in one request, even on a deep link."""
+    data = dict(auth_state(request), cloud=settings.CLOUD)
+    if not request.user.is_authenticated:
+        return data
+    _check_worker()
+    if request.user.is_superuser:
+        data["mcpEndpoint"] = settings.ORIGIN + "/mcp"
+    listing, rows, _ = _cards(request.user)
+    t = (_selected(rows, request.GET.get("game")) or next((t for t in rows if t.enabled), None)
+         or next(iter(rows), None))
+    data.update(listing, detail=_detail(t, request.user) if t else None)
+    return data
+
+
+def _progress(t, user, job, last):
+    data = dict(revision=t.revision, **_binding(t, user, job),
+                last=str(last) if last else None, active=job_info(job, user.is_superuser))
+    if not settings.CLOUD or user.is_superuser:
+        data["phone"] = _phone(t)
+    return data
 
 
 @api()
 def progress(request, tid):
-    if settings.CLOUD:
-        from .dispatch import check_heartbeat
-        check_heartbeat()
-    t = tenant_for(request, tid)
-    latest = t.jobs.first()
-    return dict(
-        revision=t.revision,
-        **({"leaseUntil": t.handover.get("vmos", {}).get("expires"),
-            "vmosSetup": t.vmos_setup} if t.provider == "vmos" and request.user.is_superuser else {}),
-        canOperate=allowed(request.user, t),
-        phone={k: t.phone_state[k] for k in ("state", "time") if k in t.phone_state},
-        last=str(latest.pk) if latest else None,
-        active=job_info(latest, request.user.is_superuser) if latest and latest.active else None,
-    )
+    _check_worker()
+    t = _one(request.user, tid)
+    latest = t.jobs.defer("options").first()
+    return _progress(t, request.user, latest if latest and latest.active else None,
+                     latest.pk if latest else None)
+
+
+def snapshot(user, game):
+    """Fresh authorization projection. No stored raw job event is ever an SSE message."""
+    listing, rows, work = _cards(user, latest=True)
+    t = _selected(rows, game)
+    job = work.get(t.pk) if t else None
+    data = dict(games=listing["games"], selected=str(t.pk) if t else None,
+                progress=_progress(t, user, job, job.pk if job else t._last) if t else None)
+    return data, [row.pk for row in rows]
 
 
 @api(admin=True)

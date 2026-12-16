@@ -101,7 +101,14 @@ class Tenant(models.Model):
 
     @property
     def can_release(self):
-        return self.reserved and (not self.handover.get("started") or self.vmos_setup == "existing")
+        if not self.reserved:
+            return False
+        if not self.handover.get("started") or self.vmos_setup == "existing":
+            return True
+        if self.provider == "vmos":
+            from .vmos_access import lease_ended
+            return lease_ended(self)
+        return False
 
     class Meta:
         ordering = ["created"]

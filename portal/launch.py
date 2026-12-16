@@ -22,7 +22,6 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "portal.settings")
 import django
 from django.conf import settings
 from django.core.management import call_command
-from django.core.wsgi import get_wsgi_application
 
 HOST = "127.0.0.1"
 ready_url = settings.ORIGIN + "/healthz"
@@ -30,53 +29,31 @@ pidfile = settings.STATE / "server.pid"
 
 
 def serve():
-    from waitress import create_server
-
     with (settings.STATE / "server.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("這個資料庫已有網頁服務運作中。")
-        application = get_wsgi_application()
+        django.setup()
+        from .api import serve as serve_api
         call_command("migrate", interactive=False, verbosity=0)
         from .initialize import initialize
         from . import jobs
 
         initialize()
         jobs.recover()
-        options = {}
-        port = (
-            urlsplit(settings.ORIGIN).port
-            if settings.LOCAL
-            else int(os.environ.get("DRAPO_PORT", "8731"))
-        )
-        if not settings.LOCAL:
-            options.update(trusted_proxy=HOST, trusted_proxy_headers={"x-forwarded-proto"})
-        server = create_server(
-            application,
-            host=HOST,
-            port=port,
-            threads=8,
-            channel_timeout=80,
-            max_request_body_size=72_050_000,
-            ident="Drapo",
-            **options,
-        )
-
-        def leave(*_):
-            raise KeyboardInterrupt()
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, leave)
+        port = urlsplit(settings.ORIGIN).port if settings.LOCAL else int(os.environ.get("DRAPO_PORT", "8731"))
         pidfile.write_text(str(os.getpid()))
         print("Drapo 已啟動", settings.ORIGIN, flush=True)
         logging.disable(logging.WARNING)
+        # Uvicorn restores the previous handler and re-raises a captured signal
+        # after shutdown. SIG_DFL would terminate before the cleanup below.
+        signal.signal(signal.SIGTERM, lambda *_: None)
         try:
-            server.run()
+            serve_api(HOST, port)
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, signal.SIG_IGN)
-            server.close()
             jobs.shutdown()
             pidfile.unlink(missing_ok=True)
             print("Drapo 已停止", flush=True)

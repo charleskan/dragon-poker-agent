@@ -51,14 +51,10 @@ def main():
         dispatch.main()
         return
 
-    from django.core.wsgi import get_wsgi_application
-    from waitress import serve
+    from .api import serve
     initialize()
     # No readiness socket exists until the schema and first account are ready.
-    serve(get_wsgi_application(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")),
-          threads=8, max_request_body_size=128000, trusted_proxy="*",
-          trusted_proxy_headers={"x-forwarded-proto"}, clear_untrusted_proxy_headers=True,
-          expose_tracebacks=False)
+    serve("0.0.0.0", int(os.environ.get("PORT", "8080")))
 
 
 if __name__ == "__main__":

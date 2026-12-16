@@ -1,5 +1,7 @@
 # Drapo 私人雲端部署
 
+[正式站操作及 MCP](../CONSOLE.md) · [管理員授權及引繼](VMOS.md)
+
 專案固定為 `drapo-prod-12345`，編號 `481892049079`。Web 和共用 Worker 在東京，Neon Free PostgreSQL 在新加坡。GitHub 使用 OIDC 短期身分。指定擁有人更新 `main` 會觸發自動部署。PR 檢查和一次性設定不會部署。部署只設定服務及工作，不執行 Worker 或開手機。
 
 ## 一次性設定
@@ -69,6 +71,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 - [bootstrap.sh](bootstrap.sh) 由專案擁有人建立 API、版本化私人 Terraform state bucket、東京映像倉庫、密鑰容器、OIDC 信任及 IAM。已設的電郵預算保持不變。GitHub 不會取得修改 IAM 或讀取密鑰值的直接權限。
 - [OIDC 信任](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines) 限定倉庫 ID `1497098712`、擁有人及執行者 ID `71898304`、`main` 的 `drapo-apply.yml` 及 `push` 或 `workflow_dispatch` 事件。PR 及測試工作沒有 GCP 憑證。`drapo-publish` 環境使用 `publish` 身分，限於指定映像倉庫。`plan` 只讀取 metadata 及 state。`drapo-apply` 環境使用 `apply` 身分，可寫入 state、建立或更新 Cloud Run，並附加兩個執行身分。**有部署權的程式能間接使用執行身分的權限**，請保護 main 和審核 Dockerfile、workflow 及應用程式。
 - [Terraform](main.tf) 只建立 `drapo-web` 服務和 `drapo-worker` Job。第一次預覽先檢查 GCS 版本，確認空白後用暫存狀態。首次套用會先核對自動產生的計劃摘要，才初始化 `gs://drapo-prod-12345-terraform/prod/default.tfstate`。只有舊版本、鎖定檔或權限錯誤時不會當成全新環境。
+- Web 由 Uvicorn 執行 FastAPI。每個有訂閱者的程序共用一條 PostgreSQL LISTEN 連線。遷移 `0007_realtime` 在資料提交後送出範圍通知。瀏覽器以 SSE 接收已授權的快照。執行個體可同時容納 32 個 HTTP 請求，同步工作執行緒上限為 8。
 - Web 啟動時透過 PostgreSQL advisory lock 執行 Django migrations，完成後才接受連線。Web 在專用專案獲授 `run.jobs.run`，程式只呼叫固定的 `drapo-worker`，不能覆寫 Job 參數。此角色套用在專案層級，請避免在同一專案建立無關 Job。
 - Web 不會直接連 Clousd 或 VMOS。讀取可用裝置會喚起 Worker，只回傳過濾後的清單。工作、停止指令和心跳經 PostgreSQL 傳遞。單次執行最多同時服務四部手機，沒有待辦時退出，不會定時開機。保留既有的六小時 Job 時限，提前兩分鐘預留清理時間。中斷的工作不會自動重送，請在 Clousd 核對電源。
 
@@ -83,7 +86,7 @@ Worker 先檢查遊戲前景、角色、時序和穩定畫面。從允許的標�
 ## 費用與提醒
 
 - [Cloud Run](https://cloud.google.com/run/pricing) Web 最低為零實例。Worker 執行期間使用 2 vCPU、4 GiB，等待或掃描期間也計時。網絡、跨區資料傳輸和日誌可能另計。
-- [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。沒有工作且畫面閒置一分鐘後，Web 暫停輪詢。
+- [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。前景分頁會保持 SSE 連線，可能延長 Web 和資料庫的活躍時間。頁面切到背景時會斷開連線，返回時重新同步。
 - [Gemini 按量收費](https://cloud.google.com/vertex-ai/generative-ai/pricing)，每次工作預設最多 24 次新畫面判讀。已核對的記憶可重用。預覽不呼叫模型。
 - [Artifact Registry](https://cloud.google.com/artifact-registry/pricing) 會累積不同版本的映像。[Secret Manager](https://cloud.google.com/secret-manager/pricing) 按有效版本及操作計算，[Cloud Storage](https://cloud.google.com/storage/pricing) 保存 state 版本。免費額度可能在同一帳單帳戶共用。GitHub Actions、Clousd 和 Neon 的費用分開計算。
 - 現有每月實際支出電郵提醒為 HKD 39、78、156、234。預算只用於提醒，帳單資料有延遲，不會自動停機。需要重查可在 Cloud Shell 執行 `bash bootstrap.sh budget`，同名設定只核對、不覆寫。詳見 [Cloud Billing 收件人](https://docs.cloud.google.com/billing/docs/how-to/budgets-notification-recipients)。

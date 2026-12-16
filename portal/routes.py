@@ -1,0 +1,38 @@
+"""Single route registry shared by FastAPI and the isolated Django test adapter."""
+from . import accounts, imports, jobs, play_account, views, vmos_delivery, mcp_access
+
+GAME = "/api/games/{tid}"
+OPERATIONS = [
+    ("/healthz", views.health),
+    ("/api/console", views.console),
+    ("/api/mcp/token", mcp_access.token),
+    ("/api/session", accounts.state),
+    ("/api/activate", accounts.redeem),
+    ("/api/login", accounts.sign_in),
+    ("/api/logout", accounts.sign_out),
+    ("/api/password", accounts.change_password),
+    ("/api/admin", accounts.admin_data),
+    ("/api/admin/google-play", play_account.info),
+    ("/api/admin/google-play/open", play_account.configure),
+    ("/api/admin/users", accounts.save_user),
+    ("/api/admin/games", views.save_game),
+    ("/api/admin/devices", imports.devices),
+    ("/api/games", views.games),
+    (GAME, views.detail),
+    (GAME + "/progress", views.progress),
+    (GAME + "/recoveries", views.recoveries),
+    (GAME + "/settings", views.save_choices),
+    (GAME + "/manual", views.manual),
+    (GAME + "/enrol", imports.enrol),
+    (GAME + "/reserve", imports.reserve),
+    (GAME + "/ready", jobs.ready),
+    (GAME + "/role", vmos_delivery.role),
+    (GAME + "/role/confirm", vmos_delivery.confirm_role),
+    (GAME + "/transfer", vmos_delivery.challenge),
+    (GAME + "/transfer/submit", vmos_delivery.submit),
+    (GAME + "/open-store", jobs.open_store),
+    (GAME + "/resume-play", jobs.resume_play),
+    (GAME + "/import", imports.upload),
+    (GAME + "/launch", jobs.launch),
+    (GAME + "/cancel", jobs.cancel),
+]

@@ -1,16 +1,168 @@
-"""Browser acceptance run. Separate server and throwaway database, no phone."""
+"""Playwright acceptance run against a throwaway FastAPI server. No provider traffic."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def player_worker(cloud):
+    """Use real dispatch, state transitions, delivery keys and player authorization."""
+    from django.conf import settings
+    from django.db import connections, transaction
+    from portal import dispatch, jobs
+    from portal.game import record
+    from portal.models import Dispatch, Job
+    from portal.tests import synthetic_identity
+    from portal.vmos_delivery import Delivery
+    from portal.vmos_runtime import Rental
+    from portal.vmos_visit import VmosVisit
+
+    try:
+        with transaction.atomic():
+            job, = dispatch._claim("offline", 1)
+        t = job.tenant
+        rows = Job.objects.filter(pk=job.pk, active=True)
+
+        def update(message="", **changes):
+            job.detail.update(changes, message=message)
+            rows.update(detail=job.detail)
+
+        def pause(delay):
+            time.sleep(min(.09, delay))
+
+        def next_step():
+            update(phase="transfer", transferStep="input")
+
+        def wait_until_stopped():
+            for _ in range(240):
+                if rows.exclude(stop="").exists():
+                    return
+                time.sleep(.1)
+            raise AssertionError("User stop not received")
+
+        profile = t.profile
+        who = SimpleNamespace(stop=cloud.stop, execution=job.execution, job_id=job.pk, action=job.action,
+                              new_identity=synthetic_identity(), tenant=t, update=update, activities=None,
+                              quests=jobs.catalogue_for(t))
+        if job.action == "link":
+            rental = Rental(t, who, cloud)
+            rental.prepare()
+            with patch.object(settings, "COMPONENT", "worker"):
+                received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
+            assert received == ["test-transfer-only", "offline-input-only"]
+            rental.update(transfer_sent=True)
+            visit = SimpleNamespace(rental=rental, runner=who, update=update, pause=pause,
+                                    args=SimpleNamespace(vmos_until=time.monotonic()+25))
+            VmosVisit.confirm_tag(visit, who.new_identity)
+            profile = record({}, {"stp": 126, "capacity": 147, "level": 138,
+                                  "stones": 374, "gold": 1284579}, "device")
+            result = "success"
+        elif job.action == "run":
+            update("VMOS 隔離測試", phase="battle", done=1, sent=3, verified=3,
+                   events=[{"text": "已完成一輪", "t": 1}, {"text": "Clousd US$99"}])
+            wait_until_stopped()
+            result = "stopped"
+        elif job.action in ("sync", "events"):
+            update(phase="inventory")
+            result = "success"
+        else:
+            raise AssertionError("Unexpected job type")
+        jobs.persist(job, who, "end", dict(job.detail, result=result, phase="results",
+                                           message="已綁定角色。" if job.action == "link" else "已停止。"),
+                     {"state": "leased"}, profile)
+        Dispatch.objects.update(execution="")
+    finally:
+        connections.close_all()
+
+
+def run(tmp, mode):
+    import django
+    import uvicorn
+    from django.conf import settings
+    from django.core.management import call_command
+    django.setup()
+    from django.contrib.auth.models import User
+    from portal import dispatch
+    from portal.api import create_app
+    from portal.initialize import local_start
+    from portal.models import Job, Tenant
+    from portal.test_vmos_cloud import Offline, pad
+
+    assert settings.LOCAL and settings.TESTING and not settings.CLOUD
+    assert settings.STATE == Path(tmp).resolve()
+    assert settings.DATABASES["default"]["ENGINE"].endswith("sqlite3")
+    call_command("migrate", interactive=False, verbosity=0)
+    User.objects.create_superuser("admin", password=None)
+    Tenant.objects.create(name="Staff only", character="Hidden")
+    settings.CLOUD = mode == "cloud"
+    cloud = Offline()
+    futures = []
+    with ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        stack.enter_context(patch.object(dispatch, "invoke",
+                                         side_effect=lambda: futures.append(pool.submit(player_worker, cloud))))
+        stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=cloud.catalogue))
+        # Simulate a visible, unresolved provider response across several snapshots.
+        post = cloud.post
+
+        def delayed(name, **data):
+            # A slow browser may spend >10s on login and invitations. The
+            # simulated device must be created at order time, like the real one.
+            if name == "createMoneyOrder":
+                cloud.created = pad("new")
+            if name == "clonePadBackup":
+                time.sleep(.7)
+            return post(name, **data)
+
+        cloud.post = delayed
+        port = int(settings.ORIGIN_HOST.split(":")[-1])
+        server = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=port, ws="none",
+                                               log_level="warning", access_log=False, timeout_graceful_shutdown=2))
+        thread = Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            for _ in range(200):
+                if server.started or not thread.is_alive():
+                    break
+                time.sleep(.02)
+            assert server.started
+            process = subprocess.run(["node", "scripts/check_web.cjs", mode], timeout=150, text=True,
+                                     input=local_start())
+        finally:
+            server.should_exit = True
+            thread.join(6)
+        for future in futures:
+            future.result(timeout=40)
+        process.check_returncode()
+        if settings.CLOUD:
+            assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"]
+            assert not Job.objects.filter(active=True).exists()
+            assert not Job.objects.filter(action="link").exclude(options={}).exists()
+            for secret in (b"test-transfer-only", b"offline-input-only"):
+                assert secret not in Path(settings.DATABASES["default"]["NAME"]).read_bytes()
+        else:
+            assert not cloud.submissions and not futures
 
 
 def main():
+    import sys
     os.umask(0o077)
     os.chdir(Path(__file__).resolve().parents[1])
+    if len(sys.argv) == 1:
+        for mode in ("cloud", "local"):
+            subprocess.run([sys.executable, "-m", "scripts.check_web", mode], check=True)
+        return
+    mode, = sys.argv[1:]
+    if mode not in ("cloud", "local"):
+        raise SystemExit("Choose cloud or local")
     with TemporaryDirectory(prefix="drapo-check-") as tmp:
         (Path(tmp) / "devices.json").write_text(
             '{"adb":[{"serial":"emulator-5540","label":"Test AVD","android_id":"f940b0623c1a3309"}]}'
@@ -18,20 +170,12 @@ def main():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        env = {
-            **os.environ,
-            "DRAPO_WEB_STATE": tmp,
-            "DRAPO_ORIGIN": f"http://127.0.0.1:{port}",
-            "DRAPO_TESTING": "1",
-            "DRAPO_PYTHON": sys.executable,
-        }
-        env.pop("CLOUSD_API_KEY", None)
-        launch = [sys.executable, "-m", "portal.launch"]
-        subprocess.run([*launch, "--no-browser"], env=env, check=True)
-        try:
-            subprocess.run(["node", "scripts/check_web.cjs"], env=env, timeout=160, check=True)
-        finally:
-            subprocess.run([*launch, "--stop"], env=env, check=True)
+        for key in list(os.environ):
+            if key.startswith(("CLOUSD_", "VMOS_", "DRAPO_", "GOOGLE_")) or key == "DATABASE_URL":
+                del os.environ[key]
+        os.environ.update(DRAPO_WEB_STATE=tmp, DRAPO_ORIGIN=f"http://127.0.0.1:{port}",
+                          DRAPO_TESTING="1", DJANGO_SETTINGS_MODULE="portal.settings")
+        run(tmp, mode)
 
 
 if __name__ == "__main__":

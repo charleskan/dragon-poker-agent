@@ -153,6 +153,7 @@ class Transfer:
             visit.rental.update()
             visit.tap(frame, page.target)
             frame, page = self.stable({"complete"}, 65)
+        visit.rental.update()
         visit.tap(frame, page.target)
         visit.runner.current.pop("transferStep", None)
         visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")

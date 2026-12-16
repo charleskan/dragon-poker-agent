@@ -1,0 +1,486 @@
+'use strict'
+// Presentation only. The current character is the scope for every play action.
+function logo(){
+  return '<div class="brand"><img src="/assets/mark.svg" width="46" height="46" alt=""><b>DRAPO</b></div>'
+}
+const mascot=()=>'<img class="mascot" width="520" height="438" src="/assets/hero.svg" alt="">'
+const spark=()=>'<svg class="spark" viewBox="0 0 32 36" aria-hidden="true"><path d="M16 0Q16 17 32 18Q16 20 16 36Q15 20 0 18Q15 17 16 0" fill="currentColor"/></svg>'
+function poster(title,sub){
+  return `<div class="poster paint"><span class="slash" aria-hidden="true"></span>
+    <div class="poster-word" aria-hidden="true">DRAPO</div>${mascot()}
+    <div class="poster-copy"><b>${e(title)}</b><span>${e(sub)}</span></div></div>`
+}
+function passField(name,title,existing=false){
+  const autocomplete=existing?'current-password':'new-password'
+  return `<div class="input"><label for="auth-${name}">${title}</label><div class="password">
+    <input id="auth-${name}" type="password" name="${name}" required ${existing?'':'minlength="12"'} maxlength="128"
+      autocomplete="${autocomplete}" placeholder="${existing?'輸入密碼':'至少 12 個字元'}">
+    ${iconBtn('reveal','eye','顯示密碼','aria-pressed="false"')}</div></div>`
+}
+function authScreen(error=''){
+  const invite=!!store.invite
+  document.title='Drapo · '+(invite?'啟用帳號':'登入')
+  root.innerHTML=`<main class="auth"><div class="auth-card">
+    ${poster('冒險控制台','DRAGON POKER  /  PVE')}
+    <form data-form="${invite?'activate':'login'}" class="loginform">
+      ${logo()}
+      <h1>${invite?'啟用你的帳號':'登入 Drapo'}</h1>
+      ${invite?'<p>設定密碼後，即可使用邀請連結綁定的帳號。</p>':label('帳號','<input name="username" autofocus required maxlength="64" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="輸入帳號">')}
+      ${passField('password',invite?'新密碼':'密碼',!invite)}${invite?passField('again','再輸入一次密碼'):''}
+      <div id="login-error" class="errorbox" role="alert" ${error?'':'hidden'}>${e(error)}</div>
+      ${btnSubmit(invite?'啟用並登入':'登入','arrow','pop')}
+      ${invite?button('to-login','使用已有帳號',null,'quiet'):'<small>首次登入請使用邀請連結。</small>'}
+    </form>
+  </div></main>`
+}
+function thumb(data,fallback='cards'){
+  return typeof data==='string'&&/^data:image\/webp;base64,[\w+/=]+$/.test(data)?`<img alt="" src="${data}" loading="lazy">`:ico(fallback,25)
+}
+function gameBadge(g){
+  const photo=g.id===current()?.id?value('deck')?.slots?.[0]?.thumb:null
+  return `<span class="portrait">${photo?thumb(photo):mascot()}</span>`
+}
+function identity(g){
+  const control=`${gameBadge(g)}<span class="identity"><b>${e(g.character)}</b>
+    <small>Lv. ${number(g.level)}${isAdmin()&&g.character!==g.name?' · '+e(g.name):''}</small></span>`
+  return store.games.length>1?`<button type="button" class="character" data-act="switch" aria-label="切換角色，目前是 ${e(g.character)}">${control}${ico('switch',18)}</button>`:`<div class="character">${control}</div>`
+}
+function menuItem(tab){
+  const [title,icon]=groups[tab]
+  return `<button type="button" class="navitem" data-act="tab" data-tab="${tab}" ${store.tab===tab?'aria-current="page"':''}>
+    ${ico(icon,19)}<span>${e(title)}</span>${tab==='farm'&&current()?.active?'<i class="pulse"></i>':''}</button>`
+}
+function topBar(){
+  const user=store.u
+  return `<header class="mast"><div class="bar">
+    <button type="button" class="home" data-act="tab" data-tab="farm" aria-label="Drapo 首頁">${logo()}</button>
+    <nav class="tabs" aria-label="遊戲選單">${['farm','overview','deck','history'].map(menuItem).join('')}
+      ${isAdmin()?`<button class="navitem" type="button" data-act="tab" data-tab="tenants" ${isSystem()?'aria-current="page"':''}>${ico('settings',19)}<span>管理</span></button>`:''}</nav>
+    <div class="tools"><span id="connection" role="status" hidden></span>
+      <button type="button" class="profile" data-act="account" aria-label="個人帳號 ${e(user.username)}">
+        <span class="usericon">${e(user.username[0].toUpperCase())}</span><b>${e(user.username)}</b>${ico('more',16)}</button>
+    </div></div></header>`
+}
+function titleBar(g){
+  const available=Number.isFinite(g.stp)&&g.capacity>0
+  const latest=profile('stp')?.at
+  return `<section class="player" aria-label="目前角色">
+    ${identity(g)}
+    <div class="stamina">
+      <div>${ico('energy',18)}<b>體力</b><strong>${number(g.stp)} <span>/ ${number(g.capacity)}</span></strong></div>
+      <progress aria-label="體力" value="${available?Math.min(g.stp,g.capacity):0}" max="${g.capacity||1}"></progress>
+    </div>
+    <div class="loot">
+      <span>${gem('stones')}<b>${number(g.stones)}</b><small>龍石</small></span>
+      <span>${gem('gold')}<b>${number(value('gold'))}</b><small>金幣</small></span>
+    </div>
+    <div class="syncer">${latest?`<small>${profile('stp').beforeBattle?'出發前':'更新於'} ${date(latest)}</small>`:''}
+      ${g.linked&&g.canOperate?button('sync','同步','refresh','',dis(g.active)):badge(g.enabled?'只供檢視':'停用','amber')}
+    </div>
+  </section>`
+}
+function header(title,sub='',tools=''){
+  return `<div class="pagehead"><div><h1>${e(title)}</h1>${sub?`<p>${e(sub)}</p>`:''}</div><div class="headbuttons">${tools}</div></div>`
+}
+function emptyRow(title){
+  return `<div class="emptyrow">${e(title)}</div>`
+}
+function noGame(){
+  return `<section class="blank">${mascot()}<div><h1>${isAdmin()?'加入第一個角色':'還沒有可用角色'}</h1>
+    <p>${isAdmin()?'建立租戶後，就可以安排角色綁定。':'請聯絡管理員分配角色，完成後這裡會自動更新。'}</p>
+    ${isAdmin()?button('new-game','新增租戶','plus','primary'):button('reload','重新整理','refresh')}</div></section>`
+}
+function pageContent(){
+  const g=current()
+  if(isSystem()&&isAdmin())return adminPage()
+  if(!g)return noGame()
+  if(store.tab==='farm'&&!g.active&&!g.linked)return onboarding(g)
+  const banner=g.active&&store.tab!=='farm'?
+    `<div class="banner"><i class="pulse"></i><span>${e(logTitle(g.active))} · <b id="background-status">${e(workPhase(g.active))}</b></span>${navLink('farm','查看進度')}</div>`:''
+  return `${g.linked?titleBar(g):`<div class="subhero">${identity(g)}${!g.active?navLink('farm','綁定角色'):''}</div>`}
+    ${banner}${({farm,overview,deck,history:historyPage})[store.tab]()}`
+}
+function render(){
+  if(!store.u)return
+  const g=current()
+  document.title=(g&&!isSystem()?g.character+' · ':'')+groups[store.tab][0]+' · Drapo'
+  const warn=store.u.needsPassword?`<div class="banner">${ico('key',17)}<span>首次登入，請先設定帳號密碼。</span>${button('password','設定密碼','next','text-btn')}</div>`:''
+  if(!$('.shell')){
+    root.innerHTML='<div class="shell"><div id="top"></div><main class="page" id="main" tabindex="-1"></main></div>'
+  }
+  const content=pageContent()
+  $('#top').innerHTML=topBar()
+  paintConnection()
+  $('#main').className='page '+store.tab
+  $('#main').innerHTML=warn+content
+}
+function tenantSwitcher(){
+  popup('切換角色',`<div class="listbox">${store.games.map(g=>`<button type="button" class="switchrow" data-act="select-game" data-id="${e(g.id)}">
+    ${gameBadge(g)}<span class="col"><b>${e(g.character)}${isAdmin()&&g.character!==g.name?' · '+e(g.name):''}</b><small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></span>
+    ${g.busy?workBadge(g.work):g.canOperate?'':badge(g.enabled?'只讀':'停用')}
+    ${current()?.id===g.id?ico('check'):ico('next',16)}</button>`).join('')}</div>
+    ${isAdmin()?button('new-game','新增租戶','plus','wide'):''}`)
+}
+function account(){
+  const u=store.u
+  popup('個人帳號',`<div class="who"><span class="usericon">${e(u.username[0].toUpperCase())}</span>
+    <div><b>${e(u.username)}</b><small>${isAdmin()?'管理員':'玩家'} · ${store.games.length} 個角色</small></div></div>
+    ${store.games.length>1?button('switch','切換角色','switch','wide'):''}
+    ${button('password',u.needsPassword?'設定登入密碼':'更改密碼','key','wide')}
+    ${isAdmin()?button('mcp','MCP 連線','link','wide'):''}
+    ${button('logout','登出','logout','wide quiet')}
+    <p class="fine">登出後，已啟動的工作仍會繼續。</p>`)
+}
+
+function stageName(q){return q?q.title+(q.event?' · '+q.level:''):'舊關卡'}
+function strategyLabel(key){return current()?.strategies.find(s=>s.id===key)?.label||'未選擇'}
+function segment(key,items,selected){
+  return `<div class="segment">${Object.entries(items).map(([value,title])=>`<button type="button" data-act="${key}" data-value="${value}" aria-pressed="${value===selected}">${e(title)}</button>`).join('')}</div>`
+}
+function ended(q){
+  return !!(q?.expired||(q?.until&&Date.parse(q.until)<=Date.now()))
+}
+function stageRow(q){
+  const picked=q.id===store.choice.id
+  return `<button type="button" class="stage" data-act="stage" data-id="${e(q.id)}" aria-pressed="${picked}" ${dis(q.unlock||ended(q))}>
+    ${emblem(q)}
+    <span class="col"><b>${e(q.title)}</b><small>${e(q.jp)}</small></span>
+    <span class="stage-price">${ico('energy',16)}${number(q.stp)} <small>STP</small></span>
+    <i>${ico('check',15)}</i></button>`
+}
+function stageGrid(){
+  const g=current(),event=store.filter==='event'
+  const quests=g.catalogue.filter(q=>!!q.event===event)
+  if(!event)return `<div class="normal-list">${quests.map(stageRow).join('')||emptyRow('暫無可選關卡')}</div>`
+  const lists=new Map()
+  const key=(name,at)=>name+'@'+at
+  const scan=g.activities||{}
+  for(const row of scan.rows||[]){
+    const k=key(row.title,row.until)
+    if(!lists.has(k))lists.set(k,{...row,items:[]})
+  }
+  for(const q of quests){
+    const k=key(q.jp,q.until)
+    if(!lists.has(k))lists.set(k,{title:q.jp,until:q.until,locked:[],items:[]})
+    lists.get(k).items.push(q)
+  }
+  const rank=r=>ended(r)?2:r.items.length?0:1
+  const rows=[...lists.values()].sort((a,b)=>rank(a)-rank(b))
+  return `<div class="scanbar"><span>${ico('clock',14)} ${scan.at?date(scan.at)+' 更新':'尚未掃描'}</span>
+    ${g.canOperate&&g.linked?button('events','掃描活動','refresh','text-btn'):''}</div>
+    <div class="event-list">${rows.map(row=>{
+      const done=ended(row),ok=row.items.some(q=>!q.unlock&&!ended(q))
+      const tag=done?'已截止':ok?'開放中':'待核對'
+      return `<article class="mission">
+        <div class="mission-head">${emblem()}<div class="col"><h3>${e(row.title)}</h3><small>${row.until?date(row.until)+' 截止':'時限未確認'}</small></div>${badge(tag,ok?'mint':done?'':'amber')}</div>
+        ${row.items.length?`<div class="difficulties">${row.items.map(q=>`<button type="button" class="difficulty" data-act="stage" data-id="${e(q.id)}" aria-pressed="${store.choice.id===q.id}" ${dis(q.unlock||done||ended(q))}>
+          <b>${e(q.level)}</b><small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+number(q.stp)+' STP'}</small></button>`).join('')}</div>`:''}
+        ${row.locked?.length?`<div class="gates">${ico('lock',14)}<span>未解鎖</span>${row.locked.map(n=>`<span>★ ${number(n)}</span>`).join('')}</div>`:''}
+        ${!ok&&!done?'<p class="fine">尚未確認可用難度，請稍後重新掃描。</p>':''}
+      </article>`
+    }).join('')||emptyRow('掃描活動，找出目前開放的關卡。')}</div>`
+}
+function questPanel(){
+  return `<div class="section-head"><h2>選擇關卡</h2>
+    ${segment('category',{normal:'普通',event:'活動'},store.filter)}</div>${stageGrid()}`
+}
+function questBanner(q,live=false){
+  const kind=q?.event?'event':['red','blue','green'].includes(q?.id)?q.id:'grass'
+  return `<div class="quest-banner paint ${kind}">
+    <div class="slash"></div>${mascot()}
+    <div class="mission-label">${spark()}${live?'進行中':q?q.event?'限時活動':'普通地下城':'準備出發'}</div>
+    <h2>${e(q?stageName(q):'選擇關卡')}</h2>
+    ${q?`<div class="stage-info">${ico('energy',16)}${number(q.stp)} STP / 輪</div>`:''}
+    ${!live?button('pick-stage',q?'更換關卡':'選擇關卡','switch','mobile-pick','aria-controls="stages" aria-expanded="false"'):''}
+  </div>`
+}
+function presets(g){
+  const options=[1,3,5,10].filter(n=>n<g.limit)
+  options.push(g.limit)
+  return options.map(n=>`<button type="button" data-act="count" data-n="${n}" aria-pressed="${n===store.choice.count}">${n} 輪</button>`).join('')
+}
+function countPrompt(g,q,cost){
+  const warning=value('stp')!=null&&value('stp')<cost?'上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。':''
+  return warning?hint(warning,'warn'):''
+}
+function runActions(q){
+  const c=store.choice,g=current()
+  const selected=q&&!q.unlock&&!ended(q)
+  if(!g.canOperate)return hint('這個角色只供檢視。')
+  return `<div class="launch-actions">
+    ${button('run','開始刷關','play','pop launch',dis(!selected||!g.linked||g.active))}
+    ${button('preview','試跑','eye','test-run',dis(!q||q.unlock||g.active)+' title="先檢查關卡路線，不消耗體力"')}
+    </div>
+    <div class="estimate" aria-live="polite"><span>${number(c.count)} 輪</span>${ico('energy',16)}<strong>預計 ${number(q?.stp*c.count)} STP</strong></div>`
+}
+function choicePanel(){
+  const g=current(),c=store.choice
+  const q=!!chosen()?.event===(store.filter==='event')?chosen():null
+  if(!q)return `${questBanner(null)}<div class="plan-body">${emptyRow(store.filter==='event'?'選擇一個開放中的活動難度，或掃描新活動。':'請先選擇關卡。')}
+      ${store.filter==='event'&&g.canOperate&&g.linked?button('events','掃描活動','refresh','primary wide'):''}
+      ${store.filter==='event'?button('category','回到普通關卡','back','wide',pick('value','normal')):''}
+      </div>`
+  const locked=!g.canOperate||g.active
+  const changed=['id','sp','count'].some(k=>c[k]!==g.prefs[k])
+  const saved=entry(g.prefs.id)
+  const skill=g.strategies.find(s=>s.id===c.sp)
+  return `${questBanner(q)}
+    <div class="plan-body">
+      <div class="rounds">
+        <div class="section-head"><h3>刷關輪數</h3>
+          <div class="counter">
+            ${iconBtn('less','minus','減少一輪',dis(locked||c.count<=1))}
+            <input type="number" inputmode="numeric" aria-label="刷關輪數" min="1" max="${g.limit}" value="${c.count}" id="runs" ${dis(locked)}>
+            ${iconBtn('more','plus','增加一輪',dis(locked||c.count>=g.limit))}
+          </div>
+        </div>
+        ${!locked&&g.limit>1?`<div class="presets">${presets(g)}</div>`:''}
+      </div>
+      <div class="strategy">
+        <label for="strategy">SP 策略</label>
+        <select id="strategy" ${dis(locked)}>${g.strategies.map(s=>`<option value="${e(s.id)}" ${sel(s.id,c.sp)} ${dis(!s.enabled)}>${e(s.label)}${s.enabled?'':' · 未解鎖'}</option>`).join('')}</select>
+      </div>
+      <div class="prefbar"><small id="strategy-tip">${e(skill?.description)}</small>
+        ${!locked?`<div>${saved&&!saved.unlock&&!ended(saved)?button('restore','還原','refresh','text-btn',changed?'':'hidden'):''}
+          ${button('prefs','儲存預設','star','text-btn',dis(!changed))}</div>`:''}
+      </div>
+      <div id="warning">${countPrompt(g,q,q.stp*c.count)}</div>
+      <div id="play">${runActions(q)}</div>
+    </div>`
+}
+function syncStatus(g){
+  const last=g.history.find(item=>item.action==='sync')
+  if(!last||last.result==='success'||g.active)return ''
+  if(['stp','stones','deck','sp'].every(k=>Date.parse(g.profile[k]?.at)>=Date.parse(last.started)))return ''
+  return `<div class="banner snapshot" role="status">${ico('info',17)}<span>上次同步未完成，顯示先前的紀錄。</span>
+    ${button('log','查看詳情','next','text-btn',pick('job',last.job))}</div>`
+}
+function farm(){
+  const g=current()
+  if(g.active)return `<div id="live">${livePanel(g.active)}</div>`
+  return `<h1 class="sr-only">刷關</h1>${syncStatus(g)}
+    <div class="farm-grid">
+      <div class="stage-column">
+        <section class="panel routes" id="stages">${questPanel()}</section>
+        ${g.history.length?`<section class="panel recent">${cardHead('最近紀錄',navLink('history','查看全部'))}${logTable(g.history.filter(showLog).slice(0,2),true)}</section>`:''}
+      </div>
+      <section class="panel plan">${choicePanel()}</section>
+    </div>`
+}
+function meter(title,a,b,style){
+  const n=value(a),max=value(b)
+  return `<div class="gauge ${style}"><small>${title}</small>
+    <progress aria-label="${title}" value="${Math.min(n||0,max||0)}" max="${max||1}"></progress><span>${number(n)} / ${number(max)}</span></div>`
+}
+function overview(){
+  const g=current()
+  const stats={level:'等級',power:'戰鬥力',stones:'龍石',gold:'金幣',materials:'素材',bag:'持有卡片'}
+  const tools=button('sources','資料來源','clock')+equipmentActions()
+  return `${header('角色資料','',tools)}${syncStatus(g)}
+    <section class="panel stats">
+      <div class="gauges">${meter('HP','hp','maxHp','health')}${meter('EXP','exp','nextExp','experience')}</div>
+      <div class="statlist">${Object.entries(stats).map(([k,v])=>`<div><span class="metric-icon ${k}">${['level','materials','bag'].includes(k)?ico(k==='level'?'crown':k==='bag'?'bag':'sp',24):gem(k)}</span>
+        <div class="col"><small>${v}</small><b>${number(value(k))}${k==='bag'?' / '+number(value('bagLimit')):''}</b></div></div>`).join('')}</div>
+    </section>
+    ${!g.linked?'':`<section class="panel recent">${cardHead('最近紀錄',navLink('history','查看全部'))}${logTable(g.history.filter(showLog).slice(0,4))}</section>`}`
+}
+function equipmentActions(){
+  const g=current()
+  if(!g.canOperate||g.active)return ''
+  const manual=!g.linked&&!g.reserved&&(isAdmin()||!store.cloud)?button('manual','編輯資料','edit'):''
+  const advanced=isAdmin()&&(g.linked||!store.cloud)?button('advanced','進階工具','settings'):''
+  return manual+advanced
+}
+function stamp(k,full=false){
+  const d=profile(k)
+  return d?`${sources[d.source]||'紀錄'} · ${date(d.at,full)}${d.beforeBattle?' · 出發前':''}`:'未有紀錄'
+}
+function observationLog(){
+  const items={level:'等級',stp:'STP 體力',capacity:'STP 上限',stones:'龍石總數',paidStones:'有償龍石',gold:'金幣',
+    materials:'素材',power:'戰鬥力',hp:'HP',maxHp:'HP 上限',exp:'經驗值',nextExp:'升級所需',bag:'持有卡片',
+    bagLimit:'卡片上限',deck:'主卡組',sp:'SP 裝備'}
+  popup(current().character+' · 資料來源',`<p class="fine">每項顯示最後一次可確認的資料。上載截圖以匯入時間為準，體力只顯示實際讀數。</p>
+    <div class="readings">${Object.entries(items).map(([key,title])=>{
+      const val=value(key)
+      return `<div class="splitline"><span>${title}<small>${stamp(key,true)}</small></span><b>${val?.slots?'第 '+val.index+' 組':number(val)}</b></div>`
+    }).join('')}</div>`,'','','medium')
+}
+function deck(){
+  const g=current(),slots=value('deck')?.slots,sp=value('sp')?.slots
+  const names=['A','火','水','森']
+  const review=slots?.filter(c=>c.review).length||0
+  const policy=store.choice.sp
+  return `${header('主卡組與 SP',g.character+' · 已裝備的遊戲資料',equipmentActions())}
+  <div class="loadout-grid"><section class="panel">
+    ${cardHead('主卡組'+(slots?' '+value('deck').index:''),badge(slots?slots.filter(i=>i.name).length+' / 13 張'+(review?' · '+review+' 待覆核':''):'待更新',review?'amber':''))}
+    ${slots?`<div class="cardsgrid">${names.map((name,index)=>{
+      const group=index===0?[slots[0]]:slots.slice(1+(index-1)*4,1+index*4)
+      return `<div class="cardrow group${index}"><div class="element">${name}</div>${group.map(card=>`<div class="realcard ${!card.name?'absent':''}">
+        <div class="cardface">${thumb(card.thumb)}${card.rarity?badge(card.rarity,'rarity'):''}</div>
+        <div class="caption${card.review?' review':''}">${e(card.name||'待確認')}${card.review?'<small>待覆核</small>':''}</div>
+      </div>`).join('')}${!index?`<div class="aceinfo"><small>ACE</small><b>${e(group[0].name||'待確認')}</b><p>袋內卡片 &nbsp; ${number(value('bag'))} / ${number(value('bagLimit'))}</p></div>`:''}</div>`
+    }).join('')}</div>`:emptyRow('未有卡組資料')}
+    <p class="fine">${stamp('deck',true)}</p>
+    ${review?hint('標示「待覆核」的卡片有遮擋或文字不清。重新同步可更新辨認結果。','warn'):''}</section>
+    <div class="stack"><section class="panel">${cardHead('SP 裝備'+(sp?' '+value('sp').index:''))}
+    <div class="skill-list">${sp?sp.map(s=>{
+      const active=g.strategies.find(row=>row.id===policy)?.priority.includes(s.id)
+      return `<div class="skill-row"><span class="skillpic">${thumb(s.thumb,'sp')}</span><div><small>位置 ${s.slot}</small><b>${e(s.name||'待確認')}</b></div>${active?badge('可使用','mint'):''}</div>`
+    }).join(''):emptyRow('未有技能資料')}</div>
+    <p class="fine">${stamp('sp',true)}</p></section>
+    <section class="panel">${cardHead('刷關策略',navLink('farm','查看設定'))}<div class="policy">${ico('sp',18)}${e(strategyLabel(policy))}</div>
+    <p>只在戰鬥畫面核對到相符的技能和可用狀態時發動。同步及設定策略都不會替換遊戲內的卡片或 SP。</p></section></div>
+  </div>`
+}
+
+function transferForm(g,job=''){
+  const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
+  return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" autocomplete="off">
+    <p>在遊戲選單「メニュー → ヘルプ → 機種変更 → パスキー発行」取得引繼碼。</p>
+    ${label('引繼碼 · PassKey',`<input ${input} placeholder="輸入遊戲引繼碼" aria-label="引繼碼">`)}
+    ${label('引繼密碼',`<input ${input} placeholder="輸入發行引繼碼時設定的密碼" aria-label="引繼密碼">`)}
+    <small class="assurance">${ico('lock',15)}瀏覽器加密傳送。引繼後，原本的遊戲登入可能失效。</small>
+    <div class="errorbox" role="alert" hidden></div>
+    ${btnSubmit('引繼並綁定角色','arrow','pop')}
+  </form>`
+}
+function onboarding(g){
+  const last=g.history.find(j=>j.action==='link')
+  const account=store.games.length>1?`<div class="subhero">${identity(g)}</div>`:''
+  let panel=''
+  if(isAdmin())panel=adminBinding(g)
+  else if(g.canLink){
+    if(g.canTransfer)panel=transferForm(g)
+    else panel=`<p>繼續確認「${e(g.character)}」的遊戲資料，無需再次輸入引繼碼。</p>${button('link','繼續綁定','arrow','pop wide')}`
+  }else{
+    const note=g.enabled?'請聯絡管理員開放角色綁定。準備好後，便可在這裡輸入引繼碼。':'角色已停用。'
+    panel=`<p>${e(note)}</p>${button('reload','重新整理','refresh')}`
+  }
+  return `${account}<section class="join">
+    ${poster('角色綁定','DRAGON POKER  /  LINK')}
+    <div class="bind-body"><small class="kicker">${ico('link',16)}${g.moving?'轉移角色':'首次綁定'}</small>
+      <h1>${e(g.character)}</h1>
+      ${last&&last.result!=='success'?hint(cleanText(last.message,'上次綁定未完成，請確認角色名稱。'),'warn'):''}
+      ${panel}
+    </div></section>`
+}
+function logTitle(j){
+  if(j.action==='run'||j.action==='preview'){
+    const title=cleanText(j.target,stageName(entry(j.id)))
+    return (j.action==='preview'?'試跑 · ':'')+title
+  }
+  return j.action==='refresh'&&!isAdmin()?'狀態更新':actions[j.action]||'遊戲工作'
+}
+function logResult(j){
+  return badge(results[j.result]||'待確認',j.result==='success'?'mint':j.result==='error'?'rose':j.result==='incomplete'?'amber':'')
+}
+function eventStream(j,limit=70){
+  const rows=(j.events||[]).map(item=>({...item,text:cleanText(item.text)})).filter(item=>item.text)
+  const elapsed=t=>`+${pad(Math.floor(t/60))}:${pad(t%60)}`
+  return `<div class="timeline">${rows.slice(-limit).reverse().map(row=>`<div class="logline ${['warn','good'].includes(row.tone)?row.tone:''}">
+    <time>${elapsed(row.t)}</time><span>${e(row.text)}</span></div>`).join('')||emptyRow(j.active?workPhase(j):'沒有其他紀錄')}</div>`
+}
+function showLog(j){return isAdmin()||j.action!=='refresh'}
+function logTable(rows,simple=false){
+  return `<div class="logs ${simple?'simple':''}">${rows.map(j=>`<button type="button" data-act="log" data-job="${e(j.job)}" class="logrow">
+    <span class="logicon ${e(j.action)}">${ico(({run:'run',preview:'eye',sync:'cards',refresh:'phone',link:'link',events:'refresh'})[j.action])}</span>
+    <span class="loginfo"><b>${e(logTitle(j))}</b><small>${date(j.started)} · ${duration(j.seconds)}</small></span>
+    ${simple?'':`<span class="logmsg">${e(cleanText(j.message))}</span>`}
+    <span class="logcount">${j.action==='run'?number(j.done)+' / '+number(j.count)+' 輪':''}</span>
+    ${logResult(j)}${ico('next',15)}</button>`).join('')||emptyRow('完成一次冒險後，就能在這裡查看結果。')}</div>`
+}
+function historyPage(){
+  const g=current(),rows=g.history.filter(j=>showLog(j)&&(store.logFilter==='all'||j.action===store.logFilter))
+  const tabs={all:'全部',run:'刷關',sync:'同步',link:'引繼',events:'活動',preview:'試跑'}
+  if(isAdmin())tabs.refresh='裝置'
+  const diagnostics=isAdmin()?button('recoveries','Agent 紀錄','book'):''
+  return `${header('執行紀錄','最近 40 次操作',diagnostics+button('reload','重新整理','refresh'))}
+    <section class="panel">${segment('log-filter',tabs,store.logFilter)}${logTable(rows)}</section>`
+}
+function logDetail(j){
+  if(!j||!showLog(j))return
+  const message=cleanText(j.message)
+  const finance=isAdmin()&&j.balanceChangeCents!=null
+  popup(logTitle(j),`<div class="facts">${logResult(j)}<span>${date(j.started,true)}</span><span>${duration(j.seconds)}</span></div>
+    ${message?`<p>${e(message)}</p>`:''}
+    ${isAdmin()?routeInfo(j):''}
+    ${j.action==='run'?`<div class="facts"><span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span>
+      <span>${e(strategyLabel(j.sp))}</span></div>`:''}
+    ${finance?`<p class="fine">共用餘額變化 US$ ${(j.balanceChangeCents/100).toFixed(2)}，可能包含其他裝置或延後結算。</p>`:''}
+    ${isAdmin()&&j.power?`<p class="fine">結束時手機狀態 · ${e(powers[j.power])}</p>`:''}
+    ${eventStream(j)}`,'','','medium')
+}
+function workPhase(j){
+  if(j?.stopping)return j.stopping==='finish'?'本輪後停止':'正在停止'
+  if(isAdmin()){
+    if(j?.phase==='play'&&playHelp[j.playStep])return '等候管理員核對'
+    if(j?.phase==='handoff'&&j.playStep==='opened')return '等候遊戲引繼'
+    return adminPhases[j?.phase]||phases[j?.phase]||'準備中'
+  }
+  return phases[j?.phase]||'準備中'
+}
+function workBadge(job){return badge(workPhase(job),isAdmin()&&needsAdmin(job)?'amber':'mint')}
+function liveInput(g,j){
+  if(j.stopping||j.action!=='link')return ''
+  if(j.phase==='role'&&g.canLink)return `<div class="handoff"><h3>核對遊戲角色名牌</h3>
+    <p>請在三分鐘內輸入名牌上的角色名稱。</p>${button('role-check','核對角色名稱','check','primary',pick('job',j.job))}</div>`
+  if(canTransfer(g,j.job)&&!transferBusy(j.job))return transferForm(g,j.job)
+  if(isAdmin()){
+    if(g.managedPlay&&['play','handoff'].includes(j.phase))return playPanel(g,j)
+    if(g.canLink&&j.phase==='handoff')return handoffPanel(g,j)
+  }
+  if(transferBusy(j.job))return `<div class="handoff"><h3>正在綁定角色</h3><p>系統準備好後會自動加密提交，請保留這個頁面。</p></div>`
+  if(j.phase==='handoff')return hint('遊戲仍在準備中，請稍候。')
+  return ''
+}
+function elapsedLabel(j){
+  const t=Math.floor((Date.now()-Date.parse(j.started))/1000)
+  return duration(Math.max(0,t))
+}
+function livePanel(j){
+  const g=current(),run=j.action==='run'
+  return `<div class="live-grid">
+    <section class="panel play-live">
+      <div class="quest-banner paint live-poster"><div class="slash"></div>${mascot()}
+        <div class="mission-label"><i class="pulse"></i><span id="live-phase" role="status">${e(workPhase(j))}</span></div>
+        <h1>${e(logTitle(j))}</h1>
+        <div class="stage-info">${ico('clock',16)}<span id="elapsed">${elapsedLabel(j)}</span></div>
+      </div>
+      <div class="plan-body">
+        ${run?`<div class="live-count"><div class="section-head"><h2>刷關進度</h2><strong><span id="done">${number(j.done)}</span> / ${number(j.count)} 輪</strong></div>
+          <progress id="progress" aria-label="刷關進度" value="${j.done||0}" max="${j.count||1}"></progress>
+          <div class="splitline"><span id="cards-played">已出牌 ${number(j.verified)} / ${number(j.sent)} 手</span><span>${e(strategyLabel(j.sp))}</span></div>
+          </div>`:''}
+        <div id="live-input">${liveInput(g,j)}</div>
+        ${g.canOperate&&(j.action!=='link'||isAdmin()||g.canLink)&&j.action!=='refresh'?`<div class="actions live-actions">
+          ${run?button('finish','本輪後停止','flag','',dis(j.stopping)):''}${button('stop','立即停止','stop','danger',dis(j.stopping==='stop'))}</div>`:''}
+      </div>
+    </section>
+    <section class="panel progress-log">${cardHead('即時進度',badge(g.character,'blue'))}
+      <div id="log-body">${eventStream(j,7)}</div>
+      ${isAdmin()?`<div id="diagnostics">${routeInfo(j)}</div>`:''}
+    </section>
+  </div>`
+}
+function patchLive(before,j){
+  const textAt=(id,v)=>{const el=$(id);if(el&&el.textContent!==v)el.textContent=v}
+  textAt('#background-status',workPhase(j))
+  if(!$('#live'))return
+  textAt('#elapsed',elapsedLabel(j))
+  textAt('#live-phase',workPhase(j))
+  textAt('#done',number(j.done))
+  textAt('#cards-played','已出牌 '+number(j.verified)+' / '+number(j.sent)+' 手')
+  if($('#progress'))$('#progress').value=j.done||0
+  for(const act of ['finish','stop']){
+    const btn=$('#live [data-act="'+act+'"]')
+    if(btn)btn.disabled=act==='stop'?j.stopping==='stop':!!j.stopping
+  }
+  const g=current()
+  if(!before||['phase','transferStep','playStep','installNeeded','stopping','alreadySent','checkDownload'].some(k=>before[k]!==j[k])){
+    $('#live-input').innerHTML=liveInput(g,j)
+  }
+  if(!before||before.phase!==j.phase||JSON.stringify(before.events)!==JSON.stringify(j.events)){
+    $('#log-body').innerHTML=eventStream(j,7)
+  }
+  if(isAdmin()&&$('#diagnostics'))$('#diagnostics').innerHTML=routeInfo(j)
+}

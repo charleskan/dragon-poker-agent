@@ -2,6 +2,7 @@
 
 import json
 from functools import wraps
+from dataclasses import dataclass
 
 from django.conf import settings
 from django.core.exceptions import DisallowedHost, RequestDataTooBig, TooManyFilesSent, ValidationError
@@ -42,22 +43,39 @@ def parse(request):
     return data
 
 
+@dataclass(frozen=True)
+class Operation:
+    """The callable is a domain operation, including any transaction decorator."""
+    call: object
+    method: str
+    public: bool
+    admin: bool
+    file: bool
+
+    def authorize(self, request):
+        if not self.public and not request.user.is_authenticated:
+            raise Problem("請先登入。", 401)
+        if self.admin and not request.user.is_superuser:
+            raise Problem("只有管理員可以進行這項操作。", 403)
+
+
 def api(method="GET", *, public=False, admin=False, file=False):
     def decorate(view):
+        operation = Operation(view, method, public, admin, file)
+
+        # Compatibility for the Django test client and the isolated local trial.
         @wraps(view)
         def checked(request, *args, **kwargs):
             if request.method != method:
                 return error("不支援的請求。", 405)
-            if not public and not request.user.is_authenticated:
-                return error("請先登入。", 401)
-            if admin and not request.user.is_superuser:
-                return error("只有管理員可以進行這項操作。", 403)
             try:
+                operation.authorize(request)
                 if method == "POST" and not file:
                     request.data = parse(request)
                 return reply(view(request, *args, **kwargs))
             except Problem as e:
-                return error(e.message, e.status)
+                from .audience import player_error
+                return error(player_error(request, e.message), e.status)
             except (RequestDataTooBig, TooManyFilesSent):
                 return error("檔案過多或過大。", 413)
             except ValidationError:
@@ -65,6 +83,7 @@ def api(method="GET", *, public=False, admin=False, file=False):
             except IntegrityError:
                 return error("資料已存在或剛被更新，請重新核對。", 409)
 
+        checked.operation = operation
         return checked
 
     return decorate

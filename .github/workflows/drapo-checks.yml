@@ -63,12 +63,24 @@ jobs:
           source "$RUNNER_TEMP/appenv/bin/activate"
           python -m pip install --only-binary=:all: -r requirements-cloud.txt
           python -m pip check
-          node --check portal/static/app.js
+          for asset in portal/static/*.js; do node --check "$asset"; done
           python manage.py makemigrations --check --dry-run
           python -m unittest discover -s tests
           python -m unittest discover -s scripts
           python manage.py test portal --noinput
           DJANGO_SETTINGS_MODULE=portal.qa_settings DRAPO_TEST_PASSWORD=isolated-ci-test python manage.py test portal --noinput
+      - name: Exercise FastAPI with isolated administrator, player and viewer browsers
+        run: |
+          source "$RUNNER_TEMP/appenv/bin/activate"
+          browser="$RUNNER_TEMP/drapo-playwright"
+          npm install --prefix "$browser" --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.61.1
+          export NODE_PATH="$browser/node_modules"
+          if command -v google-chrome >/dev/null; then
+            export CHROME_BIN="$(command -v google-chrome)"
+          else
+            "$browser/node_modules/.bin/playwright" install --only-shell chromium
+          fi
+          python -m scripts.check_web
       - name: Test the deployment image locally
         run: |
           docker build --platform linux/amd64 -f Dockerfile.cloud -t drapo-cloud:check .

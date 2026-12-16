@@ -14,13 +14,13 @@ from drapo.device import PACKAGE
 from drapo.policy import warm_policy
 from drapo.registration import Unrecognized
 from drapo.stream import run_live
-from .accounts import allowed, audit
+from .accounts import audit
 from .models import Job, Tenant
 from .provision import ACCESS, SetupError
 from .vmos import Inventory, InventoryError, device_key, require
+from .vmos_access import PRICE, authorized
 
 MASTER = "Drapo-V08-Master-20261216-NoNotify"
-PRICE = 100
 SKU = 13
 UNSURE = "未能核對 VMOS 原訂單。請稍後重試，只會查詢同一筆訂單。"
 RESTORE = "VMOS 還原結果未明，請在 VMOSCloud 核對原批次。系統不會再次覆寫手機。"
@@ -172,10 +172,10 @@ class Rental:
             if (t.provider != "vmos" or t.device != self.t.device or t.revision != self.t.revision
                     or lease != self.lease or job.action != self.runner.action):
                 raise SetupError(ACCESS)
-            if not record and (self.stop.is_set() or not job.active or job.stop or not job.actor or
-                               not job.actor.is_active or not allowed(job.actor, t) or
-                               job.action == "link" and (not job.actor.is_superuser or
-                               t.enrollee_id != job.actor_id or not t.vmos_setup)):
+            if (not record and (self.stop.is_set() or not job.active or job.stop or not job.actor
+                    or job.result != "running" or not job.execution
+                    or job.execution != getattr(self.runner, "execution", job.execution)
+                    or not authorized(job, t))):
                 raise SetupError(ACCESS)
             if not changes and not device:
                 return

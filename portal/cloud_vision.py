@@ -52,7 +52,7 @@ def event_quests(activities):
 
 def preview(tenant, quest):
     if not tenant.signature:
-        return "incomplete", "請先綁定角色。沒有啟動手機。"
+        return "incomplete", "請先綁定角色。"
     scope = scope_for(Identity(tenant.signature), quest.key)
     learned = set(tenant.transitions.filter(scope=scope).values_list("cue", "action", "successor"))
     steps = quest.steps
@@ -60,8 +60,8 @@ def preview(tenant, quest):
             ("depart", "confirm", "hand")]
     confirmed = sum(step in learned for step in path)
     if confirmed < len(path):
-        return "incomplete", f"已有 {confirmed}/{len(path)} 個已核對步驟。實跑時才會學習新選單，沒有開機或呼叫模型。"
-    return "success", "記憶庫有完整路線，實跑時會重新核對。沒有開機或呼叫模型。"
+        return "incomplete", f"已有 {confirmed}/{len(path)} 個已核對步驟。開始刷關後會再核對新選單。"
+    return "success", "已確認完整路線。開始刷關後會再核對選單。"
 
 
 def scene(image):
