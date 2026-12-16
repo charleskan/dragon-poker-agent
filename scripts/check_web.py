@@ -94,7 +94,7 @@ def run(tmp, mode):
     from portal.api import create_app
     from portal.initialize import local_start
     from portal.models import Job, Tenant
-    from portal.test_vmos_cloud import Offline
+    from portal.test_vmos_cloud import Offline, pad
 
     assert settings.LOCAL and settings.TESTING and not settings.CLOUD
     assert settings.STATE == Path(tmp).resolve()
@@ -114,6 +114,10 @@ def run(tmp, mode):
         post = cloud.post
 
         def delayed(name, **data):
+            # A slow browser may spend >10s on login and invitations. The
+            # simulated device must be created at order time, like the real one.
+            if name == "createMoneyOrder":
+                cloud.created = pad("new")
             if name == "clonePadBackup":
                 time.sleep(.7)
             return post(name, **data)
