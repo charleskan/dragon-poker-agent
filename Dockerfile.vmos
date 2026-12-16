@@ -1,5 +1,6 @@
 # Build drapo-cloud:vmos-base with Dockerfile.cloud at the same checkout first.
-FROM drapo-cloud:vmos-base
+ARG VMOS_BASE=drapo-cloud:vmos-base
+FROM ${VMOS_BASE}
 USER root
 ARG TRIAL_UID=65532
 RUN useradd -M --home-dir /tmp --uid "$TRIAL_UID" trial

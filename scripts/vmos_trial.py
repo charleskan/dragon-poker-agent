@@ -81,6 +81,7 @@ class Trial(Inventory):
         require(self.pad and self.pad not in self.prior and
                 (not equipment.get("padCode") or self.pad == equipment["padCode"]))
         self.validate(child)
+        self.expires = child["signExpirationTime"] / 1000
         until = datetime.fromtimestamp(child["signExpirationTime"]/1000, ZoneInfo("Asia/Hong_Kong"))
         report(f"新機已核對，US$1，不續租。香港時間 {until:%m/%d %H:%M} 到期。")
 
@@ -129,20 +130,39 @@ class Trial(Inventory):
         self.ready()
 
 
+def local_keys():
+    # A single Docker Desktop file bind can be owned by root. A read-only
+    # bind of the dedicated credential directory preserves the child's uid.
+    path = Path("/run/drapo-auth/vmos.env")
+    return load_keys(path if path.is_file() else Path("/run/vmos.env"))
+
+
 def client():
     if os.getenv("DRAPO_VM_RESUME")=="1":
         from scripts.vmos_resume import existing
         return existing()
-    return Trial(*load_keys(Path("/run/vmos.env")))
+    return Trial(*local_keys())
 
 
-def preflight():
+def preflight(*, after_transfer=False):
     from scripts.vmos_android import connect
     from scripts.vmos_game import transfer_and_play
     from drapo.stamina import reader_available
     from scripts.vmos_clipboard import SERVER, DIGEST, sha256
-    require(not (STATE/"submission.lock").exists() and sha256(SERVER.read_bytes()).hexdigest()==DIGEST)
     require(reader_available() and all(shutil.which(name) for name in ("adb","ssh","tesseract")))
+    from scripts.vmos_after import SAMPLE, reference
+    if after_transfer or SAMPLE.is_file():
+        from scripts.vmos_profile import Grass
+        reference(SAMPLE)
+        Grass(STATE)
+    require(not any((STATE / name).exists() for name in ("grass.lock", "grass.complete")))
+    if after_transfer:
+        from scripts.vmos_resume import existing
+        require(os.getenv("DRAPO_VM_RESUME") == "1")
+        existing(after_transfer=True).resolve(after_transfer=True)
+        return
+    require(not any((STATE/name).exists() for name in ("handoff.json", "submission.lock", "download.lock"))
+            and sha256(SERVER.read_bytes()).hexdigest()==DIGEST)
     if os.getenv("DRAPO_VM_RESUME")=="1":
         client().resolve()
     else:
@@ -151,9 +171,19 @@ def preflight():
 
 def execute(offer):
     from scripts.vmos_android import connect
+    if offer.after_transfer:
+        from scripts.vmos_game import after_transfer
+        from scripts.vmos_resume import existing
+        require(os.getenv("DRAPO_VM_RESUME") == "1")
+        trial = existing(after_transfer=True).resolve(after_transfer=True)
+        offer.report("已核對 V08 原機及租期，不再租機或引繼。")
+        with connect(trial, offer.report, preserve_geometry=True) as phone:
+            result = after_transfer(phone, offer.report, trial.expires)
+        offer.report(result)
+        return
     from scripts.vmos_game import transfer_and_play
     trial = client()
     trial.provision(offer.report)
     with connect(trial, offer.report) as phone:
-        result = transfer_and_play(phone, offer)
+        result = transfer_and_play(phone, offer, trial.expires)
     offer.report(result)

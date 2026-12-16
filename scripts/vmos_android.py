@@ -1,15 +1,84 @@
 """ADB forwarding in a dedicated container, only for the freshly ordered device."""
-from contextlib import contextmanager
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
 import ipaddress
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 
 from drapo.adb_runtime import Android
 from scripts.vmos_trial import require
+
+
+class V08(Android):
+    """Pipe Android's native H.264 output to the existing newest-frame loop."""
+
+    @asynccontextmanager
+    async def video(self):
+        import av
+        from drapo.stream import Latest
+
+        await asyncio.to_thread(self.check_game)
+        require(self.size == (720, 1600))
+        loop = asyncio.get_running_loop()
+        latest = Latest()
+        proc = subprocess.Popen(
+            [self.bin, "-s", self.name, "exec-out", "screenrecord", "--output-format=h264",
+             "--size", "540x1200", "--bit-rate", "5000000", "--time-limit", "175", "-"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        finished = threading.Event()
+
+        def deliver(frame, arrival):
+            if finished.is_set():
+                return
+            if time.monotonic() - arrival > .32:
+                latest.dropped += 1
+                return
+            latest.put(frame, arrival)
+
+        def drain():
+            try:
+                decoder = av.CodecContext.create("h264", "r")
+                decoder.thread_count = 1
+                while not finished.is_set():
+                    data = proc.stdout.read1(65536)
+                    arrival = time.monotonic()
+                    if not data:
+                        break
+                    newest = None
+                    for packet in decoder.parse(data):
+                        for frame in decoder.decode(packet):
+                            if (frame.width, frame.height) != (540, 1200):
+                                return
+                            newest = frame
+                    if newest is not None:
+                        loop.call_soon_threadsafe(deliver, newest, arrival)
+            except (OSError, ValueError, av.FFmpegError):
+                pass
+            finally:
+                if not finished.is_set():
+                    loop.call_soon_threadsafe(latest.close, "V08 video ended")
+
+        thread = threading.Thread(target=drain, name="v08-video", daemon=True)
+        thread.start()
+        try:
+            yield latest
+        finally:
+            finished.set()
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, 3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                await asyncio.to_thread(proc.wait, 3)
+            await asyncio.to_thread(thread.join, 3)
+            proc.stdout.close()
 
 
 def tunnel_args(info, pad):
@@ -70,7 +139,7 @@ def tunnel(info, pad):
             require(adb("-s",serial,"get-state").strip() == b"device")
             identity = adb("-s",serial,"shell","settings","get","secure","android_id").strip()
             require(re.fullmatch(rb"[a-fA-F0-9]{8,32}",identity))
-            yield Android(serial, identity.decode())
+            yield V08(serial, identity.decode())
         finally:
             proc.terminate()
             try:
@@ -82,10 +151,10 @@ def tunnel(info, pad):
 
 
 @contextmanager
-def connect(trial, report):
+def connect(trial, report, *, preserve_geometry=False):
     trial.ready()
     pad = trial.pad
-    report("正在為新機建立專用 ADB 連線。")
+    report("正在為已核對的 V08 建立專用 ADB 連線。")
     try:
         trial.post("openOnlineAdb", padCodes=[pad], openStatus=1)
         time.sleep(4)
@@ -93,7 +162,7 @@ def connect(trial, report):
         with tunnel(info,pad) as phone:
             phone.pin()
             report("正在核對遊戲安裝狀態和 720 × 1600 畫面。")
-            if not phone.cmd("shell","wm","size").strip().endswith(b"720x1600"):
+            if not preserve_geometry and not phone.cmd("shell","wm","size").strip().endswith(b"720x1600"):
                 phone.cmd("shell","wm","size","720x1600")
             time.sleep(3)
             phone.ready()

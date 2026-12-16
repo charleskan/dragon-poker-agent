@@ -1,5 +1,6 @@
 """One guarded change of device and one attempt on the beginner quest."""
 import asyncio
+import fcntl
 from pathlib import Path
 import re
 import threading
@@ -17,13 +18,17 @@ from portal.identity import Identity, tag
 from portal.menus import Labels, normalize
 from portal.transfer_screen import Field, Page, UNKNOWN, classify, rectangles, red_ok
 from scripts.farm import options, PAGES
-from scripts.vmos_trial import require
+from scripts.vmos_trial import STATE, require
+from scripts.vmos_after import SAMPLE, OneRun, once, reach_home, reference
 from scripts.vmos_clipboard import clipboard
 
 
 def title(image):
     # Compare the entire red change-device label against the operator's empty-title sample.
-    ref = cv.imread("/trial/title-button.png")
+    path = STATE / "title-button.png"
+    if not path.is_file():
+        return None
+    ref = cv.imread(str(path))
     require(ref is not None and ref.shape[:2] == (45, 256))
     roi = image[790:1160,260:540]
     best = 0
@@ -44,9 +49,9 @@ def read_page(image, keyboard=False, typed=False):
     bars = rectangles(im)
     if not bars and not keyboard and not typed:
         match = title(im)
-        reference = Path("/trial/pre-input.png")
-        if match and reference.is_file():
-            ref = cv.imread(str(reference))
+        title_image = STATE / "pre-input.png"
+        if match and title_image.is_file():
+            ref = cv.imread(str(title_image))
             # Match both the change-device label and the entire undimmed game logo.
             if ref.shape == im.shape and cv.absdiff(ref[546:710],im[546:710]).mean() < 10:
                 return Page("title",match,start=(267,621))
@@ -131,7 +136,7 @@ def enter_field(phone, frame, page, idx, value, paste):
     return frame,filled
 
 
-def transfer_and_play(phone, offer):
+def transfer_and_play(phone, offer, expires):
     report = offer.report
     report("已核對真機 720 × 1600，正在開啟 Dragon Poker。")
     if phone.foreground()!=PACKAGE:
@@ -156,13 +161,18 @@ def transfer_and_play(phone, offer):
     require(not keyboard_open(phone))
     frame,page = stable(phone,{"form"},typing=True,timeout=24)
     require(page.target and all(f.filled for f in page.fields) and page.target[1]>page.fields[1].point[1])
-    Path("/trial/submission.lock").touch(exist_ok=False)
+    (STATE / "submission.lock").touch(mode=0o600, exist_ok=False)
     tap(phone,frame,page.target)
     report("引繼已送出一次，正在核對遊戲回覆。")
     allowed = {"confirm","complete","home"}
     for _ in range(5):
         frame,page = stable(phone,allowed,timeout=95)
         print("game state",page.kind,"target",bool(page.target),flush=True)
+        if page.kind in ("complete", "home", "bonus") and SAMPLE.is_file():
+            if page.kind == "complete":
+                report("遊戲已確認引繼完成，正在核對後續畫面。")
+                tap(phone, frame, page.target)
+            return after_transfer(phone, report, expires)
         if page.kind=="home":
             break
         if page.kind=="complete":
@@ -174,8 +184,32 @@ def transfer_and_play(phone, offer):
     identity = Identity(cv.imencode(".png",tag(frame.image))[1].tobytes())
     second = normalize(phone.observe().image)
     require(identity.owns(second) and Labels(second,recognize(second)).home())
-    offer.report("已連續核對同一角色首頁，準備試刷初始草原一場。")
-    return farm(phone,identity,report)
+    return farm_once(phone, identity, report)
+
+
+def after_transfer(phone, report, expires):
+    """Never reopen the transfer screen or paste credentials in resume mode."""
+    from scripts.vmos_profile import Grass
+    require(phone.size == (720, 1600))
+    with (STATE / "session.lock").open("a") as session:
+        fcntl.flock(session, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        phone.check_game()
+        profile = Grass(STATE)
+        report("已接回原機，正在核對引繼後的遊戲畫面。")
+        identity = reach_home(phone, STATE, report, read_page, patches=reference(SAMPLE),
+                              timeout=min(1200, expires - time.time() - 60), profile=profile)
+        reserve = options(1, "off").seconds + 60
+        require(expires - time.time() > reserve)
+        profile.prepare(phone, report, until=time.monotonic()+min(150, expires-time.time()-reserve))
+        require(expires - time.time() > reserve)
+        return farm_once(phone, identity, report, profile=profile)
+
+
+def farm_once(phone, identity, report, *, profile=None):
+    phone.check_game()
+    require(not (STATE / "grass.lock").exists())
+    report("已核對同一角色，準備試刷初始草原一場。")
+    return farm(phone, identity, report, profile=profile)
 
 
 class LocalChecks:
@@ -211,21 +245,40 @@ class LocalRoute(CloudRoute):
                 self.candidate = None
 
 
-def farm(phone,identity,report):
+def farm(phone, identity, report, *, profile=None):
     args = options(1,"off")
     args.launch = args.manage = args.network_check = False
     args.identity = identity
     args.router = Router()
     args.quest_entry = CATALOGUE["grass"]
     require(args.quest_entry.stp==9)
-    args.calibrated = args.visual_route = LocalRoute(LocalChecks(),identity,args.quest_entry)
+    if profile is None:
+        args.calibrated = args.visual_route = LocalRoute(LocalChecks(),identity,args.quest_entry)
+    else:
+        require(profile.identity is identity and profile.quest == args.quest_entry)
+        args.calibrated = profile
+    gate = OneRun(STATE)
+    args.snapshot = gate.before
     def on_event(**data):
+        gate.event(data)
         if data.get("page") in PAGES:
             report(PAGES[data["page"]])
+        if "stamina" in data:
+            report(f"已核對體力 {data['stamina']}/{data['capacity']} STP。")
+        if data.get("page") == "depart":
+            report("已核對初始草原及 9 STP 上限，已送出一次出發操作。")
+        if data.get("play") == "seen_on_field":
+            report("已在場上確認出牌。")
+        if data.get("victory"):
+            report("已看到通關畫面，正在核對結算。")
+        if data.get("stopped"):
+            print("stop",data["stopped"],flush=True)
         if "confirmed_cards" in data:
             print("confirmed cards",data["confirmed_cards"],"completed",data["completed"],flush=True)
     args.report = on_event
     count = asyncio.run(run_live(phone,args,threading.Event()))
     if count != 1:
         return "已引繼，未核對到一場完整結算，已停止。"
+    require(gate.departed)
+    once(STATE / "grass.complete", "已有完成紀錄。")
     return "初始草原已完成 1 場，ADB 已關閉。請在租期完結前處理角色轉出。"

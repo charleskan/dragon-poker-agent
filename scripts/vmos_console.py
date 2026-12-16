@@ -24,13 +24,16 @@ def check_values(values):
 
 
 class Offer:
-    def __init__(self, live):
+    def __init__(self, live, *, after_transfer=False):
         self.live = live
+        self.after_transfer = after_transfer
         self.lock = threading.Lock()
-        self.private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-        self.public = base64.b64encode(self.private.public_key().public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        )).decode()
+        self.private = None
+        if not after_transfer:
+            self.private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+            self.public = base64.b64encode(self.private.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            )).decode()
         self.token = secrets.token_urlsafe(32)
         self.expires = time.monotonic() + 1800
         self.started = self.done = False
@@ -39,9 +42,12 @@ class Offer:
 
     def status(self):
         data = dict(live=self.live, done=self.done, message=self.message,
-                    resume=os.getenv("DRAPO_VM_RESUME")=="1")
+                    afterTransfer=self.after_transfer,
+                    resume=self.after_transfer or os.getenv("DRAPO_VM_RESUME")=="1")
         if not self.started and time.monotonic() < self.expires:
-            data.update(publicKey=self.public, token=self.token)
+            data["token"] = self.token
+            if not self.after_transfer:
+                data["publicKey"] = self.public
         elif not self.started:
             data.update(done=True, message="表單已到期，沒有下單。")
         return data
@@ -67,6 +73,12 @@ class Offer:
         with self.lock:
             if self.started or time.monotonic() >= self.expires:
                 raise Problem("今次工作已提交或過期，請重新載入。", 409)
+            if self.after_transfer:
+                if (not isinstance(data, dict) or set(data) != {"token", "confirmed", "action"}
+                        or data["token"] != self.token or data["confirmed"] is not True
+                        or data["action"] != "resume923"):
+                    raise Problem("只接受本次原機續跑確認，不接受引繼資料。")
+                return self.start("正在核對原機及下載狀態。")
             try:
                 if (set(data) != {"token", "confirmed", "cipher"} or data["confirmed"] is not True
                         or data["token"] != self.token or type(data["cipher"]) != str
@@ -78,11 +90,14 @@ class Offer:
             except (ValueError, TypeError):
                 self.cipher = None
                 raise Problem("無法驗證引繼資料，沒有下單。") from None
-            self.started = True
-            self.expires = time.monotonic() + 1200
-            self.report("已加密接收，正在核對訂單條件。")
-            threading.Thread(target=self.run, daemon=False).start()
-            return self.status()
+            return self.start("已加密接收，正在核對訂單條件。")
+
+    def start(self, message):
+        self.started = True
+        self.expires = time.monotonic() + 1200
+        self.report(message)
+        threading.Thread(target=self.run, daemon=False).start()
+        return self.status()
 
     def report(self, status):
         self.message = status
@@ -93,6 +108,8 @@ class Offer:
             if self.live:
                 from scripts.vmos_trial import execute
                 execute(self)
+            elif self.after_transfer:
+                self.report("離線演練通過，沒有連接手機或送出引繼。")
             else:
                 self.take().clear()
                 self.report("離線演練通過，沒有下單。")
@@ -141,6 +158,7 @@ def routes(offer):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--after-transfer", action="store_true")
     args = parser.parse_args()
     if os.getenv("DRAPO_COMPONENT") or os.getenv("DRAPO_TESTING"):
         raise SystemExit("Local launcher only")
@@ -164,7 +182,7 @@ def main():
         from portal.initialize import local_start
         call_command("migrate", interactive=False, verbosity=0)
         User.objects.create_superuser(username="admin", password=None)
-        offer = Offer(args.live)
+        offer = Offer(args.live, after_transfer=args.after_transfer)
         settings.ROOT_URLCONF = routes(offer)
         server = create_server(app, host="0.0.0.0" if container else "127.0.0.1", port=port, threads=3,
                                max_request_body_size=4096, ident="Drapo")
@@ -172,7 +190,7 @@ def main():
         try:
             if args.live:
                 from scripts.vmos_trial import preflight
-                preflight()
+                preflight(after_transfer=offer.after_transfer)
             if container:
                 print("Console ready", flush=True)
                 server.run()
@@ -185,7 +203,8 @@ def main():
                             raise
                 thread = threading.Thread(target=serve, daemon=True)
                 thread.start()
-                subprocess.run(["node", "scripts/vmos_console_test.cjs"], input=local_start(),
+                flags = ["--after-transfer"] if offer.after_transfer else []
+                subprocess.run(["node", "scripts/vmos_console_test.cjs", *flags], input=local_start(),
                                text=True, check=True, timeout=60)
                 if not offer.done or not offer.message.startswith("離線演練通過"):
                     raise RuntimeError("Offline run failed")
