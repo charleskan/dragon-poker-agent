@@ -1,0 +1,7 @@
+**
+!Dockerfile.vmos
+!scripts/
+scripts/**
+!scripts/vmos_*.py
+!scripts/vmos_console.js
+!scripts/vmos_askpass

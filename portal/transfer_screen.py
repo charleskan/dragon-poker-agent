@@ -1,0 +1,358 @@
+"""Read only the local game UI for a transfer. Never return text or images.
+
+Coordinates are in the same 540 x 1200 space as the menu reader. Native
+Android fields take priority. A painted game dialog also needs field geometry,
+independent labels and signs of focus before the worker may type anything.
+"""
+
+from base64 import b64decode
+from dataclasses import dataclass
+import re
+import subprocess
+
+import cv2 as cv
+import numpy as np
+
+from drapo.device import PACKAGE, decode
+from drapo.registration import Unrecognized, clean, recognize
+from .menus import Labels
+
+TITLE = re.compile(r"機種変更はこちら(?:から)?[〉»▶>→]?")
+KEY = re.compile(r"(?:パスキー|(?:pass)?key|引き?継ぎキー):?", re.I)
+PASSWORD = re.compile(r"(?:パスワード|password):?", re.I)
+UNSAFE = re.compile(
+    r"リセット|削除|消去|退会|初期化|課金|購入|支払|パスキー発行|パスワード設定|"
+    r"ユーザ[ー]?ID|メール|google|apple|reset|delete|payment|https?://|@",
+    re.I,
+)
+CONTEXT = re.compile(r"機種変更|ユーザー認証|以前の端末|引き?継ぎ|データ移行")
+DENIED = re.compile(
+    r"間違|誤り|入力エラー|一致しません|正しくありません|認証失敗|"
+    r"失敗しました|有効期限切れ|違います|正しい.*入力|無効です"
+)
+CONFIRM = re.compile(r"(?:本当に)?機種変更を(?:行って|実行して|して)よろしいですか[?。]?")
+COMPLETE = re.compile(
+    r"(?:ユーザー情報の?変更|機種変更|引き?継ぎ)(?:が|は)?完了(?:致しました|しました)?[。!]?"
+)
+SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
+IME = {
+    "com.google.android.inputmethod.latin",
+    "com.android.inputmethod.latin",
+    "com.google.android.inputmethod.japanese",
+}
+INVALID = "未能核對日版遊戲、引繼畫面或輸入欄，已停止操作。"
+
+
+@dataclass(frozen=True)
+class Field:
+    point: tuple
+    filled: bool
+    focused: bool
+
+
+@dataclass(frozen=True)
+class Page:
+    kind: str
+    target: tuple | None = None
+    fields: tuple = ()
+    source: str = ""
+    start: tuple | None = None
+
+    def matches(self, other):
+        if (self.kind, self.source, len(self.fields)) != (other.kind, other.source, len(other.fields)):
+            return False
+
+        def near(a, b):
+            return a == b or (a and b and max(abs(x - y) for x, y in zip(a, b)) <= 5)
+
+        return bool(
+            near(self.target, other.target)
+            and near(self.start, other.start)
+            and all(
+                near(a.point, b.point) and (a.focused, a.filled) == (b.focused, b.filled)
+                for a, b in zip(self.fields, other.fields)
+            )
+        )
+
+
+UNKNOWN = Page("unknown")
+BLOCKED = Page("blocked")
+
+
+def single(points):
+    points = set(points)
+    return next(iter(points)) if len(points) == 1 else None
+
+
+def node_center(node):
+    x, y, right, bottom = node["b"]
+    if not (
+        all(type(n) is int for n in node["b"]) and 0 <= x < right <= 1080 and 0 <= y < bottom <= 2400
+    ):
+        raise Unrecognized(INVALID)
+    return ((x + right) // 4, (y + bottom) // 4)
+
+
+def field_kind(text):
+    return 1 if KEY.fullmatch(text) else 2 if PASSWORD.fullmatch(text) else 0
+
+
+def native(nodes):
+    labels, edits, buttons = [], [], []
+    keyboard = False
+    for n in nodes:
+        if n.get("pkg") in IME:
+            keyboard = True
+            continue
+        edit = n.get("class") == "android.widget.EditText"
+        if n.get("pkg") != PACKAGE:
+            if n.get("focused") or edit or n.get("click") and n.get("pkg") != "com.android.systemui":
+                raise Unrecognized(INVALID)
+            continue
+        if not n.get("b") or n.get("disabled"):
+            if edit:
+                raise Unrecognized(INVALID)
+            continue
+        if not (edit or n.get("text") or n.get("desc")):
+            continue
+        x, y = node_center(n)
+        if edit:
+            hint = clean(n.get("hint") or n.get("desc") or "")
+            ident = clean(n.get("id", "").split("/")[-1]).lower()
+            value = n.get("text") or ""
+            kind = field_kind(hint) or field_kind(ident) or field_kind(clean(value))
+            filled = bool(value and not field_kind(clean(value)))
+            edits.append((x, y, kind, filled, n.get("focused") is True, n.get("password") is True))
+        else:
+            for s in {clean(n.get("text") or ""), clean(n.get("desc") or "")} - {""}:
+                labels.append((s, x, y))
+                if n.get("click") or n.get("class") == "android.widget.Button":
+                    buttons.append((s, x, y))
+    return labels, sorted(edits, key=lambda n: n[1]), buttons, keyboard
+
+
+def rectangles(image):
+    # White, aligned input bars in a dark modal. Never infer a text field just
+    # from an approximate tap coordinate. Exclude underlines and noisy panels.
+    white = cv.inRange(image, (196, 196, 196), (255, 255, 255))
+    bars = []
+    for contour in cv.findContours(white, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv.boundingRect(contour)
+        if (
+            180 <= w <= 465
+            and 16 <= h <= 74
+            and 4 * h <= w
+            and 208 <= y <= 910
+            and abs(x + w / 2 - 270) <= 65
+            and cv.contourArea(contour) > w * h * 0.82
+        ):
+            ink = white[y + 3 : y + h - 3, x + 4 : x + w - 4] == 0
+            # A narrow caret alone is not a populated field.
+            columns = np.count_nonzero(ink.any(axis=0))
+            bars.append((x, y, w, h, columns > 4, 1 <= columns <= 4 and ink.sum() >= 8))
+    return sorted(bars, key=lambda b: b[1])
+
+
+def line(crop, lang):
+    # A single title/button label. Nothing from an input box is passed here.
+    large = cv.resize(crop, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC)
+    src = cv.copyMakeBorder(large, 20, 20, 20, 20, cv.BORDER_CONSTANT, value=255)
+    res = subprocess.run(
+        ["/usr/bin/tesseract", "stdin", "stdout", "-l", lang, "--psm", "7"],
+        input=cv.imencode(".png", src)[1].tobytes(),
+        capture_output=True,
+        timeout=4,
+        check=True,
+        env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"},
+    )
+    return clean(res.stdout.decode("utf-8"))
+
+
+def title_button(image):
+    # Look for an isolated bright Japanese line on the lower-right title bar.
+    mask = cv.inRange(image, (145, 145, 145), (255, 255, 255))
+    mask[:785, :] = mask[1154:, :] = mask[:, :260] = 0
+    groups = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((3, 9), np.uint8))
+    hits = []
+    for contour in cv.findContours(groups, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv.boundingRect(contour)
+        if 105 <= w <= 235 and 11 <= h <= 34 and 425 <= x + w <= 538:
+            hits.append((x, y, w, h))
+    points = []
+    if len(hits) <= 3:
+        for x, y, w, h in hits:
+            crop = 255 - mask[y - 6 : y + h + 6, x - 6 : x + w + 6]
+            if TITLE.fullmatch(line(crop, "jpn")):
+                points.append((x + w // 2, y + h // 2))
+    return single(points)
+
+
+def red_ok(image, after):
+    # The OK glyphs are white on a red control. Require an exact OCR match
+    # inside a unique button in the verified dialog, never a generic red tap.
+    red = cv.inRange(image, (0, 0, 116), (95, 100, 255))
+    glyphs = cv.inRange(image, (115, 115, 115), (255, 255, 255))
+    groups = cv.morphologyEx(red, cv.MORPH_CLOSE, np.ones((15, 36), np.uint8))
+    candidates = []
+    for contour in cv.findContours(groups, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv.boundingRect(contour)
+        a, b = x + w // 2, y + h // 2
+        if 60 <= w <= 158 and 18 <= h <= 85 and 230 <= a <= 435 and after + 12 < b < 987:
+            candidates.append((a, b))
+    if len(candidates) != 1:
+        return None
+    a, b = candidates[0]
+    if line(255 - glyphs[b - 24 : b + 24, a - 35 : a + 35], "eng").upper() == "OK":
+        return a, b
+
+
+def labelled(labels, x, y):
+    return single(
+        field_kind(s)
+        for s, a, b in labels
+        if field_kind(s) and x - 220 <= a <= x + 65 and 9 <= y - b <= 78
+    )
+
+
+def targets(edits, bars, labels, keyboard):
+    fields = []
+    if edits:
+        for i, (x, y, kind, filled, focused, secret) in enumerate(edits, 1):
+            if (
+                not 45 <= x <= 495
+                or not 200 <= y <= 960
+                or i > 2
+                or (kind or labelled(labels, x, y)) != i
+                or secret != (i == 2)
+                or kind
+                and labelled(labels, x, y) not in (None, i)
+            ):
+                return ()
+            fields.append(Field((x, y), filled, focused))
+    else:
+        for i, (x, y, w, h, filled, caret) in enumerate(bars, 1):
+            cx, cy = x + w // 2, y + h // 2
+            if i > 2 or labelled(labels, cx, cy) != i:
+                return ()
+            fields.append(Field((cx, cy), filled, caret and keyboard))
+    if len(fields) != 2:
+        return ()
+    first, second = (f.point for f in fields)
+    if abs(first[0] - second[0]) > 30 or not 32 <= second[1] - first[1] <= 220:
+        return ()
+    if sum(f.focused for f in fields) > 1:
+        return ()
+    return tuple(fields)
+
+
+def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
+    center = [s for s, _, y in labels if 150 <= y <= 960 and not TITLE.fullmatch(s)]
+    body = "".join(center)
+    if UNSAFE.search(body):
+        return BLOCKED
+    if DENIED.search(body):
+        return Page("rejected")
+
+    def submit(below):
+        points = [
+            (x, y)
+            for s, x, y in buttons
+            if SUBMIT.fullmatch(s) and 90 < x < 460 and below + 10 < y < 990
+        ]
+        if not points and image is not None:
+            return red_ok(image, below)
+        return single(points)
+
+    if (
+        image is not None
+        and "最終確認" in body
+        and "以前の端末" in body
+        and not CONFIRM.search(body)
+        and not edits
+        and not bars
+    ):
+        # Re-read a stylised confirmation on a plain background. Never guess a
+        # missing character in the device-change question.
+        prompt = np.full(image.shape[:2], 255, np.uint8)
+        prompt[300:535, 75:465] = 255 - cv.inRange(image[300:535, 75:465], (120,) * 3, (255,) * 3)
+        body += "".join(r["text"] for r in recognize(prompt) if r["confidence"] >= 0.65)
+        if UNSAFE.search(body):
+            return BLOCKED
+    if CONFIRM.search(body) and not edits and not bars:
+        if ("最終確認" in body or "以前の端末" in body) and "変更" in body:
+            return Page("confirm", submit(480))
+        return BLOCKED
+    if COMPLETE.search(body) and not edits and not bars:
+        return Page("complete", submit(410))
+    if edits or bars or re.search(r"passkey|password|パスキー|パスワード|ユーザー認証", body, re.I):
+        if not CONTEXT.search(body):
+            return BLOCKED
+        fields = targets(edits, bars, labels, keyboard)
+        if not fields:
+            return BLOCKED
+        return Page("form", submit(fields[-1].point[1]), fields, "native" if edits else "canvas")
+    if keyboard or re.search(r"最終確認|変更しますか|よろしいですか|認証|発行|キャンセル", body):
+        return BLOCKED
+    if image is not None:
+        try:
+            menu = Labels(image, rows)
+            if menu.home():
+                return Page("home")
+            login = menu.login()
+            if login and login.cue == "daily_bonus":
+                return Page("bonus", login.target)
+        except Unrecognized:
+            return BLOCKED
+    titles = [(x, y) for s, x, y in buttons if TITLE.fullmatch(s) and x >= 285 and 780 <= y < 1150]
+    start = single(
+        (x, y)
+        for s, x, y in labels
+        if re.fullmatch("tap!?screen!?", s, re.I) and 100 <= x <= 440 and 540 <= y < 940
+    )
+    if (
+        not titles
+        and image is not None
+        and (
+            "asobism" in body.lower()
+            or start
+            or any("asobism" in s.lower() or "変更は" in s for s, _, _ in labels)
+        )
+    ):
+        found = title_button(image)
+        if found:
+            titles.append(found)
+    point = single(titles)
+    if point:
+        return Page("title", point, start=start)
+    return UNKNOWN
+
+
+def read(data):
+    if (
+        not isinstance(data, dict)
+        or data.get("package") != PACKAGE
+        or type(data.get("seq")) is not int
+        or data["seq"] < 0
+        or data.get("screen", {}).get("w") != 1080
+        or data.get("screen", {}).get("h") != 2400
+        or not isinstance(data.get("ui"), list)
+        or len(data["ui"]) > 500
+        or data.get("ui_error")
+    ):
+        raise Unrecognized(INVALID)
+    labels, edits, buttons, keyboard = native(data["ui"])
+    page = classify(labels, edits, buttons, keyboard)
+    if page != UNKNOWN:
+        return page
+    image = decode(b64decode(data["image"]["data"], validate=True))
+    if abs(image.shape[1] / image.shape[0] - 0.45) > 0.01:
+        raise Unrecognized(INVALID)
+    image = cv.resize(image, (540, 1200), interpolation=cv.INTER_AREA)
+    bars = rectangles(image)
+    for x, y, w, h, *_ in bars:
+        image[y : y + h, x : x + w] = 255
+    rows = recognize(image)
+    marked = [
+        (r["text"], r["x"] + r["w"] // 2, r["y"] + r["h"] // 2) for r in rows if r["confidence"] >= 0.5
+    ]
+    return classify(marked, (), marked, keyboard, image=image, bars=bars, rows=rows)

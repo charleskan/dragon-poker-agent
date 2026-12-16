@@ -1,0 +1,12 @@
+# Build drapo-cloud:vmos-base with Dockerfile.cloud at the same checkout first.
+FROM drapo-cloud:vmos-base
+USER root
+ARG TRIAL_UID=65532
+RUN useradd -M --home-dir /tmp --uid "$TRIAL_UID" trial
+RUN apt-get update && apt-get install -y --no-install-recommends adb openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -c 'from cryptography.hazmat.primitives.asymmetric import rsa' && adb version
+COPY scripts/vmos_*.py scripts/vmos_console.js scripts/vmos_askpass ./scripts/
+ENV DRAPO_OCR=tesseract DRAPO_VM_CONTAINER=1 DRAPO_WEB_STATE=/tmp/drapo-vmos
+USER trial
+ENTRYPOINT ["python", "-m", "scripts.vmos_console"]

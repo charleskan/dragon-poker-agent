@@ -13,12 +13,12 @@ READER=Path('Drapo.app/Contents/MacOS/ReadText')
 
 
 def reader_available(reader=READER):
-    binary = Path('/usr/bin/tesseract') if os.getenv('DRAPO_COMPONENT') else reader
+    binary = Path('/usr/bin/tesseract') if os.getenv('DRAPO_COMPONENT') or os.getenv('DRAPO_OCR') == 'tesseract' else reader
     return binary.is_file() and os.access(binary, os.X_OK)
 
 
 def text_lines(data, *, digits=False, reader=READER):
-    if os.getenv('DRAPO_COMPONENT'):
+    if os.getenv('DRAPO_COMPONENT') or os.getenv('DRAPO_OCR') == 'tesseract':
         from .linux_ocr import read
         return read(data, digits=digits)
     args = [reader, '--digits'] if digits else [reader]
