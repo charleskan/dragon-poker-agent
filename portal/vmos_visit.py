@@ -4,17 +4,16 @@ from base64 import b64encode
 import secrets
 import time
 
-import cv2 as cv
 from django.db import connections, transaction
 
-from drapo.registration import Unrecognized, recognize
+from drapo.registration import Unrecognized, clean, recognize
 from drapo.stream import SessionGuard, require_foreground
 from .cloud_visit import CloudVisit
-from .game import stamp
+from .game import read_rows, stamp
 from .menus import Labels
 from .models import Job
 from .transfer_screen import rectangles
-from .vmos_panels import BUTTONS, header_image, seen
+from .vmos_panels import BUTTONS, header_image, name_strip, seen
 from .vmos_route import V08Identity, fraction, identify
 from .vmos_transfer import Transfer
 
@@ -161,9 +160,17 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("角色畫面與原有登記不符，沒有繼續。")
         return tag, first, second
 
-    def bind(self):
-        from .imports import matches_name
+    def check_first_name(self, tag, first, second):
+        """Read only the name strip. OCR failure still needs explicit owner verification."""
+        expected = clean(self.character)
+        try:
+            if expected and all(clean(read_rows([name_strip(f.image)])[0]) == expected for f in (first, second)):
+                return
+        except Unrecognized:
+            self.check()
+        self.confirm_tag(tag)
 
+    def bind(self):
         self.pause(2)
         automatic = self.runner.vmos_transfer
         if automatic:
@@ -184,9 +191,8 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
         tag, first, second = self.home_pair()
-        if self.identity is None and not all(matches_name(header_image(f.image), self.character)
-                                             for f in (first, second)):
-            self.confirm_tag(tag)
+        if self.identity is None:
+            self.check_first_name(tag, first, second)
         self.identity = tag
         self.rental.update()
         _, _, fresh = self.home_pair()

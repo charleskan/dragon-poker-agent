@@ -559,7 +559,8 @@ async function vmosSetup(t){
     ${state?hint(state,'warn'):''}
     ${switching?`<label class="tick"><input name="switchVmos" type="checkbox" required>保留原有 Clousd 手機「${e(t.deviceLabel||t.setupLabel)}」，將此租戶的裝置預留改為 VMOS。原機不會被清除或轉給別人。</label>`:''}
     ${t.linked?hint('請先從原機取得引繼資料。換機過程會暫停刷關，只有同一角色能完成綁定。','warn'):''}
-    ${hint('這一步只預留裝置。新租機須在下一步確認費用。選擇原機前，請核對角色及到期時間。')}`,
+    ${devices.length?hint('接回原機前，請先核對到期時間和遊戲角色「'+t.character+'」。若名稱不同，請在「租戶管理」為該角色新增租戶。','warn'):''}
+    ${hint('這一步只預留裝置。新租機須在下一步確認費用。')}`,
     ready||devices.length?'預留 VMOS 手機':'','reserve')
 }
 function vmosHandoff(g,j){
