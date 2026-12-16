@@ -25,8 +25,9 @@ from .tests import fixtures, launch_data, send, synthetic_identity, url
 from .views import compact
 from .vmos import DayOffer, InventoryError, device_key
 from .vmos_delivery import Delivery
-from .vmos_panels import BOXES, patterns, seen
-from .vmos_route import V08Identity
+from .vmos_panels import BOXES, header_image, name_strip, patterns, seen
+from .vmos_route import V08Identity, readings
+from .vmos_visit import VmosVisit
 from .vmos_runtime import Client, Rental, VMOS, daily, expiry
 
 DEVICES = "/api/admin/devices?provider=vmos"
@@ -123,6 +124,42 @@ class Contracts(TestCase):
         c.rows.append(dict(c.child, padCode="conflict"))
         with self.assertRaises(InventoryError):
             c.catalogue()
+
+    def test_name_reads_two_strips_or_requires_admin_confirmation(self):
+        tag = synthetic_identity()
+        image = np.zeros((1200, 540, 3), np.uint8)
+        image[43:63, 18:126] = cv.cvtColor(tag.label, cv.COLOR_GRAY2BGR)
+        first = SimpleNamespace(image=image)
+        second = SimpleNamespace(image=image.copy())
+        visit = Mock(character="Rowan")
+        with patch("portal.vmos_visit.read_rows", side_effect=[["Rowan"], ["Rowan"]]) as ocr:
+            VmosVisit.check_first_name(visit, tag, first, second)
+        self.assertEqual(ocr.call_count, 2)
+        for args, frame in zip(ocr.call_args_list, (first, second)):
+            crop, = args.args[0]
+            self.assertEqual(crop.shape, (20, 108, 3))
+            self.assertTrue(np.shares_memory(crop, frame.image))
+        visit.confirm_tag.assert_not_called()
+        for replies in ([["Rowan"], ["Other"]], [Unrecognized("timeout")], [["Rowan"], Unrecognized("timeout")]):
+            visit.reset_mock()
+            with patch("portal.vmos_visit.read_rows", side_effect=replies):
+                VmosVisit.check_first_name(visit, tag, first, second)
+            visit.confirm_tag.assert_called_once_with(tag)
+
+    def test_header_excludes_banners_and_independent_stp_survives_ocr_failure(self):
+        im = np.full((1200, 540, 3), 119, np.uint8)
+        im[43:63, 18:126] = 203
+        hud = header_image(im)
+        self.assertTrue(np.array_equal(hud[35:55, 18:126], name_strip(im)))
+        self.assertTrue((hud[422:454, 311:395] == 119).all())
+        self.assertTrue((hud[765:807, 460:523] == 119).all())
+        self.assertFalse(hud[190:410].any())
+        self.assertFalse(hud[832:].any())
+        self.assertTrue((im[832:] == 119).all())
+        with patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
+                patch("portal.vmos_route.fraction", side_effect=[(50, 100), None]):
+            self.assertEqual(readings(im), {"stp": 50, "capacity": 100})
+            self.assertEqual(readings(im), {})
 
     def test_failed_connection_still_closes_both_adb_endpoints(self):
         client = Mock(pad="only-this-child")

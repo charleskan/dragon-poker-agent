@@ -83,11 +83,18 @@ def seen(im, name):
                 all(same(feature(crop(im, box)), ref) for box, ref in zip(boxes, expected)))
 
 
+def name_strip(image):
+    return normalize(image)[43:63, 18:126]
+
+
 def header_image(image):
+    """Keep only the fields read by game.header in its 540 x 1200 coordinate space."""
     im = normalize(image)
-    aligned = im.copy()
+    aligned = np.zeros_like(im)
     aligned[:100] = im[9:109]
-    aligned[35:55, 18:126] = im[43:63, 18:126]
+    aligned[35:55, 18:126] = name_strip(im)
+    aligned[414:462, 303:403] = im[414:462, 303:403]  # power
+    aligned[757:815, 452:531] = im[757:815, 452:531]  # independent stone totals
     return aligned
 
 
@@ -106,10 +113,13 @@ def fraction(image):
             continue
         large = cv.resize(255-mask[y:y+h, x:x+w], None, fx=7, fy=7, interpolation=cv.INTER_CUBIC)
         data = cv.copyMakeBorder(large, 35, 35, 35, 35, cv.BORDER_CONSTANT, value=255)
-        reply = subprocess.run(["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "8",
-                                "-c", "tessedit_char_whitelist=0123456789/"],
-                               input=cv.imencode(".png", data)[1].tobytes(), capture_output=True, timeout=3,
-                               check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1"})
+        try:
+            reply = subprocess.run(["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "8",
+                                    "-c", "tessedit_char_whitelist=0123456789/"],
+                                   input=cv.imencode(".png", data)[1].tobytes(), capture_output=True, timeout=3,
+                                   check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1"})
+        except (OSError, subprocess.SubprocessError):
+            return None
         match = re.fullmatch(rb"(0|[1-9]\d{0,3})/([1-9]\d{1,3})", reply.stdout.strip())
         if match:
             found.append(tuple(map(int, match.groups())))

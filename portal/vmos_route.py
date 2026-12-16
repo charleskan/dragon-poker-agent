@@ -10,17 +10,16 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .sync import Snapshot
-from .vmos_panels import fraction, header_image, seen
+from .vmos_panels import fraction, header_image, name_strip, seen
 
 
 class V08Identity(Identity):
     def owns(self, image):
-        im = normalize(image)
-        return self.matches(cv.cvtColor(im[43:63, 18:126], cv.COLOR_BGR2GRAY))
+        return self.matches(cv.cvtColor(name_strip(image), cv.COLOR_BGR2GRAY))
 
     @classmethod
     def capture(cls, image):
-        tag = cv.cvtColor(normalize(image)[43:63, 18:126], cv.COLOR_BGR2GRAY)
+        tag = cv.cvtColor(name_strip(image), cv.COLOR_BGR2GRAY)
         if (tag > 160).sum() < 45:
             raise Unrecognized("沒有看清楚 VMOS 上的角色名稱。")
         try:
@@ -30,7 +29,10 @@ class V08Identity(Identity):
 
 
 def readings(image):
-    result = header(header_image(image), True)
+    try:
+        result = header(header_image(image), True)
+    except Unrecognized:
+        result = {}
     balance = fraction(image)
     if balance:
         result.update(stp=balance[0], capacity=balance[1])
