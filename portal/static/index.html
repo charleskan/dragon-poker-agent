@@ -7,15 +7,15 @@
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
   <title>Drapo · 冒險控制台</title>
-  <link rel="icon" href="/assets/mark.svg">
+  <link id="brand-mark" rel="icon" href="/assets/mark.svg">
   <link rel="stylesheet" href="/assets/style.css">
-  <link rel="preload" href="/assets/hero.svg" as="image">
+  <link id="brand-hero" rel="preload" href="/assets/hero.svg" as="image">
   <script src="/assets/icons.js" defer></script>
   <script src="/assets/views.js" defer></script>
   <template id="management-script"><script src="/assets/admin.js"></script></template>
   <script src="/assets/app.js" defer></script>
 </head>
-<body>
+<body data-guest>
   <div id="app"><div class="splash"><img src="/assets/mark.svg" width="52" height="52" alt=""><b>DRAPO</b>
     <noscript>請啟用 JavaScript 繼續。</noscript></div></div>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>

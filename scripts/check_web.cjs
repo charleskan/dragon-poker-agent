@@ -91,6 +91,39 @@ async function clean(p){
   assert.equal(await p.locator('input[type=checkbox]').count(),0)
   assert.equal(await p.locator('a[target=_blank]').count(),0)
 }
+async function slowStart(page,pwd){
+  // Hold the session handshake. The form must be usable immediately, preserve
+  // both inputs and wait for a real CSRF token before posting exactly once.
+  let release
+  const wait=new Promise(resolve=>{release=resolve})
+  const requests=[],images=[]
+  page.on('request',req=>{
+    const u=new URL(req.url())
+    if(u.pathname.endsWith('.svg'))images.push(u)
+    if(u.pathname==='/api/login')requests.push(!!req.headers()['x-csrftoken'])
+  })
+  await page.route('**/api/console',async route=>{
+    await wait
+    await route.fallback()
+  },{times:1})
+  try{
+    await page.goto(base+'/',{waitUntil:'domcontentloaded'})
+    await page.fill('[name=username]','admin')
+    await page.fill('[name=password]',pwd)
+    await submit(page)
+    await page.waitForSelector('.loginform[aria-busy=true]')
+    assert.equal(requests.length,0)
+    assert.ok(images.some(u=>u.pathname==='/assets/hero.svg'))
+    assert.ok(images.every(u=>u.searchParams.has('v')))
+  }finally{release()}
+  await page.waitForSelector('[data-act=account]')
+  assert.deepEqual(requests,[true])
+  await page.reload()
+  await page.waitForSelector('[data-act=account]')
+  assert.equal(await page.locator('form[data-form=login]').count(),0)
+  await page.close()
+  console.log('Early sign-in preserved input, waited for CSRF, and reused the session on reload.')
+}
 async function cloud(owner,p,viewer,id,logs){
   const path='/api/games/'+id
   const privateValues=['test-transfer-only','offline-input-only']
@@ -267,7 +300,8 @@ async function main(){
     assert.ok(first.startsWith(base+'/#setup='))
     await owner.goto(first)
     await click(owner,'password')
-    await setPassword(owner)
+    const adminPwd=await setPassword(owner)
+    if(mode==='cloud')await slowStart(await screen(390),adminPwd)
     await mcp(owner)
     await tab(owner,'tenants')
     await click(owner,'new-game')
