@@ -4,6 +4,7 @@ import gzip
 from hashlib import sha256
 import re
 
+from django.conf import settings
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
@@ -11,7 +12,7 @@ from .views import ASSETS
 
 
 @lru_cache(maxsize=24)
-def asset(name):
+def asset(name, *, returning=False):
     if name not in ASSETS:
         raise HTTPException(404)
     path, mime = ASSETS[name]
@@ -19,6 +20,11 @@ def asset(name):
         raise HTTPException(404)
     data = path.read_bytes()
     if name == "index.html":
+        # Presence of a cookie is only a display hint. It conveys no authority
+        # and needs no database call when painting the first screen.
+        if returning:
+            data = data.replace(b"<body data-guest>", b"<body>", 1)
+
         def version(match):
             key = match.group(1).decode()
             return match.group(0) + b"?v=" + asset(key)[3].encode()
@@ -28,7 +34,8 @@ def asset(name):
 
 
 async def serve(request: Request, name: str):
-    raw, compressed, mime, version = asset(name)
+    returning = name == "index.html" and settings.SESSION_COOKIE_NAME in request.cookies
+    raw, compressed, mime, version = asset(name, returning=True) if returning else asset(name)
     encoded = {p.split(";")[0].strip() for p in request.headers.get("accept-encoding", "").lower().split(",")
                if not re.search(r";\s*q=0(?:\.0*)?\s*$", p)}
     zipped = "gzip" in encoded and len(compressed) < len(raw)
@@ -39,7 +46,7 @@ async def serve(request: Request, name: str):
             "Cache-Control": "public, max-age=31536000, immutable" if fingerprint else "public, no-cache",
             "ETag": f'"{version}{"-gz" if zipped else ""}"',
         })
-    headers["Vary"] = "Accept-Encoding"
+    headers["Vary"] = "Accept-Encoding, Cookie" if name == "index.html" else "Accept-Encoding"
     if zipped:
         headers["Content-Encoding"] = "gzip"
     if "ETag" in headers and headers["ETag"] == request.headers.get("if-none-match"):

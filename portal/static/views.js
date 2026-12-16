@@ -1,9 +1,9 @@
 'use strict'
 // Presentation only. The current character is the scope for every play action.
 function logo(){
-  return '<div class="brand"><img src="/assets/mark.svg" width="46" height="46" alt=""><b>DRAPO</b></div>'
+  return `<div class="brand"><img src="${e($('#brand-mark').getAttribute('href'))}" width="46" height="46" alt=""><b>DRAPO</b></div>`
 }
-const mascot=()=>'<img class="mascot" width="520" height="438" src="/assets/hero.svg" alt="">'
+const mascot=()=>`<img class="mascot" width="520" height="438" src="${e($('#brand-hero').getAttribute('href'))}" alt="">`
 const spark=()=>'<svg class="spark" viewBox="0 0 32 36" aria-hidden="true"><path d="M16 0Q16 17 32 18Q16 20 16 36Q15 20 0 18Q15 17 16 0" fill="currentColor"/></svg>'
 function poster(title,sub){
   return `<div class="poster paint"><span class="slash" aria-hidden="true"></span>

@@ -186,7 +186,10 @@ async function enter(tid=current()?.id,tab=store.tab,opts={}){
   if(seq!==serial)return
   if(store.u&&(store.u.id!==info.user?.id||store.u.role!==info.user?.role))reset()
   session(info)
-  if(!store.u||store.invite)return authScreen()
+  if(!store.u||store.invite){
+    if(!opts.firstForm?.isConnected)authScreen()
+    return
+  }
   const key=sessionId
   await loadManagement()
   if(key!==sessionId)return
@@ -247,7 +250,10 @@ async function start(){
       try{session(await api('/api/activate',{token}))}
       catch(err){if(!store.u)return authScreen(err.message)}
     }
-    await enter()
+    // The visitor can type while the anonymous session is being created.
+    // A returning browser keeps the splash until the session is verified.
+    if(!token&&(store.invite||document.body.hasAttribute('data-guest')))authScreen()
+    await enter(undefined,'farm',{firstForm:root.querySelector('.loginform')})
   }catch(err){if(err.name!=='AbortError')splash(err)}
 }
 
@@ -606,6 +612,10 @@ async function changeAccount(op,data){
 async function submitForm(form){
   const {form:op,tid,rev}=form.dataset
   if(op==='transfer')return prepareTransfer(form)
+  if(op==='login'||op==='activate'){
+    await startup
+    if(!form.isConnected)return
+  }
   const fd=new FormData(form),d=Object.fromEntries(fd)
   const revision=Number(rev)
   if(op==='login'||op==='activate'){
@@ -706,7 +716,11 @@ async function handle(b){
   const d=b.dataset,act=d.act,g=current()
   switch(act){
     case 'retry':return location.reload()
-    case 'to-login':reset();return enter()
+    case 'to-login':
+      await startup
+      if(!b.isConnected)return
+      reset()
+      return enter()
     case 'dismiss':if(!modalBusy)dismiss();return
     case 'tab':return navigate(d.tab)
     case 'to-farm':return navigate('farm')
@@ -800,4 +814,4 @@ document.addEventListener('input',ev=>{
 document.addEventListener('focusout',ev=>{
   if(ev.target.id==='runs'&&store.choice)ev.target.value=store.choice.count
 })
-start()
+const startup=start()
