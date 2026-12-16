@@ -15,6 +15,32 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
+INDEX = """<!doctype html>
+<html lang="zh-HK"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Drapo · VMOS 本機測試</title>
+<link rel="icon" href="/assets/mark.svg">
+<link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/trial.js" defer></script>
+</head><body>
+<main class="auth"><div class="auth-card">
+  <div class="poster paint" aria-hidden="true">
+    <span class="slash"></span><div class="poster-word">DRAPO</div>
+    <img class="mascot" width="520" height="438" src="/assets/hero.svg" alt="">
+    <div class="poster-copy"><b>冒險控制台</b><span>VMOS / LOCAL TEST</span></div>
+  </div>
+  <section class="bind-body">
+    <div class="brand"><img src="/assets/mark.svg" width="42" height="42" alt=""><b>DRAPO</b></div>
+    <small id="mode" class="kicker">VMOS 本機測試</small>
+    <div id="trial"><noscript>請啟用 JavaScript 後再開啟本機測試。</noscript></div>
+    <p id="message" role="status">正在核對本機登入…</p>
+  </section>
+</div></main>
+</body></html>"""
+
+
 def check_values(values):
     if (type(values) != list or len(values) != 2 or
             any(type(v) != str or not 1 <= len(v) <= 96 or "%s" in v or
@@ -27,7 +53,8 @@ class Offer:
     def __init__(self, live, *, after_transfer=False):
         self.live = live
         self.after_transfer = after_transfer
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
+        self.closing = False
         self.private = None
         if not after_transfer:
             self.private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
@@ -70,7 +97,7 @@ class Offer:
 
     def accept(self, data):
         from portal.http import Problem
-        with self.lock:
+        with self.changed:
             if self.started or time.monotonic() >= self.expires:
                 raise Problem("今次工作已提交或過期，請重新載入。", 409)
             if self.after_transfer:
@@ -100,8 +127,35 @@ class Offer:
         return self.status()
 
     def report(self, status):
-        self.message = status
+        with self.changed:
+            self.message = status
+            self.changed.notify_all()
         print(time.strftime("%H:%M:%S"), status, flush=True)
+
+    def events(self):
+        """Only send display text for this one job. Never serialize its offer."""
+        previous = None
+        deadline = time.monotonic() + 60
+        while (remaining := deadline - time.monotonic()) > 0:
+            with self.changed:
+                updated = self.changed.wait_for(
+                    lambda: self.closing or self.done or self.message != previous,
+                    timeout=min(10, remaining),
+                )
+                if self.closing:
+                    return
+                previous, done = self.message, self.done
+            if updated:
+                yield "data: " + json.dumps({"message": previous, "done": done}) + "\n\n"
+                if done:
+                    return
+            else:
+                yield ": ping\n\n"
+
+    def close_streams(self):
+        with self.changed:
+            self.closing = True
+            self.changed.notify_all()
 
     def run(self):
         try:
@@ -121,13 +175,17 @@ class Offer:
             self.report("已停止，不會重試。上一步為「" + self.message + "」")
         finally:
             self.clear()
-            self.done = True
+            with self.changed:
+                self.done = True
+                self.changed.notify_all()
 
 
 def routes(offer):
+    from django.http import HttpResponse, StreamingHttpResponse
     from django.urls import path
+    from django.views.decorators.http import require_GET, require_safe
     from portal import accounts, views
-    from portal.http import api
+    from portal.http import api, error
 
     @api(admin=True)
     def status(request):
@@ -137,21 +195,31 @@ def routes(offer):
     def start(request):
         return offer.accept(request.data)
 
-    def asset(request, name="index.html"):
-        response = views.asset(request, name)
-        if name == "app.js":
-            source = response.content.rstrip()
-            footer = b"start().then(tick)"
-            if not source.endswith(footer):
-                raise RuntimeError("unexpected Console boot script")
-            response.content = source[:-len(footer)] + Path(__file__).with_suffix(".js").read_bytes()
-        return response
+    @require_GET
+    def events(request):
+        if not request.user.is_authenticated:
+            return error("請先登入。", 401)
+        if not request.user.is_superuser:
+            return error("只有管理員可以查看。", 403)
+        if not offer.started:
+            return error("尚未開始工作。", 409)
+        return StreamingHttpResponse(offer.events(), content_type="text/event-stream")
+
+    @require_safe
+    def index(request):
+        return HttpResponse(INDEX)
+
+    @require_safe
+    def script(request):
+        return HttpResponse(Path(__file__).with_suffix(".js").read_bytes(),
+                            content_type="text/javascript; charset=utf-8")
 
     return (
-        path("", asset), path("assets/<str:name>", asset),
+        path("", index), path("assets/trial.js", script),
+        *(path("assets/" + name, views.asset, {"name": name})
+          for name in ("style.css", "mark.svg", "hero.svg")),
         path("api/session", accounts.state), path("api/activate", accounts.redeem),
-        path("api/login", accounts.sign_in), path("api/logout", accounts.sign_out),
-        path("api/trial", status), path("api/trial/start", start),
+        path("api/trial", status), path("api/trial/start", start), path("api/trial/events", events),
     )
 
 
@@ -209,6 +277,7 @@ def main():
                 if not offer.done or not offer.message.startswith("離線演練通過"):
                     raise RuntimeError("Offline run failed")
         finally:
+            offer.close_streams()
             server.close()
 
 

@@ -33,6 +33,7 @@ run "runtime_guardrails" {
     condition = (
       google_cloud_run_v2_service.web.invoker_iam_disabled == false &&
       google_cloud_run_v2_service.web.template[0].scaling[0].min_instance_count == 0 &&
+      google_cloud_run_v2_service.web.template[0].max_instance_request_concurrency == 32 &&
       google_cloud_run_v2_job.worker.template[0].template[0].max_retries == 0 &&
       google_cloud_run_v2_job.worker.template[0].template[0].timeout == "21600s" &&
       google_cloud_run_v2_job.worker.template[0].template[0].service_account != google_cloud_run_v2_service.web.template[0].service_account &&

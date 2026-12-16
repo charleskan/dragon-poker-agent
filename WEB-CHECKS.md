@@ -1,5 +1,14 @@
 # 網頁版檢查範圍
 
+## Neon Pop 控制台
+
+- 執行 `python manage.py test portal --noinput`，包含 FastAPI 登入、CSRF、角色授權、事件串流、MCP 的握手與三項唯讀工具、權杖撤銷及引繼中斷。CI 在 SQLite 和隔離 PostgreSQL 重跑。
+- 安裝 Playwright 及 Chromium 後執行 `python -m scripts.check_web`。[瀏覽器驗收](scripts/check_web.cjs)使用獨立的管理員、玩家及只讀成員工作階段。測試由邀請到引繼、核對名牌、選關、推送、停止和即時撤權。另測本機表單及 ADB 預留。可加 `cloud` 或 `local` 只跑其中一組。兩者均使用臨時 SQLite 及合成資料，沒有真機操作。
+- [容器驗收](infra/smoke.sh)在內部網絡用啟用 TLS 的 PostgreSQL 及正式映像，驗證登出前後的權限、重新啟動、串流及 MCP。測試不需要供應商帳號。
+- 另見[操作指南](CONSOLE.md)。下列紀錄保留舊版 UI 與實機樣本測試的日期和範圍。
+
+## 舊版測試紀錄
+
 2026 年 12 月 14 至 15 日在本機 `dragon-poker-agent` 目錄執行。專案包括 Python、Django、Waitress、SQLite、瀏覽器 JavaScript、macOS 文字辨認與既有 Dockerfile，這個網頁服務實際在 Mac 運行。
 
 ## 從 Git 取得的副本

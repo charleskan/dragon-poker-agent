@@ -16,14 +16,15 @@ host = urlsplit(os.environ["DRAPO_ORIGIN"]).netloc
 headers = {"Host": host, "X-Forwarded-Proto": "https", "Origin": "http://localhost:8732"}
 
 
-def call(path, data=None, *, code=200):
+def call(path, data=None, *, code=200, custom=None):
     conn = HTTPConnection("127.0.0.1", 8080, timeout=10)
     if data is not None:
-        conn.request("POST", path, json.dumps(data), {**headers, "Content-Type": "application/json"})
+        conn.request("POST", path, json.dumps(data), {**headers, "Content-Type": "application/json", **(custom or {})})
     else:
         conn.request("GET", path, headers=headers)
     response = conn.getresponse()
     raw = response.read()
+    conn.close()
     assert response.status == code, (path, response.status)
     if response.getheader("Set-Cookie"):
         cookie = SimpleCookie(response.getheader("Set-Cookie"))["__Host-drapo_session"]
@@ -37,6 +38,43 @@ def call(path, data=None, *, code=200):
     return result
 
 
+def stream(game_id):
+    # Read the initial snapshot while the HTTP response is still open.
+    conn = HTTPConnection("127.0.0.1", 8080, timeout=18)
+    conn.request("GET", "/api/events?game=" + game_id,
+                 headers={**headers, "Origin": os.environ["DRAPO_ORIGIN"], "Accept": "text/event-stream"})
+    with conn.getresponse() as response:
+        assert response.status == 200
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        assert response.readline().startswith(b"retry:")
+        assert response.readline().strip() == b"event: snapshot"
+        data = json.loads(response.readline().removeprefix(b"data: "))
+        assert data["selected"] == game_id
+        assert data["progress"]["active"] is None
+    conn.close()
+
+
+def check_mcp():
+    info = call("/api/mcp/token", {"action": "issue"})
+    assert info["endpoint"] == os.environ["DRAPO_ORIGIN"] + "/mcp"
+    client = {"Origin": os.environ["DRAPO_ORIGIN"], "Accept": "application/json, text/event-stream", "Cookie": ""}
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+           "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                      "clientInfo": {"name": "drapo-smoke", "version": "1"}}}
+    call("/mcp", rpc, code=401, custom=client)
+    client["Authorization"] = "Bearer " + info["token"]
+    assert "tools" in call("/mcp", rpc, custom=client)["result"]["capabilities"]
+    rpc.update(method="tools/list", params={})
+    tools = call("/mcp", rpc, custom=client)["result"]["tools"]
+    assert {t["name"] for t in tools} == {"list_characters", "list_stages", "get_progress"}
+    rpc.update(method="tools/call", params={"name": "list_characters", "arguments": {}})
+    result = call("/mcp", rpc, custom=client)["result"]
+    assert not result.get("isError") and "Example" in result["content"][0]["text"]
+    assert call("/api/mcp/token", {"action": "revoke"})["revoked"]
+    call("/mcp", rpc, code=401, custom=client)
+    print("FastAPI console, PostgreSQL SSE and authenticated FastAPI MCP verified.")
+
+
 for _ in range(70):
     try:
         call("/healthz")
@@ -45,9 +83,9 @@ for _ in range(70):
         time.sleep(.5)
 else:
     raise RuntimeError("Web did not become ready")
-assert b"app.js" in call("/")
-assert b"schedulePoll" in call("/assets/app.js")
-assert call("/api/session")["cloud"]
+assert b"app.js?v=" in call("/")
+assert b"EventSource" in call("/assets/app.js")
+assert call("/api/console")["cloud"]
 initial = os.environ["DRAPO_INITIAL_ADMIN"]
 changed = "New_Secret!only-for-ci456789"
 first = sys.argv[1] == "1"
@@ -60,9 +98,14 @@ if first:
     call("/api/admin/games", {"character": "Example", "name": "Smoke", "enabled": True, "limit": 3})
 game, = call("/api/games")["games"]
 base = "/api/games/" + game["id"]
+assert call("/api/console")["detail"]["id"] == game["id"]
+stream(game["id"])
+check_mcp()
 assert call(base)["router"]["verified"] == 0
 preview = call(base + "/launch", {"action": "preview", "id": "grass", "count": 1,
                                  "sp": "off", "nonce": str(uuid4()), "revision": game["revision"]})
 assert not preview["active"] and preview["result"] == "incomplete"
+assert call("/api/logout", {})["user"] is None
+call("/api/games", code=401)
 print("First login, password change and empty memory verified." if first else
       "Restart kept the changed password and tenant.")

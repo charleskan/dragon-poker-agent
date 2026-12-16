@@ -15,9 +15,10 @@ from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
 from drapo.registration import Unrecognized
-from .accounts import allowed, audit, tenant_for
+from .accounts import audit, tenant_for
 from .http import Problem, api
 from .models import Job, Tenant
+from .vmos_access import authorized
 
 CLOSED = "今次引繼輸入已結束、已提交或授權已變更。請查看工作進度。"
 INVALID = "引繼資料未能核對，沒有送到遊戲。請重新開啟引繼。"
@@ -25,33 +26,36 @@ INVALID = "引繼資料未能核對，沒有送到遊戲。請重新開啟引繼
 
 def role_pending(request, tid):
     t = tenant_for(request, tid, operate=True)
-    if (not settings.CLOUD or t.provider != "vmos" or t.enrollee_id != request.user.pk
-            or t.signature or not t.reserved):
+    if not settings.CLOUD or t.provider != "vmos" or t.enrollee_id != request.user.pk:
+        raise Problem("只有指定持有人可以核對角色名牌。", 403)
+    lease = t.handover.get("vmos", {})
+    if t.signature or not t.reserved or "grant" in lease and not lease.get("transfer_sent"):
         raise Problem(CLOSED, 409)
-    job = Job.objects.select_for_update().filter(
+    job = Job.objects.select_for_update(of=("self",)).select_related("actor").filter(
         tenant=t, active=True, action="link", actor=request.user, stop="", result="running").first()
     check = job.options.get("roleCheck") if job else None
-    if (not check or not job.execution or job.detail.get("phase") != "role" or check.get("approved")
+    if (not check or not authorized(job, t) or not job.execution or job.command
+            or job.detail.get("phase") != "role" or check.get("approved")
             or check["expires"] <= time.time() or check["revision"] != t.revision or check["device"] != t.device):
         raise Problem(CLOSED, 409)
     return t, job, check
 
 
-@api(admin=True)
+@api()
 @transaction.atomic
 def role(request, tid):
     _, job, check = role_pending(request, tid)
     return dict(job=str(job.pk), token=check["token"], tag=check["tag"], expires=check["expires"])
 
 
-@api("POST", admin=True)
+@api("POST")
 @transaction.atomic
 def confirm_role(request, tid):
     t, job, check = role_pending(request, tid)
     data = request.data
     if (set(data) != {"job", "token", "character"} or data["job"] != str(job.pk)
             or data["token"] != check["token"] or data["character"] != t.character):
-        raise Problem("輸入的名稱與此租戶不符。請停止工作並核對原機及角色。")
+        raise Problem("輸入的名稱與登記角色不符。請核對遊戲名牌，若角色不同請聯絡管理員。")
     check["approved"] = True
     job.save(update_fields=["options"])
     audit(request.user, "已核對 VMOS 新角色名牌與登記名稱", t)
@@ -76,10 +80,7 @@ def eligible(job, t):
         and t.device
         and t.label
         and job.actor_id == t.enrollee_id
-        and job.actor
-        and job.actor.is_superuser
-        and job.actor.is_active
-        and allowed(job.actor, t)
+        and authorized(job, t)
     )
 
 

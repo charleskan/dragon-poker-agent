@@ -60,6 +60,8 @@ class VmosVisit(CloudVisit):
         return frame, VmosLabels(frame.image, rows)
 
     def manual(self, reason):
+        if "grant" in self.rental.lease:
+            raise Unrecognized("遊戲畫面需要管理員核對，已停止引繼。")
         self.rental.update()
         self.runner.current.pop("transferStep", None)
         self.runner.current["checkDownload"] = self.runner.vmos_download
@@ -75,7 +77,7 @@ class VmosVisit(CloudVisit):
         self.sequence = None
 
     def advance(self):
-        """Only after owner confirmation or a verified transfer. No form or other prompt is tapped."""
+        """Resume only known login screens. Never send a second transfer or download."""
         sent = set()
         end = min(self.args.vmos_until, time.monotonic() + 1200)
         previous = None
@@ -101,9 +103,12 @@ class VmosVisit(CloudVisit):
                 continue
             if kind in sent:
                 raise Unrecognized("相同提示仍在畫面上，沒有重送。")
-            if kind != "title" and not self.runner.vmos_download:
-                raise Unrecognized("請直接在 VMOSCloud 處理登入提示。")
+            downloaded = self.rental.lease.get("download_sent") is True
+            if kind != "title" and not self.runner.vmos_download and not downloaded:
+                raise Unrecognized("登入提示需要管理員核對。")
             if kind == "download":
+                if downloaded or not self.runner.vmos_download:
+                    raise Unrecognized("下載提示仍在畫面上，沒有重送。請聯絡管理員。")
                 self.rental.update(download_sent=True, event="確認一次已核對的 923 MB 資源下載")
                 self.update("已核對 923 MB 下載提示，正在等候遊戲資料。", phase="download")
             else:
@@ -115,7 +120,7 @@ class VmosVisit(CloudVisit):
         raise Unrecognized("VMOS 遊戲載入已達等候上限。")
 
     def confirm_tag(self, tag):
-        """A first registration can require the assigned admin to transcribe the actual HUD.
+        """A first registration can require the assigned player to transcribe the actual HUD.
 
         This is never called for replacements or for any subsequent operation.
         The strip is removed when the worker consumes the response or loses its lease.
@@ -170,27 +175,56 @@ class VmosVisit(CloudVisit):
             self.check()
         self.confirm_tag(tag)
 
+    def return_from_menu(self, frame):
+        """An interrupted visit may have left the role on a known dungeon menu."""
+        page = identify(frame.image)
+        if not page or page[0] not in ("everyone", "stage", "area", "scroll"):
+            return None
+        tag = self.identity or V08Identity.capture(frame.image)
+        self.pause(.4)
+        follow = self.capture()
+        if identify(follow.image) != page or not all(tag.owns(f.image) for f in (frame, follow)):
+            raise Unrecognized("選單或角色已改變。")
+        self.rental.update()
+        self.tap(follow, (44, 1145))
+        self.pause(2)
+        return tag
+
     def bind(self):
         self.pause(2)
+        lease = self.rental.lease
+        delegated = "grant" in lease
+        resume = bool(lease.get("imported") or lease.get("transfer_sent"))
         automatic = self.runner.vmos_transfer
-        if automatic:
+        menu_tag = None
+        if resume:
+            # The imported or previously submitted role must never see a new
+            # credential challenge, even after a lost worker acknowledgement.
+            menu_tag = self.return_from_menu(self.capture())
+        elif automatic:
             try:
                 Transfer(self).run()
             except Unrecognized:
                 self.check()
-                if self.runner.current.get("transferStep") or self.rental.lease.get("transfer_sent"):
+                if delegated or self.runner.current.get("transferStep") or self.rental.lease.get("transfer_sent"):
                     raise
                 automatic = False
-        if not automatic:
+        if not automatic and not resume:
+            if delegated:
+                raise Unrecognized("引繼授權不符，請聯絡管理員。")
             self.manual("請在 VMOS 原機完成遊戲登入，核對指定角色後確認。")
-        if automatic or self.runner.vmos_download:
+        if resume or automatic or self.runner.vmos_download:
             try:
                 self.advance()
             except Unrecognized:
                 self.check()
+                if delegated or resume:
+                    raise
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
         tag, first, second = self.home_pair()
+        if menu_tag and not all(menu_tag.owns(f.image) for f in (first, second)):
+            raise Unrecognized("返回首頁後角色已改變，沒有綁定。")
         if self.identity is None:
             self.check_first_name(tag, first, second)
         self.identity = tag
@@ -207,16 +241,7 @@ class VmosVisit(CloudVisit):
     def login(self):
         self.pause(2)
         frame = self.capture()
-        page = identify(frame.image)
-        if page and page[0] in ("everyone", "stage", "area", "scroll") and self.identity.owns(frame.image):
-            # The home shortcut is the same on these verified menus. Check twice.
-            self.pause(.4)
-            follow = self.capture()
-            if identify(follow.image) != page or not self.identity.owns(follow.image):
-                raise Unrecognized("選單或角色已改變。")
-            self.tap(follow, (44, 1145))
-            self.pause(2)
-        elif seen(frame.image, "title"):
+        if not self.return_from_menu(frame) and seen(frame.image, "title"):
             self.pause(.4)
             follow = self.capture()
             if not seen(follow.image, "title"):

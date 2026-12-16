@@ -24,5 +24,5 @@ COPY manage.py ./
 USER 65532:65532
 RUN DRAPO_COMPONENT=worker DRAPO_ORIGIN=https://example.invalid DATABASE_URL=postgresql://test:test@example.invalid/unit \
     python manage.py check && adb version && ssh -V && test -x scripts/vmos_askpass && tesseract --list-langs | grep -qx jpn \
-    && python -c 'import aiortc, cv2, psycopg, google.auth, waitress; import portal.cloud; from drapo.vision import Reader; Reader()'
+    && python -c 'import aiortc, cv2, psycopg, google.auth, fastapi, uvicorn, fastapi_mcp; import portal.cloud; from drapo.vision import Reader; Reader()'
 ENTRYPOINT ["python", "-m", "portal.cloud"]

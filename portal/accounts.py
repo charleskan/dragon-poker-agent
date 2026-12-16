@@ -253,7 +253,8 @@ def save_user(request):
         targets = grants(d.get("tenants", []))
         if admin and targets:
             raise Problem("管理員使用全域權限。")
-        if u.pk and u.is_superuser != admin:
+        changing_role = bool(u.pk and u.is_superuser != admin)
+        if changing_role:
             # Role elevation or removal requires a fresh single-use invitation.
             u.set_unusable_password()
         u.is_active = d["active"]
@@ -262,16 +263,38 @@ def save_user(request):
         if d.get("reset") is True or not u.is_active:
             u.set_unusable_password()
         u.save()
-        Membership.objects.filter(user=u).delete()
+        # A sponsored reservation belongs to one specific operator membership.
+        # Retain unchanged memberships so editing a different role cannot invalidate
+        # them. A downgrade, reset or deactivation permanently ends the old grants.
+        replace_all = changing_role or not u.is_active or d.get("reset") is True
+        existing = Membership.objects.filter(user=u)
+        keep = []
+        if not replace_all:
+            for m in existing:
+                key = str(m.tenant_id)
+                if targets.get(key) is m.operate:
+                    keep.append(m.pk)
+                    del targets[key]
+        existing.exclude(pk__in=keep).delete()
         Membership.objects.bulk_create(
             [Membership(user=u, tenant_id=k, operate=v) for k, v in targets.items()]
         )
+        if settings.CLOUD and replace_all:
+            # A former sponsor's unused approvals must not come back when their
+            # account is re-enabled. Never discard a submitted order or its receipt.
+            for t in Tenant.objects.select_for_update().filter(handover__vmos__grant__admin=u.pk):
+                lease = t.handover["vmos"]
+                if not lease.get("submitted"):
+                    lease["grant"]["until"] = timezone.now().isoformat()
+                    t.save(update_fields=["handover"])
+                    remove.extend(t.jobs.filter(active=True, action="link").values_list("pk", flat=True))
         if not u.is_active:
             Ticket.objects.filter(user=u).delete()
         elif not u.has_usable_password():
             link = settings.ORIGIN + "/#invite=" + issue(u)
         for j in Job.objects.filter(actor=u, active=True).select_related("tenant"):
-            if not u.is_active or not allowed(u, j.tenant):
+            if (not u.is_active or not allowed(u, j.tenant)
+                    or replace_all and j.action == "link" and j.tenant.provider == "vmos"):
                 remove.append(j.pk)
         audit(
             request.user,

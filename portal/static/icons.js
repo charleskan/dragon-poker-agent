@@ -1,5 +1,10 @@
 'use strict'
 const icons = {
+  shut:'M2 12Q12 2 22 12Q12 22 2 12ZM3 3L21 21',
+  star:'M12 2L14.9 8.1L21.5 8.9L16.6 13.6L17.9 20.5L12 17L6 20.5L7.3 13.6L2.5 8.9L9.2 8.1Z',
+  user:'M5 21V17C5 11 19 11 19 17V21M8 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0',
+  crown:'M3 6L8 11L12 4L16 11L21 6L19 18H5ZM7 21H17',
+  dots:'M5 12h.1M12 12h.1M19 12h.1',
   home:'M3 10L12 3L21 10V20H15V14H9V20H3Z',
   grid:'M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z',
   play:'M7 4L20 12L7 20Z',
@@ -35,7 +40,7 @@ const icons = {
   flag:'M5 22V3Q9 1 13 4T21 4V15Q16 17 12 14T5 14'
 }
 function ico(id,size=18){
-  return `<svg class="icon" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85"><path d="${icons[id]||icons.info}"/></svg>`
+  return `<svg class="icon" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1"><path d="${icons[id]||icons.info}"/></svg>`
 }
 const treasures={
   stp:'<path fill="#177b72" d="M18 1L4 18L11 22L9 31L27 13L21 10Z"/><path fill="#86ffcd" d="M18 1L4 18H13L9 31L25 12H16Z"/><path fill="#27dba1" d="M4 18L16 12H25L13 18L9 31L25 12H16L18 1Z"/>',
@@ -47,46 +52,16 @@ function gem(key){
   return `<svg aria-hidden="true" class="gem" viewBox="0 0 32 32">${treasures[key]}</svg>`
 }
 
-function skyline(){
-  const many=(n,fn)=>Array.from({length:n},(_,i)=>fn(i)).join('')
-  let seed=14791
-  const random=()=>((seed=seed*48271%2147483647)/2147483647)
-  const tower=(x,y,s)=>`<g transform="translate(${x} ${y}) scale(${s})">
-    <path d="M-12 0L-10 -30H-13V-37H13V-30H10L12 0Z" fill="#123144"/>
-    <path d="M-15 -37L0 -62L15 -37H9L4 -40L4 -37Z" fill="#17384a"/>
-    <path d="M0 -62V-74L23 -67L0 -66" fill="#82e1ce"/>
-    <path d="M-4 -21V-26Q-2 -31 0 -26V-21ZM4 -14V-18H6V-14Z" fill="#ffde93"/>
-  </g>`
-  const pines=(x,y,n,c)=>many(n,i=>{
-    const a=x+i*12,b=y+Math.sin(i/4)*9,h=20+random()*45
-    return `<path d="M${a} ${b}l-9 0 5 -15 -4 2 5 -15 -3 1 6 -${h} 6 ${h} -3 -1 5 15 -4 -2 5 15Z" fill="${c}"/>`
-  })
-  return `<svg class="scene" aria-hidden="true" viewBox="0 0 780 240" preserveAspectRatio="xMaxYMid slice">
-    <defs>
-      <linearGradient id="horizon" x2="0" y2="1"><stop stop-color="#172d4a"/><stop offset=".35" stop-color="#326477"/><stop offset=".68" stop-color="#81d4c1"/><stop offset="1" stop-color="#225e69"/></linearGradient>
-      <radialGradient id="halo"><stop stop-color="#a4fae3" stop-opacity=".52"/><stop offset="1" stop-color="#a4fae3" stop-opacity="0"/></radialGradient>
-      <linearGradient id="lagoon" x2="0" y2="1"><stop stop-color="#65adac"/><stop offset="1" stop-color="#133247"/></linearGradient>
-    </defs>
-    <rect width="780" height="240" fill="url(#horizon)"/>
-    <circle cx="548" cy="80" r="153" fill="url(#halo)"/>
-    ${many(84,()=>`<circle cx="${~~(random()*780)}" cy="${~~(random()*109)}" r="${(.24+random()*.94).toFixed(1)}" fill="#b3faea" opacity=".75"/>`)}
-    <circle cx="548" cy="80" r="43" fill="#e5ffde"/>
-    <path d="M283 72L390 68L371 65L412 67L433 71L410 73ZM453 86L509 82L550 86ZM585 59L664 54L681 58L721 60ZM658 97L742 95L780 100Z" fill="#daf7df" opacity=".28"/>
-    <path d="M0 152L131 103L186 120L253 78L327 107L399 62L459 119L495 95L546 138L659 105L693 65L780 122V189H0Z" fill="#3b7884"/>
-    <path d="M327 107L399 62L433 94L403 80L402 86L395 73L373 90L382 78ZM658 106L693 65L729 96L700 82L694 85L693 73Z" fill="#8ac8bd"/>
-    <path d="M0 124L215 110L330 148L393 102L451 134L474 113L563 159L713 107L780 96V181H0Z" fill="#245569"/>
-    <path d="M0 169L207 127L333 167L377 138L458 160L502 151L542 173L657 126L780 130V195H0Z" fill="#1c465c"/>
-    <rect y="174" width="780" height="66" fill="url(#lagoon)"/>
-    ${many(29,i=>`<path d="M${~~(485+random()*78)} ${175+i*1.9}h${~~(12+random()*58)}l-17 1.6Z" fill="#c6fbdc" opacity="${(.48-i*.014).toFixed(2)}"/>`)}
-    <path d="M561 149V118H580V106H620V97H641V148Z" fill="#1e4757"/>
-    ${tower(575,137,.78)}${tower(607,132,1.24)}${tower(635,133,.91)}${tower(656,137,.52)}
-    <path d="M524 172L540 162L546 143L561 139V126L567 122H629L649 135L663 132L689 146L736 156L780 161V174H524Z" fill="#102e42"/>
-    <path d="M560 148L566 141L603 143L632 152L615 150L580 145Z" fill="#3c6970"/>
-    <path d="M780 107L729 137L664 159L618 172L701 185L634 191L780 224Z" fill="#163449"/>
-    ${pines(691,176,10,'#143346')}
-    <path d="M0 94L206 129L306 147L423 184L464 191L322 204L442 211L498 227L585 229L660 204L780 180V240H0Z" fill="#102b40"/>
-    ${pines(243,186,12,'#122e42')}${pines(718,218,8,'#0b2136')}
-    <path d="M0 173L268 172L362 191L435 214L601 240H0ZM607 240L690 210L780 186V240Z" fill="#0d2237"/>
-    <path d="M452 69q6 -1 9 3q4 -5 10 -4 M468 59q5 -1 7 2q3 -4 9 -3 M437 52q5 0 7 4q5 -5 9 -4" stroke="#213e51" stroke-width="1.8" fill="none"/>
-  </svg>`
+
+// Small original emblems share one 56-unit grid so stage rows stay legible at 40 px.
+const questArt={
+  grass:'<circle fill="#fff357" cx="37" cy="16" r="8"/><path fill="#9aff91" d="M-4 41L16 14L31 33L43 21L64 46L58 60H-4Z"/><path fill="#fff" d="M10 22L16 14L23 23L19 22L17 25L15 21Z" stroke-width="1.5"/><path d="M-3 43Q18 29 63 39V60H-3Z" fill="#51e983"/><path d="M-2 49Q29 43 58 28V60H-2Z" fill="#cbff36"/><path d="M17 42V27M10 34L16 39L23 32" stroke-width="2.5"/>',
+  red:'<path d="M4 48L9 29L16 34L25 8L38 17L45 39L51 27L54 50Z" fill="#ff4472" stroke="none"/><path d="M26 4Q45 17 40 27L46 22Q51 49 29 50C8 50 6 32 14 20Q16 27 19 27Q28 22 26 4Z" fill="#ff6126"/><path d="M25 49Q16 38 28 26L30 34L34 30Q42 44 30 49Z" fill="#fff851" stroke-width="2"/><path d="M9 11l3 5M42 7L39 12" stroke="#fff" stroke-width="3"/>',
+  green:'<path d="M45 8Q42 40 23 41Q6 43 12 26Q15 19 27 18Q40 16 45 8Z" fill="#60e761"/><path d="M10 47L32 23M26 30L36 30M19 37L19 28"/><path d="M5 17Q14 19 16 11Q8 7 5 17ZM44 34Q36 41 42 47Q51 45 44 34Z" fill="#d0ff71"/>',
+  blue:'<path d="M27 6C19 22 10 26 10 34C10 56 45 56 45 34Q45 26 27 6Z" fill="#3dc8ff"/><path d="M16 32Q14 40 23 43" stroke="white" stroke-width="4"/><path d="M31 23L37 32M48 8L43 18M8 11L13 19" stroke="#fff"/><path d="M34 31L40 34L34 41L31 35Z" fill="#ffff7b" stroke-width="1.5"/>',
+  event:'<path d="M7 21L19 17L27 5L34 17L48 20L39 32L41 46L28 39L13 46L16 32Z" fill="#ffeb49"/><path d="M26 24L33 26L27 33L23 29Z" fill="white" stroke-width="1.6"/>'
+}
+function emblem(q){
+  const kind=Object.hasOwn(questArt,q?.id)?q.id:'event'
+  return `<svg aria-hidden="true" class="emblem ${kind}" viewBox="0 0 56 56" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none">${questArt[kind]}</svg>`
 }

@@ -22,6 +22,7 @@ from .game import observe, read_rows, record, stamp
 from .http import Problem, api
 from .identity import Identity, NAME
 from .models import Membership, Tenant
+from .vmos_access import PRICE, sponsor
 from .providers import local_devices
 from .views import check_version, preferences
 
@@ -117,7 +118,8 @@ def devices(request):
 @api("POST", admin=True)
 def reserve(request, tid):
     data = request.data
-    if set(data) - {"revision", "device", "provider", "owner", "release", "replace", "grantOperator", "switchVmos"}:
+    if set(data) - {"revision", "device", "provider", "owner", "release", "replace",
+                    "grantOperator", "switchVmos", "fundVmos"}:
         raise Problem("只接受裝置和操作員資料，請在遊戲內輸入引繼資料。")
     release = data.get("release") is True
     replace = data.get("replace") is True
@@ -126,8 +128,14 @@ def reserve(request, tid):
     switch = data.get("switchVmos", False)
     if type(switch) != bool or switch and (not vmos or release or replace):
         raise Problem("請重新確認裝置切換。")
-    if vmos and (not settings.CLOUD or data.get("owner") != request.user.pk or release):
-        raise Problem("只有本次管理員可在雲端綁定 VMOS 手機。", 403)
+    fund = data.get("fundVmos", False)
+    delegated = data.get("owner") != request.user.pk
+    if type(fund) is not bool or fund and not (settings.CLOUD and vmos and create and delegated and not release):
+        raise Problem("只能為已獲授權的成員預留一次新機。")
+    if vmos and (not settings.CLOUD or release or delegated and not fund):
+        raise Problem("請由管理員指定新機額度。已引繼的原機僅限管理員接回。", 403)
+    if settings.CLOUD and not release and not vmos and delegated:
+        raise Problem("成員只可經由控制台引繼，請選用支援加密引繼的新機。", 403)
     grant = data.get("grantOperator", False)
     if type(grant) is not bool or grant and (not create or vmos):
         raise Problem("請核對新手機持有人的操作權限。")
@@ -153,7 +161,7 @@ def reserve(request, tid):
         if vmos:
             choices, offer = vmos_inventory()
             if create:
-                if not offer or not offer["available"] or offer["price"] != 100:
+                if not offer or not offer["available"] or offer["price"] != PRICE:
                     raise Problem("VMOS 備份、庫存或餘額不足，未預留新機。", 409)
                 device = (None, "VMOS · 香港 V08 · " + secrets.token_hex(3))
                 lease = {"order": "dp" + secrets.token_hex(16), "template": offer["template"]}
@@ -179,7 +187,14 @@ def reserve(request, tid):
         check_version(t, data.get("revision"))
         if not valid(t):
             raise Problem("這個租戶的綁定已更新。", 409)
+        if not User.objects.filter(pk=request.user.pk, is_active=True, is_superuser=True).exists():
+            raise Problem("管理員權限已更改，請重新登入。", 403)
         if release:
+            if t.provider == "vmos" and t.device and t.vmos_setup != "existing":
+                # Only confirmed expired, unfinished rentals can reach this path.
+                # Permanently park the exact old lease without provider operations.
+                t.handover.setdefault("retired", []).append(t.device)
+                t.handover.setdefault("parked", []).append({"label": t.label, "provider": t.provider})
             previous = t.handover.pop("previous", {})
             t.device = previous.get("device")
             t.enrollee = None
@@ -208,6 +223,9 @@ def reserve(request, tid):
                 audit(request.user, "授予引繼持有人租戶操作權限", t, owner.username)
             if not owner or not allowed(owner, t):
                 raise Problem("請選擇獲授權操作此租戶的使用者。", 403)
+            if fund:
+                lease["grant"] = sponsor(request.user, owner, t, lease)
+                audit(request.user, "授權一部香港 V08 · US$1 · 24 小時內啟用 · 不續租", t, owner.username)
             if device[0] in occupied():
                 raise Problem("此裝置已有其他角色或已預留。", 409)
             if switch:

@@ -16,6 +16,7 @@ from django.utils import timezone
 from .accounts import allowed
 from .http import Problem
 from .models import Dispatch, Job, Tenant
+from .vmos_access import authorized
 
 
 def lock():
@@ -160,20 +161,40 @@ def read_inventory():
 def stop(job_id, how):
     rows = Job.objects.filter(pk=job_id, active=True)
     if how == "finish":
-        rows = rows.filter(action="run", stop="")
-    elif how != "stop":
+        return bool(rows.filter(action="run", stop="").update(stop=how, updated=timezone.now()))
+    if how != "stop":
         return False
-    return bool(rows.update(stop=how))
+    with transaction.atomic():
+        job = rows.select_for_update().only("action", "options").first()
+        if not job:
+            return False
+        job.stop = how
+        # Revoke open challenges in this transaction, even if the worker is lost.
+        if job.action == "link":
+            job.options.pop("transfer", None)
+            job.options.pop("roleCheck", None)
+        job.save(update_fields=["stop", "options", "updated"])
+        return True
 
 
 def _can_start(job):
     t = job.tenant
-    return (not job.stop and job.actor and job.actor.is_active and allowed(job.actor, t)
-            and t.provider in ("clousd", "vmos") and t.revision == job.options.get("revision")
-            and (t.provider != "vmos" or (bool(t.handover.get("vmos"))
-                 and (job.action != "link" or job.actor.is_superuser)
-                 and job.options.get("rentVmos", False) is (job.action == "link" and t.vmos_setup == "new")))
-            and (job.action != "link" or (t.reserved and t.enrollee_id == job.actor_id)))
+    if (job.stop or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
+            or t.revision != job.options.get("revision")):
+        return False
+    if t.provider == "vmos":
+        lease = t.handover.get("vmos")
+        if not lease or job.options.get("rentVmos", False) is not (job.action == "link" and t.vmos_setup == "new"):
+            return False
+        if not authorized(job, t):
+            return False
+        if job.action == "link" and "grant" in lease:
+            return (job.options.get("vmosTransfer") is (not lease.get("transfer_sent"))
+                    and job.options.get("vmosDownload") is (not lease.get("download_sent")))
+        return True
+    if job.action == "link":
+        return bool(t.enabled and job.actor.is_superuser and t.reserved and t.enrollee_id == job.actor_id)
+    return allowed(job.actor, t)
 
 
 def _claim(execution, capacity):
@@ -185,12 +206,13 @@ def _claim(execution, capacity):
         if not _can_start(job):
             job.active = False
             job.result = "stopped"
+            job.options = {}
             job.detail["message"] = "已取消或授權已變更，未啟動手機。"
         else:
             job.execution = execution
             job.result = "running"
             claimed.append(job)
-        job.save(update_fields=["active", "execution", "result", "detail", "updated"])
+        job.save(update_fields=["active", "execution", "result", "detail", "options", "updated"])
         if len(claimed) == capacity:
             break
     return claimed
@@ -221,7 +243,7 @@ def _launch(job):
     except Exception as error:
         reason = error.message if isinstance(error, Problem) else "未能載入雲端工作，沒有開機。"
         Job.objects.filter(pk=job.pk, active=True).update(
-            active=False, result="error", detail={**job.detail, "message": reason}, updated=timezone.now())
+            active=False, result="error", options={}, detail={**job.detail, "message": reason}, updated=timezone.now())
         return None
 
 

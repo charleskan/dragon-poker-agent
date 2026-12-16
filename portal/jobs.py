@@ -35,6 +35,7 @@ from .identity import Identity
 from .models import Job, Tenant
 from .sync import Visit, Snapshot
 from .update import PACKS
+from .vmos_access import can_link, lease_current
 
 registry = {}
 gate = Lock()
@@ -155,7 +156,7 @@ def job_info(job, admin):
     if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
         q = CATALOGUE[data["id"]]
         data["target"] = q.title + (" · " + q.difficulty if q.event else "")
-    return dict(
+    result = dict(
         data,
         job=str(job.pk),
         action=job.action,
@@ -164,6 +165,10 @@ def job_info(job, admin):
         stopping=job.stop,
         updated=job.updated.isoformat(),
     )
+    if settings.CLOUD and not admin:
+        from .audience import player_job
+        return player_job(result)
+    return result
 
 
 def validate_choice(t, data, *, live):
@@ -547,6 +552,11 @@ def persist(job, runner, kind, detail, device, profile):
                     or not allowed(fresh.enrollee, fresh)
                     or fresh.device != runner.tenant.device
                     or fresh.revision != runner.tenant.revision
+                    or fresh.provider == "vmos" and (
+                        not can_link(fresh.enrollee, fresh)
+                        or not Job.objects.filter(pk=job.pk, stop="").exists()
+                        or "grant" in fresh.handover["vmos"] and not fresh.handover["vmos"].get("transfer_sent")
+                    )
                 ):
                     issue = "授權或裝置已更改，沒有綁定角色。"
                 elif fresh.signature and not Identity(fresh.signature).matches(new.label):
@@ -691,7 +701,10 @@ def launch(request, tid):
         "vmosTransfer",
         "vmosDownload",
     }:
-        raise Problem("不支援這些參數，請只在遊戲內輸入引繼資料。")
+        raise Problem("請使用本頁的加密引繼表單，勿直接提交帳號或密碼。")
+    member = settings.CLOUD and not request.user.is_superuser
+    if member and {"createCloud", "rentVmos", "vmosTransfer", "vmosDownload"}.intersection(data):
+        raise Problem("請透過已分配的角色開始引繼。", 403)
     allow_resource = data.get("knownResources", False)
     allow_restart = data.get("restartOnError", False)
     allow_codex = data.get("codexRecovery", False)
@@ -744,14 +757,18 @@ def launch(request, tid):
                 raise Problem("VMOS 只可由雲端 Worker 處理。")
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
+                if previous.actor_id != request.user.pk or previous.action != action:
+                    raise Problem("請重新提交本次工作。", 409)
                 return job_info(previous, request.user.is_superuser)
             if Job.objects.filter(tenant=t, active=True).exists():
                 raise Problem("這個帳號已有工作正在執行。", 409)
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             if action == "link":
+                if member and t.provider != "vmos":
+                    raise Problem("請聯絡管理員為此角色安排引繼。", 403)
                 if not t.reserved or not t.label or t.enrollee_id != request.user.pk:
-                    raise Problem("只有獲分配專屬裝置的持有人可開啟引繼。", 403)
+                    raise Problem("只有指定的角色持有人可開啟引繼。", 403)
             elif action == "refresh" and settings.CLOUD and request.user.is_superuser and t.check_old_phone:
                 # A cancelled Clousd setup can lose its power acknowledgement.
                 # Permit a read, never another boot, before offering VMOS.
@@ -759,32 +776,36 @@ def launch(request, tid):
             elif action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
                 raise Problem("這個租戶未綁定裝置。", 409)
             vm_link = action == "link" and t.provider == "vmos"
-            if vm_link and (not request.user.is_superuser or not t.vmos_setup):
-                raise Problem("只有已指定的管理員可開啟 VMOS 引繼。", 403)
+            if t.provider == "vmos" and action != "preview" and not lease_current(t):
+                raise Problem("此角色的使用期限已結束，請聯絡管理員。" if member else
+                              "此 VMOS 租期已結束或未能核對，沒有續租或建立其他裝置。", 409)
             if vm_link and t.vmos_setup == "uncertain":
-                raise Problem("還原結果未明，請核對 VMOSCloud 原批次。沒有重送。", 409)
+                raise Problem("引繼準備尚未完成，請聯絡管理員。" if member else
+                              "還原結果未明，請核對 VMOSCloud 原批次。沒有重送。", 409)
+            if vm_link and not can_link(request.user, t):
+                raise Problem("這次引繼的授權已失效，請聯絡管理員。", 403)
+            sponsored = member and vm_link
             rent = vm_link and t.vmos_setup == "new"
-            automatic, download = data.get("vmosTransfer", False), data.get("vmosDownload", False)
-            if data.get("rentVmos", False) is not rent:
+            if sponsored:
+                lease = t.handover["vmos"]
+                automatic, download = not lease.get("transfer_sent"), not lease.get("download_sent")
+            else:
+                automatic, download = data.get("vmosTransfer", False), data.get("vmosDownload", False)
+            if not sponsored and data.get("rentVmos", False) is not rent:
                 raise Problem("請明確確認以 US$1 租用 VMOS 香港 V08 一天，不續租。")
             if (type(automatic) is not bool or type(download) is not bool or
                     (automatic or download) and (not vm_link or t.vmos_setup == "existing") or
                     automatic and t.handover.get("vmos", {}).get("transfer_sent") or
                     download and t.handover.get("vmos", {}).get("download_sent")):
                 raise Problem("請重新核對 VMOS 引繼及下載授權。")
-            if t.provider == "vmos" and action != "preview":
-                from django.utils.dateparse import parse_datetime
-                until = t.handover.get("vmos", {}).get("expires")
-                if until and parse_datetime(until) <= timezone.now():
-                    raise Problem("此 VMOS 租期已結束，沒有續租或建立其他裝置。", 409)
             creating = action == "link" and t.cloud_setup == "new"
             if data.get("createCloud", False) is not creating:
                 raise Problem("請重新核對是否使用共用餘額建立一部新手機。")
             if creating and t.managed_play and play_account.state() != "ready":
                 raise Problem("請先由管理員在 Mac 設定並解鎖 Google Play 帳戶，尚未建立手機。", 409)
             if action in ("run", "sync", "link", "events"):
-                if data.get("confirmed") is not True:
-                    raise Problem("請確認使用這部裝置。")
+                if data.get("confirmed", member) is not True:
+                    raise Problem("請確認本次操作。")
                 if (
                     Job.objects.filter(active=True, action__in=("run", "sync", "link", "events")).count()
                     >= 4
@@ -808,6 +829,7 @@ def launch(request, tid):
                 request_key=key,
                 result="pending" if settings.CLOUD else "running",
                 options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
+                             **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},
                 detail=first,
@@ -831,6 +853,8 @@ def launch(request, tid):
                 note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
             if vm_link:
                 note = "VMOS · 已確認日租 US$1，不續租" if rent else "VMOS · 沿用原機"
+                if sponsored:
+                    note = "管理員授權的單次引繼 · " + note
                 if automatic:
                     note += " · 允許一次加密引繼"
                 if download:
@@ -882,6 +906,8 @@ def handoff_signal(request, tid, *, signal="home"):
         t = tenant_for(request, tid, operate=True)
         if not t.reserved or not t.enrollee_id:
             raise Problem("這個租戶沒有待處理的引繼。", 403)
+        if settings.CLOUD and not request.user.is_superuser:
+            raise Problem("請在本頁完成引繼。", 403)
         if t.managed_play or signal in ("resume", "store"):
             if not request.user.is_superuser:
                 raise Problem("只有管理員可以處理雲手機登入及引繼。", 403)
@@ -975,6 +1001,9 @@ def cancel(request, tid):
     how = request.data.get("action")
     if not job:
         raise Problem("找不到此工作。", 404)
+    if (settings.CLOUD and job.action == "link" and not request.user.is_superuser
+            and job.actor_id != request.user.pk):
+        raise Problem("只有指定持有人可以停止引繼。", 403)
     if how not in ("stop", "finish") or not request_stop(job.pk, how):
         raise Problem("工作已結束或不能在本輪後停止。", 409)
     audit(request.user, "立即停止" if how == "stop" else "本輪後停止", t)

@@ -91,8 +91,9 @@ resource "google_cloud_run_v2_service" "web" {
   deletion_protection  = true
   invoker_iam_disabled = false
   template {
+    # SSE connections wait asynchronously. Keep capacity for short JSON calls.
     service_account                  = var.web_account
-    max_instance_request_concurrency = 8
+    max_instance_request_concurrency = 32
     scaling {
       min_instance_count = 0
       max_instance_count = 2
