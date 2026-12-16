@@ -13,6 +13,9 @@ import time
 from .device import Adb, Frame, PACKAGE, decode
 
 
+SUPPORTED_SIZES = ((1080, 2400), (720, 1600), (540, 1200))
+
+
 class Android(Adb):
     transport = "adb"
 
@@ -31,9 +34,10 @@ class Android(Adb):
     def ready(self):
         self.pin()
         sizes = re.findall(rb"(\d+)x(\d+)", self.cmd("shell", "wm", "size"))
-        if not sizes or sizes[-1] not in ((b"1080", b"2400"), (b"720", b"1600"), (b"540", b"1200")):
+        size = tuple(map(int, sizes[-1])) if sizes else None
+        if size not in SUPPORTED_SIZES:
             raise RuntimeError("Wrong device geometry")
-        self.size = tuple(map(int, sizes[-1]))
+        self.size = size
         if (
             b"package:" + PACKAGE.encode()
             not in self.cmd("shell", "pm", "list", "packages", PACKAGE).splitlines()
