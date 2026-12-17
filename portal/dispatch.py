@@ -32,6 +32,38 @@ def fail_pool(pk, execution):
         pool.interrupted(job)
 
 
+def _stop_for_removal(rows):
+    return rows.update(active=False, stop="stop", result="stopped", options={}, command="",
+                       detail={"phase": "stopped", "message": "已停止工作並移除遊戲帳號。"},
+                       updated=timezone.now())
+
+
+def finish_removal(job):
+    """The caller holds Dispatch and a fresh, removing Tenant, in that order."""
+    rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True, execution=job.execution)
+    if _stop_for_removal(rows):
+        pool.finalize_removals(tenant_id=job.tenant_id)
+
+
+@transaction.atomic
+def fail_nonpool(pk, execution, message, *, phone_state=None):
+    """A late worker may only close its own still-active execution."""
+    lock()
+    rows = Job.objects.filter(pk=pk, active=True, execution=execution).exclude(options__has_key="pool")
+    job = rows.first()
+    if not job:
+        return
+    t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
+    if t.removing:
+        finish_removal(job)
+        return
+    changed = rows.update(active=False, result="error", options={}, updated=timezone.now(),
+                          detail={**job.detail, "message": message})
+    if changed and phone_state and job.action in ("sync", "run", "link", "events"):
+        t.phone_state = phone_state
+        t.save(update_fields=["phone_state"])
+
+
 def _interrupted(row):
     jobs = Job.objects.filter(active=True)
     for job in jobs.filter(options__has_key="pool").exclude(execution=""):
@@ -39,6 +71,7 @@ def _interrupted(row):
     # Unclaimed work has caused no remote actions. An interrupted
     # execution with ambiguous inputs must never be automatically replayed.
     jobs = jobs.exclude(options__has_key="pool")
+    _stop_for_removal(jobs.filter(tenant_id__in=pool.pending_removals().values("pk")))
     live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
     Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
     jobs.update(active=False, result="error", options={}, updated=timezone.now(),
@@ -65,7 +98,7 @@ def check_heartbeat():
     # A previous worker can retire after closing its job but before removing the
     # account. Recheck the dispatcher and exclude active tenants under its lock.
     idle_at = Dispatch.objects.filter(pk=1, execution="").values_list("updated", flat=True).first()
-    if idle_at and Tenant.objects.filter(handover__pool__removing=True).exists():
+    if idle_at and pool.pending_removals().exists():
         with transaction.atomic():
             if not lock().execution:
                 pool.finalize_removals()
@@ -213,7 +246,7 @@ def stop(job_id, how):
 
 def _can_start(job):
     t = job.tenant
-    if (job.stop or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
+    if (job.stop or t.removing or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
             or t.revision != job.options.get("revision")):
         return False
     if t.pool:
@@ -282,6 +315,8 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
             else:
                 capacity -= 1
         job.save(update_fields=["active", "execution", "result", "detail", "options", "updated"])
+        if not job.active and job.tenant.removing:
+            pool.finalize_removals(tenant_id=job.tenant_id)
         if not capacity and not saves:
             break
     return claimed
@@ -313,8 +348,7 @@ def _launch(job):
         runner.run_after_link = opts.get("afterLink") is True
         runner.vmos_transfer = opts.get("vmosTransfer") is True
         runner.vmos_download = opts.get("vmosDownload") is True
-        job.refresh_from_db(fields=["active", "stop"])
-        if not job.active or job.stop:
+        if not Job.objects.filter(pk=job.pk, active=True, execution=job.execution, stop="").exists():
             raise Problem("已取消工作。")
         thread = Thread(target=execute, args=(job, runner, choice), name="Drapo cloud job")
         thread.start()
@@ -324,8 +358,7 @@ def _launch(job):
         if opts.get("pool"):
             fail_pool(job.pk, job.execution)
             return None
-        Job.objects.filter(pk=job.pk, active=True).update(
-            active=False, result="error", options={}, detail={**job.detail, "message": reason}, updated=timezone.now())
+        fail_nonpool(job.pk, job.execution, reason)
         return None
 
 
@@ -362,11 +395,13 @@ def serve(execution, shutdown, *, pause=1):
                 if not thread.is_alive():
                     del active[pk]
                     # A runner may fail outside normal error handling. Never reclaim its work.
-                    if Job.objects.filter(pk=pk, active=True, execution=execution, options__has_key="pool").exists():
+                    leftover = Job.objects.filter(pk=pk, active=True, execution=execution).first()
+                    if not leftover:
+                        continue
+                    if leftover.options.get("pool"):
                         fail_pool(pk, execution)
-                    Job.objects.filter(pk=pk, active=True, execution=execution).update(
-                        active=False, result="error", options={}, updated=timezone.now(),
-                        detail={"message": "工作意外結束，請核對手機電源狀態。"})
+                    else:
+                        fail_nonpool(pk, execution, "工作意外結束，請核對手機電源狀態。")
             with transaction.atomic():
                 row = lock()
                 if row.execution != execution:

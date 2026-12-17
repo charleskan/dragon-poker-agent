@@ -73,6 +73,10 @@ class Tenant(models.Model):
         return self.handover.get("pool", {}) if self.provider == "vmos" else {}
 
     @property
+    def removing(self):
+        return bool(self.handover.get("removing") or self.pool.get("removing"))
+
+    @property
     def confirmed_personal_transfer(self):
         """First binding without a registered name requires the owner's completed transfer."""
         lease = self.handover.get("vmos", {})

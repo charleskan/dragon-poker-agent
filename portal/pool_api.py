@@ -4,13 +4,14 @@ import time
 from uuid import UUID
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 from django.utils import timezone
 
 from . import dispatch, lookup, pool
-from .accounts import audit, tenant_for, text
+from .accounts import audit, can_remove_tenant, tenant_for, text
 from .http import api, Problem
 from .models import Job, PoolCredential, PoolSlot, Tenant
 
@@ -100,22 +101,30 @@ def manage(request, tid):
     data = request.data
     action = data.get("action")
     dispatch.lock()
-    t = tenant_for(request, tid, operate=True)
+    removing = action == "remove" and set(data) == {"revision", "action"}
+    t = tenant_for(request, tid, operate=not (removing and request.user.is_superuser))
     if type(data.get("revision")) is not int or data["revision"] != t.revision:
         raise Problem("角色已更新，請重新整理。", 409)
     busy = t.jobs.select_for_update().filter(active=True).first()
-    if action == "remove" and set(data) == {"revision", "action"}:
-        if not pool.operator(t, request.user):
-            raise Problem("只有持有人可以處理。", 403)
-        if not t.owner_id or t.original:
-            raise Problem("這是舊有指派角色，請使用撤銷。", 409)
+    if removing:
+        if can_remove_tenant(request.user, t):
+            if not User.objects.filter(pk=request.user.pk, is_active=True, is_superuser=True).exists():
+                raise Problem("管理員權限已更改，請重新登入。", 403)
+            # Record the authorizing admin for the worker's final audit. A legacy
+            # pool operator may be a different user, or the tenant may be disabled.
+            t.handover.setdefault("removalAdmin", request.user.username)
+        elif not (t.owner_id and not t.original and pool.operator(t, request.user)):
+            raise Problem("未獲授權移除這個帳號。", 403)
         if busy:
             if busy.execution and busy.action != "preview":
-                if not t.pool.get("removing"):
+                if not t.removing:
                     dispatch.stop(busy.pk, "stop")
                     # Keep the current lease revision so an in-flight order response
                     # can still be recorded. Never allow a new operation on this grant.
-                    t.pool.update(paused=True, removing=True)
+                    if t.pool:
+                        t.pool.update(paused=True, removing=True)
+                    else:
+                        t.handover["removing"] = True
                     t.save(update_fields=["handover"])
                     audit(request.user, "停止工作並等候移除遊戲帳號", t)
                 return {"ok": True, "removing": True}
@@ -125,7 +134,7 @@ def manage(request, tid):
             busy.save()
         pool.remove(t)
         return {"ok": True}
-    if t.pool.get("removing"):
+    if t.removing:
         raise Problem("遊戲帳號正在移除，不能再修改。", 409)
     if busy and action != "pause":
         raise Problem("請先停止現有工作，待停止後再編輯。", 409)

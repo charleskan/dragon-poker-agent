@@ -11,7 +11,7 @@ from django.http import HttpResponse
 from django.utils.crypto import salted_hmac
 
 from scripts.dashboard import catalogue, cents
-from .accounts import allowed, audit, auth_state, tenant_for, text, visible
+from .accounts import allowed, audit, auth_state, can_remove_tenant, tenant_for, text, visible
 from .audience import PHASES
 from .game import modes, record, value, strategies
 from .http import Problem, api, error
@@ -57,7 +57,7 @@ def health(request):
 def check_version(t, revision):
     if type(revision) != int or revision != t.revision:
         raise Problem("資料已更新，請重新核對這個租戶。", 409)
-    if t.jobs.filter(active=True).exists():
+    if t.removing or t.jobs.filter(active=True).exists():
         raise Problem("此租戶有工作執行中，請等候完成。", 409)
 
 
@@ -95,7 +95,7 @@ def _can_operate(t, user):
 
 
 def _binding(t, user, current_job=None):
-    removing = bool(t.pool.get("removing"))
+    removing = t.removing
     can = not removing and _can_operate(t, user)
     if settings.CLOUD and t.provider == "vmos":
         from .vmos_access import can_link
@@ -104,6 +104,10 @@ def _binding(t, user, current_job=None):
         can_link_now = bool(can and t.reserved and t.enrollee_id == user.pk
                             and (user.is_superuser or not settings.CLOUD))
     result = {"canOperate": can, "canLink": can_link_now}
+    if can_remove_tenant(user, t):
+        result.update(canRemoveTenant=True, removing=removing)
+    elif removing and not t.owner_id:
+        result["removing"] = True
     if settings.CLOUD and t.provider == "vmos" and t.signature and t.device and not t.pool and not t.reserved:
         result["canAutomate"] = bool(can and not t.original and getattr(t, "_last_binder", None) == user.pk)
     if t.pool:
@@ -149,10 +153,10 @@ def compact(t, user, current_job=None):
         if user.is_superuser and (t.cloud_setup or t.provider == "vmos"):
             result["setupLabel"] = t.label
     if user.is_superuser:
-        result["canSwitchVmos"] = settings.CLOUD and t.can_switch_vmos
+        result["canSwitchVmos"] = settings.CLOUD and not t.removing and t.can_switch_vmos
         result["checkOldPhone"] = settings.CLOUD and t.check_old_phone
         result["deviceLabel"] = t.label
-        result["canRelease"] = t.can_release
+        result["canRelease"] = not t.removing and t.can_release
         result["enrollee"] = t.enrollee_id
         lease = t.handover.get("vmos", {})
         result["grantUntil"] = (lease.get("grant", {}).get("until")

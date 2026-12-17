@@ -113,7 +113,7 @@ function pageContent(){
   if(store.tab==='accounts'&&store.cloud)return myAccounts()
   if(!g)return noGame()
   const tools=store.cloud?accountTools():''
-  if(store.cloud&&g.removing)return `${tools}<div class="subhero">${identity(g)}</div>${removalNotice()}`
+  if(store.cloud&&g.removing)return `${tools}<div class="subhero">${identity(g)}</div>${removalNotice(g)}`
   if(store.tab==='farm'&&!g.active&&(!g.linked&&!g.saved||g.pooled&&!g.selfService&&g.poolOwner))return tools+onboarding(g)
   const banner=g.active&&store.tab!=='farm'?
     `<div class="banner"><i class="pulse"></i><span>${e(logTitle(g.active))} · <b id="background-status">${e(workPhase(g.active))}</b></span>${navLink('farm','查看進度')}</div>`:''
@@ -135,9 +135,9 @@ function render(){
   $('#main').innerHTML=warn+content
 }
 function tenantSwitcher(){
-  popup('切換角色',`<div class="listbox">${store.games.map(g=>`<button type="button" class="switchrow" data-act="select-game" data-id="${e(g.id)}">
+  popup('切換角色',`<div class="listbox">${store.games.map(g=>`<button type="button" class="switchrow" data-act="select-game" data-id="${e(g.id)}" ${dis(g.removing)}>
     ${gameBadge(g)}<span class="col"><b>${e(g.character)}${(isAdmin()||g.personal)&&g.character!==g.name?' · '+e(g.name):''}</b><small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></span>
-    ${g.busy?workBadge(g.work):g.canOperate?'':badge(g.enabled?'只讀':'停用')}
+    ${g.removing?badge('移除中','amber'):g.busy?workBadge(g.work):g.canOperate?'':badge(g.enabled?'只讀':'停用')}
     ${current()?.id===g.id?ico('check'):ico('next',16)}</button>`).join('')}</div>
     ${store.cloud?button('new-account','新增遊戲帳號','plus','wide'):isAdmin()?button('new-game','新增租戶','plus','wide'):''}`)
 }
@@ -367,8 +367,13 @@ function deck(){
 function accountSubtitle(g){
   return g.personal&&g.name===g.character?'':`<b>${e(g.character)}</b>`
 }
-function removalNotice(){
-  return `<div class="banner" role="status">${ico('clock',17)}<span>系統正在停止目前的任務，稍後會自動移除這個遊戲帳號。</span></div>`
+function removalNotice(g){
+  const kind=isAdmin()&&!g.personal?'租戶':'遊戲帳號'
+  return `<div class="banner" role="status">${ico('clock',17)}<span>系統正在停止目前的任務，稍後會自動移除這個${kind}。</span></div>`
+}
+function removalButton(g){
+  const action=removalAction(g)
+  return action?button(action,'移除','close','danger',pick('id',g.id)+' '+dis(g.removing)):''
 }
 function myAccounts(){
   const roles=store.games.filter(g=>g.enabled&&(g.poolOwner||!g.personal&&(!isAdmin()||g.canLink||g.canAutomate)))
@@ -380,10 +385,10 @@ function myAccounts(){
       return `<section class="panel tenantcard"${g.removing?' data-removing':''}><div class="section-head"><h2>${e(g.name)}</h2>${status}</div>
         <div class="who">${gameBadge(g)}<div>${accountSubtitle(g)}
         <small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></div></div>
-        ${g.removing?removalNotice():g.busy==='run'?`<div>刷關進度　${number(g.work?.done)} / ${number(g.work?.count)} 輪</div>`:''}
+        ${g.removing?removalNotice(g):g.busy==='run'?`<div>刷關進度　${number(g.work?.done)} / ${number(g.work?.count)} 輪</div>`:''}
         <div class="actions">${button('view-task',g.busy?'查看進度':!g.canOperate&&!g.poolOwner&&!g.canLink?'查看角色':g.linked||g.saved?'前往刷關':'設定引繼','arrow','primary',target)}
           ${g.poolOwner?button('edit-account','編輯','edit','quiet',target):g.canAutomate?button('automate','設定自動管理','key','quiet',target):''}
-          ${g.poolOwner&&g.personal?button('remove-account','移除','close','danger',target):''}</div></section>`
+          ${removalButton(g)}</div></section>`
     }).join('')}</div>`
 }
 function newAccount(){
@@ -393,7 +398,7 @@ function newAccount(){
 }
 function editAccount(g){
   if(!g?.poolOwner)return
-  if(g.removing)return popup('移除中 · '+g.name,removalNotice())
+  if(g.removing)return popup('移除中 · '+g.name,removalNotice(g))
   const target=pick('id',g.id)
   popup('編輯 · '+g.name,`<p>${g.personal&&g.name===g.character?'':e(g.character)+' · '}${g.saved?'引繼資料已加密保存　••••••••':'請設定引繼資料'}</p>
     ${g.active?`${hint('更新前會先停止目前工作。請核對遊戲進度，未完成的輪數不會自動重送。','warn')}${button('stop-edit','停止並更新引繼資料','stop','wide danger',target)}`:

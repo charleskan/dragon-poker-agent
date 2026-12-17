@@ -77,14 +77,14 @@ modal.addEventListener('click',ev=>{
   const r=modal.getBoundingClientRect()
   if(ev.clientX<r.left||ev.clientX>r.right||ev.clientY<r.top||ev.clientY>r.bottom)dismiss()
 })
-function popup(title,content,submit='',action='',size=''){
+function popup(title,content,submit='',action='',size='',g=current()){
   dismiss()
   modal.className=size
-  const g=current()
-  modal.innerHTML=`<form id="dialog-form" data-form="${action}" data-tid="${g?.id||''}" data-rev="${g?.revision||''}">
+  const removal=action==='remove-tenant'||action==='remove-account'
+  modal.innerHTML=`<form id="dialog-form" data-form="${action}" data-tid="${e(g?.id)}" data-rev="${e(g?.revision)}">
     <div class="modalhead"><h2 id="modal-title">${e(title)}</h2>${iconBtn('dismiss','close','關閉')}</div>
     <div class="modalbody">${content}<div class="errorbox" role="alert" hidden></div></div>
-    ${submit?`<div class="modalfoot">${button('dismiss','取消',null,'quiet')}${btnSubmit(submit,action==='confirm'?'play':'check')}</div>`:''}</form>`
+    ${submit?`<div class="modalfoot">${button('dismiss','取消',null,'quiet')}${removal?btnSubmit(submit,'close','danger'):btnSubmit(submit,action==='confirm'?'play':'check')}</div>`:''}</form>`
   modal.showModal()
   const auto=modal.querySelector('[autofocus]')
   if(auto)auto.focus()
@@ -231,7 +231,7 @@ async function navigate(tab,tid=current()?.id){
       setDetail(detail)
     }catch(err){
       if(seq===serial){
-        if(err.status===404||err.status===403)return enter(null,store.cloud?'accounts':store.tab)
+        if(err.status===404||err.status===403)return enter(null,store.cloud&&accountPage(store.tab)?'accounts':store.tab)
         splash(err)
       }
       return
@@ -342,8 +342,14 @@ async function applySnapshot(data,source){
   const g=current()
   const {games,selected,progress:info}=data
   const cardsChanged=!same(games,store.games)
-  if(cardsChanged&&store.games.some(t=>t.removing&&!games.some(card=>card.id===t.id)))showToast('已移除遊戲帳號。')
+  const removed=cardsChanged&&store.games.find(t=>t.removing&&!games.some(card=>card.id===t.id))
+  if(removed)showToast(isAdmin()&&!removed.personal?'已移除租戶。':'已移除遊戲帳號。')
   store.games=games
+  const removal=modal.querySelector('[data-form="remove-account"],[data-form="remove-tenant"]')
+  if(removal&&!removalTarget(removal.dataset.tid,removal.dataset.form,Number(removal.dataset.rev))){
+    dismiss()
+    if(!removed)showToast('資料已更新，請重新核對移除對象。',true)
+  }
   if(!g){
     if(modal.querySelector('[data-form="new-account"]')&&modalBusy)return
     if(games.length)return navigate(store.tab,games.find(t=>t.enabled)?.id||games[0].id)
@@ -379,7 +385,8 @@ async function applySnapshot(data,source){
     let fresh
     try{fresh=await api(path(g.id))}
     catch(err){
-      if(err.status===404||err.status===403)return enter(null,store.cloud?'accounts':store.tab)
+      if(stream!==source||current()!==g)return
+      if(err.status===404||err.status===403)return enter(null,store.cloud&&accountPage(store.tab)?'accounts':store.tab)
       throw err
     }
     if(stream!==source||current()!==g)return
@@ -680,8 +687,15 @@ async function changeAccount(op,data){
     if(store.u)connect()
   }
 }
-function canRemoveAccount(g,id){
-  return store.cloud&&id&&g?.id===id&&g.poolOwner&&g.personal&&!g.removing
+function removalAction(g){
+  if(!store.cloud||!g?.id)return ''
+  if(g.personal)return g.poolOwner?'remove-account':''
+  return isAdmin()&&g.canRemoveTenant===true?'remove-tenant':''
+}
+function removalTarget(id,action,revision){
+  const g=store.games.find(t=>t.id===id)
+  if(!g||g.removing||removalAction(g)!==action)return null
+  return revision===undefined||revision===g.revision?g:null
 }
 async function submitForm(form){
   const {form:op,tid,rev}=form.dataset
@@ -721,16 +735,20 @@ async function submitForm(form){
     return enter(tid,'farm')
   }
   if(op==='new-account')return createAccount(form,d)
-  if(op==='remove-account'){
-    if(!form.isConnected||!canRemoveAccount(current(),tid))return
+  if(op==='remove-account'||op==='remove-tenant'){
+    if(!form.isConnected)return
+    if(!removalTarget(tid,op,revision))throw new Error('資料已更新，請重新核對移除對象。')
+    const tab=store.tab==='tenants'?'tenants':'accounts'
+    const retained=current()?.id===tid?null:current()?.id
+    const kind=op==='remove-tenant'?'租戶':'遊戲帳號'
     // The removal can invalidate the selected game before its POST returns.
     disconnect()
     try{
       const result=await api(path(tid,'pool'),{revision,action:'remove'})
       if(!result.ok)throw new Error('未能確認移除結果，請重新整理帳號列表。')
       clearTransfer()
-      await enter(null,'accounts')
-      if(store.u)showToast(result.removing&&store.games.some(t=>t.id===tid)?'已要求停止任務，完成後會自動移除帳號。':'已移除遊戲帳號。')
+      await enter(retained,tab,{same:store.tab===tab})
+      if(store.u)showToast((result.removing&&store.games.some(t=>t.id===tid)?'已要求停止任務，完成後會自動移除':'已移除')+kind+'。')
     }finally{
       if(!stream)connect()
     }
@@ -871,14 +889,16 @@ async function handle(b){
       return
     case 'rename-account':return popup('修改別名',label('帳號別名',`<input name="alias" value="${e(g.name)}" maxlength="48" required autofocus>`),'儲存','rename-account')
     case 'change-credentials':return popup('更新引繼資料 · '+g.character,credentialFields(g),'加密保存','transfer')
-    case 'remove-account':{
-      if(!canRemoveAccount(store.games.find(t=>t.id===d.id),d.id))return
-      if(d.id!==g?.id)await navigate('accounts',d.id)
-      const target=current()
-      if(!canRemoveAccount(target,d.id))return
-      const stop=target.active?'系統會先停止目前的任務，待操作結束後釋放佔用的資源。':''
+    case 'remove-account':case 'remove-tenant':{
+      const target=removalTarget(d.id,act)
+      if(!target)return
+      if(act==='remove-tenant')return popup('移除租戶「'+target.name+'」？',`
+        <p>遊戲角色「${e(target.character)}」</p>
+        <p>Drapo 會停止此租戶的任務，解除所有成員的存取權，並刪除已保存的引繼資料、角色資料和刷關設定。此操作無法復原。</p>
+        ${hint('移除租戶不會取消雲手機租約，也不會刪除 Dragon Poker 內的遊戲角色。請先確認能自行登入。','warn')}`,'確認移除',act,'',target)
+      const stop=target.busy||g?.id===d.id&&g.active?'系統會先停止目前的任務，待操作結束後釋放佔用的資源。':''
       return popup('移除「'+target.name+'」？',`<p>${stop}Drapo 會解除綁定，移除此帳號並刪除已保存的引繼資料和刷關設定。</p>
-        ${hint('Dragon Poker 內的遊戲角色會保留。請先確認你能自行登入。','warn')}`,'確認移除','remove-account')
+        ${hint('Dragon Poker 內的遊戲角色會保留。請先確認你能自行登入。','warn')}`,'確認移除',act,'',target)
     }
     case 'password':return changePassword()
     case 'reveal':return reveal(b)

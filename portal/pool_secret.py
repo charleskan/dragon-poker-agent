@@ -149,10 +149,11 @@ def save_credentials(job, stop):
             dispatch.lock()
             changed = rows.update(updated=timezone.now(), active=False, result="stopped" if stopped else "incomplete",
                                   options={}, detail=dict(detail, message=message))
-            if changed and job.tenant.owner_id:
-                t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
-                pool.clear_pending_lookup(t)
-                if t.pool.get("removing"):
+            if changed:
+                t = Tenant.objects.select_for_update().filter(pk=job.tenant_id).first()
+                if t and t.removing:
                     pool.finalize_removals(tenant_id=t.pk)
+                elif t:
+                    pool.clear_pending_lookup(t)
     finally:
         connections.close_all()

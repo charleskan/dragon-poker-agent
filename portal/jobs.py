@@ -584,18 +584,24 @@ def persist(job, runner, kind, detail, device, profile):
     final = kind == "end"
     with transaction.atomic():
         # Handoff commands lock the tenant before the job. Use that same order.
+        rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True)
         if settings.CLOUD:
-            if final and job.action == "link":
-                # Two simultaneous first links must see one another's character tags.
-                from .dispatch import lock
-                lock()
-            Tenant.objects.select_for_update().only("pk").get(pk=job.tenant_id)
+            from . import dispatch
+            if final:
+                # Serialize first-link identity checks and deferred account removal.
+                dispatch.lock()
+            t = Tenant.objects.select_for_update().only("provider", "handover").get(pk=job.tenant_id)
+            if t.removing:
+                if final:
+                    dispatch.finish_removal(job)
+                return
+            rows = rows.filter(execution=job.execution)
         changes = dict(detail=detail, updated=timezone.now())
         if final:
             changes.update(active=False, result=detail.get("result", "error"))
             if job.tenant.provider == "vmos":
                 changes["options"] = {}
-        if not Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True).update(**changes):
+        if not rows.update(**changes):
             return
         if job.action != "preview":
             values = {"phone_state": device}
@@ -705,6 +711,12 @@ def execute(job, runner, choice):
         if job.options.get("pool"):
             from .dispatch import fail_pool
             fail_pool(job.pk, job.execution)
+            return
+        if settings.CLOUD:
+            from .dispatch import fail_nonpool
+            fail_nonpool(job.pk, job.execution, "工作中斷，請核對電源及連線狀態。",
+                         phone_state={"state": "unknown", "time": stamp()})
+            logging.error("Interrupted web task %s", job.pk)
             return
         Job.objects.filter(pk=job.pk, active=True).update(
             active=False,
@@ -820,7 +832,7 @@ def launch(request, tid):
             if settings.CLOUD:
                 dispatch.lock()
             t = tenant_for(request, tid, operate=True)
-            if t.pool.get("removing"):
+            if t.removing:
                 raise Problem("遊戲帳號正在移除，不能再啟動工作。", 409)
             if settings.CLOUD and t.provider not in ("clousd", "vmos"):
                 raise Problem("雲端只支援 Clousd 及 VMOS 手機。")

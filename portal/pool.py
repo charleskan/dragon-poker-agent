@@ -2,6 +2,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.db.models import Q
 from django.utils import timezone
 
 from .accounts import audit
@@ -58,20 +59,44 @@ def release(t):
     detach(t)
 
 
+def pending_removals():
+    return Tenant.objects.filter(Q(handover__pool__removing=True) | Q(handover__removing=True))
+
+
+def _retired_assignments(t, slot):
+    """A dedicated or imported handset never becomes a shared slot on removal."""
+    saved = {"removed": True}
+    previous = t.handover.get("previous", {})
+    lease = t.handover.get("vmos", {})
+    retired = set(t.handover.get("retired", []))
+    retired.update([previous.get("device"), previous.get("vmos", {}).get("assigned")])
+    for device in (t.device, lease.get("assigned")):
+        if device and (not slot or slot.device != device):
+            retired.add(device)
+    if any(retired):
+        saved["retired"] = sorted(filter(None, retired))
+    if t.handover.get("submitted") and not t.device and t.label:
+        saved["retiredLabels"] = [t.label]
+    if lease.get("submitted") and lease.get("order") and not slot:
+        saved["retiredOrder"] = lease["order"]
+    return saved
+
+
 def remove(t, *, closed_job=None):
-    """Finalize an owner's deletion under Dispatch and Tenant locks.
+    """Finalize an authorized deletion under Dispatch and Tenant locks.
 
     Only a verified idle slot, or the exact job returning from a confirmed
     ADB close, may supply a shared handset for the next clean restore.
     """
-    if not t.owner_id or t.owner_id != t.pool.get("owner") or t.original:
-        raise Problem("只有持有人可以移除個人遊戲帳號。", 403)
+    admin = t.handover.get("removalAdmin") if not t.owner_id else None
+    if t.original or not (admin or t.owner_id and t.owner_id == t.pool.get("owner")):
+        raise Problem("未獲授權移除這個帳號。", 403)
     slot = PoolSlot.objects.select_for_update().filter(tenant=t).first()
     if slot:
         lease = t.handover.get("vmos", {})
         closed = (slot.state == "idle" and not slot.job_id or
                   closed_job and slot.state == "busy" and slot.job_id == closed_job.pk)
-        reusable = (closed and not slot.owner_id and slot.device and slot.device == t.device
+        reusable = (closed and t.pool and not slot.owner_id and slot.device and slot.device == t.device
                     and lease.get("verified") and not lease.get("imported")
                     and lease.get("assigned") == slot.device and lease.get("order") == "dp" + slot.pk.hex)
         slot.state = "idle" if reusable else "quarantined"
@@ -84,17 +109,24 @@ def remove(t, *, closed_job=None):
         old.save(update_fields=["receipt"])
     PoolCredential.objects.filter(tenant=t).delete()
     t.transitions.all().delete()
+    retired = {"removed": True}
+    if admin:
+        t.members.all().delete()
+        retired = _retired_assignments(t, slot)
     t.enabled, t.signature, t.enrollee, t.alias, t.device = False, None, None, None, None
-    t.character, t.label, t.handover = "已移除", "", {"removed": True}
+    t.character, t.label, t.handover = "已移除", "", retired
     t.profile, t.preferences, t.activities, t.phone_state = {}, {}, {}, {}
     t.revision += 1
     t.save()
-    audit(t.owner, "移除遊戲帳號並刪除引繼資料", t)
+    if admin:
+        Audit.objects.create(who=admin, tenant=t, event="移除舊租戶並解除裝置指派")
+    else:
+        audit(t.owner, "移除遊戲帳號並刪除引繼資料", t)
 
 
 def finalize_removals(tenant_id=None):
     """Finish deferred removals after non-handset workers exit, under dispatch.lock()."""
-    pending = Tenant.objects.select_for_update().filter(handover__pool__removing=True)
+    pending = pending_removals().select_for_update()
     if tenant_id is not None:
         pending = pending.filter(pk=tenant_id)
     for t in pending.exclude(pk__in=Job.objects.filter(active=True).values("tenant_id")):

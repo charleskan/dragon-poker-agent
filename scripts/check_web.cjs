@@ -72,11 +72,11 @@ async function setPassword(p){
   assert.equal(p.url(),base+'/')
   return pwd
 }
-async function invite(owner,p,id,name,access){
+async function invite(owner,p,name,grants){
   await tab(owner,'users')
   await click(owner,'new-user')
   await owner.fill('#dialog-form [name=username]',name)
-  await owner.selectOption('[name="grant-'+id+'"]',access)
+  for(const [id,access] of grants)await owner.selectOption('[name="grant-'+id+'"]',access)
   await submit(owner)
   const link=await owner.inputValue('#invite-link')
   assert.ok(link.startsWith(base+'/#invite='))
@@ -226,7 +226,8 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('form[data-form=activate]')
   const op=await setPassword(p)
   const runner=String((await call(p,'/api/session'))[1].user.id)
-  await invite(owner,viewer,id,'reader','read')
+  const assigned=(await call(owner,'/api/games'))[1].games.find(g=>g.name==='Assigned tenant')
+  await invite(owner,viewer,'reader',[[id,'read'],[assigned.id,'operate']])
   await openFarm(p,id)
   await openFarm(viewer,id)
   const [status,info]=await call(p,'/api/console')
@@ -475,9 +476,59 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
     await tab(owner,'accounts')
   }
   console.log('Administrator account cards keep personal onboarding separate from management.')
+  await removeLegacy(owner,viewer,assigned)
   await tab(owner,'audit')
   assert.match(await read(owner,'.auditlist'),/runner/)
   console.log('Single-click play, progress push, tab changes without refetch, stop, history, logout and live revocation passed.')
+}
+async function removeLegacy(owner,member,target){
+  const url='/api/games/'+target.id,body={action:'remove',revision:target.revision}
+  const remove='[data-act=remove-tenant][data-id="'+target.id+'"]'
+  const personal='[data-act=remove-account][data-id="'+target.id+'"]'
+  const open='[data-act=view-task][data-id="'+target.id+'"]'
+  await tab(member,'accounts')
+  await member.locator(open).waitFor()
+  assert.ok((await call(member,url))[1].canOperate)
+  assert.equal(await member.locator(remove+','+personal).count(),0)
+  assert.equal((await call(member,url+'/pool',body))[0],403)
+  await accountList(owner,true)
+  assert.ok(target.canLink&&target.canRemoveTenant)
+  assert.ok(await owner.locator(open).isVisible())
+  assert.ok(await owner.locator(remove).isVisible())
+  assert.equal(await owner.locator(personal).count(),0)
+  await tab(owner,'tenants')
+  const games=async()=>(await call(owner,'/api/games'))[1].games
+  const before=await games()
+  for(const g of before.filter(g=>g.personal)){
+    assert.equal(await owner.locator('[data-act=remove-tenant][data-id="'+g.id+'"]').count(),0)
+    assert.equal(await owner.locator('[data-act=remove-account][data-id="'+g.id+'"]').count(),g.poolOwner?1:0)
+  }
+  const button=owner.locator('.page.tenants '+remove)
+  const dialog=owner.locator('dialog [data-form=remove-tenant][data-tid="'+target.id+'"]')
+  const requests=[]
+  const record=r=>{if(r.method()==='POST'&&r.url().endsWith('/pool'))requests.push([r.url(),r.postDataJSON()])}
+  owner.on('request',record)
+  await button.click()
+  const text=await dialog.innerText()
+  assert.ok(text.includes(target.name)&&text.includes(target.character))
+  assert.match(text,/解除所有成員的存取權/)
+  assert.match(text,/不會取消雲手機租約/)
+  await dialog.locator('.modalfoot [data-act=dismiss]').click()
+  await closed(owner)
+  assert.deepEqual(requests,[])
+  assert.deepEqual(await games(),before)
+  await button.click()
+  await dialog.locator('button[type=submit]').click()
+  await closed(owner)
+  owner.off('request',record)
+  await owner.waitForSelector('.page.tenants .management')
+  assert.deepEqual(requests,[[base+url+'/pool',body]])
+  assert.equal(await button.count(),0)
+  assert.deepEqual(await games(),before.filter(g=>g.id!==target.id))
+  assert.equal((await call(owner,url))[0],404)
+  assert.equal((await call(member,url))[0],404)
+  await member.locator(open).waitFor({state:'detached'})
+  console.log('Only the administrator could remove the assigned legacy tenant. Other accounts were unchanged.')
 }
 async function removeRunning(p,owner,target,otherId,sent){
   const url='/api/games/'+target.id,other='/api/games/'+otherId

@@ -430,6 +430,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 .tenant-task .icon{display:inline;vertical-align:middle}
 .device{color:var(--soft);font-size:13px;overflow-wrap:anywhere;margin-top:auto}
 .tenantcard .btn{padding-inline:10px;font-size:13px;min-height:39px}
+.tenantcard .actions>.danger{margin-inline-start:auto}
 .userlist,.auditlist{padding-block:10px}
 .userrow,.auditrow{padding:14px 0;gap:16px;border-bottom:1px solid var(--line)}
 .userrow:last-child,.auditrow:last-child{border-bottom:0}

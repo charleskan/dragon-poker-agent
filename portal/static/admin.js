@@ -344,22 +344,24 @@ function costCalculator(){
 }
 function tenants(){
   return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?button('pool','裝置池','phone')+button('new-account','新增遊戲帳號','plus','primary'):button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary')))}
-    <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard">
-    <div class="section-head"><h2>${e(g.name)}</h2>${g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
+    <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard"${g.removing?' data-removing':''}>
+    <div class="section-head"><h2>${e(g.name)}</h2>${g.removing?badge('移除中','amber'):g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
     <div class="who">${gameBadge(g)}<div>${accountSubtitle(g)}<small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
     <div class="tenantstats"><div>${gem('stp')}<span>STP</span><b>${number(g.stp)} / ${number(g.capacity)}</b></div><div>${gem('stones')}<span>龍石</span><b>${number(g.stones)}</b></div></div>
-    ${equipmentSummary(g)}${grantStatus(g)}
-    ${g.busy?`<button type="button" class="tenant-task" data-act="view-task" data-id="${e(g.id)}">
+    ${g.removing?removalNotice(g):equipmentSummary(g)+grantStatus(g)}
+    ${g.busy&&!g.removing?`<button type="button" class="tenant-task" data-act="view-task" data-id="${e(g.id)}">
       <i class="pulse"></i>${e(actions[g.busy])}${g.busy==='run'?' · '+number(g.work?.done)+' / '+number(g.work?.count)+' 輪':''}
       <span>${needsAdmin(g.work)?'前往處理':'查看進度'} ${ico('next',14)}</span></button>`:''}
     <p class="device">${ico('phone',15)}${g.deviceLabel?(g.provider==='vmos'?'VMOSCloud':g.provider==='adb'?'自管 ADB':'Clousd')+' · '+e(g.deviceLabel):'尚未指定裝置'}</p>
-    <div class="actions">${button('view-game','查看帳號','arrow','',pick('id',g.id))}
+    <div class="actions">${button('view-game','查看帳號','arrow','',pick('id',g.id)+' '+dis(g.removing))}
+      ${g.removing?'':`
       ${g.personal?'':button('edit-game','設定','settings','quiet',pick('id',g.id)+' '+dis(g.busy))}
       ${!g.pooled&&!g.linked&&!g.reserved&&g.enabled?button('link-phone','安排引繼','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
       ${g.linked&&!g.pooled&&g.enabled?button('link-phone','換機','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
       ${switchVmos(g)}
       ${g.checkOldPhone?button('check-old','核對 Clousd 電源','refresh','',pick('id',g.id)+' '+dis(g.busy)):''}
-      ${g.canRelease&&g.enabled?button('release','取消預留','close','quiet',pick('id',g.id)+' '+dis(g.busy)):''}</div>
+      ${g.canRelease&&g.enabled?button('release','取消預留','close','quiet',pick('id',g.id)+' '+dis(g.busy)):''}`}
+      ${removalButton(g)}</div>
     </section>`).join('')||emptyRow('未有租戶')}</div>`
 }
 function users(){

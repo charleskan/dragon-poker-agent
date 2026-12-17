@@ -39,6 +39,16 @@ def occupied():
     return used
 
 
+def reserved_labels():
+    # A submitted order can outlive its local record and arrive without a known device ID.
+    labels = set()
+    for label, move in Tenant.objects.values_list("label", "handover"):
+        if "cloud_key" in move:
+            labels.add(label)
+        labels.update(move.get("retiredLabels", []))
+    return labels
+
+
 def available():
     if settings.CLOUD:
         from .dispatch import devices as worker_devices
@@ -51,7 +61,7 @@ def available():
         except Exception:
             raise Problem("未能讀取 Clousd 裝置清單，請檢查連線。", 502) from None
     used = occupied()
-    pending = set(Tenant.objects.filter(handover__has_key="cloud_key").values_list("label", flat=True))
+    pending = reserved_labels()
     names = Counter(item.get("name") for item in rows)
     labels = Counter(item.get("label") for item in rows)
     result = {}
@@ -222,7 +232,7 @@ def reserve(request, tid):
                 audit(request.user, "授予引繼持有人租戶操作權限", t, owner.username)
             if not owner or not allowed(owner, t):
                 raise Problem("請選擇獲授權操作此租戶的使用者。", 403)
-            if device[0] in occupied():
+            if device[0] in occupied() or (data["provider"] == "clousd" and device[1] in reserved_labels()):
                 raise Problem("此裝置已有其他角色或已預留。", 409)
             if switch:
                 # An installation may have progressed farther than the dashboard knows.

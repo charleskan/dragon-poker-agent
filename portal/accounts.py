@@ -43,6 +43,12 @@ def visible(user):
     return rows.filter(Q(owner=user) | Q(owner=None, pk__in=grants), enabled=True)
 
 
+def can_remove_tenant(user, t):
+    """Admin authority applies only to legacy cloud roles, including disabled ones."""
+    return bool(settings.CLOUD and user.is_active and user.is_superuser and not t.owner_id
+                and not t.original and t.provider in ("clousd", "vmos") and not t.handover.get("removed"))
+
+
 def allowed(user, t):
     return bool(
         t.enabled
@@ -225,7 +231,11 @@ def grants(items):
         if type(item) != dict or type(item.get("id")) != str or type(item.get("operate")) != bool:
             raise Problem("請指定租戶權限。")
         targets[item["id"]] = item["operate"]
-    if len(targets) != len(items) or Tenant.objects.filter(pk__in=targets, owner=None).exclude(handover__has_key="removed").count() != len(items):
+    eligible = Tenant.objects.filter(pk__in=targets, owner=None).exclude(handover__has_key="removed")
+    if settings.CLOUD:
+        from .pool import pending_removals
+        eligible = eligible.exclude(pk__in=pending_removals().values("pk"))
+    if len(targets) != len(items) or eligible.count() != len(items):
         raise Problem("租戶重複或已不存在。")
     return targets
 
@@ -237,6 +247,9 @@ def save_user(request):
     remove = []
     link = None
     with transaction.atomic():
+        if settings.CLOUD:
+            from .dispatch import lock
+            lock()
         if ident is None:
             name = text(d.get("username"), 48).lower()
             if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", name):

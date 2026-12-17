@@ -147,6 +147,8 @@ def run(tmp, mode):
         runner = User.objects.create_user("runner", password=None)
         Membership.objects.create(tenant=t, user=runner, operate=True)
         legacy_grant(t, runner, admin, cloud)
+        assigned = Tenant.objects.create(name="Assigned tenant", character="Legacy hero", enrollee=admin,
+                                         provider="clousd", device="fakecloud-example", label="Assigned phone")
         invite = settings.ORIGIN + "/#invite=" + issue(runner)
     futures = []
     with ExitStack() as stack:
@@ -196,6 +198,8 @@ def run(tmp, mode):
                                       action="run", tenant__handover__removed=True)
             assert removed.stop == "stop" and removed.result == "stopped"
             assert not PoolCredential.objects.filter(tenant=removed.tenant).exists()
+            assigned.refresh_from_db()
+            assert not assigned.enabled and assigned.handover.get("removed") and not assigned.members.exists()
             assert not Job.objects.filter(active=True).exists()
             assert not Job.objects.filter(action__in=("link", "credentials")).exclude(options={}).exists()
             database = Path(settings.DATABASES["default"]["NAME"]).read_bytes()
