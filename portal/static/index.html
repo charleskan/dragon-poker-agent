@@ -9,7 +9,9 @@
   <title>Drapo · 冒險控制台</title>
   <link id="brand-mark" rel="icon" href="/assets/mark.svg">
   <link rel="stylesheet" href="/assets/style.css">
-  <link id="brand-hero" rel="preload" href="/assets/hero.svg" as="image">
+  <link id="brand-hero" rel="preload" as="image" href="/assets/hero.webp"
+    imagesrcset="/assets/hero.webp 576w, /assets/hero-hd.webp 976w"
+    imagesizes="(max-width: 800px) 192px, 520px" data-playing="/assets/hero-playing.webp">
   <script src="/assets/icons.js" defer></script>
   <script src="/assets/views.js" defer></script>
   <template id="management-script"><script src="/assets/admin.js"></script></template>
