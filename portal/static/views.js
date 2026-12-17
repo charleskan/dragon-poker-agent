@@ -3,7 +3,12 @@
 function logo(){
   return `<div class="brand"><img src="${e($('#brand-mark').getAttribute('href'))}" width="46" height="46" alt=""><b>DRAPO</b></div>`
 }
-const mascot=()=>`<img class="mascot" width="520" height="438" src="${e($('#brand-hero').getAttribute('href'))}" alt="">`
+function mascot(playing=false){
+  const art=$('#brand-hero')
+  const src=playing?art.dataset.playing:art.getAttribute('href')
+  const sizes=playing?'':`srcset="${e(art.getAttribute('imagesrcset'))}" sizes="${e(art.getAttribute('imagesizes'))}"`
+  return `<img class="mascot" width="576" height="576" alt="" ${sizes} src="${e(src)}">`
+}
 const spark=()=>'<svg class="spark" viewBox="0 0 32 36" aria-hidden="true"><path d="M16 0Q16 17 32 18Q16 20 16 36Q15 20 0 18Q15 17 16 0" fill="currentColor"/></svg>'
 function poster(title,sub){
   return `<div class="poster paint"><span class="slash" aria-hidden="true"></span>
@@ -190,8 +195,10 @@ function questBanner(q,live=false){
     <div class="slash"></div>${mascot()}
     <div class="mission-label">${spark()}${live?'進行中':q?q.event?'限時活動':'普通地下城':'準備出發'}</div>
     <h2>${e(q?stageName(q):'選擇關卡')}</h2>
-    ${q?`<div class="stage-info">${ico('energy',16)}${number(q.stp)} STP / 輪</div>`:''}
-    ${!live?button('pick-stage',q?'更換關卡':'選擇關卡','switch','mobile-pick','aria-controls="stages" aria-expanded="false"'):''}
+    <div class="stage-options">
+      ${!live?button('pick-stage',q?'更換關卡':'選擇關卡','switch','mobile-pick','aria-controls="stages" aria-expanded="false"'):''}
+      ${q?`<div class="stage-info">${ico('energy',16)}${number(q.stp)} STP / 輪</div>`:''}
+    </div>
   </div>`
 }
 function presets(g){
@@ -441,7 +448,7 @@ function livePanel(j){
   const g=current(),run=j.action==='run'
   return `<div class="live-grid">
     <section class="panel play-live">
-      <div class="quest-banner paint live-poster"><div class="slash"></div>${mascot()}
+      <div class="quest-banner paint live-poster"><div class="slash"></div>${mascot(run)}
         <div class="mission-label"><i class="pulse"></i><span id="live-phase" role="status">${e(workPhase(j))}</span></div>
         <h1>${e(logTitle(j))}</h1>
         <div class="stage-info">${ico('clock',16)}<span id="elapsed">${elapsedLabel(j)}</span></div>

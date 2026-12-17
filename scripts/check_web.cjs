@@ -91,7 +91,7 @@ async function clean(p){
   assert.equal(await p.locator('input[type=checkbox]').count(),0)
   assert.equal(await p.locator('a[target=_blank]').count(),0)
 }
-async function slowStart(page,pwd){
+async function slowStart(page,pwd,art){
   // Hold the session handshake. The form must be usable immediately, preserve
   // both inputs and wait for a real CSRF token before posting exactly once.
   let release
@@ -99,7 +99,7 @@ async function slowStart(page,pwd){
   const requests=[],images=[]
   page.on('request',req=>{
     const u=new URL(req.url())
-    if(u.pathname.endsWith('.svg'))images.push(u)
+    if(req.resourceType()==='image')images.push(u)
     if(u.pathname==='/api/login')requests.push(!!req.headers()['x-csrftoken'])
   })
   await page.route('**/api/console',async route=>{
@@ -113,7 +113,8 @@ async function slowStart(page,pwd){
     await submit(page)
     await page.waitForSelector('.loginform[aria-busy=true]')
     assert.equal(requests.length,0)
-    assert.ok(images.some(u=>u.pathname==='/assets/hero.svg'))
+    await page.locator('.poster .mascot').evaluate(img=>img.decode())
+    assert.deepEqual(images.filter(u=>u.pathname.startsWith('/assets/hero')).map(u=>u.pathname),[art])
     assert.ok(images.every(u=>u.searchParams.has('v')))
   }finally{release()}
   await page.waitForSelector('[data-act=account]')
@@ -189,7 +190,13 @@ async function cloud(owner,p,viewer,id,logs){
   assert.equal(await viewer.locator('[data-act=run],[data-act=sync],[data-act=preview]').count(),0)
   await clean(viewer)
   await clean(p)
+  assert.ok(!logs.includes('/assets/hero-playing.webp'))
   await preview(p,'player-farm')
+  await click(p,'pick-stage')
+  assert.equal(await button(p,'pick-stage').getAttribute('aria-expanded'),'true')
+  await p.locator('[data-act=stage][data-id=green]').click()
+  await p.waitForSelector('.quest-banner.green')
+  assert.equal(await button(p,'pick-stage').getAttribute('aria-expanded'),'false')
   for(const width of [320,390,768,1024,1360]){
     await p.setViewportSize({width,height:858})
     await layout(p)
@@ -211,6 +218,8 @@ async function cloud(owner,p,viewer,id,logs){
   await click(p,'run')
   await p.waitForFunction(()=>document.querySelector('#done')?.textContent==='1')
   await clean(p)
+  const face=await p.locator('.live-poster .mascot').evaluate(async img=>{await img.decode();return img.currentSrc})
+  assert.match(face,/\/assets\/hero-playing\.webp\?v=[0-9a-f]{16}$/)
   await preview(p,'player-run')
   const index=logs.length
   for(const page of ['history','deck','overview','farm'])await tab(p,page)
@@ -279,8 +288,8 @@ async function local(owner,id){
 async function main(){
   const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_BIN||undefined})
   const errors=[],logs=[]
-  async function screen(width,trace=false){
-    const p=await browser.newPage({viewport:{width,height:844}})
+  async function screen(width,trace=false,deviceScaleFactor=1){
+    const p=await browser.newPage({viewport:{width,height:844},deviceScaleFactor})
     p.setDefaultTimeout(10000)
     p.on('pageerror',err=>errors.push(err.message))
     await p.route('**/*',async route=>{
@@ -301,7 +310,8 @@ async function main(){
     await owner.goto(first)
     await click(owner,'password')
     const adminPwd=await setPassword(owner)
-    if(mode==='cloud')await slowStart(await screen(390),adminPwd)
+    if(mode==='cloud')await slowStart(await screen(390,false,3),adminPwd,'/assets/hero.webp')
+    else await slowStart(await screen(1360,false,2),adminPwd,'/assets/hero-hd.webp')
     await mcp(owner)
     await tab(owner,'tenants')
     await click(owner,'new-game')

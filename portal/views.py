@@ -26,7 +26,9 @@ ASSETS = {
     "icons.js": (STATIC / "icons.js", "text/javascript"),
     "admin.js": (STATIC / "admin.js", "text/javascript"),
     "views.js": (STATIC / "views.js", "text/javascript"),
-    "hero.svg": (STATIC / "hero.svg", "image/svg+xml"),
+    "hero.webp": (STATIC / "hero.webp", "image/webp"),
+    "hero-hd.webp": (STATIC / "hero-hd.webp", "image/webp"),
+    "hero-playing.webp": (STATIC / "hero-playing.webp", "image/webp"),
     "scenes.js": (settings.BASE_DIR / "desktop/scenes.js", "text/javascript"),
     "mark.svg": (STATIC / "mark.svg", "image/svg+xml"),
 }
@@ -36,7 +38,9 @@ def asset(request, name="index.html"):
     if request.method not in ("GET", "HEAD") or name not in ASSETS:
         return error("找不到網頁。", 404)
     path, mime = ASSETS[name]
-    return HttpResponse(path.read_bytes(), content_type=mime + "; charset=utf-8")
+    if mime.startswith("text/"):
+        mime += "; charset=utf-8"
+    return HttpResponse(path.read_bytes(), content_type=mime)
 
 
 def proof(challenge):

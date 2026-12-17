@@ -28,9 +28,11 @@ def asset(name, *, returning=False):
         def version(match):
             key = match.group(1).decode()
             return match.group(0) + b"?v=" + asset(key)[3].encode()
-        data = re.sub(rb"/assets/([A-Za-z0-9_.-]+)(?=[\"'])", version, data)
+        # Fingerprint individual URLs in responsive image lists as well as href/src.
+        data = re.sub(rb"/assets/([A-Za-z0-9_.-]+)(?=[\"']|\s+\d+w[,\"'])", version, data)
     version_id = sha256(data).hexdigest()[:16]
-    return data, gzip.compress(data, compresslevel=6, mtime=0), mime, version_id
+    compressed = data if mime == "image/webp" else gzip.compress(data, compresslevel=6, mtime=0)
+    return data, compressed, mime, version_id
 
 
 async def serve(request: Request, name: str):

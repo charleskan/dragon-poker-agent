@@ -73,6 +73,20 @@ class FastAPIWeb(TransactionTestCase):
                                       headers={"X-Forwarded-Proto": "https"}).status_code, 200)
         self.assertEqual(self.web.get("/api/console", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
 
+    def test_responsive_character_art_is_fingerprinted_and_cacheable(self):
+        html = self.web.get("/").text
+        urls = re.findall(r'/assets/hero[\w-]*\.webp[^",\s]*', html)
+        self.assertEqual({url.split("?")[0] for url in urls}, {
+            "/assets/hero.webp", "/assets/hero-hd.webp", "/assets/hero-playing.webp",
+        })
+        for url in set(urls):
+            with self.subTest(url=url):
+                self.assertRegex(url, r'\?v=[0-9a-f]{16}$')
+                response = self.web.get(url)
+                self.assertEqual(response.headers["content-type"], "image/webp")
+                self.assertIn("immutable", response.headers["cache-control"])
+                self.assertEqual(response.content[8:12], b"WEBP")
+
     def test_inputs_and_origin(self):
         self.assertEqual(self.web.get("/api/events").status_code, 401)
         self.assertEqual(self.web.get("/api/games").status_code, 401)

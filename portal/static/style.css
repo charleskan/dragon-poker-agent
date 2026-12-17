@@ -120,7 +120,7 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
 #toast.show{opacity:1;transform:translate(-50%,0)}
 #toast.error{background:#a71544}
 
-/* Original dragon poster shared by sign-in, binding and quest controls */
+/* Neon Pop character art shared by sign-in, binding and quest controls */
 .brand{display:inline-flex;gap:7px;align-items:center;color:var(--ink)}
 .brand img{width:42px;height:42px}
 .brand b,.poster-word{font:italic 1000 29px/.95 "Arial Black","Helvetica Neue",Arial,sans-serif;letter-spacing:-1.65px;-webkit-text-stroke:1px var(--ink)}
@@ -164,13 +164,19 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
     linear-gradient(118deg,transparent 85%,var(--sky) 85% 88%,var(--ink) 88% 89%,var(--lime) 89%),
     linear-gradient(156deg,transparent 66%,#fff2 66% 68%,transparent 68% 70%,#fff2 70% 80%,transparent 80%);
 }
+.slash::before,.slash::after{
+  content:"";position:absolute;right:8%;top:13%;width:min(6%,32px);aspect-ratio:1;background:white;
+  clip-path:polygon(50% 0,61% 35%,100% 50%,61% 65%,50% 100%,39% 65%,0 50%,39% 35%);
+}
+.slash::after{right:5%;top:7%;width:min(3.3%,18px);background:#fffc64}
 .poster{display:grid;align-items:center;justify-items:center;border-right:3px solid var(--ink);--shade:#4730c4;--mid:#9946ff}
 .poster-word{
   position:absolute;top:6.5%;left:1.5%;font-size:clamp(82px,10.5vw,112px);transform:rotate(-8deg);
   color:transparent;-webkit-text-stroke:2px #fff9;letter-spacing:-.07em;user-select:none
 }
-.poster .mascot{position:absolute;width:110%;max-width:585px;height:auto;transform:rotate(-7deg);top:49%;translate:1% -51%;filter:drop-shadow(6px 8px 0 #27166185)}
-.poster-copy{display:grid;justify-items:start;position:absolute;left:8%;bottom:7.5%;transform:rotate(-6deg)}
+.paint .mascot{position:absolute;display:block;object-fit:contain;pointer-events:none;user-select:none;filter:drop-shadow(5px 6px 0 #27166180)}
+.poster .mascot{width:111%;height:96%;bottom:-1px;left:-3%;object-position:bottom}
+.poster-copy{display:grid;justify-items:start;position:absolute;left:6%;bottom:5%;transform:rotate(-6deg)}
 .poster-copy b{font-size:clamp(30px,3.3vw,42px);font-weight:950;letter-spacing:.02em;line-height:1.28;padding:4px 20px 5px;background:var(--lime);border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);transform:skew(-9deg)}
 .poster-copy span{font:italic 900 12px/1.4 "Arial Black",Arial,sans-serif;letter-spacing:1px;padding:6px 14px;background:var(--ink);color:white;margin-left:30px;transform:skew(-9deg)}
 /* Navigation and player stats */
@@ -202,7 +208,7 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
 .identity small{font-size:13px;font-weight:650}
 .portrait{position:relative;width:54px;height:54px;overflow:hidden;border-radius:14px;background:#e0d1ff}
 .portrait img{width:100%;height:100%;object-fit:cover}
-.portrait .mascot{position:absolute;width:149%;height:auto;top:0;left:-22%}
+.portrait .mascot{position:absolute;width:144%;height:auto;top:-21%;left:-14%}
 .stamina{flex:0 1 28%;min-width:140px}
 .stamina>div{gap:5px;margin-bottom:5px}
 .stamina b{font-size:14px}
@@ -272,7 +278,9 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .quest-banner.blue{--shade:#152797;--mid:#3b56e8;--accent:#49e6f6}
 .quest-banner.green{--shade:#085e63;--mid:#018d97;--accent:#c4ed47}
 .quest-banner.event{--shade:#831d89;--mid:#be32cd;--accent:#ffd82f}
-.quest-banner .mascot{position:absolute;height:135%;width:auto;top:-12%;right:-3.4%;transform:rotate(6deg);filter:drop-shadow(5px 6px 0 #31114a5c);z-index:-1}
+.quest-banner .mascot{height:110%;width:47%;right:1.5%;bottom:-13%;object-position:right bottom;z-index:-1}
+.quest-banner .slash::before{right:40%;width:min(5%,28px);top:18%}
+.quest-banner .slash::after{right:37%;width:min(3%,16px);top:9%}
 .mission-label{display:inline-flex;gap:6px;align-items:center;transform:skew(-9deg);font-size:13px;font-weight:850;background:var(--lime);padding:4px 12px;color:var(--ink);border:2px solid var(--ink);box-shadow:2px 2px 0 var(--ink);border-radius:4px}
 .mission-label .spark{width:15px;height:15px;color:var(--ink)}
 .quest-banner h2,.quest-banner h1{
@@ -282,6 +290,7 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 }
 .stage-info{display:flex;align-items:center;gap:5px;padding:4px 9px 4px 6px;border-radius:7px;background:var(--ink);font-size:14px;font-weight:750}
 .stage-info .icon{stroke:#ffe266;fill:#ffe266}
+.stage-options{display:contents}
 .mobile-pick{display:none}
 .plan-body{padding:22px 26px 24px;display:grid;gap:16px}
 .plan-body>.btn{justify-self:start}
@@ -492,7 +501,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .loot b{font-size:15px}
   .syncer small{display:none}
   .quest-banner{min-height:168px;padding:21px 22px}
-  .quest-banner .mascot{height:123%;right:-4%;top:-7%}
   .quest-banner h2,.quest-banner h1{font-size:31px}
   .plan-body{padding:18px 21px 21px;gap:15px}
   .prefbar{align-items:flex-start}
@@ -507,7 +515,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .player{padding-block:12px}
   .plan-body{padding-block:17px;gap:13px}
   .quest-banner{min-height:156px;padding-block:18px}
-  .quest-banner .mascot{height:132%}
   .strategy{padding-top:13px}
   .rounds .section-head{margin-bottom:10px}
   .stage{min-height:60px;padding-block:6px}
@@ -542,7 +549,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .stage small{font-size:11px}
   .section-head h2{font-size:18px}
   .segment button{padding:0 11px}
-  .quest-banner .mascot{height:111%;right:-10%;top:0}
   .quest-banner h2,.quest-banner h1{font-size:29px}
   .plan-body{padding:17px;gap:14px}
   .presets button{font-size:14px}
@@ -591,11 +597,11 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .stage-grid{gap:8px}
   .stage{gap:12px}
   .stage b{font-size:16px}
-  .mobile-pick{display:inline-flex;min-height:38px;position:absolute;right:14px;bottom:14px;padding:0 12px;font-size:13px}
+  .stage-options{display:flex;align-items:center;gap:10px}
+  .mobile-pick{display:inline-flex;min-height:38px;padding:0 12px;font-size:13px}
   .mobile-pick .icon{width:15px;height:15px}
   .quest-banner{min-height:166px}
   .quest-banner h2,.quest-banner h1{font-size:32px}
-  .quest-banner .mascot{height:133%;top:-13%;right:0}
   .plan-body{padding:19px;gap:16px}
   .prefbar{align-items:center}
   .prefbar>div{flex-direction:row}
@@ -617,7 +623,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .auth{padding:24px 16px}
   .auth-card,.join{grid-template-columns:minmax(0,1fr);min-height:0;width:min(100%,530px);margin:0 auto}
   .poster{border:0;border-bottom:2px solid var(--ink);height:185px}
-  .poster .mascot{width:auto;height:139%;left:auto;right:-4%;top:56%;transform:rotate(3deg)}
+  .poster .mascot{width:59%;height:110%;left:auto;right:1%;bottom:-14%;object-position:right bottom}
   .poster-word{font-size:72px;left:3%;top:2%}
   .poster-copy{left:6%;bottom:18%}
   .poster-copy b{font-size:29px;padding:4px 12px}
@@ -658,9 +664,9 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .loot b{font-size:14px}
   .quest-banner{padding:16px 17px;min-height:154px;gap:9px}
   .quest-banner h1,.quest-banner h2{font-size:27px;max-width:61%;text-shadow:2px 3px 0 var(--ink)}
-  .quest-banner .mascot{right:-8%;height:119%;top:-7%}
   .mission-label{font-size:12px;padding:3px 8px}
-  .mobile-pick{right:11px;bottom:11px;padding:0 10px;min-height:35px}
+  .stage-options{gap:8px}
+  .mobile-pick{padding:0 8px;min-height:35px}
   .stage-info{font-size:12px}
   .plan-body{padding:16px 16px 18px;gap:15px}
   .rounds .section-head{margin-bottom:11px}
@@ -709,7 +715,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .caption{font-size:11px}
   .auth{padding:14px 16px}
   .poster{height:clamp(145px,23svh,185px)}
-  .poster .mascot{height:120%;right:-11%;top:55%}
   .poster-copy b{font-size:23px}
   .poster-word{font-size:62px}
   .poster-copy span{font-size:9px}
@@ -757,7 +762,10 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .plan,.play-live{padding:0}
   .quest-banner{padding:15px 13px;min-height:139px}
   .quest-banner h1,.quest-banner h2{font-size:24px}
-  .quest-banner .mascot{right:-11%;height:113%}
+  .stage-options{gap:7px}
+  .stage-options .stage-info{gap:2px;padding-inline:4px 6px;font-size:11px}
+  .stage-options .stage-info .icon{display:none}
+  .mobile-pick{padding-inline:7px;font-size:12px}
   .plan-body{padding:13px}
   .presets{gap:4px}
   .presets button{font-size:12px}
@@ -768,7 +776,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .metric-icon{width:30px;height:30px}
   .auth{padding-inline:12px}
   .poster{height:140px}
-  .poster .mascot{right:-11%}
   .poster-copy b{font-size:20px}
   .poster-copy span{font-size:8px;padding:5px}
   .bind-body,.loginform{padding:17px}
@@ -781,9 +788,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .player{padding-block:8px;gap:6px}
   .loot{padding-top:4px}
   .quest-banner{padding-block:10px;min-height:115px;gap:6px}
-  .quest-banner .mascot{height:126%;right:-6%}
   .quest-banner h2,.quest-banner h1{font-size:23px}
-  .mobile-pick{bottom:8px;right:8px}
   .plan-body{gap:11px;padding-block:12px}
   .strategy{padding-top:10px}
   .rounds .section-head{margin-bottom:8px}
@@ -792,7 +797,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .estimate{margin-top:10px}
   .poster{height:125px}
   .join .poster{height:100px}
-  .poster .mascot{right:-3%;height:139%}
   .loginform,.bind-body{padding-block:14px}
   .bind-body,.bind-body form{gap:10px}
   .bind-body .kicker{display:none}

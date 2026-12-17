@@ -20,6 +20,9 @@ portal/qa_settings.py
 !portal/static/*.html
 !portal/static/*.css
 !portal/static/*.svg
+!portal/static/hero.webp
+!portal/static/hero-hd.webp
+!portal/static/hero-playing.webp
 !scripts/
 scripts/**
 !scripts/dashboard.py

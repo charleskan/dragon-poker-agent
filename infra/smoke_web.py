@@ -85,6 +85,8 @@ else:
     raise RuntimeError("Web did not become ready")
 assert b"app.js?v=" in call("/")
 assert b"EventSource" in call("/assets/app.js")
+for art in ("hero.webp", "hero-hd.webp", "hero-playing.webp"):
+    assert call("/assets/" + art)[8:12] == b"WEBP", art
 assert call("/api/console")["cloud"]
 initial = os.environ["DRAPO_INITIAL_ADMIN"]
 changed = "New_Secret!only-for-ci456789"

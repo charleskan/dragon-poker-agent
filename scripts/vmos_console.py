@@ -28,7 +28,8 @@ INDEX = """<!doctype html>
 <main class="auth"><div class="auth-card">
   <div class="poster paint" aria-hidden="true">
     <span class="slash"></span><div class="poster-word">DRAPO</div>
-    <img class="mascot" width="520" height="438" src="/assets/hero.svg" alt="">
+    <img class="mascot" width="576" height="576" src="/assets/hero.webp"
+         srcset="/assets/hero.webp 576w, /assets/hero-hd.webp 976w" sizes="(max-width: 800px) 192px, 520px" alt="">
     <div class="poster-copy"><b>冒險控制台</b><span>VMOS / LOCAL TEST</span></div>
   </div>
   <section class="bind-body">
@@ -217,7 +218,7 @@ def routes(offer):
     return (
         path("", index), path("assets/trial.js", script),
         *(path("assets/" + name, views.asset, {"name": name})
-          for name in ("style.css", "mark.svg", "hero.svg")),
+          for name in ("style.css", "mark.svg", "hero.webp", "hero-hd.webp")),
         path("api/session", accounts.state), path("api/activate", accounts.redeem),
         path("api/trial", status), path("api/trial/start", start), path("api/trial/events", events),
     )
