@@ -2,12 +2,13 @@ mock_provider "google" {}
 
 variables {
   release = {
-    digest         = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    db_version     = 1
-    clousd_version = 2
-    vmos_version   = 5
-    django_version = 3
-    admin_version  = 4
+    digest             = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    db_version         = 1
+    clousd_version     = 2
+    vmos_version       = 5
+    django_version     = 3
+    admin_version      = 4
+    openrouter_version = 12
   }
 }
 
@@ -39,7 +40,7 @@ run "runtime_guardrails" {
       google_cloud_run_v2_job.worker.template[0].template[0].service_account != google_cloud_run_v2_service.web.template[0].service_account &&
       google_cloud_run_v2_job.worker.template[0].template[0].containers[0].image == google_cloud_run_v2_service.web.template[0].containers[0].image &&
       toset([for e in google_cloud_run_v2_service.web.template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DRAPO_JOB", "DATABASE_URL", "DJANGO_SECRET_KEY", "DRAPO_INITIAL_ADMIN"]) &&
-      toset([for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DRAPO_VISION_MODEL", "DATABASE_URL", "CLOUSD_API_KEY", "VMOS_CREDENTIALS"])
+      toset([for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DRAPO_VISION_MODEL", "DATABASE_URL", "CLOUSD_API_KEY", "VMOS_CREDENTIALS", "OPENROUTER_API_KEY"])
     )
     error_message = "Incorrect Cloud Run access, secret isolation, timeout or retry policy."
   }
@@ -54,12 +55,12 @@ run "reject_mutable_image" {
     repo           = "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo"
     web_account    = "web"
     worker_account = "worker"
-    release        = { digest = "latest", db_version = 1, django_version = 1, admin_version = 0, clousd_version = 1, vmos_version = 1 }
+    release        = merge(var.release, { digest = "latest", admin_version = 0 })
   }
   expect_failures = [var.release]
 }
 
-run "jev_worker_only" {
+run "openrouter_worker_only" {
   command = plan
   module { source = "./runtime" }
   variables {
@@ -68,29 +69,27 @@ run "jev_worker_only" {
     repo           = "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo"
     web_account    = "web"
     worker_account = "worker"
-    release        = merge(var.release, { jev_versions = { tenant = 7, key = 12 } })
   }
   assert {
     condition = {
       for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env :
       e.name => [e.value_source[0].secret_key_ref[0].secret, e.value_source[0].secret_key_ref[0].version]
-      if contains(["DRAPO_JEV_TENANT", "OPENROUTER_API_KEY"], e.name)
+      if e.name == "OPENROUTER_API_KEY"
       } == {
-      DRAPO_JEV_TENANT   = ["drapo-jev-tenant", "7"]
       OPENROUTER_API_KEY = ["drapo-openrouter-key", "12"]
     }
-    error_message = "Jev worker secrets must reference the pinned versions."
+    error_message = "Worker must use the pinned OpenRouter secret version."
   }
   assert {
     condition = alltrue([
       for e in google_cloud_run_v2_service.web.template[0].containers[0].env :
-      !contains(["DRAPO_JEV_TENANT", "OPENROUTER_API_KEY"], e.name)
+      e.name != "OPENROUTER_API_KEY"
     ])
-    error_message = "Jev secrets must never be attached to the web service."
+    error_message = "OpenRouter key must never be attached to the web service."
   }
 }
 
-run "reject_bad_jev_version" {
+run "reject_bad_openrouter_version" {
   command = plan
   module { source = "./runtime" }
   variables {
@@ -99,7 +98,7 @@ run "reject_bad_jev_version" {
     repo           = "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo"
     web_account    = "web"
     worker_account = "worker"
-    release        = merge(var.release, { jev_versions = { tenant = 7, key = 0 } })
+    release        = merge(var.release, { openrouter_version = 0 })
   }
   expect_failures = [var.release]
 }

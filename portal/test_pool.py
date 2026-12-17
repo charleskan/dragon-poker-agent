@@ -27,7 +27,8 @@ class PoolTest(TestCase):
     def setUp(self):
         fixtures(self)
         self.cloud = Offline()
-        self.enterContext(patch.dict(os.environ, VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
+        self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="synthetic",
+                                    VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
         self.enterContext(patch("portal.dispatch.invoke"))
         self.t = self.account("Rowan", "主號")
         self.other = self.account("Reed", "小號")
@@ -379,8 +380,7 @@ class PoolTest(TestCase):
             task = self.launch(self.t, "run")
             self.assertEqual(task.action, "run" if linked else "link")
             before = list(PoolSlot.objects.values())
-            with patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_JEV_TENANT=str(self.t.pk),
-                            OPENROUTER_API_KEY=""), transaction.atomic():
+            with patch.dict(os.environ, OPENROUTER_API_KEY=""), transaction.atomic():
                 self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
             task.refresh_from_db()
             self.assertFalse(task.active)
@@ -395,8 +395,7 @@ class PoolTest(TestCase):
         task = self.launch(self.t, "run", 2)
         task.detail["done"] = 1
         task.save(update_fields=["detail"])
-        with patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_JEV_TENANT=str(self.t.pk),
-                        OPENROUTER_API_KEY=""):
+        with patch.dict(os.environ, OPENROUTER_API_KEY=""):
             job, _ = self.claim()
             with patch("portal.cloud_vision.prepare"), patch("portal.dispatch.Thread"), patch("portal.jobs.Runner"):
                 runner, _ = dispatch._launch(job)

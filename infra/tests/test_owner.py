@@ -75,16 +75,33 @@ class Owner(unittest.TestCase):
             return Mock(returncode=0, stdout="")
         self.neon.side_effect = [FREE, dict(projects=[]), dict(project=PROJECT, connection_uris=[dict(connection_uri=URI)])]
         with patch.object(owner.subprocess, "run", side_effect=run), patch.object(
-                owner.getpass, "getpass", side_effect=["fake-neon-key", "fake-phone-key"]) as reader:
+                owner.getpass, "getpass", side_effect=["fake-neon-key", "fake-phone-key", "fake-router-key"]) as reader:
             owner.provision()
             owner.provision()
-        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(reader.call_count, 3)
+        self.assertIn("OpenRouter", reader.call_args.args[0])
         self.assertEqual(set(stored), set(owner.KEYS))
         self.assertEqual(stored[owner.KEYS[0]], SAVED)
         self.assertEqual(stored[owner.KEYS[1]], "fake-phone-key")
+        self.assertEqual(stored["drapo-openrouter-key"], "fake-router-key")
         self.assertGreaterEqual(len(stored[owner.KEYS[2]]), 64)
         for secret in [*stored.values(), "fake-neon-key", "unprintable"]:
             self.assertNotIn(secret, self.output.getvalue())
+
+    def test_openrouter_upgrade_requires_owner_input_only(self):
+        with patch.object(owner, "missing_versions", side_effect=[[owner.OPENROUTER], []]), \
+                patch.object(owner, "save") as save, patch.object(owner.secrets, "token_urlsafe") as generate, \
+                patch.object(owner, "prompt", return_value="router-key"):
+            owner.provision()
+            save.assert_called_once_with("drapo-openrouter-key", "router-key")
+            generate.assert_not_called()
+            self.neon.assert_not_called()
+        for invalid in ("", "broken key", "two\nlines"):
+            with self.subTest(invalid=invalid), patch.object(owner, "missing_versions", return_value=[owner.OPENROUTER]), \
+                    patch.object(owner, "prompt", return_value=invalid), patch.object(owner, "save") as save:
+                with self.assertRaises(owner.SetupError):
+                    owner.provision()
+                save.assert_not_called()
 
     def test_no_echo_fallback_or_disabled_secret_overwrite(self):
         def echo(*args):
@@ -107,36 +124,27 @@ class Owner(unittest.TestCase):
             exec(compile(file.read_text(), str(file), "exec"), namespace)
             self.assertEqual(namespace["BOOTSTRAP"], Path("bootstrap.sh").read_text())
             self.assertEqual(namespace["NUMBER"], release.NUMBER)
+            self.assertIn("drapo-openrouter-key", namespace["KEYS"])
+            self.assertIn("worker:openrouter-key", namespace["BOOTSTRAP"])
+            self.assertNotIn("web:openrouter-key", namespace["BOOTSTRAP"])
 
 
 class Release(unittest.TestCase):
-    def test_optional_jev_pins_use_metadata_only(self):
-        seen = []
-
-        def fetch(url, token):
+    def test_openrouter_version_is_required_and_enabled(self):
+        def fake_version(url, token):
             self.assertNotIn(":access", url)
-            name, selector = url.split("/secrets/")[1].split("/versions/")
-            if name in release.SECRET_NAMES.values():
-                self.assertEqual(selector, "latest")
-                selector = "1"
-            else:
-                seen.append((name, selector))
-            return dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/{selector}", state="ENABLED")
+            self.assertTrue(url.endswith("/versions/latest"))
+            name = url.split("/secrets/")[1].split("/")[0]
+            metadata = dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/12", state="ENABLED")
+            if name == "drapo-openrouter-key":
+                metadata.update(change)
+            return metadata
 
         with patch.object(release, "digest", return_value="sha256:" + "c"*64):
-            for invalid in ("1", "1,", ",1", "4,0", "1,2,3", "latest,2", "1,2\n"):
-                with self.subTest(pair=invalid), self.assertRaises(ValueError):
-                    release.release("sha", "ephemeral", fetch, jev_versions=invalid)
-            self.assertNotIn("jev_versions", release.release("sha", "ephemeral", fetch))
-            self.assertEqual(seen, [])
-            data = release.release("sha", "ephemeral", fetch, jev_versions="7,12")
-            self.assertEqual(seen, [("drapo-jev-tenant", "7"), ("drapo-openrouter-key", "12")])
-            self.assertEqual(data["jev_versions"], {"tenant": 7, "key": 12})
-            for change in ({"state": "DISABLED"}, {"name": f"projects/{release.NUMBER}/secrets/drapo-openrouter-key/versions/13"}):
-                def wrong_key(url, token):
-                    return {**fetch(url, token), **(change if "openrouter" in url else {})}
-                with self.assertRaises(ValueError):
-                    release.release("sha", "ephemeral", wrong_key, jev_versions="7,12")
+            for change in ({"state": "DISABLED"}, {"name": f"projects/{release.NUMBER}/secrets/wrong/versions/12"},
+                           {"name": f"projects/{release.NUMBER}/secrets/drapo-openrouter-key/versions/latest"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    release.release("sha", "ephemeral", fake_version)
 
     def test_metadata_only(self):
         sha = "a"*40
@@ -151,7 +159,8 @@ class Release(unittest.TestCase):
             self.assertIn(name, release.SECRET_NAMES.values())
             return dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/23", state="ENABLED")
         data = release.release(sha, "ephemeral", fetch)
-        self.assertEqual(data, dict(digest=digest, db_version=23, django_version=23, admin_version=23, clousd_version=23, vmos_version=23))
+        self.assertEqual(data, dict(digest=digest, db_version=23, django_version=23, admin_version=23,
+                                    clousd_version=23, vmos_version=23, openrouter_version=23))
         def disabled(url, token):
             return {**fetch(url, token), "state": "DISABLED"}
         with self.assertRaises(ValueError):

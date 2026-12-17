@@ -1,4 +1,4 @@
-"""Jev opt-in checks without remote calls, a database or a handset."""
+"""Jev routing checks without remote calls, a database or a handset."""
 
 import os
 from threading import Event
@@ -12,10 +12,12 @@ from django.test import SimpleTestCase
 
 from drapo.device import Frame, PACKAGE
 from drapo.jev import API
+from drapo.jev_engine import JevUnavailableBeforeInput
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from scripts.farm import options
 from . import vmos_jev
+from .jobs import Runner
 from .models import Tenant
 from .provision import SetupError
 from .tests import synthetic_identity
@@ -36,7 +38,7 @@ class JevWorker(SimpleTestCase):
         self.args.report = Mock()
         self.args.vmos_until = 300
         self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker",
-                                    DRAPO_JEV_TENANT=str(self.tenant.pk), OPENROUTER_API_KEY="synthetic"))
+                                    OPENROUTER_API_KEY="synthetic"))
 
     def selected(self):
         return vmos_jev.configured(self.tenant, self.runner, self.args)
@@ -53,11 +55,13 @@ class JevWorker(SimpleTestCase):
         with patch.dict(os.environ, DRAPO_COMPONENT="web"), self.assertRaises(SetupError):
             self.selected()
 
+    def test_all_vmos_accounts_use_jev_with_their_own_identity(self):
+        for raw in (self.tenant.signature, memoryview(self.tenant.signature)):
+            with patch.object(self.tenant, "id", uuid4()), patch.object(self.tenant, "signature", raw):
+                self.assertTrue(self.selected())
+
     def test_nonmatching_jobs_ignore_key(self):
         del os.environ["OPENROUTER_API_KEY"]
-        for tenant in ("", "*", str(uuid4())):
-            with patch.dict(os.environ, DRAPO_JEV_TENANT=tenant):
-                self.assertFalse(self.selected())
         for obj, changes in (
             (self.tenant, dict(provider="adb")),
             (self.runner, dict(action="link", leg_count=2)),
@@ -75,7 +79,7 @@ class JevWorker(SimpleTestCase):
             with self.subTest(name=name), patch.object(obj, name, value), self.assertRaises(SetupError):
                 self.selected()
 
-    def test_last_leg_of_longer_job_is_not_a_trial(self):
+    def test_last_leg_of_longer_job_skips_jev(self):
         del os.environ["OPENROUTER_API_KEY"]
         self.runner.requested_count = 2
         self.assertFalse(self.selected())
@@ -104,7 +108,7 @@ class JevWorker(SimpleTestCase):
 
     @patch("requests.Session.post")
     def test_selected_session_skips_legacy_route_even_on_http_failure(self, post):
-        # A trial needs neither a calibrated route nor an ADB video stream.
+        # Jev needs neither a calibrated route nor an ADB video stream.
         self.args.jev_enabled = self.selected()
         self.args.vmos_until = monotonic() + 600
         updates = []
@@ -113,13 +117,32 @@ class JevWorker(SimpleTestCase):
         rental = SimpleNamespace(update=lambda: None)
         pixels = np.zeros((1200, 540, 3), np.uint8)
         name_strip(pixels)[:] = self.args.identity.label[:, :, None]
-        phone = Mock(spec=["foreground", "observe", "act"])
+        phone = Mock(spec=["foreground", "observe", "act", "check_game", "cmd"])
+        phone.cmd.return_value = b"mInputShown=false"
         phone.foreground.return_value = PACKAGE
         phone.observe.return_value = Frame(pixels, PACKAGE, 1080, 2400, 1)
         post.return_value.status_code = 429
-        with self.assertRaisesRegex(Unrecognized, "Jev"):
+        with self.assertRaisesRegex(JevUnavailableBeforeInput, "Jev"):
             VMOS(self.tenant, self.runner).session(phone, rental, self.args, None, Event())
         self.assertTrue(any("Jev" in text for text in updates))
         post.assert_called_once()
         self.assertEqual(post.call_args.args, (API,))
         phone.act.assert_not_called()
+
+    @patch("portal.jobs.keep_awake")
+    @patch("portal.jobs.reader_available", return_value=True)
+    @patch.object(VMOS, "run")
+    def test_only_clean_pre_input_model_outage_avoids_pool_conflict(self, run, reader, awake):
+        self.tenant.handover = {"pool": {"bound": True}}
+        self.tenant.label = "offline"
+        for error, closed, conflict in ((JevUnavailableBeforeInput, True, False),
+                                        (JevUnavailableBeforeInput, False, True),
+                                        (Unrecognized, True, True)):
+            with self.subTest(error=error, closed=closed), self.settings(TESTING=False, CLOUD=False):
+                runner = Runner(self.tenant, "run")
+                runner.current = {"phase": "off"}
+                runner.pool_closed = closed
+                run.side_effect = error("Jev HTTP 429")
+                result = runner.live("grass", 1, "off", uuid4().hex)
+                self.assertEqual(result, ("incomplete", "Jev HTTP 429"))
+                self.assertEqual(getattr(runner, "pool_conflict", False), conflict)

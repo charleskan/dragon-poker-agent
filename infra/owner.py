@@ -17,7 +17,9 @@ REGION = "aws-ap-southeast-1"
 DATABASE = "drapo"
 ROLE = "drapo_owner"
 NEON = "https://console.neon.tech/api/v2"
-KEYS = ("drapo-database-url", "drapo-clousd-api-key", "drapo-django-secret", "drapo-initial-admin")
+GENERATED_KEYS = {"drapo-django-secret": 64, "drapo-initial-admin": 32}
+OPENROUTER = "drapo-openrouter-key"
+KEYS = ("drapo-database-url", "drapo-clousd-api-key", *GENERATED_KEYS, OPENROUTER)
 # Replaced only by the local, single-file Cloud Shell packager.
 BOOTSTRAP = None
 
@@ -179,9 +181,14 @@ def provision():
             print("Neon 步驟已結束，請在 Neon Console 撤銷剛才的臨時 API Key。")
     if KEYS[1] in missing:
         save(KEYS[1], prompt("Clousd API Key（隱藏輸入）："))
-    for key in KEYS[2:]:
+    if OPENROUTER in missing:
+        api_key = prompt("OpenRouter API Key（隱藏輸入）：")
+        if not re.fullmatch(r"[!-~]+", api_key):
+            raise SetupError("請核對 OpenRouter API Key。")
+        save(OPENROUTER, api_key)
+    for key, size in GENERATED_KEYS.items():
         if key in missing:
-            save(key, secrets.token_urlsafe(64 if key == KEYS[2] else 32))
+            save(key, secrets.token_urlsafe(size))
     if missing_versions():
         raise SetupError("尚有未建立的密鑰版本，請稍後重跑。")
 
@@ -194,6 +201,7 @@ def main():
     print("只設定 drapo-prod-12345 的 IAM、OIDC、儲存、映像倉庫及密鑰。保留現有預算。")
     print("如未有連線資料，會建立同名 Neon Free 新加坡 PostgreSQL，並保存至 Google Secret Manager。")
     print("啟用 Vertex AI。日後 Worker 判讀新遊戲選單時會傳送裁剪過的標籤到全球端點，可能收費。")
+    print("Worker 使用 Jev 時會經 OpenRouter 傳送遮蓋角色名牌的遊戲畫面，按 API 用量收費。")
     print("授權指定擁有人更新 main 後由 GitHub 自動部署。設定本身不部署、不開手機或搬移原機資料。", flush=True)
     script = BOOTSTRAP if BOOTSTRAP else Path(__file__).with_name("bootstrap.sh").read_text()
     subprocess.run(["bash", "-c", script, "bootstrap.sh", "setup"], check=True)

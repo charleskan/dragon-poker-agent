@@ -28,6 +28,25 @@ def initialize():
         connection.close()
 
 
+def _check_jev():
+    """Check the worker's model access using only a generated loading screen."""
+    from contextlib import closing
+
+    import cv2 as cv
+    import numpy as np
+    from drapo.jev import JevClient
+    from drapo.jev_prompts import questions
+
+    frame = np.zeros((1200, 540, 3), dtype=np.uint8)
+    cv.putText(frame, "Loading...", (155, 600), cv.FONT_HERSHEY_SIMPLEX, 1.4,
+               (255, 255, 255), 3, cv.LINE_AA)
+    with closing(JevClient(os.environ.get("OPENROUTER_API_KEY", ""), timeout=10)) as client:
+        decision = client.decide(frame, **questions("confirm"))
+    if decision.choice not in ("wait", "stop") or decision.box is not None or decision.valid != 0:
+        raise RuntimeError("Unexpected Jev check result")
+    print("Jev check OK", decision.choice, flush=True)
+
+
 def main():
     os.umask(0o077)
     component = os.environ.get("DRAPO_COMPONENT")
@@ -38,6 +57,12 @@ def main():
     if (component == "web" and any(k in os.environ for k in worker_keys) or
             component == "worker" and any(k in os.environ for k in ("DRAPO_INITIAL_ADMIN", "DJANGO_SECRET_KEY"))):
         raise RuntimeError("Mixed credential scopes")
+    if sys.argv[1:2] == ["jev-check"]:
+        if component != "worker" or len(sys.argv) != 2:
+            raise RuntimeError("Invalid Jev check command")
+        _check_jev()
+        return
+
     os.environ["DJANGO_SETTINGS_MODULE"] = "portal.settings"
     import django
     django.setup()

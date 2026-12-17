@@ -11,7 +11,7 @@ PROJECT = "drapo-prod-12345"
 NUMBER = "481892049079"
 PACKAGE = "locations/asia-northeast1/repositories/drapo/packages/app"
 SECRET_NAMES = {"db_version": "drapo-database-url", "clousd_version": "drapo-clousd-api-key",
-                "vmos_version": "drapo-vmos-credentials",
+                "vmos_version": "drapo-vmos-credentials", "openrouter_version": "drapo-openrouter-key",
                 "django_version": "drapo-django-secret", "admin_version": "drapo-initial-admin"}
 
 
@@ -45,29 +45,20 @@ def digest(sha, token, fetch=get):
     return result
 
 
-def secret_version(secret, token, fetch, selector="latest"):
+def secret_version(secret, token, fetch):
     path = f"secrets/{secret}/versions/"
-    info = fetch(f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/{path}{selector}", token)
+    info = fetch(f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/{path}latest", token)
     prefix, version = info["name"].rsplit("/", 1)
     if (prefix + "/" not in [f"projects/{p}/{path}" for p in (PROJECT, NUMBER)]
-            or not re.fullmatch("[1-9][0-9]*", version) or info["state"] != "ENABLED"
-            or selector not in ("latest", version)):
+            or not re.fullmatch("[1-9][0-9]*", version) or info["state"] != "ENABLED"):
         raise ValueError("Secret version disabled or missing")
     return int(version)
 
 
-def release(sha, token, fetch=get, *, jev_versions=""):
-    if jev_versions and not re.fullmatch("[1-9][0-9]*,[1-9][0-9]*", jev_versions):
-        raise ValueError("Expected two pinned Jev secret versions")
+def release(sha, token, fetch=get):
     data = {"digest": digest(sha, token, fetch)}
     for key, secret in SECRET_NAMES.items():
         data[key] = secret_version(secret, token, fetch)
-    if jev_versions:
-        tenant, key = jev_versions.split(",")
-        data["jev_versions"] = {
-            "tenant": secret_version("drapo-jev-tenant", token, fetch, tenant),
-            "key": secret_version("drapo-openrouter-key", token, fetch, key),
-        }
     return data
 
 
@@ -85,7 +76,7 @@ def main():
         else:
             print("yes")
     elif not sys.argv[1:]:
-        data = release(sha, token, jev_versions=os.getenv("DRAPO_JEV_VERSIONS", ""))
+        data = release(sha, token)
         print(json.dumps(data, sort_keys=True))
     else:
         raise ValueError("Invalid release operation")

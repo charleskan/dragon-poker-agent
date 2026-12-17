@@ -27,7 +27,8 @@ def player_worker(cloud):
     from portal.vmos_visit import VmosVisit
 
     try:
-        with transaction.atomic():
+        with transaction.atomic(), patch.dict(os.environ, DRAPO_COMPONENT="worker",
+                                                OPENROUTER_API_KEY="offline-browser-test"):
             job, = dispatch._claim("offline", 1, offer=cloud.offer())
         if job.action == "credentials":
             from portal.pool_secret import save_credentials

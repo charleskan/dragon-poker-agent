@@ -46,6 +46,6 @@ function web_check() {
 }
 web_check 1
 web_check 2
-docker run --name "$network-worker" "${common[@]}" -e DRAPO_COMPONENT=worker -e CLOUSD_API_KEY=disabled \
+docker run --name "$network-worker" "${common[@]}" -e DRAPO_COMPONENT=worker -e CLOUSD_API_KEY=disabled -e OPENROUTER_API_KEY=disabled \
   -e DRAPO_VISION_MODEL=gemini-3.1-flash-lite -e CLOUD_RUN_EXECUTION=local-smoke "$image"
 echo "Worker ignored an execution with no pending work."

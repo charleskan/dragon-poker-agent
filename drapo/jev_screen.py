@@ -1,5 +1,6 @@
 """One Jev observation per proposal. A second, local ADB capture can only veto it."""
 
+import re
 from time import monotonic
 
 import cv2 as cv
@@ -87,7 +88,18 @@ class Screen:
 
     def capture(self):
         self._pending = None
-        self._pending = self._observe()
+        frame = self._observe()
+        # Android.observe checks focus before screencap. Recheck after it, only
+        # for outbound frames. Never log the input method's editor details.
+        try:
+            self.phone.check_game()
+            states = re.findall(rb"\bmInputShown=(\S+)", self.phone.cmd("shell", "dumpsys", "input_method"))
+        except Exception:
+            raise Unrecognized("未能核對遊戲前景或鍵盤狀態，沒有傳送畫面。") from None
+        if not states or any(state != b"false" for state in states):
+            raise Unrecognized("未能確認鍵盤已關閉，沒有傳送畫面。")
+        self._check()
+        self._pending = frame
         return self._pending
 
     def confirm_return(self, frame):

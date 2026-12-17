@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
-from drapo.jev import Box, Decision
-from drapo.jev_engine import run_round
+from drapo.jev import Box, Decision, JevError
+from drapo.jev_engine import JevUnavailableBeforeInput, run_round
 from drapo.registration import Unrecognized
 
 
@@ -38,6 +38,7 @@ class Replay:
         self.identity = Mock()
         self.identity.owns.side_effect = lambda image: image[52, 60, 0] == 173
         self.check_game = Mock()
+        self.cmd = Mock(return_value=b"mInputShown=false")
         self.ack = True
         self.lose_role_after = None
         self.after_decision = lambda: None
@@ -48,6 +49,8 @@ class Replay:
 
     def decide(self, image, **questions):
         item = next(self.steps)
+        if isinstance(item, JevError):
+            raise item
         result = answer(item) if isinstance(item, str) else item
         self.queries.append((result.choice, questions["criteria"], image[52, 60, 0]))
         self.after_decision()
@@ -71,6 +74,16 @@ class Replay:
 
 
 class JevEngineTests(TestCase):
+    def test_model_outage_is_distinct_only_until_first_input(self):
+        for steps in ((), ("wait",), ("stage",)):
+            replay = Replay(*steps, JevError("Jev HTTP 429"))
+            with self.subTest(steps=steps):
+                with self.assertRaises(Unrecognized) as raised:
+                    replay.run()
+                self.assertEqual(isinstance(raised.exception, JevUnavailableBeforeInput), steps != ("stage",))
+                self.assertEqual(len(replay.actions), int(steps == ("stage",)))
+                self.assertFalse(replay.values("returned"))
+
     def test_round_with_scroll_two_turns_and_confirmed_return(self):
         steps = "dungeon everyone scroll area stage depart play between play clear results returned".split()
         replay = Replay(*steps)
@@ -157,6 +170,14 @@ class JevEngineTests(TestCase):
                 replay.run()
             self.assertFalse(replay.queries)
             self.assertFalse(replay.actions)
+
+    def test_battle_keyboard_blocks_model_even_without_visible_form(self):
+        replay = Replay("stage", "depart", "play")
+        replay.cmd.side_effect = [b"mInputShown=false", b"mInputShown=false", b"mInputShown=true"]
+        with self.assertRaisesRegex(Unrecognized, "鍵盤"):
+            replay.run()
+        self.assertEqual([q[0] for q in replay.queries], ["stage", "depart"])
+        self.assertEqual(replay.actions, [("stage", "tap"), ("depart", "tap")])
 
     def test_results_and_return_require_the_original_role(self):
         for lost_after in ("play", "results"):

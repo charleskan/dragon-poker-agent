@@ -19,6 +19,7 @@ from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
 from drapo.discovery import available
+from drapo.jev_engine import JevUnavailableBeforeInput
 from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
@@ -470,7 +471,10 @@ class Runner(Panel):
                         self.set_device("unknown", self.device.get("balance"))
                     return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
                 except Unrecognized as err:
-                    if t.pool and not self.stop.is_set():
+                    # A model outage before any gesture leaves a cleanly closed session reusable.
+                    no_input = (isinstance(err, JevUnavailableBeforeInput)
+                                and self.current["phase"] == "off" and getattr(self, "pool_closed", False))
+                    if t.pool and not self.stop.is_set() and not no_input:
                         self.pool_conflict = True
                     if self.current["phase"] != "off":
                         raise

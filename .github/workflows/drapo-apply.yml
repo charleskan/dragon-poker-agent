@@ -112,7 +112,6 @@ jobs:
         working-directory: infra
         env:
           STATE_TOKEN: ${{ steps.auth.outputs.access_token }}
-          DRAPO_JEV_VERSIONS: ${{ vars.DRAPO_JEV_VERSIONS }}
         run: bash ci.sh plan
 
   apply:
@@ -158,7 +157,6 @@ jobs:
         working-directory: infra
         env:
           STATE_TOKEN: ${{ steps.auth.outputs.access_token }}
-          DRAPO_JEV_VERSIONS: ${{ vars.DRAPO_JEV_VERSIONS }}
           EXPECTED_PLAN: ${{ needs.plan.outputs.fingerprint }}
           GH_TOKEN: ${{ github.token }}
         run: bash ci.sh apply

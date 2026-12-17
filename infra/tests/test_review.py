@@ -26,7 +26,8 @@ def example():
             secrets.update(DJANGO_SECRET_KEY="drapo-django-secret", DRAPO_INITIAL_ADMIN="drapo-initial-admin")
         else:
             env.append(dict(name="DRAPO_VISION_MODEL", value="gemini-3.1-flash-lite"))
-            secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key", VMOS_CREDENTIALS="drapo-vmos-credentials")
+            secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key", VMOS_CREDENTIALS="drapo-vmos-credentials",
+                           OPENROUTER_API_KEY="drapo-openrouter-key")
         for key, name in secrets.items():
             env.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=name, version="1")])]))
         limits = {"cpu": "1", "memory": "1Gi"} if web else {"cpu": "2", "memory": "4Gi"}
@@ -48,39 +49,36 @@ def example():
 
 
 class AutoApply(unittest.TestCase):
-    def test_jev_requires_explicit_worker_only_pair_and_exact_versions(self):
+    def test_openrouter_requires_worker_only_pinned_version(self):
         plan = example()
         web, job = [r["change"]["after"]["template"][0] for r in plan["resource_changes"]]
         worker = job["template"][0]["containers"][0]["env"]
-        pins = {"tenant": 7, "key": 12}
-        for key, secret, version in (("DRAPO_JEV_TENANT", "drapo-jev-tenant", "7"),
-                                     ("OPENROUTER_API_KEY", "drapo-openrouter-key", "12")):
-            with self.assertRaises(ValueError):
-                review(plan, "one", NUMBER, pins)
-            worker.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=secret, version=version)])]))
-        approved = review(plan, "one", NUMBER, pins)[0]
-        self.assertNotEqual(approved, review(example(), "one", NUMBER)[0])
-        for bad in (None, {"tenant": 7}, {"tenant": 7, "key": 13}):
-            with self.assertRaises(ValueError):
-                review(plan, "one", NUMBER, bad)
-        worker[-1]["value"] = "plaintext"
+        api_key = worker.pop()
+        self.assertEqual(api_key["name"], "OPENROUTER_API_KEY")
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, pins)
-        del worker[-1]["value"]
-        web["containers"][0]["env"].extend(worker[-2:])
+            review(plan, "one", NUMBER, 1)
+        worker.append(api_key)
+        for version in (None, 0, True, 2):
+            with self.assertRaises(ValueError):
+                review(plan, "one", NUMBER, version)
+        api_key["value"] = "plaintext"
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, pins)
+            review(plan, "one", NUMBER, 1)
+        del api_key["value"]
+        web["containers"][0]["env"].append(api_key)
+        with self.assertRaises(ValueError):
+            review(plan, "one", NUMBER, 1)
 
     def test_code_binds_actual_changes_and_commit(self):
         plan = example()
-        fingerprint = review(plan, "one", NUMBER)[0]
+        fingerprint = review(plan, "one", NUMBER, 1)[0]
         plan["timestamp"] = "ignored"
-        self.assertEqual(fingerprint, review(plan, "one", NUMBER)[0])
-        self.assertNotEqual(fingerprint, review(plan, "two", NUMBER)[0])
+        self.assertEqual(fingerprint, review(plan, "one", NUMBER, 1)[0])
+        self.assertNotEqual(fingerprint, review(plan, "two", NUMBER, 1)[0])
         with self.assertRaises(ValueError):
-            review(plan, "one", "456")
+            review(plan, "one", "456", 1)
         plan["resource_changes"][0]["change"]["after"]["labels"] = {"revision": "changed"}
-        self.assertNotEqual(fingerprint, review(plan, "one", NUMBER)[0])
+        self.assertNotEqual(fingerprint, review(plan, "one", NUMBER, 1)[0])
 
     def test_reject_replacement_foreign_resources_and_public_data(self):
         for field, value in [("actions", ["delete", "create"]), ("actions", ["delete"]),
@@ -90,11 +88,11 @@ class AutoApply(unittest.TestCase):
             change = plan["resource_changes"][0]["change"]
             (change if field == "actions" else change["after"])[field] = value
             with self.assertRaises(ValueError):
-                review(plan, "one", NUMBER)
+                review(plan, "one", NUMBER, 1)
         plan = example()
         plan["resource_changes"][0]["address"] = "google_project_iam_binding.admin"
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER)
+            review(plan, "one", NUMBER, 1)
 
     def test_reject_expanded_cost_and_runtime_settings(self):
         for path, key, value in [
@@ -109,7 +107,7 @@ class AutoApply(unittest.TestCase):
                 for link in path[1:]:
                     target = target[link]
                 target[key] = value
-                review(plan, "one", NUMBER)
+                review(plan, "one", NUMBER, 1)
 
     def test_state_lookup(self):
         def responses(*pages):
@@ -138,7 +136,7 @@ class AutoApply(unittest.TestCase):
                 shutil.copy(ROOT / filename, d)
             (d / "runtime").mkdir()
             (d / "state.py").write_text('import os; print(os.environ["TEST_STATE"])')
-            (d / "release.py").write_text("print('{}')")
+            (d / "release.py").write_text('print(\'{"openrouter_version":1}\')')
             tf = d / "terraform"
             tf.write_text("""#!/bin/bash
 if [[ -f backend.tf ]]; then target=gcs; else target=local; fi
@@ -164,7 +162,7 @@ echo "$TEST_MAIN"
             self.assertEqual(run("plan"), (0, ["init local", "validate local", "plan local", "show local"]))
             def outputs():
                 return dict(line.split("=", 1) for line in (d / "output").read_text().splitlines())
-            self.assertEqual(outputs(), {"fingerprint": review(example(), sha, NUMBER)[0], "changed": "true"})
+            self.assertEqual(outputs(), {"fingerprint": review(example(), sha, NUMBER, 1)[0], "changed": "true"})
             self.assertNotIn(outputs()["fingerprint"], (d / "summary").read_text())
             self.assertNotEqual(run("apply")[0], 0)
             env["EXPECTED_PLAN"] = "0"*64

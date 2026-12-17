@@ -2,13 +2,13 @@
 # the project owner. CI may change only these two Cloud Run resources.
 variable "release" {
   type = object({
-    digest         = string
-    db_version     = number
-    django_version = number
-    clousd_version = number
-    vmos_version   = number
-    admin_version  = number
-    jev_versions   = optional(object({ tenant = number, key = number }))
+    digest             = string
+    db_version         = number
+    django_version     = number
+    clousd_version     = number
+    vmos_version       = number
+    admin_version      = number
+    openrouter_version = number
   })
 }
 

@@ -26,7 +26,7 @@ class Phone(Android):
         self.pin = Mock()
         self.foreground = Mock(return_value="jp.co.asobism.drapoker")
         self.image = Mock(side_effect=lambda: self.pixels.copy())
-        self.cmd = Mock()
+        self.cmd = Mock(return_value=b"mInputShown=false")
         self.act = Mock(wraps=self.act)
 
 
@@ -108,6 +108,22 @@ class ScreenTests(TestCase):
                 self.screen.execute(frame, BUTTON, "tap")
         with self.assertRaises(Unrecognized):
             self.screen.capture()
+        self.phone.act.assert_not_called()
+
+    def test_foreground_change_during_capture_blocks_upload(self):
+        self.phone.foreground.side_effect = ["jp.co.asobism.drapoker", "other"]
+        with self.assertRaises(Unrecognized):
+            self.screen.capture()
+        self.phone.image.assert_called_once()
+        self.phone.act.assert_not_called()
+
+    def test_keyboard_must_be_verifiably_hidden_before_upload(self):
+        for status in (b"mInputShown=true", b"mInputShown=false mInputShown=true",
+                       b"mInputShown=unknown", b"", TimeoutError()):
+            self.phone.cmd.side_effect = [status]
+            with self.subTest(status=status), self.assertRaises(Unrecognized):
+                self.screen.capture()
+            self.phone.cmd.assert_called_with("shell", "dumpsys", "input_method")
         self.phone.act.assert_not_called()
 
     def test_age_includes_screenshot_and_foreground_roundtrips(self):

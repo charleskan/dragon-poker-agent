@@ -6,7 +6,7 @@
 
 ## 一次性設定
 
-1. 用自己的帳戶登入 [Neon Console](https://console.neon.tech/)，確認有 **Free** 組織。準備一把可在設定後立刻撤銷的 [Personal API Key](https://neon.com/docs/manage/api-keys)，以及自己的 Clousd API key。請勿貼到對話、GitHub、原始碼或命令列。
+1. 用自己的帳戶登入 [Neon Console](https://console.neon.tech/)，確認有 **Free** 組織。準備一把可在設定後立刻撤銷的 [Personal API Key](https://neon.com/docs/manage/api-keys)，以及自己的 Clousd 和 OpenRouter API key。請勿貼到對話、GitHub、原始碼或命令列。
 2. 在 Mac 專案根目錄執行 `python3 infra/package.py` 會在「下載項目」產生兩個檔案。如果已有這一版的檔案，可以略過這步。
 3. 打開 [本專案的 Cloud Shell](https://shell.cloud.google.com/?project=drapo-prod-12345)，選右上角 **⋮ → Upload**，將 **drapo-setup.py** 上載到家目錄。只有這個檔案要上載。開啟終端機，執行下列命令。
 
@@ -14,7 +14,7 @@
 python3 ~/drapo-setup.py
 ```
 
-4. 核對專案編號後輸入 `drapo-prod-12345`。按提示分別輸入臨時 Neon key 和 Clousd key。輸入會隱藏。腳本只選 Free 組織，建立同名新加坡專案、`drapo` 資料庫、`drapo_owner` 和自動生成的密碼。完成 Neon 步驟後立即在 Neon Console 撤銷臨時 key。失敗或取消也請撤銷。
+4. 核對專案編號後輸入 `drapo-prod-12345`。按提示依次輸入臨時 Neon key、Clousd key 和 OpenRouter key。輸入會隱藏。腳本只選 Free 組織，建立同名新加坡專案、`drapo` 資料庫、`drapo_owner` 和自動生成的密碼。完成 Neon 步驟後立即在 Neon Console 撤銷臨時 key。失敗或取消也請撤銷。
 5. 核對 [Actions Variables](https://github.com/charleskan/dragon-poker-agent/settings/variables/actions) 已有 `GCP_WIF_PROVIDER`。只需以下資源路徑，無須上載任何 GCP JSON key。
 
 ```text
@@ -22,12 +22,13 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 ```
 
 6. 首次部署前，請按 [VMOS 設定](VMOS.md) 建立 Worker 的 VMOS 專用密鑰版本。Cloud Shell 腳本會建立密鑰容器及存取權。
+7. 由舊版升級時，請在部署前按[設定 OpenRouter](#設定-openrouter)補齊 Worker 密鑰。
 
 設定可重跑。若 Neon 已有同名專案，請先核對是自己上次建立的專用資料庫，再輸入它的 Neon project ID。重名、區域不符、清單不完整或密鑰最新版本停用時會停止。已啟用的版本會保留。腳本使用 Cloud Shell 內置的 Python 和 gcloud，Terraform 只在 GitHub Actions 執行。
 
 ### 密鑰由誰保管
 
-[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存五個必要密鑰，試用 Jev 時另加兩個。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
+[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存六個必要密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
 
 | 密鑰 | 來源與用途 | 可讀取的執行身分 |
 | --- | --- | --- |
@@ -36,16 +37,17 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 | `drapo-vmos-credentials` | [VMOS 操作員設定](VMOS.md)，使用本機受保護的憑證檔、備份 ID 及授權的日租機指紋 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
 | `drapo-initial-admin` | 腳本隨機產生，只在空白資料庫建立首個管理員 | Web |
-| `drapo-jev-tenant` | 可選，指定試用 Jev 的租戶 UUID，注入 `DRAPO_JEV_TENANT` | Worker |
-| `drapo-openrouter-key` | 可選，OpenRouter API key，注入 `OPENROUTER_API_KEY` | Worker |
+| `drapo-openrouter-key` | OpenRouter API key，注入 `OPENROUTER_API_KEY`，供 Jev 判讀遊戲畫面 | Worker |
 
 資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
 
-### 選用 Jev
+### 設定 OpenRouter
 
-預設部署不查詢或掛載這兩個可選密鑰。啟用前，請確認該租戶已同意將遊戲畫面交由 OpenRouter 處理。由擁有人在 Secret Manager 建立上表兩個密鑰，值均不加換行。逐一授予 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 對該密鑰的 `roles/secretmanager.secretAccessor`。
+所有 VMOS 帳號選「初始草原」、1 輪、「只出牌」時，Worker 預設使用 [Jev 1.16](VMOS.md#jev-單輪刷關)。其他關卡、多輪或啟用 SP 的工作沿用原流程。
 
-在 GitHub Actions 的 repository variable `DRAPO_JEV_VERSIONS` 只填兩個版本號，例如 `7,12` 代表租戶第 7 版、金鑰第 12 版。部署時會檢查兩個版本已啟用。更新密鑰後需改填版本號並重新部署。刪除這個變數並重新部署即可撤下 Worker 的兩個環境變數。已啟動的工作會沿用啟動時的設定。
+1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
+2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
+3. CI 會核對最新版本狀態為 `ENABLED`，並把數字版本號固定在 Worker。無須設定 Jev 專用的 GitHub 變數。輪換後重新部署，已啟動的工作沿用原版本。
 
 ## 經 GitHub 部署
 
@@ -85,6 +87,8 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 選單如何學習
 
+[Jev 單輪刷關](VMOS.md#jev-單輪刷關)直接判讀遮罩後的遊戲畫面。以下說明其他工作使用的選單記憶流程。
+
 Worker 先檢查遊戲前景、角色、時序和穩定畫面。從允許的標籤區域計算梯度方向直方圖向量，按角色和情境比對 Neon 記憶。新選單可透過 [Gemini 3.1 Flash-Lite](https://docs.cloud.google.com/gemini/platform/models/gemini/3-1-flash-lite) 判讀裁剪後的標籤。使用 [Worker 身分](https://docs.cloud.google.com/gemini/platform/models/access-control)，無須 Gemini key。[全球端點](https://docs.cloud.google.com/gemini/platform/resources/locations) 可能在東京以外處理資料。
 
 模型只可回答畫面類別。Worker 核對最新畫面、按鈕、角色、所選關卡、有效期和 STP。操作獲手機確認並出現預期的穩定後續畫面，才會在工作結束時保存視覺向量和轉移結果。每個角色最多保留 128 筆。記憶表不儲存原圖、點擊座標或模型原文。角色綁定會另外保存原有的名稱局部特徵。
@@ -93,6 +97,7 @@ Worker 先檢查遊戲前景、角色、時序和穩定畫面。從允許的標�
 
 ## 費用與提醒
 
+- Jev 刷關按 OpenRouter 實際用量收費，等待過場和重新判讀也可能產生請求。
 - [Cloud Run](https://cloud.google.com/run/pricing) Web 最低為零實例。Worker 執行期間使用 2 vCPU、4 GiB，等待或掃描期間也計時。網絡、跨區資料傳輸和日誌可能另計。
 - [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。前景分頁會保持 SSE 連線，可能延長 Web 和資料庫的活躍時間。頁面切到背景時會斷開連線，返回時重新同步。
 - [Gemini 按量收費](https://cloud.google.com/vertex-ai/generative-ai/pricing)，每次工作預設最多 24 次新畫面判讀。已核對的記憶可重用。預覽不呼叫模型。
@@ -101,4 +106,4 @@ Worker 先檢查遊戲前景、角色、時序和穩定畫面。從允許的標�
 
 ## 離線驗證
 
-[PR 檢查](../.github/workflows/drapo-checks.yml) 使用 Terraform mock provider、模擬供應商、合成畫面、SQLite 及測試用 PostgreSQL。容器測試會在內部 Docker 網絡檢查 TLS、首次登入、改密碼、重啟、空白記憶及無工作時退出。測試不會啟動手機、建立 Neon 或呼叫 Gemini。
+[PR 檢查](../.github/workflows/drapo-checks.yml) 使用 Terraform mock provider、模擬供應商、合成畫面、SQLite 及測試用 PostgreSQL。容器測試會在內部 Docker 網絡檢查 TLS、首次登入、改密碼、重啟、空白記憶及無工作時退出。測試不會啟動手機、建立 Neon 或呼叫 Gemini、OpenRouter。

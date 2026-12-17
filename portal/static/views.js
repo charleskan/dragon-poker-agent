@@ -210,9 +210,16 @@ function presets(g){
   options.push(g.limit)
   return options.map(n=>`<button type="button" data-act="count" data-n="${n}" aria-pressed="${n===store.choice.count}">${n} 輪</button>`).join('')
 }
-function countPrompt(g,q,cost){
+function jevNotice(){
+  return hint('開始刷關後，Drapo 會遮蓋狀態列和角色名牌，透過 OpenRouter 將遊戲畫面傳給 Jev 1.16 判斷下一步操作。畫面可能包含隊友名稱。')
+}
+function countPrompt(g,q){
+  const {count,sp}=store.choice,cost=q.stp*count
   const warning=value('stp')!=null&&value('stp')<cost?'上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。':''
-  return warning?hint(warning,'warn'):''
+  // Player views hide provider. Only VMOS exposes canTransfer, even when it is false.
+  const vmos=g.provider?g.provider==='vmos':g.pooled||'canTransfer' in g
+  const jev=store.cloud&&vmos&&g.canOperate&&q.id==='grass'&&count===1&&sp==='off'
+  return (warning?hint(warning,'warn'):'')+(jev?jevNotice():'')
 }
 function runActions(q){
   const c=store.choice,g=current()
@@ -255,7 +262,7 @@ function choicePanel(){
         ${!locked?`<div>${saved&&!saved.unlock&&!ended(saved)?button('restore','還原','refresh','text-btn',changed?'':'hidden'):''}
           ${button('prefs','儲存預設','star','text-btn',dis(!changed))}</div>`:''}
       </div>
-      <div id="warning">${countPrompt(g,q,q.stp*c.count)}</div>
+      <div id="warning" aria-live="polite">${countPrompt(g,q)}</div>
       <div id="play">${runActions(q)}</div>
     </div>`
 }

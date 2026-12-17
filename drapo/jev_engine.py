@@ -19,6 +19,10 @@ _MAX_REQUESTS = 120
 _MAX_INPUTS = 48
 
 
+class JevUnavailableBeforeInput(Unrecognized):
+    """A model request failed before this round sent any gesture."""
+
+
 def model_image(image):
     """Preserve the entire viewport and coordinate system. Hide system and character labels."""
     h, w = image.shape[:2]
@@ -67,6 +71,8 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report):
         try:
             result = client.decide(model_image(frame.image), **query)
         except JevError as exc:
+            if inputs == 0:
+                raise JevUnavailableBeforeInput(f"Jev 無法判讀，未送出刷關操作。{exc}") from None
             raise Unrecognized(f"Jev 無法判讀，已停止。{exc}") from None
         if stop.is_set():
             return 0

@@ -38,6 +38,7 @@ class JevIntegration(TestCase):
                 ("shell", "wm", "size"): b"Physical size: 720x1600",
                 ("shell", "pm", "list", "packages", PACKAGE): f"package:{PACKAGE}".encode(),
                 ("shell", "dumpsys", "window"): f"mCurrentFocus=Window{{ 0 {PACKAGE}/.Game}}".encode(),
+                ("shell", "dumpsys", "input_method"): b"mInputShown=false",
             }[args]
 
         def send(request, **kwargs):
