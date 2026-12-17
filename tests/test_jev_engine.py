@@ -56,7 +56,8 @@ class Replay:
         self.after_decision()
         return result
 
-    def act(self, action, *, frame):
+    def act(self, action, *, frame, before_input):
+        before_input()
         self.actions.append((self.queries[-1][0], action["op"]))
         self.seq += 1
         # Make the next menu visibly different while keeping each verification pair stable.

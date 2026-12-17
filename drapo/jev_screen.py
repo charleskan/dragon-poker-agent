@@ -48,6 +48,10 @@ def _still(before, after, box):
             and target.mean() < 9 and (target > 36).mean() < .06)
 
 
+class _Expired(Exception):
+    """The final ADB checks ran out the clock before any gesture was sent."""
+
+
 class Screen:
     """Only the most recent full-screen observation can authorize one proposal."""
 
@@ -127,17 +131,28 @@ class Screen:
             self.phone.check_game()
         except Exception:
             raise Unrecognized("未確認遊戲仍在前景，已停止。") from None
-        now = self._check()
-        if now - frame.captured > total or now - fresh.captured > latest:
+        expires = min(frame.captured + total, fresh.captured + latest)
+        if self._check() > expires:
             return False
-        # Android.act performs the final sequence check and scales the virtual display.
-        self._uncertain = True
+
+        def before_input():
+            # Android.act has now finished its final device and foreground round trips.
+            if self._check() > expires:
+                raise _Expired
+            self._uncertain = True
+
         try:
-            reply = self.phone.act(action, frame=fresh)
+            reply = self.phone.act(action, frame=fresh, before_input=before_input)
+        except _Expired:
+            return False
+        except Unrecognized:
+            raise
         except Exception:
+            self._uncertain = True
             raise Unrecognized("手機操作結果不明，已停止，沒有重送。") from None
         seq = reply.get("seq") if isinstance(reply, dict) else None
-        if type(seq) is not int or seq != self._seq + 1:
+        if not self._uncertain or type(seq) is not int or seq != self._seq + 1:
+            self._uncertain = True
             raise Unrecognized("手機未確認操作，已停止，沒有重送。")
         self._seq, self._uncertain = seq, False
         return True

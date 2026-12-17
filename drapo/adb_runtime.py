@@ -67,7 +67,7 @@ class Android(Adb):
             self.sequence += 1
             return Frame(im, PACKAGE, 1080, 2400, self.sequence)
 
-    def act(self, action, *, frame=None):
+    def act(self, action, *, frame=None, before_input=None):
         with self.lock:
             self.pin()
             if action.get("op") == "open_app" and action.get("package") == PACKAGE:
@@ -84,11 +84,17 @@ class Android(Adb):
                 for key, limit in (("x", 1080), ("y", 2400), ("x2", 1080), ("y2", 2400), ("ms", 2001)):
                     if key in action and (type(action[key]) != int or not 0 <= action[key] < limit):
                         raise ValueError("Input outside screen")
-                # The base class performs another foreground check immediately before the command.
-                self.sequence += 1
+
+                def commit():
+                    # Consume the frame only after the last foreground and freshness checks.
+                    if before_input is not None:
+                        before_input()
+                    self.sequence += 1
+
                 scale = self.size[0] / 1080
                 super().act(
-                    {k: int(v * scale) if k in ("x", "x2", "y", "y2") else v for k, v in action.items()}
+                    {k: int(v * scale) if k in ("x", "x2", "y", "y2") else v for k, v in action.items()},
+                    before_input=commit,
                 )
                 return {"seq": self.sequence}
             self.sequence += 1

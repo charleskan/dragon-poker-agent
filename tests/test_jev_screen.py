@@ -117,6 +117,33 @@ class ScreenTests(TestCase):
         self.phone.image.assert_called_once()
         self.phone.act.assert_not_called()
 
+    def _during_final_foreground(self, interrupt):
+        def foreground():
+            if self.phone.act.called:
+                interrupt()
+            return "jp.co.asobism.drapoker"
+
+        self.phone.foreground.side_effect = foreground
+
+    def test_delayed_final_foreground_discards_card_but_allows_fresh_decision(self):
+        def delay():
+            self.time += 5
+
+        self._during_final_foreground(delay)
+        self.assertFalse(self.screen.execute(self.screen.capture(), CARD, "play"))
+        self.assertEqual(self.time, 105)
+        self.assertFalse(any(c.args[:2] == ("shell", "input") for c in self.phone.cmd.call_args_list))
+        self.phone.foreground.side_effect = None
+        self.assertTrue(self.screen.execute(self.screen.capture(), CARD, "play"))
+        self.assertEqual(self.phone.cmd.call_args.args[:3], ("shell", "input", "swipe"))
+
+    def test_stop_during_final_foreground_prevents_swipe(self):
+        self._during_final_foreground(self.stop.set)
+        with self.assertRaises(Unrecognized):
+            self.screen.execute(self.screen.capture(), CARD, "play")
+        self.assertTrue(self.stop.is_set())
+        self.assertFalse(any(c.args[:2] == ("shell", "input") for c in self.phone.cmd.call_args_list))
+
     def test_keyboard_must_be_verifiably_hidden_before_upload(self):
         for status in (b"mInputShown=true", b"mInputShown=false mInputShown=true",
                        b"mInputShown=unknown", b"", TimeoutError()):

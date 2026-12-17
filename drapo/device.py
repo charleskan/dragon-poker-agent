@@ -367,12 +367,15 @@ class Adb:
         h, w = image.shape[:2]
         return Frame(image, self.foreground(), w, h)
 
-    def act(self, a):
+    def act(self, a, *, before_input=None):
         if a['op'] == 'open_app' and a['package'] == PACKAGE:
             self.cmd('shell', 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', 1)
-        elif self.foreground() != PACKAGE:
+            return
+        if self.foreground() != PACKAGE:
             raise RuntimeError('App changed')
-        elif a['op'] == 'swipe':
+        if before_input is not None:
+            before_input()
+        if a['op'] == 'swipe':
             self.cmd('shell', 'input', 'swipe', a['x'], a['y'], a['x2'], a['y2'], a['ms'])
         elif a['op'] == 'tap':
             self.cmd('shell', 'input', 'tap', a['x'], a['y'])
