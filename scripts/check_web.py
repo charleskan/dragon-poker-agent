@@ -124,7 +124,7 @@ def seed_incidents(tenant, actor):
     from django.utils import timezone
     from portal.models import Job, ScreenIncident
 
-    wait = dict(model="google/gemini-3.5-flash", action="wait", outcome="waiting", called=True,
+    wait = dict(model="google/gemini-4-neon", action="wait", outcome="waiting", called=True,
                 reason="low_confidence", confidence=.45, elapsed_ms=231, timestamp=timezone.now().isoformat())
     earlier = Job.objects.create(tenant=tenant, actor=actor, action="sync", active=False, result="incomplete")
     ScreenIncident.objects.bulk_create([

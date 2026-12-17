@@ -42,7 +42,7 @@ def accepted(result):
             and (result.choice not in _NEXT or result.box is not None and result.box.confidence >= .80))
 
 
-def _fallback(client, image, screen, frame, *, phase, finish, screen_log, veto, notice):
+def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
     """Generic unknowns are observation-only. A verified notice can propose one close."""
     from portal.vmos_fallback import choose
     from .vision_agent import MODEL
@@ -69,7 +69,7 @@ def _fallback(client, image, screen, frame, *, phase, finish, screen_log, veto, 
     can_close = notice and phase in NOTICE_PHASES
     started = monotonic()
     try:
-        result = choose(client, image, {"notice"} if can_close else set())
+        result = choose(phase, image, {"notice"} if can_close else set())
     except JevError as exc:
         reason = getattr(exc, "reason", "invalid")
         record("stop", "rejected" if reason == "low_confidence" else "failed",
@@ -153,7 +153,7 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
             elif (consecutive_unknowns >= 2 or fallbacks >= _MAX_FALLBACKS
                   or notice and notice_checks >= 2 or not requests_left):
                 veto = "limit"
-            sent = _fallback(client, image, screen, frame, phase=phase, finish=finish,
+            sent = _fallback(image, screen, frame, phase=phase, finish=finish,
                              screen_log=screen_log, veto=veto, notice=notice)
             consecutive_unknowns += 1
             fallbacks += 1

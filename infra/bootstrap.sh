@@ -135,7 +135,7 @@ PY
 fi
 
 [[ $number == 481892049079 ]] || stop 'Drapo 專案編號不符，已取消。'
-cloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com aiplatform.googleapis.com \
+cloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
   run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com secretmanager.googleapis.com
 if ! cloud storage buckets describe "$bucket" >/dev/null 2>&1; then
   cloud storage buckets create "$bucket" --location="$region" --uniform-bucket-level-access --public-access-prevention
@@ -195,17 +195,6 @@ for pair in web:django-secret web:database-url web:initial-admin \
   cloud secrets add-iam-policy-binding "$key" --role=roles/secretmanager.secretAccessor \
     --member="serviceAccount:$(email "$identity")" >/dev/null
 done
-
-# Vertex uses the worker's ambient service account. No Gemini key in GitHub or Secret Manager.
-vision_permissions=aiplatform.endpoints.predict,serviceusage.services.use
-if cloud iam roles describe drapo_vision >/dev/null 2>&1; then
-  cloud iam roles update drapo_vision --permissions="$vision_permissions" --stage=GA >/dev/null
-else
-  cloud iam roles create drapo_vision --title='Drapo menu classification' \
-    --permissions="$vision_permissions" --stage=GA >/dev/null
-fi
-cloud projects add-iam-policy-binding "$project" --condition=None \
-  --member="serviceAccount:$(email worker)" --role="projects/$project/roles/drapo_vision" >/dev/null
 
 # Dedicated project: only drapo-worker belongs here. No overrides, no job updates.
 cloud iam roles describe drapo_dispatch >/dev/null 2>&1 ||

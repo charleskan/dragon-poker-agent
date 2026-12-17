@@ -91,15 +91,15 @@ class JevEngineTests(TestCase):
         with patch("portal.vmos_fallback.choose", side_effect=secondary) as choose:
             self.assertEqual(replay.run(log), 1)
         choose.assert_called_once()
-        client, image, actions = choose.call_args.args
-        self.assertIs(client, replay)
+        phase, image, actions = choose.call_args.args
+        self.assertEqual(phase, "everyone")
         self.assertEqual(actions, {"notice"})
         self.assertEqual(image.shape, replay.pixels.shape)
         self.assertEqual(image[52, 60, 0], 0)
         self.assertEqual(replay.queries[1][1], replay.queries[2][1])
         self.assertEqual(replay.values("page")[:3], ["dungeon", "notice", "everyone"])
         proposed, executed = [c.kwargs for c in log.decision.call_args_list]
-        self.assertEqual(proposed, dict(model="google/gemini-3.5-flash", action="notice", outcome="proposed",
+        self.assertEqual(proposed, dict(model="google/gemini-4-neon", action="notice", outcome="proposed",
                                         called=True, reason="", confidence=.99, elapsed_ms=178))
         self.assertEqual(executed["outcome"], "executed")
         self.assertFalse(executed["called"])
@@ -136,7 +136,7 @@ class JevEngineTests(TestCase):
         replay = Replay(*steps)
         log = Mock()
 
-        def wait(client, image, actions):
+        def wait(phase, image, actions):
             self.assertEqual(actions, set())
             self.assertEqual(log.unknown.call_count, log.decision.call_count + 1)
             self.assertIs(log.unknown.call_args.kwargs["image"], image)

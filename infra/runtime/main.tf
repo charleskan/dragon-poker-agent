@@ -67,10 +67,6 @@ resource "google_cloud_run_v2_job" "worker" {
           name  = "DRAPO_ORIGIN"
           value = local.origin
         }
-        env {
-          name  = "DRAPO_VISION_MODEL"
-          value = "gemini-3.1-flash-lite"
-        }
         dynamic "env" {
           for_each = merge(local.shared_secrets, {
             CLOUSD_API_KEY     = ["drapo-clousd-api-key", var.release.clousd_version]

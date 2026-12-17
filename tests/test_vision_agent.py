@@ -12,7 +12,8 @@ import numpy as np
 import requests
 
 from drapo.jev import Box, Decision
-from drapo.vision_agent import API, MODEL, VisionError, check, decide
+from drapo.openrouter_agent import API, OpenRouterAgent
+from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent
 
 
 def sample(**overrides):
@@ -41,6 +42,95 @@ class VisionAgentTests(TestCase):
         self.response._content = json.dumps(envelope(json.dumps(value))).encode()
         return decide(self.frame, actions)
 
+    def test_facade_uses_shared_worker_configuration_without_request(self):
+        agent = get_agent()
+        self.assertIsInstance(agent, VisionAgent)
+        self.assertIsInstance(agent, OpenRouterAgent)
+        self.assertEqual(agent.model, MODEL)
+        self.assertTrue(configured())
+        for env in ({"DRAPO_COMPONENT": "web"}, {"OPENROUTER_API_KEY": ""}, {"OPENROUTER_API_KEY": "bad key"}):
+            with patch.dict(os.environ, env):
+                self.assertFalse(configured())
+                self.assertFalse(agent.configured())
+                with self.assertRaises(VisionError) as caught:
+                    agent.classify([self.frame[:16]], {"unknown": "uncertain"})
+                self.assertFalse(caught.exception.called)
+                self.assertEqual(caught.exception.reason, "unavailable")
+        self.send.assert_not_called()
+
+    def test_swapping_provider_at_the_facade_replaces_preflight_and_decision(self):
+        result = Decision("wait", 1, 0, None)
+        with patch("drapo.vision_agent.get_agent") as select:
+            stand_in = select.return_value
+            stand_in.configured.return_value = False
+            stand_in.decide.return_value = result
+            self.assertFalse(configured())
+            self.assertIs(decide(self.frame, set(), phase="sync"), result)
+            stand_in.decide.assert_called_once_with(self.frame, set(), phase="sync")
+        self.send.assert_not_called()
+
+    def test_facade_forwards_only_allowlisted_phase_context(self):
+        self.response._content = json.dumps(envelope(json.dumps(sample()))).encode()
+        for phase, expected in (("areas", "areas"), ("battle", "battle"), ("private input", "unknown")):
+            decide(self.frame, {"notice"}, phase=phase)
+            req, = self.send.call_args.args
+            self.assertNotIn(b"private input", req.body)
+            instructions = json.loads(req.body)["messages"][1]["content"][0]["text"]
+            self.assertIn("Current phase: " + expected, instructions)
+
+    def test_menu_request_only_sends_the_supplied_label_strips_and_page_enum(self):
+        pages = {"home": "home lobby", "stage": "quest labels", "unknown": "uncertain"}
+        self.frame[::2, :, 1] = 10
+        crops = (self.frame[:18, :240], self.frame[80:155, 10:330])
+        self.response._content = json.dumps(envelope('{"page":"home"}')).encode()
+        self.assertEqual(get_agent().classify(crops, pages), "home")
+        self.send.assert_called_once()
+        req, = self.send.call_args.args
+        self.assertEqual((req.method, req.url), ("POST", API))
+        body = json.loads(req.body)
+        self.assertEqual(body["model"], MODEL)
+        self.assertNotIn("tools", body)
+        self.assertFalse(body["provider"]["allow_fallbacks"])
+        self.assertEqual(body["provider"]["data_collection"], "deny")
+        schema = body["response_format"]["json_schema"]
+        self.assertTrue(schema["strict"])
+        self.assertEqual(schema["schema"], {"type": "object", "additionalProperties": False,
+                         "required": ["page"], "properties": {"page": {"type": "string", "enum": list(pages)}}})
+        system, query = body["messages"]
+        self.assertIsInstance(system["content"], str)
+        text, *parts = query["content"]
+        self.assertEqual(json.loads(text["text"]), pages)
+        self.assertEqual(len(parts), len(crops))
+        for part, crop in zip(parts, crops):
+            prefix, data = part["image_url"]["url"].split(",")
+            self.assertEqual(prefix, "data:image/png;base64")
+            image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
+            np.testing.assert_array_equal(image, crop)
+
+    def test_bad_menu_crops_and_missing_unknown_are_never_sent(self):
+        good = self.frame[:18, :240]
+        for crops in ([], [good] * 6, [self.frame], [good[:7]], [good[:, :11]], [good[:, :, 0]]):
+            with self.assertRaises(VisionError) as caught:
+                get_agent().classify(crops, {"home": "lobby", "unknown": "uncertain"})
+            self.assertFalse(caught.exception.called)
+        with self.assertRaises(VisionError):
+            get_agent().classify([good], {"home": "lobby"})
+        self.send.assert_not_called()
+
+    def test_menu_rejects_out_of_schema_pages_gestures_and_tools(self):
+        pages = {"home": "lobby", "unknown": "uncertain"}
+        with_tool = envelope('{"page":"home"}')
+        with_tool["choices"][0]["message"]["tool_calls"] = [{"name": "tap"}]
+        for payload in (envelope('{"page":"private"}'), envelope('{"page":"home","tap":true}'),
+                        envelope('{"page":"unknown","page":"home"}'), envelope(json.dumps(sample())), with_tool):
+            self.response._content = json.dumps(payload).encode()
+            with self.assertRaises(VisionError) as caught:
+                get_agent().classify([self.frame[:20]], pages)
+            self.assertTrue(caught.exception.called)
+            self.assertEqual(caught.exception.reason, "invalid")
+            self.assertNotIn("private", str(caught.exception))
+            self.assertIsNone(caught.exception.__context__)
+
     def test_one_redacted_observation_no_tools_or_failover(self):
         decision = self.result(sample())
         self.assertIsInstance(decision, Decision)
@@ -56,13 +146,14 @@ class VisionAgentTests(TestCase):
         self.assertNotIn(b"test-only-key", req.body)
         self.assertLessEqual(sum(self.send.call_args.kwargs["timeout"]), 8)
         body = json.loads(req.body)
-        self.assertEqual(body["model"], "google/gemini-3.5-flash")
+        self.assertEqual(body["model"], "google/gemini-4-neon")
+        self.assertEqual(body["max_tokens"], 2048)
         self.assertNotIn("tools", body)
         self.assertNotIn("models", body)
         self.assertFalse(body["provider"]["allow_fallbacks"])
         self.assertTrue(body["provider"]["require_parameters"])
         self.assertEqual(body["provider"]["data_collection"], "deny")
-        self.assertEqual(body["reasoning"], {"effort": "minimal", "exclude": True})
+        self.assertEqual(body["reasoning"], {"effort": "low", "exclude": True})
         schema = body["response_format"]["json_schema"]
         self.assertTrue(schema["strict"])
         props = schema["schema"]["properties"]
@@ -169,11 +260,19 @@ class VisionAgentTests(TestCase):
         self.assertFalse(caught.exception.called)
         self.send.assert_not_called()
 
+    def test_late_success_is_discarded_without_replay(self):
+        with patch("drapo.openrouter_agent.monotonic", side_effect=[12., 20.]), self.assertRaises(VisionError) as caught:
+            self.result(sample())
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertTrue(caught.exception.called)
+        self.send.assert_called_once()
+
     def test_timeout_redirect_or_http_error_never_retried_or_echoed(self):
         self.response.headers["Location"] = "https://example.invalid/private"
         self.response._content = b"private diagnostics"
         for failure, status, reason in ((requests.Timeout("private"), 200, "timeout"),
                                         (requests.ConnectionError("private"), 200, "unavailable"),
+                                        (None, 408, "timeout"), (None, 504, "timeout"), (None, 524, "timeout"),
                                         (None, 307, "unavailable"), (None, 403, "unavailable"),
                                         (None, 500, "unavailable"), (None, 200, "invalid")):
             self.send.reset_mock()

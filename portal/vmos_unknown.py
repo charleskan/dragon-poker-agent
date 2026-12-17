@@ -51,7 +51,7 @@ def consult(phone, frame, identity, screen_log, phase="menu"):
         return "stop"
     began = monotonic()
     try:
-        decision = choose(None, safe, set())
+        decision = choose(phase, safe, set())
     except JevError as exc:
         screen_log.decision(model=MODEL, action="stop", outcome="failed", reason=getattr(exc, "reason", "invalid"),
                             called=getattr(exc, "called", True), elapsed_ms=round(1000*(monotonic()-began)))

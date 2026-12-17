@@ -38,7 +38,7 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 | `drapo-vmos-credentials` | [VMOS 操作員設定](VMOS.md)，使用本機受保護的憑證檔、備份 ID 及授權的日租機指紋 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
 | `drapo-initial-admin` | 腳本隨機產生，只在空白資料庫建立首個管理員 | Web |
-| `drapo-openrouter-key` | OpenRouter API key，注入 `OPENROUTER_API_KEY`，供 Jev 判讀遊戲畫面 | Worker |
+| `drapo-openrouter-key` | OpenRouter API key，注入 `OPENROUTER_API_KEY`，供 Jev 1.16 和 Gemini 4 Neon 判讀遊戲畫面 | Worker |
 
 資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
 
@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 帳號選「初始草原」、1 輪、「只出牌」時，Worker 預設使用 [Jev 1.16](VMOS.md#jev-單輪刷關)。其他關卡、多輪或啟用 SP 的工作沿用原流程。
+所有 VMOS 帳號選「初始草原」、1 輪、「只出牌」時，Worker 預設使用 [Jev 1.16](VMOS.md#jev-單輪刷關)。其他關卡、多輪或啟用 SP 的工作沿用原流程。[Gemini 4 Neon](VMOS.md#vmos-畫面判讀)負責選單分類及合資格的未知畫面判讀。兩者共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -100,18 +100,17 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 [Jev 單輪刷關](VMOS.md#jev-單輪刷關)直接判讀遮罩後的遊戲畫面。以下說明其他工作使用的選單記憶流程。
 
-Worker 先檢查遊戲前景、角色、時序和穩定畫面。從允許的標籤區域計算梯度方向直方圖向量，按角色和情境比對 Neon 記憶。新選單可透過 [Gemini 3.1 Flash-Lite](https://docs.cloud.google.com/gemini/platform/models/gemini/3-1-flash-lite) 判讀裁剪後的標籤。使用 [Worker 身分](https://docs.cloud.google.com/gemini/platform/models/access-control)，無須 Gemini key。[全球端點](https://docs.cloud.google.com/gemini/platform/resources/locations) 可能在東京以外處理資料。
+Worker 先檢查遊戲前景、角色、時序和畫面穩定性，再從指定標籤區域計算梯度方向直方圖向量，按角色和情境比對 [Neon PostgreSQL 內的選單記憶](../portal/visual_memory.py)。沒有匹配記錄時，Worker 才透過 [VisionAgent](VMOS.md#vmos-畫面判讀) 把裁剪後的選單標籤和容許的類別交給 Gemini 4 Neon。
 
-模型只可回答畫面類別。Worker 核對最新畫面、按鈕、角色、所選關卡、有效期和 STP。操作獲手機確認並出現預期的穩定後續畫面，才會在工作結束時保存視覺向量和轉移結果。每個角色最多保留 128 筆。記憶表不儲存原圖、點擊座標或模型原文。角色綁定會另外保存原有的名稱局部特徵。
+選單分類只可回傳指定類別。Worker 核對最新畫面、按鈕、角色、所選關卡、有效期和 STP。操作獲手機確認並出現預期的穩定後續畫面，才會在工作結束時保存視覺向量和轉移結果。每個角色最多保留 128 筆。記憶表不儲存原圖、點擊座標或模型原文。角色綁定會另外保存原有的名稱局部特徵。
 
 出牌、Poker Engine 和 SP 留在 Worker。雲端不需要 `private/pve`、`private/quests` 或 `private/web-capture`。只支援有安全規則的日版 20:9 介面，清楚的標籤及指定角色是操作前提。Google Play 登入、轉移、付款、更新提示或未知按鈕不會交模型操作。缺少獨立的 W 合體校準時會停用該策略。新介面的實機準確度仍需驗證。
 
 ## 費用與提醒
 
-- Jev 刷關按 OpenRouter 實際用量收費，等待過場和重新判讀也可能產生請求。
+- Jev 刷關、Gemini 4 Neon 選單分類及未知畫面判讀均按 OpenRouter 實際用量收費。等待過場和重新判讀也可能產生請求。選單分類每次工作最多呼叫 24 次，已核對的記憶可重用。離線試跑不呼叫模型。
 - [Cloud Run](https://cloud.google.com/run/pricing) Web 最低為零實例。Worker 執行期間使用 2 vCPU、4 GiB，等待或掃描期間也計時。網絡、跨區資料傳輸和日誌可能另計。
 - [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。前景分頁會保持 SSE 連線，可能延長 Web 和資料庫的活躍時間。頁面切到背景時會斷開連線，返回時重新同步。
-- [Gemini 按量收費](https://cloud.google.com/vertex-ai/generative-ai/pricing)，每次工作預設最多 24 次新畫面判讀。已核對的記憶可重用。預覽不呼叫模型。
 - [Artifact Registry](https://cloud.google.com/artifact-registry/pricing) 會累積不同版本的映像。[Secret Manager](https://cloud.google.com/secret-manager/pricing) 按有效版本及操作計算，[Cloud Storage](https://cloud.google.com/storage/pricing) 保存 state 版本。免費額度可能在同一帳單帳戶共用。GitHub Actions、Clousd 和 Neon 的費用分開計算。
 - 現有每月實際支出電郵提醒為 HKD 39、78、156、234。預算只用於提醒，帳單資料有延遲，不會自動停機。需要重查可在 Cloud Shell 執行 `bash bootstrap.sh budget`，同名設定只核對、不覆寫。詳見 [Cloud Billing 收件人](https://docs.cloud.google.com/billing/docs/how-to/budgets-notification-recipients)。
 

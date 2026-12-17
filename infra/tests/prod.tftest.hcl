@@ -41,7 +41,7 @@ run "runtime_guardrails" {
       google_cloud_run_v2_job.worker.template[0].template[0].service_account != google_cloud_run_v2_service.web.template[0].service_account &&
       google_cloud_run_v2_job.worker.template[0].template[0].containers[0].image == google_cloud_run_v2_service.web.template[0].containers[0].image &&
       toset([for e in google_cloud_run_v2_service.web.template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DRAPO_JOB", "DATABASE_URL", "DJANGO_SECRET_KEY", "DRAPO_INITIAL_ADMIN", "DRAPO_TRANSFER_LOOKUP_KEY"]) &&
-      toset([for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DRAPO_VISION_MODEL", "DATABASE_URL", "CLOUSD_API_KEY", "VMOS_CREDENTIALS", "OPENROUTER_API_KEY", "DRAPO_TRANSFER_LOOKUP_KEY"])
+      toset([for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env : e.name]) == toset(["DRAPO_COMPONENT", "DRAPO_ORIGIN", "DATABASE_URL", "CLOUSD_API_KEY", "VMOS_CREDENTIALS", "OPENROUTER_API_KEY", "DRAPO_TRANSFER_LOOKUP_KEY"])
     )
     error_message = "Incorrect Cloud Run access, secret isolation, timeout or retry policy."
   }

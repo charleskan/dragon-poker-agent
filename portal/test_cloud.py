@@ -1,7 +1,5 @@
 """No external accounts, recordings or network. Runs on both PostgreSQL and SQLite."""
-import base64
 from datetime import timedelta
-import json
 import os
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -21,13 +19,13 @@ from drapo.registration import Unrecognized
 from drapo.semantic import Journey
 from drapo.window import FrameWindow
 from . import dispatch, jobs
-from .cloud_vision import CloudRoute, event_key, event_quests, preview
+from .cloud_vision import CloudRoute, event_key, event_quests, prepare, preview
 from .database import postgres
 from .http import Problem
 from .menus import HOME, NAV
 from .models import Dispatch, Job, VisualTransition
 from .tests import fixtures, launch_data, send, synthetic_identity, url
-from .visual_memory import MODEL, URL, Memory, classify, embedding, similar
+from .visual_memory import PAGES, Memory, classify, embedding, similar
 
 
 def label(text, x, y, w=84):
@@ -165,6 +163,11 @@ class LearningTests(TestCase):
             self.probe()
         self.classifier.assert_called_once()
 
+    def test_unclipped_screen_never_reaches_menu_classifier(self):
+        with self.assertRaises(Unrecognized):
+            self.route.memory.classify_menu(self.identity, self.quest.key, [self.frame.image])
+        self.classifier.assert_not_called()
+
     def test_no_slow_path_while_in_battle_and_no_old_window(self):
         self.runs.in_battle = True
         self.assertIsNone(self.probe())
@@ -208,28 +211,43 @@ class LearningTests(TestCase):
 
 
 class ClassifierTests(TestCase):
-    @patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_VISION_MODEL=MODEL)
-    def test_only_enum_and_clipped_labels_cross_boundary(self):
-        patch_image = np.zeros((16, 64, 3), dtype=np.uint8)
-        with patch("portal.visual_memory.vertex_headers", return_value={}), patch("requests.post") as post:
-            post.return_value.status_code = 200
-            for body, expected in [({"page": "home"}, "home"), ({"page": "home", "x": 10}, "unknown"),
-                                   ({"page": "shop"}, "unknown"), (["tap"], "unknown")]:
-                post.return_value.json.return_value = {"candidates": [
-                    {"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(body)}]}}]}
-                self.assertEqual(classify([patch_image]), expected)
-            self.assertEqual(post.call_args.args, (URL,))
-            kwargs = post.call_args.kwargs
-            self.assertFalse(kwargs["allow_redirects"])
-            parts = kwargs["json"]["contents"][0]["parts"]
-            data = base64.b64decode(parts[1]["inlineData"]["data"])
-            self.assertEqual(cv.imdecode(np.frombuffer(data, np.uint8), 1).shape, patch_image.shape)
-            post.side_effect = OSError("simulated disconnect")
-            self.assertEqual(classify([patch_image]), "unknown")
+    @patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="fake")
+    @patch("drapo.vision_agent.get_agent")
+    def test_only_enum_and_clipped_labels_cross_boundary(self, get_agent):
+        from drapo.vision_agent import VisionError
 
-    def test_fail_closed_outside_worker(self):
+        crops = [np.zeros((16, 64, 3), dtype=np.uint8)]
+        agent = get_agent.return_value
+        for answer, expected in [("home", "home"), ("shop", "unknown"), (None, "unknown"),
+                                 ({"page": "home", "x": 10}, "unknown"), (["tap"], "unknown")]:
+            with self.subTest(answer=answer):
+                agent.classify.return_value = answer
+                self.assertEqual(classify(crops), expected)
+                agent.classify.assert_called_with(crops, PAGES)
+        agent.classify.side_effect = VisionError("timeout", called=True)
+        self.assertEqual(classify(crops), "unknown")
+        get_agent.side_effect = VisionError("unavailable", called=False)
+        self.assertEqual(classify(crops), "unknown")
+
+    @patch.dict(os.environ, DRAPO_COMPONENT="web", OPENROUTER_API_KEY="fake")
+    @patch("drapo.vision_agent.get_agent")
+    def test_fail_closed_outside_worker(self, get_agent):
         with self.assertRaises(Unrecognized):
             classify([np.zeros((16, 64, 3), np.uint8)])
+        get_agent.assert_not_called()
+
+    @patch("portal.cloud_vision.reader_available", return_value=True)
+    def test_worker_preflight_requires_agent_credentials_and_local_reader(self, reader):
+        tenant = SimpleNamespace(signature=synthetic_identity().raw)
+        for component, key in [("web", "fake"), ("worker", ""), ("worker", "invalid key")]:
+            with self.subTest(component=component, key=key), patch.dict(
+                    os.environ, DRAPO_COMPONENT=component, OPENROUTER_API_KEY=key), self.assertRaises(Problem):
+                prepare(tenant)
+        with patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="fake"):
+            prepare(tenant)
+            reader.return_value = False
+            with self.assertRaises(Problem):
+                prepare(tenant)
 
     def test_normalized_tesseract_boxes_and_confidence(self):
         tsv = "header\n5\t1\t3\t2\t1\t1\t50\t60\t30\t40\t94\t次\n5\t1\t3\t2\t1\t2\t80\t60\t30\t40\t88\tへ"

@@ -41,7 +41,6 @@ def runtime(item, pins):
         template, = template["template"]
         if template.get("max_retries") != 0 or template.get("timeout") != "21600s":
             raise ValueError("Worker 不可自動重試，每次最多六小時。")
-        expected["DRAPO_VISION_MODEL"] = "gemini-3.1-flash-lite"
         secrets["CLOUSD_API_KEY"] = "drapo-clousd-api-key"
         secrets["VMOS_CREDENTIALS"] = "drapo-vmos-credentials"
         secrets["OPENROUTER_API_KEY"] = "drapo-openrouter-key"

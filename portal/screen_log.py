@@ -13,7 +13,7 @@ MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 PHASES = frozenset(("transfer", "login", "download", "home", "everyone", "areas", "stage",
                     "confirm", "battle", "results", "return", "menu", "sync", "events", "unknown"))
-MODELS = frozenset(("google/gemini-3.5-flash", "typesafe/jev-1.16", "agent", "local"))
+MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
 ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan"))
 OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed"))
 REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unavailable", "invalid",

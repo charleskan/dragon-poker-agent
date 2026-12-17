@@ -1,5 +1,6 @@
 """Exercise automatic deployments and owner setup without Google credentials."""
 import json
+from copy import deepcopy
 from io import BytesIO
 import shlex
 import shutil
@@ -26,7 +27,6 @@ def example():
             env.append(dict(name="DRAPO_JOB", value="drapo-worker"))
             secrets.update(DJANGO_SECRET_KEY="drapo-django-secret", DRAPO_INITIAL_ADMIN="drapo-initial-admin")
         else:
-            env.append(dict(name="DRAPO_VISION_MODEL", value="gemini-3.1-flash-lite"))
             secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key", VMOS_CREDENTIALS="drapo-vmos-credentials",
                            OPENROUTER_API_KEY="drapo-openrouter-key")
         for key, name in secrets.items():
@@ -51,6 +51,19 @@ def example():
 
 
 class AutoApply(unittest.TestCase):
+    def test_worker_update_may_remove_but_not_add_model_configuration(self):
+        plan = example()
+        web, worker = (r["change"] for r in plan["resource_changes"])
+        web["actions"] = ["no-op"]
+        worker["actions"] = ["update"]
+        worker["before"] = deepcopy(worker["after"])
+        legacy = dict(name="LEGACY_MODEL", value="retired")
+        worker["before"]["template"][0]["template"][0]["containers"][0]["env"].append(legacy)
+        self.assertEqual(review(plan, "one", NUMBER, RELEASE)[1], ["- 更新 共用 Worker"])
+        worker["after"]["template"][0]["template"][0]["containers"][0]["env"].append(legacy)
+        with self.assertRaises(ValueError):
+            review(plan, "one", NUMBER, RELEASE)
+
     def test_both_components_require_the_same_pinned_lookup_secret(self):
         for version in (None, 0, True, 1, "7"):
             with self.subTest(version=version), self.assertRaises(ValueError):
@@ -254,6 +267,21 @@ esac
             actions = (d / "ops").read_text()
             self.assertNotIn("terraform", actions.splitlines())
             self.assertNotIn("storage objects describe", actions)
+            enabled, = [line.split("services enable ", 1)[1] for line in actions.splitlines()
+                        if "services enable " in line]
+            self.assertEqual(set(enabled.split()), {
+                "iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
+                "run.googleapis.com", "artifactregistry.googleapis.com", "storage.googleapis.com",
+                "secretmanager.googleapis.com",
+            })
+            worker = f"--member=serviceAccount:drapo-worker@{PROJECT}.iam.gserviceaccount.com"
+            worker_grants = [line for line in actions.splitlines() if worker in line]
+            self.assertTrue(all("secrets add-iam-policy-binding" in line and
+                                "--role=roles/secretmanager.secretAccessor" in line for line in worker_grants))
+            self.assertEqual({line.split("add-iam-policy-binding ")[1].split()[0] for line in worker_grants}, {
+                "drapo-database-url", "drapo-clousd-api-key", "drapo-vmos-credentials",
+                "drapo-openrouter-key", "drapo-transfer-lookup-key",
+            })
             for bad in ("roles/owner", "roles/editor", "keys create", "setIamPolicy",
                         "secretmanager.versions.access", "run.jobs.runWithOverrides", "run jobs execute"):
                 self.assertNotIn(bad, actions)

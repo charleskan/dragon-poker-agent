@@ -143,11 +143,11 @@ class FallbackTests(TestCase):
 
     def test_passive_gameplay_dispatch_excludes_all_actions(self):
         with self.assertRaises(JevError):
-            choose(None, self.im, set())
+            choose("login", self.im, set())
         self.reply(winner="wait")
-        self.assertEqual(choose(None, self.im, set()).choice, "wait")
+        self.assertEqual(choose("login", self.im, set()).choice, "wait")
         self.reply(winner="stop")
-        self.assertEqual(choose(None, self.im, set()).choice, "stop")
+        self.assertEqual(choose("login", self.im, set()).choice, "stop")
         self.assertEqual(self.post.call_args.args[1], set())
 
     def test_no_upload_of_risk_or_unknown_sensitive_screens(self):

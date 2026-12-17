@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import os
 import re
 from time import monotonic
 
@@ -14,12 +13,13 @@ from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
 from .menus import Labels, normalize, patch
-from .visual_memory import MODEL, Memory, scope_for
+from .visual_memory import Memory, scope_for
 
 
 def prepare(tenant):
-    if (os.environ.get("DRAPO_COMPONENT") != "worker" or
-            os.environ.get("DRAPO_VISION_MODEL") != MODEL or not reader_available()):
+    from drapo.vision_agent import configured
+
+    if not configured() or not reader_available():
         raise Problem("雲端辨認服務未就緒，沒有啟動手機。")
     if tenant.signature:
         Identity(tenant.signature)

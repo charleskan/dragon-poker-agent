@@ -240,7 +240,7 @@ async function screenIncidents(owner,player,viewer,id){
     for(const url of ['/api/console?game='+id,'/api/games','/api/games/'+id]){
       const [status,body]=await call(page,url)
       assert.equal(status,200)
-      assert.doesNotMatch(JSON.stringify(body),/screen-incidents|"incidents"|google\/gemini-3\.5-flash|data:image\/jpeg/)
+      assert.doesNotMatch(JSON.stringify(body),/screen-incidents|"incidents"|google\/gemini-|data:image\/jpeg/)
     }
   }
   const listing=owner.waitForResponse(r=>new URL(r.url()).pathname===incidentPath)
@@ -249,13 +249,14 @@ async function screenIncidents(owner,player,viewer,id){
   assert.deepEqual([data.episodes,data.calls,data.incidents.length],[21,22,20])
   assert.doesNotMatch(JSON.stringify(data),/screenshot|data:image|\/9j\//)
   const item=data.incidents[0]
+  assert.equal(item.decisions.at(-1).model,'google/gemini-4-neon')
   assert.equal(item.image,incidentPath+'/image?id='+item.id)
   const rows=owner.locator('.incident-row'),latest=rows.first()
   await latest.waitFor()
   assert.equal(await rows.count(),20)
   assert.match(await read(owner,'.page.incidents'),/全部任務 · 21 次未知畫面 · 模型呼叫 22 次/)
   const text=await latest.innerText()
-  for(const label of ['Test account','登入遊戲','Gemini 3.5 Flash','處理公告','已執行','94%','472 ms']){
+  for(const label of ['Test account','登入遊戲','Gemini 4 Neon','處理公告','已執行','94%','472 ms']){
     assert.ok(text.includes(label),'Missing incident detail '+label)
   }
   await latest.locator('summary').click()

@@ -44,9 +44,14 @@ VMOS Screen
   |                       Jev 1.16       +-- Safe unknown ---> Gemini -+
   |
   +-- Other VMOS flows -> Safe unknown ----> Gemini --> Wait or stop
+  |
+  +-- Menu memory miss -> Label crops -----> Gemini --> Menu class
 ```
 
-[System One 的 Jev 1.16](../portal/vmos_jev.py)（`typesafe/jev-1.16`）負責[初始草原單輪刷關](#jev-單輪刷關)。[Gemini 3.5 Flash](../drapo/vision_agent.py)（`google/gemini-3.5-flash`）協助判讀通過檢查的陌生畫面。它每次只收到一張遮罩截圖，以及該階段容許的操作。它可以建議等候或停止，無權直接操作 ADB。
+[System One 的 Jev 1.16](../portal/vmos_jev.py)（`typesafe/jev-1.16`）繼續負責[初始草原單輪刷關](#jev-單輪刷關)。Worker 透過 [`drapo.vision_agent.get_agent()`](../drapo/vision_agent.py) 取得可替換的 `VisionAgent`。目前的 [`drapo.openrouter_agent.OpenRouterAgent`](../drapo/openrouter_agent.py) 只透過 OpenRouter 呼叫 Gemini 4 Neon（`google/gemini-4-neon`）。更換供應商時，在 `get_agent()` 選用符合 `VisionAgent` 的實作，提供 `model`、本機設定檢查 `configured()` 及以下兩項判讀功能。
+
+- `decide(image, actions, phase=...)` 接收一張通過檢查的遮罩截圖與該階段容許的操作。操作清單為空時只能建議等候或停止。模型無權直接操作 ADB。
+- `classify(crops, pages)` 接收裁剪後的選單標籤與容許的類別，只能回傳其中一個類別。詳見[選單記憶](README.md#選單如何學習)。
 
 | 階段 | 可交給 Gemini 判讀的操作 | Worker 或 Engine 的限制 |
 | --- | --- | --- |
@@ -70,7 +75,7 @@ Jev 可在任何刷關階段標記非敏感的未知畫面（`unknown`），只�
 
 ### 未知畫面紀錄
 
-只有正式站管理員可到[「管理 → 未知畫面」](../CONSOLE.md#核對未知畫面)查看。可選全部任務或「只看此任務」。[紀錄程式](../portal/screen_log.py)將同一次執行、同一階段連續出現的相似畫面合併為一次事件。頁首合計所選範圍的事件數及模型呼叫次數，不受分頁影響。本機攔截或記錄執行結果不會增加呼叫次數。一般 Jev 刷關請求不列入此統計，請勿以這個數字估算整體 API 帳單。
+只有正式站管理員可到[「管理 → 未知畫面」](../CONSOLE.md#核對未知畫面)查看。可選全部任務或「只看此任務」。[紀錄程式](../portal/screen_log.py)將同一次執行、同一階段連續出現的相似畫面合併為一次事件。頁首合計所選範圍的事件數及模型呼叫次數，不受分頁影響。本機攔截或記錄執行結果不會增加呼叫次數。一般 Jev 刷關請求及選單分類不列入此統計，請勿以這個數字估算整體 API 帳單。
 
 每次事件最多保存首張通過檢查的遮罩截圖。受保護畫面不留圖。決策只保存指定標籤、時間、信心及耗時等資料，不保存 OCR 原文或模型原始回覆。[管理員 API](../portal/screen_api.py)每次讀取均核對權限和截圖期限，每項任務最多保留最新 32 張截圖。截圖自事件建立起 7 天後無法讀取，Worker 啟動時清除過期圖檔，保留事件及呼叫統計。移除帳號時清除相關截圖，該帳號的事件也會從清單和統計中排除。
 
@@ -154,7 +159,9 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=jev-check --wait
 ```
 
-另用 `vision-check` 檢查東京 Worker 對 Gemini 3.5 Flash 的存取權。此命令只供 Worker 執行，會將一張合成的載入畫面經 OpenRouter 傳給 Gemini，可能產生一次 API 費用。這項測試不會傳送玩家畫面或操作手機。執行記錄顯示 `Vision agent check OK google/gemini-3.5-flash`，後接 `wait` 或 `stop` 即表示通過。
+如需單獨核對選單分類，使用 `--args=vision-menu-check` 送出一張合成載入標籤。預期回覆是 `unknown`，會產生一次 OpenRouter 請求。
+
+另用 `vision-check` 檢查東京 Worker 對 Gemini 4 Neon 的存取權。此命令只供 Worker 執行，會將一張合成的載入畫面經 OpenRouter 傳給 Gemini，可能產生一次 API 費用。這項測試不會傳送玩家畫面或操作手機。執行記錄顯示 `Vision agent check OK google/gemini-4-neon`，後接 `wait` 或 `stop` 即表示通過。
 
 ```sh
 gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=vision-check --wait
@@ -214,7 +221,7 @@ python -m unittest discover -s tests
 
 本機實機入口使用獨立資料庫、一次性管理員登入及專用引繼表單。只有本機回環位址 18739 對瀏覽器開放。這次限定一張香港 V08 日租訂單，單價 100 美分，關閉續租。先核對 Wallet、SKU、庫存、備份批次、來源母機及已存在的裝置，再原子建立 `private/vmos-e2e/order.lock`。訂單回覆不明時按原單號查詢。保留這個檔案，避免重複租機。容器結束後登入狀態及記憶體內的引繼資料會消失，租機仍按原租期到期。
 
-本機測試共用 Console 的 session、一次性登入、權限檢查及 CSRF。專用網址和工作執行緒只在本機測試映像啟用。這條路徑尚未接到正式租戶排程和 Web、Worker 分離架構。刷本只試初始草原一場，使用本地畫面核對，沒有呼叫 Vertex AI。引繼和扣款都不自動重送。
+本機測試共用 Console 的 session、一次性登入、權限檢查及 CSRF。專用網址和工作執行緒只在本機測試映像啟用。這條路徑尚未接到正式租戶排程和 Web、Worker 分離架構。刷本只試初始草原一場，使用本地畫面核對，沒有呼叫雲端模型。引繼和扣款都不自動重送。
 
 ### 本次測試的繼續模式
 

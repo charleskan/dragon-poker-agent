@@ -389,7 +389,7 @@ const incidentPath='/api/admin/screen-incidents'
 const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式',areas:'選擇地區',stage:'選擇關卡',confirm:'出發確認',
   return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',unknown:'未知階段'}
 const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀'}
-const incidentModels={'google/gemini-3.5-flash':'Gemini 3.5 Flash','typesafe/jev-1.16':'Jev 1.16',agent:'模型',local:'本機'}
+const incidentModels={'google/gemini-4-neon':'Gemini 4 Neon','typesafe/jev-1.16':'Jev 1.16',agent:'模型',local:'本機'}
 const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗'}
 const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
   invalid:'回應無效',stale:'畫面已變更',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限'}

@@ -37,6 +37,16 @@ class JevCheckTests(TestCase):
                 cloud.main()
             check.assert_called_once_with()
 
+    def test_menu_probe_uses_only_a_synthetic_label(self):
+        with patch("drapo.vision_agent.get_agent") as factory:
+            factory.return_value.classify.return_value = "unknown"
+            sys.argv[1] = "vision-menu-check"
+            cloud.main()
+            crops, allowed = factory.return_value.classify.call_args.args
+            self.assertEqual([c.shape for c in crops], [(65, 300, 3)])
+            self.assertEqual(set(allowed), {"home", "unknown"})
+            factory.return_value.decide.assert_not_called()
+
     def test_only_synthetic_loading_frame_and_confirm_questions(self):
         for choice in ("wait", "stop"):
             with (self.subTest(choice=choice), patch("drapo.jev.JevClient") as factory,

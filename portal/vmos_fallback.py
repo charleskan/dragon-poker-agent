@@ -29,13 +29,13 @@ class _Rejected(JevError):
         super().__init__(_BLOCKED)
 
 
-def choose(client, image, actions) -> Decision:
+def choose(phase, image, actions) -> Decision:
     """Use the secondary model only. Never pass the primary client's credentials."""
     from drapo import vision_agent
 
     if not isinstance(actions, (set, frozenset, list, tuple)) or not set(actions) <= _TARGETS.keys():
         raise _Rejected("invalid", called=False)
-    result = vision_agent.decide(image, actions)
+    result = vision_agent.decide(image, actions, phase=phase)
     if not isinstance(result, Decision) or result.choice not in (*actions, "wait", "stop"):
         raise _Rejected("invalid")
     if result.choice in actions:
@@ -141,7 +141,7 @@ def decide(visit, frame, *, before_transfer=False):
         visit.check()
         _require(0 <= monotonic() - frame.captured <= 8)
         called = True
-        result = choose(None, safe, allowed)
+        result = choose(stage, safe, allowed)
         action = result.choice
         visit.check()
         if action == "wait":

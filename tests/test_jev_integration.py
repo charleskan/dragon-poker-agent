@@ -15,7 +15,7 @@ from drapo.adb_runtime import Android
 from drapo.device import PACKAGE
 from drapo.jev import API, MODEL, JevClient
 from drapo.jev_engine import run_round
-from drapo import vision_agent
+from drapo import openrouter_agent, vision_agent
 
 
 class JevIntegration(TestCase):
@@ -46,8 +46,8 @@ class JevIntegration(TestCase):
 
         def send(request, **kwargs):
             body = json.loads(request.body)
-            if request.url == vision_agent.API:
-                self.assertEqual(body["model"], "google/gemini-3.5-flash")
+            if request.url == openrouter_agent.API:
+                self.assertEqual(body["model"], "google/gemini-4-neon")
                 self.assertEqual(request.headers["Authorization"], "Bearer offline-secondary")
                 phase, = log.unknown.call_args.args
                 self.assertIn(phase, ("areas", "battle", "results"))

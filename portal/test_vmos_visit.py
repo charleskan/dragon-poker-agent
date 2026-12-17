@@ -97,7 +97,7 @@ class VisitTests(SimpleTestCase):
         self.assertEqual(self.inputs, [(3, dict(op="tap", x=742, y=1330))])
         self.assertTrue(self.lease["download_sent"])
         log = self.v.runner.screen_log
-        log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="download",
+        log.decision.assert_called_once_with(model="google/gemini-4-neon", action="download",
                                              outcome="executed", called=False)
         log.known.assert_called()
 
@@ -136,7 +136,7 @@ class VisitTests(SimpleTestCase):
                     self.v.advance()
         self.assertFalse(self.inputs)
         self.v.rental.update.assert_not_called()
-        self.v.runner.screen_log.decision.assert_called_with(model="google/gemini-3.5-flash", action="download",
+        self.v.runner.screen_log.decision.assert_called_with(model="google/gemini-4-neon", action="download",
                                                             outcome="rejected", called=False)
 
     def test_daily_login_dismisses_notice_only_then_requires_identity(self):
@@ -181,7 +181,7 @@ class VisitTests(SimpleTestCase):
         self.v.phone.act.return_value = {"seq": 7}
         with self.assertRaisesRegex(Unrecognized, "沒有重送"):
             self.v.login_tap(self.v.capture(), Page("notice", (300, 600), source="model"))
-        self.v.runner.screen_log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="notice",
+        self.v.runner.screen_log.decision.assert_called_once_with(model="google/gemini-4-neon", action="notice",
                                                                  outcome="failed", called=False)
 
     def test_title_fallback_opens_only_a_blank_form(self):
@@ -196,7 +196,7 @@ class VisitTests(SimpleTestCase):
         self.assertTrue(self.decide.call_args.kwargs["before_transfer"])
         self.assertEqual(self.inputs, [(3, dict(op="tap", x=802, y=2190))])
         log = self.v.runner.screen_log
-        log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="transfer",
+        log.decision.assert_called_once_with(model="google/gemini-4-neon", action="transfer",
                                              outcome="executed", called=False)
         log.known.assert_called()
 

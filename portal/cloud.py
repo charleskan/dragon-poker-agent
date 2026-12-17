@@ -96,12 +96,15 @@ def main():
     if (component == "web" and any(k in os.environ for k in worker_keys) or
             component == "worker" and any(k in os.environ for k in ("DRAPO_INITIAL_ADMIN", "DJANGO_SECRET_KEY"))):
         raise RuntimeError("Mixed credential scopes")
-    if sys.argv[1:2] == ["vision-check"]:
+    if sys.argv[1:2] in (["vision-check"], ["vision-menu-check"]):
         if component != "worker" or len(sys.argv) != 2:
             raise RuntimeError("Invalid vision check command")
-        from drapo.vision_agent import VisionError, check
+        from drapo.vision_agent import VisionError, check, check_menu
         try:
-            check()
+            if sys.argv[1] == "vision-check":
+                check()
+            else:
+                check_menu()
         except VisionError as exc:
             if exc.reason in ("timeout", "invalid", "unavailable"):
                 print("Vision check failed", exc.reason, flush=True)

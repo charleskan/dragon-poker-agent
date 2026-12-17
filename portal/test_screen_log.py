@@ -16,7 +16,7 @@ from .pool_api import new_pool
 from .screen_log import IMAGE_TTL, MAX_IMAGE_BYTES, ScreenLog
 from .tests import fixtures
 
-MODEL = "google/gemini-3.5-flash"
+MODEL = "google/gemini-4-neon"
 
 
 @override_settings(CLOUD=True, LOCAL=False, COMPONENT="worker")

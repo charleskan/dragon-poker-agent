@@ -27,7 +27,8 @@ class PassiveUnknown(SimpleTestCase):
         return answer
 
     def test_unknown_keeps_predecision_frame_and_never_sends_name(self):
-        def model(safe, actions):
+        def model(safe, actions, *, phase):
+            self.assertEqual(phase, "sync")
             self.assertEqual(actions, set())
             self.log.unknown.assert_called_once()
             self.assertIs(self.log.unknown.call_args.kwargs["image"], safe)
