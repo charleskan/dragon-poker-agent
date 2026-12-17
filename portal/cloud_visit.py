@@ -57,6 +57,7 @@ def live_markers(image):
 
 class CloudVisit(Visit):
     last_action = None
+    tier_offset = 0
 
     async def __call__(self, phone, args, stop):
         self.guard = SessionGuard(stop, 820 if self.enrol is None else 1000)
@@ -347,7 +348,7 @@ class CloudVisit(Visit):
                     if not match or match[0] != jp:
                         continue
                     try:
-                        data, _ = extract_open(images, rows, now, NAME, *match)
+                        data, _ = extract_open(images, rows, now, NAME, *match, tier_offset=self.tier_offset)
                     except Unrecognized:
                         continue
                     if data["until"] == until:

@@ -35,10 +35,26 @@ def read(data, *, digits=False):
     if not digits and gray.shape[1] < 800:
         gray = cv.resize(gray, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
         data = cv.imencode(".png", gray)[1].tobytes()
+    return _recognize(data, gray.shape, "6" if digits else "11", digits)
+
+
+def single_line(gray):
+    """Read one locally isolated game label. Do not join unrelated words from adjacent rows."""
+    from .registration import clean
+    data = cv.imencode(".png", gray)[1].tobytes()
+    try:
+        rows = _recognize(data, gray.shape, "7", False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if len(rows) == 1:
+        return clean(rows[0]["text"]), rows[0]["confidence"]
+
+
+def _recognize(data, shape, mode, digits):
     cmd = ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng" if digits else "jpn+eng",
-           "--psm", "6" if digits else "11"]
+           "--psm", mode]
     if digits:
         cmd.extend(["-c", "tessedit_char_whitelist=0123456789/"])
-    out = subprocess.run([*cmd, "tsv"], input=data, capture_output=True, timeout=1.8 if digits else 8,
+    out = subprocess.run([*cmd, "tsv"], input=data, capture_output=True, timeout=1.8 if digits or mode == "7" else 8,
                          check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"})
-    return lines(out.stdout.decode("utf-8"), gray.shape[1], gray.shape[0])
+    return lines(out.stdout.decode("utf-8"), shape[1], shape[0])

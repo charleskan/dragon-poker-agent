@@ -1,6 +1,7 @@
 """VMOS handoff and resume with bounded, verified UI operations."""
 import asyncio
 from base64 import b64encode
+import re
 import secrets
 import time
 
@@ -15,6 +16,8 @@ from .game import read_rows, stamp
 from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
+from .vmos_events import banner_rows
+from .vmos_tiers import detail_rows, difficulty_rows
 from .vmos_panels import BUTTONS, download_point, feature, name_strip, same, seen
 from .vmos_route import V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
@@ -30,6 +33,12 @@ _HOME_ICON = (163, 92, 91, 70,
               "a04ca05e8c3e8c4a844ba58ba532cc7c9e0dc212a2f41bec58c13f1f00208c21")
 
 
+# Special menus can place the same Home button 14 px higher.
+_EVENT_HOME = (162, 90, 91, 71,
+               "51a257a0735172155a245a6412c2138340b23c8c410aa413a73ec060fedd6382"
+               "a05c805c8c2e8c4a845ba503c530cc7cae0dc2503ef419e858413f1f00208c65")
+
+
 def _no_fields(image):
     if rectangles(image):
         raise UnsafeMenu("仍有遊戲輸入欄，請直接在原機處理。")
@@ -41,7 +50,9 @@ def _blocked(image):
 
 
 def _event_footer(image):
-    return (image.shape == (1200, 540, 3) and same(feature(image[1130:1163, 11:77]), _HOME_ICON)
+    return (image.shape == (1200, 540, 3)
+            and (same(feature(image[1130:1163, 11:77]), _HOME_ICON)
+                 or same(feature(image[1116:1149, 11:77]), _EVENT_HOME))
             and not seen(image, "home") and not _blocked(image))
 
 
@@ -50,7 +61,7 @@ def event_menu(image):
     if not _event_footer(image):
         return None
     try:
-        labels = VmosLabels(image, recognize(image))
+        labels = _event_labels(image, recognize(image), None)
         names = {item[0] for row in labels.clear if (item := title(row))}
         if names:
             if len(names) != 1:
@@ -58,7 +69,7 @@ def event_menu(image):
             name = names.pop()
             return ("difficulty", name, HOME) if labels.event_page("difficulty", name) else None
         if any(ENTRANCE.fullmatch(row["text"]) for row in labels.clear):
-            headings = [row["text"] for row in labels.clear if 100 <= row["y"] < 254]
+            headings = [row["text"] for row in (labels.detail or labels.clear) if 100 <= row["y"] < 254]
             if len(headings) == 1:
                 entry_point(image, labels.clear, headings[0])
                 return "collab", headings[0], HOME
@@ -72,13 +83,49 @@ def event_menu(image):
 
 
 class VmosLabels(Labels):
+    detail = None
+
     def home(self):
         if seen(self.image, "home"):
             return {"dungeon": (88, 966), "special": SPECIAL, "cards": (225, 1145)}
         return super().home()
 
 
+def _event_labels(image, rows, cue):
+    """Only read local banner/tier crops on an unobstructed, recognized Special menu."""
+    if not _event_footer(image):
+        if cue == "difficulty":
+            raise Unrecognized("未能核對活動難度頁。")
+        return VmosLabels(image, rows)
+    # Tesseract often renders circular HUD and footer icons as a stray @.
+    # Preserve addresses, account prompts and all other protected text checks.
+    rows = [dict(row, text=re.sub(r"(?<![\w.+-])@(?![\w.-]{2})", "", row["text"])) for row in rows]
+    labels = VmosLabels(image, rows)
+    if cue == "difficulty":
+        # A red cost can look like another valid number in a full-page read.
+        # Only a cross-checked local line can provide a playable cost.
+        rows = [r for r in rows if not (r["x"] > 265 and
+                any(abs(r["y"] - 333 - 115*i) < 8 for i in range(6)))]
+        labels = VmosLabels(image, rows)
+    for stage, read in (("event_list", banner_rows), ("collab", detail_rows), ("difficulty", difficulty_rows)):
+        if cue and cue != stage:
+            continue
+        extra = read(image)
+        if not extra:
+            continue
+        # Whole-page OCR can split the same label into several fragments. Keep
+        # unrelated rows (including restrictions) and replace just the read lines.
+        others = [r for r in rows if not any(abs(r["y"] - e["y"]) < 12 and
+                  r["x"] < e["x"] + e["w"] and r["x"] + r["w"] > e["x"] for e in extra)]
+        labels = VmosLabels(image, others + extra)
+        if stage == "collab":
+            labels.detail = extra
+        break
+    return labels
+
+
 class VmosVisit(CloudVisit):
+    tier_offset = 17
     _home_frame = None
 
     async def __call__(self, phone, args, stop):
@@ -125,6 +172,9 @@ class VmosVisit(CloudVisit):
         # A full home contains a shop shortcut. Verify the three known home
         # controls directly, without OCR of account data or promotional banners.
         rows = [] if seen(frame.image, "home") else recognize(frame.image)
+        stage = getattr(self, "scan_stage", None)
+        if stage in ("event_list", "collab", "difficulty"):
+            return frame, _event_labels(frame.image, rows, stage)
         return frame, VmosLabels(frame.image, rows)
 
     def manual(self, reason):
@@ -430,7 +480,7 @@ class VmosVisit(CloudVisit):
                 raise UnsafeMenu("無法核對活動所屬角色。")
             if not _event_footer(f.image):
                 return False
-            page = page or VmosLabels(f.image, recognize(f.image))
+            page = page or _event_labels(f.image, recognize(f.image), cue)
             return page.event_page(cue, context)
 
         if not verified(frame, labels):

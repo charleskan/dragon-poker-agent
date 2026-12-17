@@ -117,12 +117,12 @@ def extract(screens,rows,now,role_box=ROLE):
     return data,(*ordered,screens[confirm])
 
 
-def extract_open(screens,rows,now,role_box,jp,level):
+def extract_open(screens,rows,now,role_box,jp,level,*,tier_offset=0):
     difficulty,r2=one(((i,t) for i,page in enumerate(rows) for t in page
                        if 270<=t['x']<=291 and 256<t['y']<952 and title(t)==(jp,level)),
                      '難度列表和出發確認頁的活動名或難度不一致。')
-    index=round((r2['y']-267)/115)
-    dy=index*115
+    index=round((r2['y']-267-tier_offset)/115)
+    dy=index*115+tier_offset
     if not 0<=index<=5 or abs(r2['y']-267-dy)>5:
         raise Unrecognized('無法核對這個難度的列位置。')
     costs=''.join(t['text'] for t in sorted(rows[difficulty],key=lambda x:x['x'])

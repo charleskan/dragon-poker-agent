@@ -1,0 +1,69 @@
+"""V08 event discovery uses isolated line crops only on recognized menus."""
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+import numpy as np
+
+from drapo.discovery import listing
+from drapo.registration import JST, Unrecognized, extract_open
+from .menus import UnsafeMenu
+from .test_event_scan import banner, text
+from .vmos_events import banner_rows
+from .vmos_visit import _event_labels
+
+
+class EventReader(SimpleTestCase):
+    def setUp(self):
+        self.image = np.zeros((1200, 540, 3), np.uint8)
+        self.footer = self.enterContext(patch("portal.vmos_visit._event_footer", return_value=True))
+        self.now = datetime.now(JST)
+        self.period = f"{self.now-timedelta(days=1):%m/%d%H:%M}~{self.now+timedelta(days=1):%m/%d%H:%M}まで!"
+
+    def test_banner_reads_only_centred_white_date_and_attached_caption(self):
+        self.image[775:787, 144:396] = 255
+        self.image[710:724, 143:397, 2] = 220
+        self.image[946:960, 20:200] = 255
+        with patch("portal.vmos_events.single_line", side_effect=[
+                (self.period, .89), ("コラボダンジョン夏祭り", .87)]) as read:
+            rows = banner_rows(self.image)
+        self.assertEqual(read.call_count, 2)
+        item, = listing(rows, self.now)
+        self.assertEqual((item["title"], item["status"], item["y"]), ("夏祭り", "pending", 775))
+
+    def test_missing_or_uncertain_text_cannot_create_a_dungeon(self):
+        self.image[765:781, 144:396] = 255
+        for result in (None, ("11:59まで!", .92), (self.period, .55)):
+            with patch("portal.vmos_events.single_line", return_value=result):
+                self.assertEqual(banner_rows(self.image), [])
+        with patch("portal.vmos_events.single_line", return_value=(self.period, .90)):
+            item, = listing(banner_rows(self.image), self.now)
+        self.assertEqual(item["status"], "special")
+
+    def test_icon_noise_cannot_suppress_a_visible_list_or_bypass_an_account_prompt(self):
+        for icon in ("@", "@o", "x)@&"):
+            labels = _event_labels(self.image, [text(icon, 74, 673), *banner("夏祭り")], "event_list")
+            self.assertTrue(labels.event_page("event_list", ""))
+        for message in ("name@example.org", "パスワード", "購入", "ログインID"):
+            with self.assertRaises(UnsafeMenu):
+                _event_labels(self.image, [text(message, 85, 320)], "event_list")
+        self.footer.return_value = False
+        with self.assertRaises(UnsafeMenu):
+            _event_labels(self.image, [text("@", 53, 720)], "event_list")
+
+    def test_raw_full_screen_cost_cannot_unlock_a_tier_even_if_plausible(self):
+        raw = [text("夏祭り【上級】", 277, 399), text("STP最大50消費全3戦", 280, 448)]
+        with patch("portal.vmos_visit.difficulty_rows", return_value=[]):
+            labels = _event_labels(self.image, raw, "difficulty")
+        self.assertEqual(labels.clear, raw[:1])
+
+    def test_offset_is_specific_to_v08_and_does_not_move_other_platforms(self):
+        rows = [list(banner("夏祭り")), [text("夏祭り", 120, 212), text("ダンジョンへ", 155, 480, 230)],
+                [text("夏祭り【初級】", 277, 284, 210), text("STP最大24消費全3戦", 280, 333, 220)]]
+        shots = [self.image.copy() for _ in range(3)]
+        shots[1][465:515, 93:447, 2] = 180
+        args = shots, rows, self.now, None, "夏祭り", "初級"
+        with self.assertRaises(Unrecognized):
+            extract_open(*args)
+        data, _ = extract_open(*args, tier_offset=17)
+        self.assertEqual((data["row"], data["cost"]), (0, 24))
