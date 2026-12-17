@@ -136,10 +136,20 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
     async def test_one_passive_wait_only_after_local_misses_discards_buffered_frames(self):
         observed = []
 
-        def wait(phone, frame, identity, log, *, phase):
+        def stamp(frame):
+            # The decoder may reuse its buffer. Tag each observation independently.
+            frame.image[350, 270, 0] = self.live.number
+
+        self.route.match.side_effect = stamp
+
+        def wait(phone, frame, identity, log, *, phase, previous, elapsed_ms, last_action):
             self.assertTrue(self.route.probe.called)
             self.assertGreaterEqual(frame.captured, 15.)
             self.assertEqual((phone, identity, log, phase), (self.phone, self.identity, self.log, "menu"))
+            self.assertIsNone(last_action)
+            self.assertFalse(np.shares_memory(previous, frame.image))
+            self.assertEqual(elapsed_ms, (self.live.number - int(previous[350, 270, 0])) * 250)
+            self.assertGreaterEqual(elapsed_ms, 5000)
             # Decoder keeps receiving frames while the model runs.
             self.live.number += 4
             self.live.now += 1.
@@ -151,6 +161,26 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         consult.assert_called_once()
         (index, latest), = observed
         self.assertEqual(self.live.requested[index], latest)
+        self.phone.act.assert_not_called()
+        self.phone.observe.assert_not_called()
+
+    async def test_protected_previous_menu_vetoes_both_images(self):
+        with (patch.object(vmos_unknown, "rectangles", return_value=[]),
+              patch.object(vmos_unknown, "recognize", side_effect=[[], [{"text": "パスワード"}]]) as ocr,
+              patch.object(vmos_unknown, "observe_menu") as observer, patch.object(vmos_unknown, "choose") as choose):
+            await self.play()
+        self.assertEqual(ocr.call_count, 2)
+        observer.assert_not_called()
+        choose.assert_not_called()
+        self.log.unknown.assert_called_once_with("menu", image=None)
+        self.phone.act.assert_not_called()
+
+    async def test_aged_menu_is_not_supplied_as_history(self):
+        self.route.ready = lambda window, now, runs: (now < 11 or now >= 22) and len(window.items) > 1
+        with patch.object(vmos_unknown, "consult", return_value="stop") as consult:
+            await self.play()
+        consult.assert_called_once()
+        self.assertEqual(consult.call_args.kwargs, {"phase": "menu"})
         self.phone.act.assert_not_called()
 
     async def test_known_menu_resets_episode_and_local_input_still_needs_fresh_frames(self):
@@ -174,7 +204,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.assertTrue(self.route.read_outcome.called)
         self.route.probe.assert_not_called()
         consult.assert_called_once()
-        self.assertEqual(consult.call_args.kwargs["phase"], "battle")
+        self.assertEqual(consult.call_args.kwargs, {"phase": "battle"})
         self.assertIn("unknown_screen", [event.get("stopped") for event in self.events])
         self.phone.act.assert_not_called()
         self.args.live_frame.assert_not_called()
@@ -188,7 +218,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.assertTrue(self.log.known.called)
         self.assertTrue(self.route.probe.called)
         consult.assert_called_once()
-        self.assertEqual(consult.call_args.kwargs["phase"], "results")
+        self.assertEqual(consult.call_args.kwargs, {"phase": "results"})
         self.phone.act.assert_not_called()
 
     async def test_local_session_conflict_stops_without_upload(self):

@@ -470,11 +470,17 @@ class VMOS:
         return target
 
     def run(self, args, stop):
-        from . import pool, vmos_jev
+        from drapo.quests import CATALOGUE
+        from . import pool
+        from .vmos_route import V08Identity
         from .vmos_update import verify_installation, UpdateRequired
         runner = self.runner
         try:
-            args.jev_enabled = vmos_jev.configured(self.t, runner, args)
+            if runner.action == "run" and (
+                    not isinstance(args.identity, V08Identity) or args.identity.raw != bytes(self.t.signature or b"")
+                    or args.quest_entry.key != args.quest
+                    or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
+                raise SetupError("未能核對角色或關卡，已停止。")
             c = Client.worker()
             if self.t.pool:
                 from . import pool_secret
@@ -497,9 +503,8 @@ class VMOS:
             if not inspect:
                 if remaining < args.seconds and not self.t.pool:
                     raise SetupError("租期未能涵蓋所選輪數，請減少輪數。沒有續租。")
-                if not args.jev_enabled:
-                    warm_policy(args.team)
-                    warm_policy("cpu")
+                warm_policy(args.team)
+                warm_policy("cpu")
             args.manage = args.network_check = False
             args.vmos_until = time.monotonic() + remaining
             runner.set_device("connecting")
@@ -580,11 +585,8 @@ class VMOS:
             scope = scope_for(self.t, runner.job_id, runner.execution, runner.actor_id)
             runner.live_feed = args.live_frame = feed = Feed(runner.job_id, scope)
         try:
-            if getattr(args, "jev_enabled", False):
-                from . import vmos_jev
-                runner.update("Jev 1.16 正在核對初始草原，今次只跑一輪。", phase="navigate")
-                return vmos_jev.run(phone, args, stop)
             if args.quest_entry.key == "grass":
+                runner.update("正在核對初始草原入口。", phase="navigate")
                 args.calibrated.prepare(phone, runner.update, stop, snapshot=getattr(args, "snapshot", None))
                 args.launch = False
             return asyncio.run(run_live(phone, args, stop))

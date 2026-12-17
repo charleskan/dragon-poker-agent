@@ -19,6 +19,9 @@ class GrassHomeSnapshotTests(SimpleTestCase):
         self.args.calibrated = V08Route(Mock(), Mock(), self.args.quest_entry)
         self.phone, self.stop = Mock(), Mock()
         self.stop.is_set.return_value = False
+        self.clock = 1.
+        self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
+        self.stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
         self.phone.foreground.return_value = PACKAGE
         home = ("dungeon", dict(op="tap", x=177, y=1932))
         stage = ("stage", dict(op="tap", x=700, y=569))

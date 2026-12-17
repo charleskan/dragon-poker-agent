@@ -6,28 +6,81 @@ import time
 
 from django.db import connections, transaction
 
+from drapo.discovery import ENTRANCE, entry_point
 from drapo.jev_screen import _still
-from drapo.registration import Unrecognized, clean, recognize
+from drapo.registration import Unrecognized, clean, recognize, title
 from drapo.stream import SessionGuard, require_foreground
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
-from .menus import Labels
+from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_panels import BUTTONS, download_point, name_strip, seen
+from .vmos_panels import BUTTONS, download_point, feature, name_strip, same, seen
 from .vmos_route import V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
 
 
+SPECIAL = (266, 966)
+HOME = (44, 1145)
+# V08's ホーム label sits below the generic footer OCR region. The same
+# public button fingerprint matches the 4.13 and 4.14 menus.
+_HOME_ICON = (163, 92, 91, 70,
+              "50a25fa1738173117a345a7412c0138300323ca45408e403a33ec060ded97382"
+              "a04ca05e8c3e8c4a844ba58ba532cc7c9e0dc212a2f41bec58c13f1f00208c21")
+
+
+def _no_fields(image):
+    if rectangles(image):
+        raise UnsafeMenu("仍有遊戲輸入欄，請直接在原機處理。")
+
+
+def _blocked(image):
+    _no_fields(image)
+    return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414"))
+
+
+def _event_footer(image):
+    return (image.shape == (1200, 540, 3) and same(feature(image[1130:1163, 11:77]), _HOME_ICON)
+            and not seen(image, "home") and not _blocked(image))
+
+
+def event_menu(image):
+    """Identify an interrupted event visit without authorizing input on an unknown page."""
+    if not _event_footer(image):
+        return None
+    try:
+        labels = VmosLabels(image, recognize(image))
+        names = {item[0] for row in labels.clear if (item := title(row))}
+        if names:
+            if len(names) != 1:
+                return None
+            name = names.pop()
+            return ("difficulty", name, HOME) if labels.event_page("difficulty", name) else None
+        if any(ENTRANCE.fullmatch(row["text"]) for row in labels.clear):
+            headings = [row["text"] for row in labels.clear if 100 <= row["y"] < 254]
+            if len(headings) == 1:
+                entry_point(image, labels.clear, headings[0])
+                return "collab", headings[0], HOME
+            return None
+        if labels.event_page("event_list", ""):
+            return "event_list", "", HOME
+    except UnsafeMenu:
+        raise
+    except Unrecognized:
+        return None
+
+
 class VmosLabels(Labels):
     def home(self):
         if seen(self.image, "home"):
-            return {"dungeon": (88, 966), "special": (266, 966), "cards": (225, 1145)}
+            return {"dungeon": (88, 966), "special": SPECIAL, "cards": (225, 1145)}
         return super().home()
 
 
 class VmosVisit(CloudVisit):
+    _home_frame = None
+
     async def __call__(self, phone, args, stop):
         budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
         self.guard = SessionGuard(stop, budget)
@@ -62,12 +115,13 @@ class VmosVisit(CloudVisit):
         reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame, before_input=fresh)
         seq = reply.get("seq") if isinstance(reply, dict) else None
         if type(seq) is not int or seq != frame.seq + 1:
-            raise Unrecognized("未收到 VMOS 操作確認，沒有重送。")
+            raise UnsafeMenu("未收到 VMOS 操作確認，沒有重送。")
         self.sequence = seq
         self.pause(1.3)
 
     def screen(self):
         frame = self.capture()
+        _no_fields(frame.image)
         # A full home contains a shop shortcut. Verify the three known home
         # controls directly, without OCR of account data or promotional banners.
         rows = [] if seen(frame.image, "home") else recognize(frame.image)
@@ -240,15 +294,16 @@ class VmosVisit(CloudVisit):
                 if job and job.options.pop("roleCheck", None):
                     job.save(update_fields=["options"])
 
-    def home_pair(self):
-        first = self.capture()
+    def home_pair(self, first=None):
+        if first is None:
+            first = self.capture()
         self.pause(.35)
         second = self.capture()
-        if not all(seen(f.image, "home") for f in (first, second)):
+        if not all(seen(f.image, "home") and not _blocked(f.image) for f in (first, second)):
             raise Unrecognized("請停在指定角色的遊戲首頁。")
         tag = self.identity or V08Identity.capture(first.image)
         if not all(tag.owns(f.image) for f in (first, second)):
-            raise Unrecognized("角色畫面與原有登記不符，沒有繼續。")
+            raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
         return tag, first, second
 
     def check_first_name(self, tag, first, second):
@@ -264,15 +319,21 @@ class VmosVisit(CloudVisit):
     def return_from_menu(self, frame):
         """An interrupted visit may have left the role on a known dungeon menu."""
         page = identify(frame.image)
-        if not page or page[0] not in ("everyone", "stage", "area", "scroll"):
+        read = identify
+        if not page and self.identity:
+            read = event_menu
+            page = read(frame.image)
+        if not page or page[0] not in ("everyone", "stage", "area", "scroll", "event_list", "collab", "difficulty"):
             return None
         tag = self.identity or V08Identity.capture(frame.image)
         self.pause(.4)
         follow = self.capture()
-        if identify(follow.image) != page or not all(tag.owns(f.image) for f in (frame, follow)):
+        if not all(tag.owns(f.image) for f in (frame, follow)):
+            raise UnsafeMenu("選單或角色已改變。")
+        if read(follow.image) != page:
             raise Unrecognized("選單或角色已改變。")
         self.rental.update()
-        self.tap(follow, (44, 1145))
+        self.tap(follow, HOME)
         self.pause(2)
         return tag
 
@@ -314,7 +375,7 @@ class VmosVisit(CloudVisit):
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
         tag, first, second = self.home_pair()
         if menu_tag and not all(menu_tag.owns(f.image) for f in (first, second)):
-            raise Unrecognized("返回首頁後角色已改變，沒有綁定。")
+            raise UnsafeMenu("返回首頁後角色已改變，沒有綁定。")
         if self.identity is None:
             # An alias labels the account only. Trust the HUD after the game
             # confirmed this owner's transfer, then pin it across both pairs.
@@ -331,15 +392,56 @@ class VmosVisit(CloudVisit):
         self.remember(fresh)
 
     def remember(self, frame):
+        first = not self.images
+        self._home_frame = frame
         self.images = [frame.image]
         self.at = stamp()
         self.window.reset(time.monotonic())
-        self.update("已核對 VMOS 專屬角色首頁。", phase="login")
+        if first:
+            self.update("已核對 VMOS 專屬角色首頁。", phase="login")
 
     def login(self):
         self.pause(2)
-        if not self.return_from_menu(self.capture()):
-            self.advance()
+        first = self.capture()
+        if not seen(first.image, "home"):
+            if not self.return_from_menu(first):
+                self.advance()
+            first = None
+        _, _, fresh = self.home_pair(first)
+        self.remember(fresh)
+
+    def confirm_home(self, frame, labels):
+        _, _, fresh = self.home_pair(frame)
+        self.memory.observe("home")
+        self.remember(fresh)
+
+    def open_special(self):
+        # The confirmed pair already matched the two dungeon buttons, Cards
+        # and the role. A rotating banner cannot invalidate these local cues.
+        frame, self._home_frame = self._home_frame, None
+        if frame is None:
+            raise Unrecognized("未能確認角色首頁，沒有開啟活動。")
+        self.tap(frame, SPECIAL)
+        self.pause(2)
+
+    def return_from_event(self, frame, labels, cue, context):
+        def verified(f, page=None):
+            if not self.identity.owns(f.image):
+                raise UnsafeMenu("無法核對活動所屬角色。")
+            if not _event_footer(f.image):
+                return False
+            page = page or VmosLabels(f.image, recognize(f.image))
+            return page.event_page(cue, context)
+
+        if not verified(frame, labels):
+            raise Unrecognized("未能核對活動選單或首頁按鈕。")
+        self.pause(.35)
+        follow = self.capture()
+        if not verified(follow):
+            raise Unrecognized("選單已變更，沒有繼續操作。")
+        self.memory.observe(cue)
+        self.tap(follow, HOME)
+        self.pause(2)
         _, _, fresh = self.home_pair()
         self.remember(fresh)
 

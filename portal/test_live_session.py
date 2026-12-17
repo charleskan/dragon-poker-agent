@@ -38,7 +38,7 @@ class LiveSession(SimpleTestCase):
         self.phone.foreground.return_value = PACKAGE
         self.rental = SimpleNamespace(t=self.t, lease=lease, update=Mock())
         self.args = SimpleNamespace(identity=V08Identity(self.t.signature), vmos_until=monotonic() + 3600,
-                                    runs=1, quest_entry=CATALOGUE["grass"], calibrated=Mock(), jev_enabled=False,
+                                    runs=1, quest_entry=CATALOGUE["grass"], calibrated=Mock(), sp="off",
                                     execute=True)
         self.feed = self.enterContext(patch("portal.live_feed.Feed"))
         self.enterContext(patch("portal.vmos_update.check_prompt"))
@@ -54,13 +54,13 @@ class LiveSession(SimpleTestCase):
         args.live_frame("synthetic", monotonic(), "battle")
         return 1
 
-    def test_jev_and_stream_attach_same_hook_but_new_phone_changes_scope(self):
-        with patch("portal.vmos_jev.run", side_effect=self.on_route) as jev, \
-                patch("portal.vmos_runtime.run_live", side_effect=self.on_route) as stream:
-            for engine, selected in ((jev, True), (stream, False)):
-                self.args.jev_enabled = selected
+    def test_each_stream_has_its_own_preview_scope_on_a_new_phone(self):
+        with patch("portal.vmos_runtime.run_live", side_effect=self.on_route) as stream:
+            for count in (1, 2):
+                self.runner.leg_count = self.args.runs = count
                 self.assertEqual(self.session(), 1)
-                engine.assert_called_once()
+                stream.assert_awaited_once()
+                stream.reset_mock()
                 self.feed.return_value.assert_called_once()
                 self.feed.return_value.close.assert_called_once()
                 self.assertIsNone(self.runner.live_feed)

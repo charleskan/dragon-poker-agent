@@ -298,7 +298,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     live_frame = (getattr(args, 'live_frame', None)
                   if learning and args.execute and identity is not None else None)
     preview_verified = False
-    first_miss = outcome_sample = None
+    first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
     # For a managed launch, the dungeon button includes a per-role label.
@@ -384,7 +384,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     learning.reset()
-                    first_miss = outcome_sample = None
+                    first_miss = outcome_sample = previous_menu = None
                     if outcome_task:
                         outcome_task.cancel()
                         outcome_task=None
@@ -403,7 +403,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if at < window.fence:
                     continue
                 if at - max(last_frame, window.fence) > window.gap:
-                    first_miss = outcome_sample = None
+                    first_miss = outcome_sample = previous_menu = None
             if last_frame and at-last_frame>.65:
                 gate.previous=None
             last_frame=at
@@ -418,7 +418,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 break
             consult_phase = None
             if screen_log is not None and not window.items:
-                first_miss = outcome_sample = None
+                first_miss = outcome_sample = previous_menu = None
             if learning and window.items:
                 sample = window.items[-1]
                 if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
@@ -438,17 +438,20 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             break
                     outcome_task=None
                     outcome_sample = None
-                # Keep just the window thumbnail from the first failed local
-                # read. A change in scene or action sequence restarts the timer.
+                # Only an owned, idle menu can retain one local frame. Combat
+                # keeps just the timing thumbnail, never a history of hands.
                 if first_miss is not None:
                     if (sample.cue != 'unknown' or marker >= .58 or sample.sequence != first_miss.sequence
                             or cv.absdiff(sample.pixels, first_miss.pixels).mean() > 5):
-                        first_miss = None
+                        first_miss = previous_menu = None
+                    elif at - first_miss.at > 10:
+                        previous_menu = None
                 if not board and not page and marker<.58 and learning.ready(window,time.monotonic(),runs):
-                    if (screen_log is not None and runs.home_verified and (frame.width, frame.height) == (1080, 2400)
-                            and not consulted and not outcome_task and not learning.outcome_label
-                            and not runs.permit and not pending and not watching
-                            and first_miss is not None and at - first_miss.at >= 5
+                    can_consult = (screen_log is not None and not consulted and sample.cue == 'unknown'
+                                   and frame.package == PACKAGE and (frame.width, frame.height) == (1080, 2400)
+                                   and runs.home_verified and not runs.permit and not pending and not watching
+                                   and not outcome_task and not learning.outcome_label)
+                    if (can_consult and first_miss is not None and at - first_miss.at >= 5
                             and identity.owns(frame.image)):
                         consult_phase = ('results' if victory or runs.returning else
                                          'battle' if runs.in_battle else 'menu')
@@ -464,9 +467,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                 lambda: require_foreground(phone),cancelled_probe)
                         if screen_log is not None and not consulted:
                             if getattr(learning, 'candidate', None):
-                                first_miss = None
+                                first_miss = previous_menu = None
                             elif first_miss is None:
                                 first_miss = sample
+                                if (can_consult and not runs.in_battle and not victory and not runs.returning
+                                        and not cancelled_probe() and identity.owns(frame.image)):
+                                    previous_menu = frame.image.copy()
                         # Discard all frames received before the classification finished.
                         window.reset(time.monotonic())
                         gate.previous=gate.last_y=None
@@ -527,7 +533,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     victory=True
                     if screen_log is not None:
                         screen_log.known()
-                        first_miss, consulted, consult_phase = None, False, None
+                        first_miss = previous_menu = consult_phase = None
+                        consulted = False
                     event(device=phone.name,victory=runs.started)
             if consult_phase:
                 # Fast local outcome recognition above always has priority. The
@@ -537,8 +544,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     continue
                 from portal.vmos_unknown import consult
                 frame.captured, frame.received = at, sample.received
-                consulted, first_miss = True, None
-                decision = await asyncio.to_thread(consult, phone, frame, identity, screen_log, phase=consult_phase)
+                if consult_phase == 'menu' and previous_menu is not None:
+                    # consult checks and masks both frames before any remote observation.
+                    decision = await asyncio.to_thread(
+                        consult, phone, frame, identity, screen_log, phase=consult_phase,
+                        previous=previous_menu, elapsed_ms=int((at - first_miss.at) * 1000), last_action=None)
+                else:
+                    decision = await asyncio.to_thread(consult, phone, frame, identity, screen_log, phase=consult_phase)
+                first_miss = previous_menu = None
+                consulted = True
                 if decision != 'wait':
                     event(device=phone.name, stopped='unknown_screen')
                     break

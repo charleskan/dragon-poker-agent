@@ -5,6 +5,7 @@ import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Decision
+from drapo.registration import Unrecognized
 from drapo.vision_agent import VisionError
 from .vmos_unknown import consult
 
@@ -61,4 +62,21 @@ class PassiveUnknown(SimpleTestCase):
         self.local.return_value = [{"text": "Loading"}]
         self.assertEqual(self.ask(), "wait")
         self.log.unknown.assert_not_called()
+        self.agent.assert_not_called()
+
+    def test_sensitive_history_withholds_both_images(self):
+        self.local.side_effect = [[], [{"text": "パスワード"}]]
+        with patch("portal.vmos_unknown.observe_menu") as observer:
+            self.assertEqual(consult(self.phone, self.frame, self.identity, self.log, previous=self.image.copy(),
+                                     elapsed_ms=500, last_action="dungeon"), "stop")
+            observer.assert_not_called()
+        self.log.unknown.assert_called_once_with("menu", image=None)
+        self.agent.assert_not_called()
+
+    def test_failed_local_read_never_sends_pixels(self):
+        self.local.side_effect = Unrecognized("could not read")
+        with patch("portal.vmos_unknown.observe_menu") as observer:
+            self.assertEqual(self.ask(), "unknown")
+            observer.assert_not_called()
+        self.log.unknown.assert_called_once_with("sync")
         self.agent.assert_not_called()

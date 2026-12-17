@@ -10,7 +10,7 @@ from drapo.jev import Decision
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from .cloud_vision import connect
-from .vmos_route import V08Route
+from .vmos_route import NavigationIncomplete, V08Route
 from .vmos_unknown import consult
 
 
@@ -22,6 +22,9 @@ class V08PreNavigationTests(SimpleTestCase):
     def setUp(self):
         self.stop, self.phone, self.log = Mock(), Mock(), Mock()
         self.stop.is_set.return_value = False
+        self.clock = 1.
+        self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
+        self.stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
         self.identity = Mock()
         self.identity.owns.return_value = True
         self.route = V08Route(Mock(), self.identity, CATALOGUE["grass"])
@@ -48,18 +51,20 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertIsInstance(args.calibrated, V08Route)
         self.assertIs(args.visual_route.screen_log, self.log)
 
-    def test_wait_only_on_stable_unknown_then_require_two_new_stage_frames(self):
-        frames = self.screens(STAGE, None, None, None, STAGE, STAGE)
+    def test_changing_unknown_context_then_require_two_new_stage_frames(self):
+        frames = self.screens(STAGE, None, None, STAGE, STAGE)
         frames[1].image.fill(155)
         self.prepare()
-        self.assertEqual(self.phone.observe.call_count, 6)
+        self.assertEqual(self.phone.observe.call_count, 5)
         self.consult.assert_called_once()
         phone, frame, identity, log = self.consult.call_args.args
         self.assertIs(phone, self.phone)
         self.assertIs(identity, self.identity)
         self.assertIs(log, self.log)
-        self.assertEqual(self.consult.call_args.kwargs, {"phase": "menu"})
-        self.assertEqual((frame.seq, frame.image.shape), (4, (1200, 540, 3)))
+        kw = dict(self.consult.call_args.kwargs)
+        self.assertTrue((kw.pop("previous") == 155).all())
+        self.assertEqual(kw, {"phase": "menu", "last_action": None, "elapsed_ms": 600})
+        self.assertEqual((frame.seq, frame.image.shape), (3, (1200, 540, 3)))
         self.assertLessEqual(frame.captured, frame.received)
         self.log.known.assert_called()
         self.log.unknown.assert_not_called()
@@ -132,4 +137,34 @@ class V08PreNavigationTests(SimpleTestCase):
         with self.assertRaises(Unrecognized):
             self.prepare()
         self.stop.wait.assert_called_once_with(.6)
+        self.phone.act.assert_not_called()
+
+    def test_stable_event_menu_returns_once_and_rechecks_home_before_dungeon(self):
+        frames = self.screens(None, None, HOME, HOME, STAGE, STAGE)
+        for frame, seq in zip(frames, (1, 2, 4, 5, 7, 8)):
+            frame.seq = seq
+        self.phone.act.side_effect = [{"seq": 3}, {"seq": 6}]
+        with patch("portal.vmos_visit.event_menu", return_value=("collab", "event", (44, 1145))):
+            self.prepare()
+        self.assertEqual([c.args[0] for c in self.phone.act.call_args_list],
+                         [dict(op="tap", x=88, y=2290), HOME[1]])
+        self.consult.assert_not_called()
+
+    def test_safe_unknown_and_unconfirmed_input_do_not_share_an_outcome(self):
+        self.screens(None, None)
+        self.consult.return_value = "unknown"
+        with self.assertRaises(NavigationIncomplete):
+            self.prepare()
+        self.screens(HOME, HOME)
+        self.phone.act.return_value = {}
+        with self.assertRaises(Unrecognized) as caught:
+            self.prepare()
+        self.assertNotIsInstance(caught.exception, NavigationIncomplete)
+        self.phone.act.assert_called_once()
+
+    def test_duplicate_sequence_cannot_authorize_a_tap(self):
+        frames = self.screens(HOME, HOME)
+        frames[1].seq = frames[0].seq
+        with self.assertRaises(Unrecognized):
+            self.prepare()
         self.phone.act.assert_not_called()

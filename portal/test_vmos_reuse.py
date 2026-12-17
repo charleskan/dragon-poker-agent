@@ -13,6 +13,7 @@ from .models import Tenant
 from .test_vmos_cloud import Offline
 from .tests import synthetic_identity
 from .vmos import device_key
+from .vmos_route import V08Identity
 from .vmos_runtime import Client, Rental, VMOS, expiry, fingerprint
 
 
@@ -49,7 +50,7 @@ class ReuseTests(SimpleTestCase):
         self.runner.action = action
         self.runner.vmos_transfer = not self.lease.get("verified")
         args = SimpleNamespace(quest="grass", quest_entry=CATALOGUE["grass"], calibrated=Mock(),
-                               sp="off", seconds=300, team="cpu", runs=2,
+                               identity=V08Identity(self.vm.t.signature), sp="off", seconds=300, team="cpu", runs=2,
                                inspect_account=None if action == "run" else AsyncMock(return_value=1))
         return self.vm.run(args, self.runner.stop)
 

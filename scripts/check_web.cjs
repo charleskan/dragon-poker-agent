@@ -429,6 +429,45 @@ async function masterBackup(owner){
   assert.deepEqual((await call(owner,url))[1].master,summary.master)
   console.log('Master confirmation, required update, version retention, review and cleanup passed with simulated updates.')
 }
+async function scanFeedback(p,game){
+  // Simulate completed scans using the real snapshot listener and the detail response it reads.
+  const url='/api/games/'+game,detail=(await call(p,url))[1],viewport=p.viewportSize()
+  const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',locked:[4]}],keys:[]}
+  const retained='掃描活動時未能確認難度，保留上次活動紀錄。'
+  const check=async(result,message,started)=>{
+    const job={action:'events',job:'scan-'+result,result,message,started,updated:'2026-01-01T12:02:00Z',seconds:1}
+    const data={...detail,activities:scan,catalogue:detail.catalogue.filter(q=>!q.event),history:[job]}
+    await p.route(base+url,route=>route.fulfill({json:data}),{times:1})
+    await p.evaluate(job=>{
+      stream.close()
+      const g=current()
+      g.active={action:job.action,job:job.job,active:true}
+      const progress={...g,active:null,last:job.job}
+      const data=JSON.stringify({games:store.games,selected:g.id,progress})
+      stream.dispatchEvent(new MessageEvent('snapshot',{data}))
+    },job)
+    await p.waitForSelector('[data-act=log][data-job="'+job.job+'"]')
+    assert.equal(await p.getAttribute('#stages [data-value=event]','aria-pressed'),'true')
+    assert.equal(await p.locator('[data-act=run]').count(),0)
+    await layout(p)
+  }
+  await check('success','已掃描 1 個活動，核對到 0 個難度。','2026-01-01T12:00:00Z')
+  assert.match(await read(p,'.plan'),/掃描完成，目前未有可刷的活動難度/)
+  await p.setViewportSize({width:320,height:800})
+  await check('incomplete',retained,'2026-01-01T12:01:00Z')
+  assert.ok((await read(p,'.plan')).includes(retained))
+  assert.doesNotMatch(await read(p,'.plan'),/掃描完成/)
+  assert.equal(await read(p,'.recent .logmsg:visible'),retained)
+  await tab(p,'history')
+  assert.equal(await read(p,'.logs .logmsg:visible'),retained)
+  await click(p,'log')
+  assert.ok((await read(p,'dialog')).includes(retained))
+  await layout(p)
+  await click(p,'dismiss')
+  await p.setViewportSize(viewport)
+  await p.evaluate(game=>enter(game,'farm'),game)
+  console.log('Completed scans with no playable difficulty and preserved results on failure passed.')
+}
 async function simulateGameUpdate(p,updateRequired){
   // Inject a change through the snapshot listener without touching the shared test database.
   await p.evaluate(updateRequired=>{
@@ -714,18 +753,20 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await openFarm(p,owned.id)
   for(const act of ['run','sync'])assert.ok(await button(p,act).isEnabled())
   console.log('Game update notice preserves transfer inputs, blocks launches and clears on a new snapshot.')
-  const jevNotice=/OpenRouter.*Jev 1\.16/
+  await scanFeedback(p,owned.id)
+  const disclosure=()=>read(p,'.plan .note:not(.warn)')
+  const notice=await disclosure()
+  assert.match(notice,/需要協助時.*OpenRouter.*遮蓋狀態列和角色名牌/)
+  assert.doesNotMatch(notice,/初始草原|1 輪|只出牌/)
   assert.equal(await p.inputValue('#strategy'),'off')
-  assert.match(await read(p,'#warning:visible'),jevNotice)
   await p.locator('[data-act=count][data-n="3"]').click()
-  assert.doesNotMatch(await read(p,'#warning'),/OpenRouter|Jev/)
-  await p.locator('[data-act=count][data-n="1"]').click()
-  assert.match(await read(p,'#warning:visible'),jevNotice)
+  assert.equal(await disclosure(),notice)
   await p.locator('[data-act=stage][data-id=green]').click()
-  assert.doesNotMatch(await read(p,'#warning'),/OpenRouter|Jev/)
+  assert.equal(await disclosure(),notice)
+  await p.locator('[data-act=count][data-n="1"]').click()
   await p.locator('[data-act=stage][data-id=grass]').click()
-  assert.match(await read(p,'#warning:visible'),jevNotice)
-  console.log('Personal Jev notice follows round count and grassland selection.')
+  assert.equal(await disclosure(),notice)
+  console.log('The same disclosure applies across stages and round counts.')
   await click(p,'pool-pause')
   await p.waitForSelector('[data-act=pool-resume]')
   await click(p,'pool-resume')

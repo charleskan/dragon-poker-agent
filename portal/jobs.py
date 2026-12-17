@@ -19,7 +19,6 @@ from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
 from drapo.discovery import available
-from drapo.jev_engine import JevUnavailableBeforeInput
 from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
@@ -385,9 +384,6 @@ class Runner(Panel):
                 print(json.dumps(dict(data, utc=stamp())), file=self.log, flush=True)
             self.update(self.reason, tone="warn")
             return
-        if data.get("jev_play") and data.get("sent"):
-            self.current["sent"] += 1
-            self.update(f"Jev 已送出普通手牌 · {data['total_ms']} ms", phase="battle")
         super().report(**data)
 
     def live(self, key, count, sp, when):
@@ -474,10 +470,10 @@ class Runner(Panel):
                         self.set_device("unknown", self.device.get("balance"))
                     return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
                 except Unrecognized as err:
-                    # A model outage before any gesture leaves a cleanly closed session reusable.
-                    no_input = (isinstance(err, JevUnavailableBeforeInput)
-                                and self.current["phase"] == "off" and getattr(self, "pool_closed", False))
-                    if t.pool and not self.stop.is_set() and not no_input:
+                    from .vmos_route import NavigationIncomplete
+                    safe_menu = (isinstance(err, NavigationIncomplete)
+                                 and self.current["phase"] == "off" and getattr(self, "pool_closed", False))
+                    if t.pool and not self.stop.is_set() and not safe_menu:
                         self.pool_conflict = True
                     if self.current["phase"] != "off":
                         raise
@@ -503,21 +499,26 @@ class Runner(Panel):
                 if self.stop.is_set() or not completed:
                     return "stopped", "已停止同步"
                 self.update("已結束裝置操作，正在辨認角色資料")
+                # A verified event list does not depend on reading every HUD digit.
                 try:
                     readings = visit.read()
                 except Unrecognized as err:
-                    return "incomplete", str(err)
+                    if self.action != "events":
+                        return "incomplete", str(err)
+                    readings = None
                 if self.stop.is_set():
                     return "stopped", "已停止同步"
                 if self.action == "link":
                     self.new_identity = visit.identity
                 prior = {} if self.new_identity and not t.signature else self.profile
-                self.profile = record(prior, readings, "device", visit.at)
+                if readings is not None:
+                    self.profile = record(prior, readings, "device", visit.at)
                 self.activities = visit.activities
-                note = "已綁定角色，" if self.new_identity else ""
+                warning = getattr(visit, "scan_error", "")
                 if self.action == "events" and not self.activities:
-                    return "incomplete", "未能核對活動清單，保留上次活動紀錄。"
-                note += "已同步角色首頁"
+                    return "incomplete", (warning or "未能核對活動清單。") + "保留上次活動紀錄。"
+                note = "已綁定角色，" if self.new_identity else ""
+                note += "已同步角色首頁" if readings is not None else "未能讀取首頁數值，保留上次角色資料"
                 if visit.incomplete:
                     note += "，部分裝備未能讀取，請重新同步"
                 elif self.action != "events":
@@ -525,7 +526,8 @@ class Runner(Panel):
                 if self.activities:
                     note += f"。看到 {len(self.activities['rows'])} 個活動，核對到 {len(self.activities['keys'])} 個難度。"
                 else:
-                    note += "。活動清單未能更新。"
+                    note += "。保留上次活動紀錄。"
+                note += warning
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if t.pool and self.action == "run":

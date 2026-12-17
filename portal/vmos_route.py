@@ -4,8 +4,8 @@ import time
 import cv2 as cv
 
 from drapo.device import Frame, PACKAGE
-from drapo.jev_screen import _still
 from drapo.registration import Unrecognized
+from drapo.window import FrameWindow
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
@@ -13,6 +13,10 @@ from .menus import normalize
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
+
+
+class NavigationIncomplete(Unrecognized):
+    """An owned menu could not be resolved before any uncertain input or departure."""
 
 
 class V08Identity(Identity):
@@ -81,91 +85,112 @@ class V08Route(CloudRoute):
     screen_log = None
 
     def prepare(self, phone, report, stop, *, snapshot=None):
+        from .vmos_unknown import consult
+        from .vmos_visit import event_menu
+
         deadline = time.monotonic() + 100
-        previous = prior_list = None
-        unknown = None
-        waited = False
+        window = FrameWindow.menu()
+        last_action = previous_list = prior_list = unknown = None
+        waited = returning = False
         transition_until = 0
         sent = set()
         scrolls = 0
         while not stop.is_set() and time.monotonic() < deadline:
             start = time.monotonic()
             frame = phone.observe()
+            received = time.monotonic()
+            if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
+                    or type(frame.seq) is not int or frame.seq <= 0):
+                raise Unrecognized("未能核對目前遊戲畫面，沒有出發。")
             im = normalize(frame.image)
             page = identify(im)
-            # Transitions can briefly show a blank frame or the outgoing
-            # page. Only observe during that interval. Never repeat its tap.
-            if not page and time.monotonic() < transition_until:
-                previous = None
+            # Let the outgoing page disappear. Never replay its tap.
+            if not page and received < transition_until:
+                window.reset()
                 stop.wait(.6)
                 continue
             if not self.identity or not self.identity.owns(im):
                 raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
+            context = ()
+            if not page and not sent:
+                menu = event_menu(im)
+                if menu:
+                    cue, label, (x, y) = menu
+                    context = (cue, label)
+                    page = "home", dict(op="tap", x=2*x, y=2*y)
+            name, action = page or ("unknown", {})
+            if (window.items and frame.seq != window.last_sequence + 1
+                    or not window.push(im, at=start, received=received, number=frame.seq, sequence=frame.seq,
+                                       cue=name, key=(*context, *sorted(action.items())))):
+                raise Unrecognized("遊戲畫面已中斷，沒有出發。")
+            now = time.monotonic()
+            if stop.is_set() or now >= min(start + 6, deadline):
+                break
             if not page:
-                # A model can only request one short wait. Navigation still needs
-                # two new local observations after the unknown screen clears.
-                previous = None
-                now = time.monotonic()
-                if (waited or stop.is_set() or now >= min(start + 6, deadline)
-                        or frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
-                        or type(frame.seq) is not int or frame.seq <= 0):
-                    break
-                current = Frame(im, frame.package, frame.width, frame.height, frame.seq, start, now)
-                if unknown is None or not _still(unknown.image, im, None):
+                if waited:
+                    raise NavigationIncomplete("重新觀察後仍未辨認普通地下城選單，沒有出發。")
+                current = Frame(im, frame.package, frame.width, frame.height, frame.seq, start, received)
+                if unknown is None or len(window.tail()) < 2:
                     unknown = current
                     stop.wait(.6)
                     continue
-                if current.seq != unknown.seq + 1:
-                    break
-                from .vmos_unknown import consult
-                decision = consult(phone, current, self.identity, self.screen_log, phase="menu")
+                decision = consult(phone, current, self.identity, self.screen_log, phase="menu",
+                                   previous=unknown.image, elapsed_ms=round(1000 * (start - unknown.captured)),
+                                   last_action=last_action)
+                if decision == "unknown":
+                    raise NavigationIncomplete("未能辨認普通地下城選單，沒有出發。")
                 if decision != "wait" or stop.is_set() or time.monotonic() >= deadline:
-                    raise Unrecognized("未能辨認普通地下城選單，沒有出發。")
+                    raise Unrecognized("未能安全核對普通地下城選單，沒有出發。")
                 waited = True
+                unknown = None
+                window.reset(time.monotonic())
                 stop.wait(3)
                 continue
             unknown = None
             waited = False
             if self.screen_log:
                 self.screen_log.known()
-            name, action = page
+            if returning and name != "dungeon":
+                raise Unrecognized("尚未確認返回角色首頁，沒有出發。")
             listing = im[190:1080, 268:490]
-            if time.monotonic() < transition_until and (name in sent and name != "scroll"
-                    or name == "scroll" and prior_list is not None and cv.absdiff(prior_list, listing).mean() < 3):
-                previous = None
+            unchanged = prior_list is not None and cv.absdiff(prior_list, listing).mean() < 3
+            if now < transition_until and (name in sent and name != "scroll" or name == "scroll" and unchanged):
+                window.reset()
                 stop.wait(.6)
                 continue
-            if (not previous or previous[0] != page or
-                    name in ("area", "scroll") and cv.absdiff(previous[1], listing).mean() >= 3):
-                previous = page, listing.copy()
+            if (not window.stable(now) or name in ("area", "scroll") and
+                    (previous_list is None or cv.absdiff(previous_list, listing).mean() >= 3)):
+                previous_list = listing.copy() if name in ("area", "scroll") else None
                 stop.wait(.5)
                 continue
             if name == "stage":
                 report("已核對初始草原，正在確認體力和 9 STP 費用。")
                 return
             if name == "scroll":
-                if ("area" in sent or scrolls >= 6 or
-                        prior_list is not None and cv.absdiff(prior_list, listing).mean() < 3):
-                    break
+                if "area" in sent or scrolls >= 6 or unchanged:
+                    raise NavigationIncomplete("普通地下城清單未找到旅立ちエリア，沒有出發。")
                 prior_list = listing.copy()
                 scrolls += 1
                 report("正在普通地下城清單尋找一星旅立ちエリア。")
             elif name in sent:
-                break
+                raise NavigationIncomplete("選單未切換，沒有重送操作。")
             sent.add(name)
             phone.check_game()
-            if stop.is_set() or time.monotonic() > min(start + 6, deadline):
+            if stop.is_set() or time.monotonic() >= min(start + 6, deadline):
                 break
             reply = phone.act(action, frame=frame)
-            if not isinstance(reply, dict) or reply.get("seq", -1) <= frame.seq:
-                break
+            seq = reply.get("seq") if isinstance(reply, dict) else None
+            if type(seq) is not int or seq != frame.seq + 1:
+                raise Unrecognized("沒有收到手機操作確認，沒有重送。")
+            last_action, returning = name, name == "home"
             if name == "dungeon" and snapshot is not None:
                 snapshot(name, frame.image)
             if name != "scroll":
-                report({"dungeon": "已進入普通地下城，等候冒險選單。",
+                report({"home": "已從活動選單返回，正在核對角色首頁。",
+                        "dungeon": "已進入普通地下城，等候冒險選單。",
                         "everyone": "已選擇一起冒險，等候區域清單。",
                         "area": "已選擇一星旅立ちエリア，等候初始草原。"}[name])
-            previous = None
+            window.reset(time.monotonic())
             transition_until = time.monotonic() + 14
             stop.wait(3)
         raise Unrecognized("已停止或未能核對初始草原，沒有出發。")

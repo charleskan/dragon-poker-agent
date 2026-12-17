@@ -42,7 +42,9 @@ def player_worker(cloud):
     credentials = '{"secret":"isolated-browser-only-credentials"}'
     try:
         # Allocation now validates the saved transfer grant before reserving a slot.
-        with transaction.atomic(), patch.object(settings, "COMPONENT", "worker"), patch.dict(
+        # This synthetic worker never performs OCR. Keep the rest of the real preflight.
+        with transaction.atomic(), patch.object(settings, "COMPONENT", "worker"), patch(
+                "portal.cloud_vision.reader_available", return_value=True), patch.dict(
                 os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=credentials,
                 OPENROUTER_API_KEY="offline-browser-test"):
             Dispatch.objects.filter(pk=1).update(execution="offline", updated=timezone.now())

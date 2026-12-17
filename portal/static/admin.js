@@ -534,12 +534,15 @@ function importDialog(kind){
 }
 function advanced(){
   const g=current()
-  const vmos=g.provider==='vmos'
-  if(store.cloud)return popup('雲端辨認',`${vmos?`<b>Jev 1.16 · 初始草原 1 輪（只出牌，關閉 SP）</b>${jevNotice()}`:''}
+  if(usesVmos(g))return popup('雲端辨認',`<b>共用遊戲控制器</b>
+    <p>同步、活動掃描和刷關共用同一套畫面辨認流程。刷關會依照選定的關卡、輪數和 SP 策略執行。</p>
+    ${controllerNotice()}
+    <p>偵測到引繼輸入欄或鍵盤時會攔截畫面。未完成的任務可到「紀錄」查看原因。</p>`)
+  if(store.cloud)return popup('雲端辨認',`
     <b>角色視覺記憶</b>
     <p>這個角色有 ${number(g.router.verified)} 個已核對步驟。首次遇到新選單時，Worker 會將裁剪後的選單標籤交給 Gemini 全球端點判讀，可能產生費用。每次工作最多呼叫 24 次。</p>
     <p>Worker 會重新核對角色、按鈕和目標關卡。收到操作確認並觀察到預期畫面後，才會將視覺特徵及結果寫入資料庫。</p>
-    <b>OpenCV + Poker Engine${vmos?' · 其他刷關模式':''}</b><p>即時出牌和 SP 在 Worker 內處理。Google Play 登入、遊戲更新等舊裝置提示由管理員處理。</p>`)
+    <b>OpenCV + Poker Engine</b><p>即時出牌和 SP 在 Worker 內處理。Google Play 登入、遊戲更新等舊裝置提示由管理員處理。</p>`)
   popup('進階工具',`<p>一般同步會自動讀取首頁數值、主卡組、SP 裝備和活動。在無法讀取遊戲時，也可選用以下備用方式。</p>
     <div class="actions">${button('profile-import','匯入角色截圖','upload') }${button('event-import','匯入活動截圖','upload')}</div>
     <div class="divider"></div><b>OpenCV + Poker Engine</b>

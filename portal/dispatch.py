@@ -321,6 +321,25 @@ def _can_start(job):
     return allowed(job.actor, t)
 
 
+def _pooled_run(job):
+    return bool(job.tenant.pool) and (job.action == "run" or job.options.get("afterLink") is True)
+
+
+def _prepare_pooled_run(job):
+    """Check the stage, vision service and role before reserving a paid slot."""
+    from .cloud_vision import prepare
+    from .jobs import validate_choice
+
+    validate_choice(job.tenant, job.detail, live=True)
+    try:
+        # An initial link has no signature until the separate bind succeeds.
+        if job.action == "run" and not job.tenant.signature:
+            raise ValueError
+        prepare(job.tenant)
+    except (TypeError, ValueError):
+        raise Problem("未能核對角色，沒有分配手機。") from None
+
+
 def _claim(execution, capacity, exclude=(), *, offer=None):
     claimed = []
     if not capacity:
@@ -336,14 +355,9 @@ def _claim(execution, capacity, exclude=(), *, offer=None):
             job.detail["message"] = "已取消或授權已變更，未啟動手機。"
         else:
             if job.tenant.pool:
-                # Queued events can expire while all slots are busy. Reject
-                # before evicting another role or consuming rental authority.
                 try:
-                    if job.action == "run" or job.options.get("afterLink"):
-                        from .jobs import validate_choice
-                        from .vmos_jev import preflight
-                        choice = validate_choice(job.tenant, job.detail, live=True)
-                        preflight(job.tenant, choice, linking=job.action == "link")
+                    if _pooled_run(job):
+                        _prepare_pooled_run(job)
                 except Problem as problem:
                     job.active, job.options, job.result = False, {}, "incomplete"
                     job.detail["message"] = problem.message
@@ -379,13 +393,12 @@ def _launch(job):
 
     opts = job.options
     try:
-        if job.action not in ("refresh", "preview"):
+        if job.action not in ("refresh", "preview") and not _pooled_run(job):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
         if job.action in ("run", "preview"):
             validate_choice(job.tenant, choice, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
-        runner.requested_count = choice["count"]
         runner.job_id = job.pk
         runner.actor_id = job.actor_id
         runner.execution = job.execution

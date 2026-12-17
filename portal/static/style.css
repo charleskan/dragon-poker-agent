@@ -403,6 +403,8 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .loginfo b{font-size:15px}
 .loginfo small{font-size:12px}
 .logmsg{font-size:13px;font-weight:500;color:var(--soft)}
+.show-message .logmsg{white-space:normal}
+.simple .show-message .logmsg{grid-column:1/-1;grid-row:2}
 .logcount{font-size:13px}
 .logrow>.icon{color:var(--soft)}
 /* Native dialog keeps focus inside the current action. */
@@ -639,6 +641,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .event-list{max-height:55svh}
   .simple .logrow,.logrow{grid-template-columns:34px minmax(0,1fr) auto auto 15px;gap:9px}
   .logmsg{display:none}
+  .show-message .logmsg{display:block;grid-column:1/-1;grid-row:2}
   .statlist{grid-template-columns:repeat(2,minmax(0,1fr))}
   .userrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:10px}
   .userrow>.col{min-width:0}

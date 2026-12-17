@@ -11,12 +11,12 @@ from drapo.stream import SessionGuard, require_foreground
 from .cloud_vision import current, event_key, inspect, scene
 from .game import active_tab, deck_data, deck_offset, header, sp_data, stamp
 from .identity import Identity, NAME, tag
-from .menus import Labels
+from .menus import Labels, UnsafeMenu
 from .sync import Visit
 
 
 class _NoEventLink(Unrecognized):
-    """A missing event link ends discovery without discarding earlier results."""
+    """An event entry could not be located on the current screen."""
 
 
 def _event_link(labels, jp, until, cue):
@@ -56,6 +56,8 @@ def live_markers(image):
 
 
 class CloudVisit(Visit):
+    last_action = None
+
     async def __call__(self, phone, args, stop):
         self.guard = SessionGuard(stop, 820 if self.enrol is None else 1000)
         self.cancel, self.phone, self.args = stop, phone, args
@@ -75,15 +77,19 @@ class CloudVisit(Visit):
         self.pause(.15)
         second = self.capture()
         for frame in (first, second):
-            if not current(frame.image, menu, crops, reference) or menu.owns and not self.identity.owns(frame.image):
-                raise Unrecognized("角色或選單已變更，沒有繼續操作。")
+            if menu.owns and not self.identity.owns(frame.image):
+                raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
+            if not current(frame.image, menu, crops, reference):
+                raise Unrecognized("選單已變更，沒有繼續操作。")
             self.note(frame, menu.cue, (menu.action,))
         self.stable()
         return first, second
 
     def verify(self, screen, menu):
-        if not menu or (menu.owns and not self.identity.owns(screen.image)):
-            raise Unrecognized("角色或已選選單不符。")
+        if not menu:
+            raise Unrecognized("未能核對所選選單。")
+        if menu.owns and not self.identity.owns(screen.image):
+            raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
         crops = menu.crops(screen.image)
         reference = scene(screen.image)
         self.pair(menu, crops, reference)
@@ -119,8 +125,9 @@ class CloudVisit(Visit):
         result = self.phone.act(action, frame=last)
         seq = result.get("seq") if isinstance(result, dict) else None
         if type(seq) != int or seq <= last.seq:
-            raise Unrecognized("沒有收到手機操作確認，沒有重送。")
+            raise UnsafeMenu("沒有收到手機操作確認，沒有重送。")
         self.sequence = seq
+        self.last_action = menu.action
         self.memory.acknowledge(proof)
         self.window.reset(time.monotonic())
         self.pause(3.9)
@@ -141,10 +148,12 @@ class CloudVisit(Visit):
         while True:
             # Acquisition, unsafe labels and ownership failures cannot enter the retry path.
             frame, labels = self.screen()
-            if log is not None and (not self.identity or not self.identity.owns(frame.image)):
-                raise Unrecognized("角色或已選選單不符。")
+            if (phase == "events" or log is not None) and (not self.identity or not self.identity.owns(frame.image)):
+                raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
             try:
                 result = read(frame, labels)
+            except UnsafeMenu:
+                raise
             except Unrecognized:
                 if log is None or waited:
                     raise
@@ -152,12 +161,16 @@ class CloudVisit(Visit):
                     previous = frame
                     self.pause(.4)
                     continue
-                from drapo.jev_screen import _still
                 from .vmos_unknown import consult
-                if not _still(previous.image, frame.image, None):
-                    raise
+                # Transitions are useful context. The observer screens each image
+                # independently and can only ask us to read again or stop.
                 self.check()
-                if consult(self.phone, frame, self.identity, log, phase=phase) != "wait":
+                elapsed_ms = int((frame.captured - previous.captured) * 1000)
+                decision = consult(self.phone, frame, self.identity, log, phase=phase,
+                                   previous=previous.image, elapsed_ms=elapsed_ms, last_action=self.last_action)
+                if decision == "stop":
+                    raise UnsafeMenu("畫面有操作風險，已停止操作。") from None
+                if decision != "wait":
                     raise
                 waited = True
                 self.pause(2)
@@ -242,71 +255,116 @@ class CloudVisit(Visit):
                 self.sp = frame.image
         raise Unrecognized("卡組讀取未完成。")
 
+    def open_special(self):
+        home, _, menu = self._read_menu("events", lambda f, labels: labels.navigation("home", "special"))
+        self.move_verified(home, menu)
+
+    def return_from_event(self, frame, labels, cue, context):
+        self.move_verified(frame, labels.navigation(cue, "home", context))
+        home, labels, _ = self._read_menu("events", lambda f, l: l.navigation("home", "observe"))
+        self.confirm_home(home, labels)
+
     def scan(self):
+        self.scan_error = ""
+        self.scan_stage = "home"
+        self.scan_home = False
         self.update("正在核對活動清單", phase="inventory")
-        results, events, attempted = [], {}, set()
+        results, events, remaining = [], {}, []
+
+        def retain():
+            # Only this visit's verified tiers belong to the new list.
+            self.activities = {**snapshot(results), "events": events.copy()}
 
         def event_list(first, banner):
-            if not self.identity.owns(first.image):
-                raise Unrecognized("無法核對活動所屬角色。")
             now = datetime.now(timezone.utc)
             items = listing(banner.clear, now)
             if not items:
-                raise Unrecognized("未發現可核對的活動日期。")
-            item = next((i for i in items if candidate(items, i) and
-                         (i["title"], i["until"]) not in attempted), None)
-            entry = _event_link(banner, item["title"], item["until"], "event_list") if item else None
-            return now, items, item, entry
+                raise Unrecognized("未能讀取活動清單。")
+            return now, items
+
+        def detail_link(frame, labels):
+            try:
+                return _event_link(labels, jp, until, "collab")
+            except _NoEventLink:
+                if not labels.event_page("collab", jp):
+                    raise
+                # We can recognize the detail page without a supported dungeon.
+                return None
+
+        def difficulty(frame, labels):
+            if not labels.event_page("difficulty", jp):
+                raise Unrecognized("未能辨認活動難度頁。")
+
+        def go_home(frame, labels, cue, context=""):
+            self.scan_stage = "return_home"
+            self.return_from_event(frame, labels, cue, context)
+            self.scan_home = True
 
         for _ in range(4):
-            home, _, menu = self._read_menu("events", lambda f, labels: labels.navigation("home", "special"))
-            self.move_verified(home, menu)
-            try:
-                first, banner, (now, items, item, entry) = self._read_menu("events", event_list)
-            except _NoEventLink:
-                if self.activities:
-                    break
-                raise
+            self.scan_stage = "home"
+            self.scan_home = False
+            self.open_special()
+            self.last_action = "special"
+            self.scan_stage = "event_list"
+            first, banner, (now, items) = self._read_menu("events", event_list)
             if not results:
                 results = items
-            if not item:
-                break
-            jp, until = item["title"], item["until"]
-            attempted.add((jp, until))
-            self.move_verified(first, entry)
-            try:
-                second, detail, link = self._read_menu("events", lambda f, d: _event_link(d, jp, until, "collab"))
-            except _NoEventLink:
-                break
-            self.move_verified(second, link)
-            third, levels, back = self._read_menu("events", lambda f, l: l.navigation("difficulty", "home", jp))
-            images = [first.image, second.image, third.image]
-            rows = [banner.clear, detail.clear, levels.clear]
-            if not all(self.identity.owns(im) for im in images):
-                raise Unrecognized("活動清單與角色不符。")
-            found = {}
-            for row in levels.clear:
-                match = title(row)
-                if not match or match[0] != jp:
-                    continue
+                remaining = [i for i in items if candidate(items, i)]
+                retain()
+                self.update(f"已讀取 {len(results)} 個活動。")
+
+            # A later visit may only open an original, still-unique dated banner.
+            while remaining:
+                item = remaining.pop(0)
+                jp, until = item["title"], item["until"]
                 try:
-                    data, _ = extract_open(images, rows, now, NAME, *match)
-                except Unrecognized:
+                    entry = _event_link(banner, jp, until, "event_list")
+                except _NoEventLink:
+                    item["status"] = "unverified"
+                    retain()
                     continue
-                if data["until"] == until:
-                    data.pop("regions")
-                    found[event_key(data)] = data
-            # A discovery visit may return home, never select a tier or confirm departure.
-            self.move_verified(third, back)
-            events.update(found)
-            for entry in results:
-                if (entry["title"], entry["until"]) == (jp, until):
-                    entry.update(levels=list(found), locked=locked(levels.clear),
-                                 status="ready" if found else "unverified")
-            self.activities = {**snapshot(results), "events": events.copy()}
-        if results and not self.activities:
-            # No verified tier. Keep existing data rather than inventing a playable route.
-            raise Unrecognized("活動清單沒有已核對難度。")
+                break
+            else:
+                go_home(first, banner, "event_list")
+                break
+
+            self.move_verified(first, entry)
+            self.scan_stage = "collab"
+            second, detail, link = self._read_menu("events", detail_link)
+            if link is None:
+                item["status"] = "unverified"
+                retain()
+                go_home(second, detail, "collab", jp)
+            else:
+                self.move_verified(second, link)
+                self.scan_stage = "difficulty"
+                third, levels, _ = self._read_menu("events", difficulty)
+                images = [first.image, second.image, third.image]
+                rows = [banner.clear, detail.clear, levels.clear]
+                found = {}
+                for row in levels.clear:
+                    match = title(row)
+                    if not match or match[0] != jp:
+                        continue
+                    try:
+                        data, _ = extract_open(images, rows, now, NAME, *match)
+                    except Unrecognized:
+                        continue
+                    if data["until"] == until:
+                        data.pop("regions")
+                        found[event_key(data)] = data
+                events.update(found)
+                item.update(levels=list(found), locked=locked(levels.clear),
+                            status="ready" if found else "unverified")
+                retain()
+                # No tier selection or departure. Save the reading before the return gesture.
+                go_home(third, levels, "difficulty", jp)
+            if not remaining:
+                break
+
+        self.scan_stage = "done"
+        if any(item["status"] in ("pending", "unverified") for item in results):
+            self.scan_error = "部分活動的難度仍待核對。"
 
     def session(self):
         if self.enrol is not None:
@@ -316,6 +374,8 @@ class CloudVisit(Visit):
         if not self.events_only:
             try:
                 self.inventory()
+            except UnsafeMenu:
+                raise
             except Unrecognized:
                 self.check()
                 self.incomplete = True
@@ -323,9 +383,25 @@ class CloudVisit(Visit):
                 return 1
         try:
             self.scan()
-        except Unrecognized:
+        except UnsafeMenu:
+            raise
+        except Unrecognized as exc:
             self.check()
-            self.update("未能完整核對活動，保留已確認的項目。", tone="warn")
+            # Do not forward arbitrary OCR text, account identifiers or upstream errors.
+            self.scan_error = {
+                "home": "未能從首頁開啟特別地下城。",
+                "event_list": "未能核對活動清單或橫幅。",
+                "collab": "未能核對活動詳情或地下城入口。",
+                "difficulty": "未能核對活動難度頁。",
+                "return_home": "未能確認已返回角色首頁。",
+            }[self.scan_stage]
+            if str(exc) in ("選單已變更，沒有繼續操作。", "未能核對活動選單或首頁按鈕。",
+                            "模型與本地選單核對結果不一致，沒有送出操作。"):
+                self.scan_error += str(exc)
+            if self.scan_stage not in ("home", "return_home"):
+                self.scan_error += "未能確認已返回角色首頁。"
+        if self.scan_error:
+            self.update(self.scan_error, tone="warn")
         return 1
 
     def read_home(self, image):

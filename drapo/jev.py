@@ -1,4 +1,4 @@
-"""One full game frame and parallel typed questions per OpenRouter decision."""
+"""Typed OpenRouter decisions and passive, chronologically ordered observations."""
 
 import base64
 from dataclasses import dataclass
@@ -17,6 +17,10 @@ MODEL = "typesafe/jev-1.16"
 
 class JevError(RuntimeError):
     """Safe to report without exposing a frame, request credentials or response text."""
+
+
+class JevTimeout(JevError):
+    """The request timed out before a classification was available."""
 
 
 @dataclass(frozen=True)
@@ -65,11 +69,13 @@ def _unit(number):
     return float(number)
 
 
-def _parse(payload, criteria, targets, elapsed_ms):
+def _parse(payload, criteria, targets, elapsed_ms, *, passive=False):
     # OpenRouter may echo its dated canonical slug for a pinned model.
     if not re.fullmatch(re.escape(MODEL) + r"(?:-[0-9]{8})?", payload["model"]):
         raise JevError("Unexpected Jev model")
     answers = payload["answers"]
+    if passive and (set(answers) != {"choice"} or payload.get("error")):
+        raise ValueError
     choice = answers["choice"]
     if choice["type"] != "choice":
         raise ValueError
@@ -84,7 +90,7 @@ def _parse(payload, criteria, targets, elapsed_ms):
     # The parallel questions do not condition on each other's answers. A real
     # "between turns" observation must never validate a hallucinated card box.
     valid, box = 0., None
-    if winner not in ("wait", "stop"):
+    if not passive and winner not in ("wait", "stop"):
         gate = answers["valid_" + winner]
         if gate["type"] != "noul":
             raise ValueError
@@ -130,6 +136,7 @@ class JevClient:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise JevError("Invalid Jev timeout")
         self.timeout = timeout
+        self.request_attempted = False
         self._session = requests.Session()
         self._session.trust_env = False
         self._session.headers["Authorization"] = "Bearer " + api_key
@@ -140,35 +147,51 @@ class JevClient:
 
     def decide(self, image: np.ndarray, *, instructions: str, criteria: dict[str, str],
                valid: dict[str, str], target: dict[str, str]) -> Decision:
+        return self._request(image, instructions, criteria, valid, target)
+
+    def observe(self, current: np.ndarray, *, previous: np.ndarray | None = None,
+                instructions: str, criteria: dict[str, str]) -> Decision:
+        """One choice only. Unlike decide(), this cannot request gesture evidence."""
+        return self._request(current, instructions, criteria, {}, {}, passive=True, previous=previous)
+
+    def _request(self, image, instructions, criteria, valid, target, *, passive=False, previous=None):
+        self.request_attempted = False
         if "Authorization" not in self._session.headers:
             raise JevError("Jev client is closed")
         if (not isinstance(criteria, dict) or len(criteria) < 2
                 or not isinstance(valid, dict) or not isinstance(target, dict)
-                or valid.keys() != criteria.keys() - {"wait", "stop"} or not target.keys() <= valid.keys()
+                or valid.keys() != (set() if passive else criteria.keys() - {"wait", "stop"})
+                or not target.keys() <= valid.keys()
                 or not all(isinstance(value, str) and value.strip() for value in
                            (instructions, *valid.values(), *target.values(), *criteria, *criteria.values()))):
             raise JevError("Invalid Jev questions")
         start = monotonic()
         try:
-            url = _image_url(image)
+            state = []
+            if previous is not None:
+                state.extend(["Previous Dragon Poker screenshot",
+                              {"type": "image_url", "image_url": {"url": _image_url(previous)}}])
+            state.extend(["Current Dragon Poker screenshot",
+                          {"type": "image_url", "image_url": {"url": _image_url(image)}}])
             body = {
                 "model": MODEL,
-                "state": ["Current Dragon Poker screenshot", {"type": "image_url", "image_url": {"url": url}}],
+                "state": state,
                 "questions": {
                     "choice": {"type": "choice", "instructions": instructions, "criteria": criteria},
                     **{"valid_" + k: {"type": "noul", "instructions": v} for k, v in valid.items()},
                     **{"target_" + k: {"type": "box", "instructions": v} for k, v in target.items()},
                 },
             }
+            self.request_attempted = True
             response = self._session.post(API, json=body, timeout=self.timeout, allow_redirects=False)
             if response.status_code != 200:
                 raise _http_error(response)
             payload = response.json()
-            return _parse(payload, criteria, target, round((monotonic() - start) * 1000))
+            return _parse(payload, criteria, target, round((monotonic() - start) * 1000), passive=passive)
         except cv.error:
             raise JevError("Could not encode game frame") from None
         except requests.Timeout:
-            raise JevError("Jev request timed out") from None
+            raise JevTimeout("Jev request timed out") from None
         except requests.exceptions.JSONDecodeError:
             raise JevError("Invalid Jev JSON") from None
         except requests.RequestException:

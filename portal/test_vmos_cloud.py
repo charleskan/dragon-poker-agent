@@ -242,13 +242,20 @@ class Contracts(TestCase):
     def test_menu_load_waits_without_repeating_a_tap(self):
         phone, route, stop = Mock(), Mock(), Mock()
         stop.is_set.return_value = False
-        phone.observe.return_value = SimpleNamespace(image=np.zeros((1200, 540, 3), np.uint8), seq=5)
+        from drapo.device import Frame, PACKAGE
+        frames = [Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, seq)
+                  for seq in (4, 5, 7, 8, 9, 10)]
+        phone.observe.side_effect = frames
+        self.clock = 1.
+        self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
+        stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
         phone.act.return_value = {"seq": 6}
         go = ("dungeon", {"op": "tap", "x": 177, "y": 1932})
         ready = ("stage", {"op": "tap", "x": 700, "y": 569})
         with patch("portal.vmos_route.identify", side_effect=[go, go, None, go, ready, ready]):
             V08Route.prepare(route, phone, Mock(), stop)
-        phone.act.assert_called_once_with(go[1], frame=phone.observe.return_value)
+        phone.act.assert_called_once_with(go[1], frame=frames[1])
+        phone.observe.side_effect = frames
         phone.act.reset_mock()
         route.identity.owns.side_effect = [True, True, False]
         with patch("portal.vmos_route.identify", side_effect=[go, go, ready]), self.assertRaises(Unrecognized):

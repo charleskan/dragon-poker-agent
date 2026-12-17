@@ -22,6 +22,10 @@ EQUIPMENT = (10, 833, 188, 76)
 OK = (350, 628, 120, 68)
 
 
+class UnsafeMenu(Unrecognized):
+    """A protected screen, role mismatch or unacknowledged input must stop the visit."""
+
+
 def normalize(image):
     if image.ndim != 3 or image.shape[2] != 3 or abs(image.shape[0] / image.shape[1] - 20 / 9) > .03:
         raise Unrecognized("遊戲畫面比例不符。")
@@ -62,7 +66,7 @@ class Labels:
         self.image = image
         self.rows = rows
         if any(UNSAFE.search(clean(r["text"])) for r in rows):
-            raise Unrecognized("畫面可能涉及帳戶或付款，已停止辨認。")
+            raise UnsafeMenu("畫面可能涉及帳戶或付款，已停止辨認。")
         self.clear = [r for r in rows if r["confidence"] >= .5]
         self.ambiguous = False
 
@@ -119,6 +123,17 @@ class Labels:
         if active_tab(self.image, True) is not None and self.find(r"SP(?:スキル)?装備.*", (0, 98, 540, 180)):
             return "sp"
 
+    def event_page(self, cue, context):
+        """Identify a read-only event page independently of its navigation controls."""
+        if cue == "event_list":
+            return bool(listing(self.clear, datetime.now(timezone.utc)))
+        if cue == "collab" and context:
+            return sum(100 <= r["y"] < 254 and context in r["text"] for r in self.clear) == 1
+        if cue == "difficulty" and context:
+            return any(270 <= r["x"] <= 291 and 256 < r["y"] < 952
+                       and (name := title(r)) and name[0] == context for r in self.clear)
+        return False
+
     def navigation(self, cue, action, context=""):
         footer = self.find(r"ホーム|HOME", (0, 1081, 95, 65))
         if cue == "home" and action in ("cards", "special", "observe"):
@@ -137,9 +152,14 @@ class Labels:
                 return Menu(cue, action, footer, boxes, ("home",))
             if cue == "deck" and action == "scroll":
                 return Menu(cue, action, None, boxes, ("deck",), context)
-        elif cue == "difficulty" and footer and action == "home":
-            if any(title(r) and title(r)[0] == context and 270 <= r["x"] <= 291 for r in self.clear):
-                return Menu(cue, action, footer, ((262, 180, 271, 122), NAV), ("home",), context)
+        elif cue == "event_list" and footer and action == "home":
+            items = listing(self.clear, datetime.now(timezone.utc))
+            if items:
+                box = (90, max(96, items[0]["y"] - 94), 362, 126)
+                return Menu(cue, action, footer, (box, NAV), ("home",), context)
+        elif action == "home" and footer and self.event_page(cue, context):
+            box = (62, 132, 405, 122) if cue == "collab" else (262, 180, 271, 122)
+            return Menu(cue, action, footer, (box, NAV), ("home",), context)
         raise Unrecognized("選單標題或指定位置信息不完整，沒有點擊。")
 
     def event(self, jp, until, context):

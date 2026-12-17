@@ -33,6 +33,7 @@ class PoolTest(TestCase):
                                     DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32,
                                     VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5, "backup": self.cloud.backup})))
         self.invoke = self.enterContext(patch("portal.dispatch.invoke"))
+        self.enterContext(patch("portal.cloud_vision.reader_available", return_value=True))
         self.t = self.account("Rowan", "主號")
         self.other = self.account("Reed", "小號")
 
@@ -720,18 +721,124 @@ class PoolTest(TestCase):
         self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
         self.assertEqual(len(self.cloud.submissions), 2)
 
-    def test_paused_run_keeps_the_reason_for_the_player(self):
-        self.link(self.t)
-        self.launch(self.t, "run")
+    def offline_task(self, action, session, *, closed=True, verified=True):
+        self.launch(self.t, action)
         job, rental = self.claim()
         rental.prepare()
-        rental.runner.pool_conflict = True
-        reason = "未能辨認普通地下城選單，沒有出發。"
-        detail = dict(job.detail, result="incomplete", done=0, phase="off", message=reason)
-        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, rental.t.profile)
+        if not verified:
+            rental.update(verified=False)
+        runner = jobs.Runner(rental.t, action)
+        runner.job_id, runner.execution = job.pk, job.execution
+
+        def run(args, stop):
+            try:
+                return session(args)
+            finally:
+                runner.pool_closed = closed
+                runner.update(phase="off")
+
+        with self.settings(TESTING=False), patch("portal.jobs.keep_awake"), \
+                patch("portal.jobs.reader_available", return_value=True), patch.object(VMOS, "run", side_effect=run):
+            runner.work("run", "grass", 1, "off")
+        while not runner.updates.empty():
+            jobs.persist(job, runner, *runner.updates.get_nowait())
         job.refresh_from_db()
-        self.assertEqual(job.detail["phase"], "paused")
+        self.t.refresh_from_db()
+        self.assertFalse(job.active)
+        return job
+
+    def fail_navigation(self, action, error, *, stopped=None, **flags):
+        def fail(args):
+            if stopped:
+                args.report(stopped=stopped)
+            raise error
+
+        job = self.offline_task(action, fail, **flags)
+        self.assertEqual((job.result, job.detail["done"]), ("incomplete", 0))
+        self.assertIn(str(error), job.detail["message"])
+        return job
+
+    def test_events_save_a_verified_list_without_hud_and_keep_it_when_next_scan_is_empty(self):
+        from drapo.discovery import snapshot
+        from .cloud_vision import event_key
+        from .game import record
+
+        self.link(self.t)
+        profile = self.t.profile = record({}, dict(stp=27, capacity=45), "device")
+        self.t.save(update_fields=["profile"])
+        tier = dict(jp="魔法祭", level="初級", row=0, cost=12, until=(timezone.now()+timedelta(days=1)).isoformat())
+        key = event_key(tier)
+        verified = snapshot([dict(title=tier["jp"], until=tier["until"], status="ready", levels=[key])])
+        verified["events"] = {key: tier}
+
+        def scan(args):
+            visit = args.inspect_account
+            visit.activities = activities
+            visit.scan_error = "" if activities else "未能核對活動清單或橫幅。"
+            return 1
+
+        for activities, result, message in (
+            (verified, "success", "保留上次角色資料"),
+            (None, "incomplete", "未能核對活動清單或橫幅。保留上次活動紀錄。"),
+        ):
+            with self.subTest(result=result), patch("portal.vmos_visit.VmosVisit.read",
+                                                    side_effect=Unrecognized("HUD OCR failed")) as read:
+                job = self.offline_task("events", scan)
+                read.assert_called_once()
+                self.assertEqual(job.result, result, job.detail)
+                self.assertIn(message, job.detail["message"])
+                self.assertEqual(self.t.profile, profile)
+                self.assertEqual(self.t.activities, verified)
+                self.assertFalse(self.t.pool["paused"])
+
+    def test_unconfirmed_event_input_pauses_management_even_on_a_verified_phone(self):
+        from .menus import UnsafeMenu
+        self.link(self.t)
+        reason = "未收到 VMOS 操作確認，沒有重送。"
+
+        def unsafe_scan(args):
+            visit = args.inspect_account
+            visit.login = Mock()
+            visit.scan = Mock(side_effect=UnsafeMenu(reason))
+            return visit.session()
+
+        job = self.offline_task("events", unsafe_scan)
+        self.assertEqual((job.result, job.detail["phase"]), ("incomplete", "paused"))
         self.assertIn(reason, job.detail["message"])
+        self.assertTrue(self.t.pool["paused"])
+
+    def test_clean_menu_failure_ends_only_the_task_and_next_request_reuses_phone(self):
+        from .vmos_route import NavigationIncomplete
+        device = self.link(self.t)
+        lease = self.t.handover["vmos"]
+        for action in ("events", "run"):
+            with self.subTest(action=action):
+                error = NavigationIncomplete("未能辨認選單，沒有出發。")
+                job = self.fail_navigation(action, error)
+                self.assertEqual(job.detail["message"], str(error))
+                self.assertFalse(self.t.pool["paused"])
+                self.assertEqual(self.t.device, device)
+                slot = PoolSlot.objects.get()
+                self.assertEqual((slot.state, slot.tenant_id, slot.receipt), ("idle", self.t.pk, lease))
+                self.assertFalse(Job.objects.filter(active=True).exists())
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_unconfirmed_close_or_existing_conflict_still_pauses_management(self):
+        from .vmos_route import NavigationIncomplete
+        self.link(self.t)
+        for error, flags, state in (
+            (NavigationIncomplete("未能辨認選單。"), dict(closed=False), "quarantined"),
+            (NavigationIncomplete("未能辨認選單。"), dict(verified=False), "quarantined"),
+            (NavigationIncomplete("未能辨認選單。"), dict(stopped="session_conflict"), "idle"),
+            (NavigationIncomplete("未能辨認選單。"), dict(stopped="clear_unverified"), "idle"),
+            (Unrecognized("未收到出發確認，沒有重送。"), {}, "idle"),
+        ):
+            with self.subTest(error=error, **flags), transaction.atomic():
+                job = self.fail_navigation("run", error, **flags)
+                self.assertEqual(job.detail["phase"], "paused")
+                self.assertTrue(self.t.pool["paused"])
+                self.assertEqual(PoolSlot.objects.get().state, state)
+                transaction.set_rollback(True)
 
     def test_intervention_blocks_until_resume_and_revocation_forgets(self):
         self.link(self.t)
@@ -811,7 +918,7 @@ class PoolTest(TestCase):
         self.assertEqual(task.detail["phase"], "waiting")
         self.assertEqual(len(self.cloud.submissions), 2)
 
-    def test_missing_jev_key_neither_rents_nor_quarantines_a_verified_slot(self):
+    def test_missing_vision_key_neither_rents_nor_quarantines_a_verified_slot(self):
         for linked in (False, True):
             if linked:
                 self.link(self.t)
@@ -823,21 +930,34 @@ class PoolTest(TestCase):
             task.refresh_from_db()
             self.assertFalse(task.active)
             self.assertEqual(task.result, "incomplete")
-            self.assertIn("OpenRouter", task.detail["message"])
+            self.assertIn("雲端辨認服務未就緒", task.detail["message"])
             self.assertEqual(list(PoolSlot.objects.values()), before)
             self.t.refresh_from_db()
             self.assertFalse(self.t.pool["paused"])
 
-    def test_jev_preserves_requested_count_on_last_leg(self):
+    def test_invalid_signature_does_not_claim_a_verified_slot(self):
+        self.link(self.t)
+        task = self.launch(self.t, "run", 2)
+        Tenant.objects.filter(pk=self.t.pk).update(signature=b"invalid")
+        before = list(PoolSlot.objects.values())
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
+        task.refresh_from_db()
+        self.assertEqual((task.active, task.result), (False, "incomplete"))
+        self.assertEqual(list(PoolSlot.objects.values()), before)
+
+    def test_last_leg_prepares_vision_once_before_launch(self):
         self.link(self.t)
         task = self.launch(self.t, "run", 2)
         task.detail["done"] = 1
         task.save(update_fields=["detail"])
-        with patch.dict(os.environ, OPENROUTER_API_KEY=""):
+        with patch("portal.cloud_vision.prepare") as prepare:
             job, _ = self.claim()
-            with patch("portal.cloud_vision.prepare"), patch("portal.dispatch.Thread"), patch("portal.jobs.Runner"):
-                runner, _ = dispatch._launch(job)
-            self.assertEqual(runner.requested_count, 2)
+            prepare.assert_called_once_with(job.tenant)
+            with patch("portal.dispatch.Thread") as thread:
+                dispatch._launch(job)
+            thread.return_value.start.assert_called_once()
+            prepare.assert_called_once()
 
     def test_initial_run_verifies_first_and_preserves_nonce(self):
         original = self.launch(self.t, "run", 3)

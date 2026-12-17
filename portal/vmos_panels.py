@@ -14,6 +14,7 @@ import numpy as np
 
 from drapo.stamina import recognize
 from .menus import normalize
+from .vmos_hud import left_stp, left_stp_rows, parse_balance
 
 # Each cue needs every region, in the same frame. Regions on either side of a
 # changing banner/number deliberately exclude the dynamic content.
@@ -187,16 +188,15 @@ def grass_rewards(im):
     return new_xp - xp == 9 and new_gold - gold == 225
 
 
-def left_stp(im):
-    # 4.14.0 places the numbers immediately after the pink STP label on
-    # the home and stage screens. Ignore the bright bevel at the top of the gauge.
-    return (im[85:95, 183:275].min(axis=2) > 145).sum() >= 75
-
-
 def fraction(image):
     """Use multiple reads on the actual STP strip. Never infer a balance from a full bar."""
     im = normalize(image)
     if left_stp(im):
+        # A stage balance needs three matching reads. Never let OCR override
+        # a partial or conflicting result from the digit matcher.
+        rows = left_stp_rows(im)
+        if rows:
+            return parse_balance(rows, minimum=3)
         # Subtract the horizontal gradient before reading pale pink text
         # from ADB screenshots or H.264. The bevel varies by scan line.
         part = im[81:98, 183:294, 1]

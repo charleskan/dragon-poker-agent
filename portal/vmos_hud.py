@@ -1,11 +1,10 @@
-"""Read optional numbers on a verified VMOS home frame, without running OCR processes."""
+"""Read VMOS home and stage digits without running OCR processes."""
 import re
 
 import cv2 as cv
 import numpy as np
 
 from .menus import normalize
-from .vmos_panels import left_stp
 
 # Approximate stroke densities (0–9) on a 5 × 7 grid for the HUD font.
 # Match contrast so decoded video and screenshots can share these.
@@ -57,6 +56,28 @@ def _read(region, icon_width=0):
     return readings[0] if len(readings) >= 2 and len(set(readings)) == 1 else ""
 
 
+def left_stp(im):
+    # 4.14.0 places the numbers immediately after the pink STP label on
+    # the home and stage screens. Ignore the bright bevel at the top of the gauge.
+    return (im[85:95, 183:275].min(axis=2) > 145).sum() >= 75
+
+
+def left_stp_rows(im):
+    # The glossy pink bar can join every glyph on a bright scan line.
+    # Normalize each row against its background before matching digits.
+    strip = im[82:97, 182:294, 1]
+    bg = np.percentile(strip, 40, axis=1, keepdims=True)
+    ink = np.clip((strip - bg) * 255 / np.maximum(15, 185 - bg), 0, 255).astype(np.uint8)
+    readings = [_row(ink, t, 0) for t in (145, 165, 180, 190, 200)]
+    return [text for text in readings if text]
+
+
+def parse_balance(rows, *, minimum):
+    if len(rows) >= minimum and len(set(rows)) == 1 and re.fullmatch(
+            r"(0|[1-9][0-9]{0,3})/[1-9][0-9]{1,3}", rows[0]):
+        return tuple(map(int, rows[0].split("/")))
+
+
 def read_stats(image):
     """Return only visible values. All coordinates are on the raw V08 layout."""
     im = normalize(image)
@@ -79,12 +100,7 @@ def read_stats(image):
         if re.fullmatch(r"0|[1-9][0-9]{0,7}", stones):
             out["stones"] = int(stones)
     if left_stp(im):
-        # The glossy pink bar can join every glyph on a bright scan line.
-        # Normalize each row against its background before matching digits.
-        strip = im[82:97, 182:294, 1]
-        bg = np.percentile(strip, 40, axis=1, keepdims=True)
-        ink = np.clip((strip - bg) * 255 / np.maximum(15, 185 - bg), 0, 255)
-        balance = _read(ink.astype(np.uint8))
-        if re.fullmatch(r"(0|[1-9][0-9]{0,3})/[1-9][0-9]{1,3}", balance):
-            out["stp"], out["capacity"] = map(int, balance.split("/"))
+        balance = parse_balance(left_stp_rows(im), minimum=2)
+        if balance:
+            out["stp"], out["capacity"] = balance
     return out

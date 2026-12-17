@@ -207,7 +207,20 @@ function stageGrid(){
         ${row.locked?.length?`<div class="gates">${ico('lock',14)}<span>未解鎖</span>${row.locked.map(n=>`<span>★ ${number(n)}</span>`).join('')}</div>`:''}
         ${!ok&&!done?'<p class="fine">尚未確認可用難度，請稍後重新掃描。</p>':''}
       </article>`
-    }).join('')||emptyRow('掃描活動，找出目前開放的關卡。')}</div>`
+    }).join('')||emptyRow(scan.at?'沒有可顯示的活動。':'掃描活動，找出目前開放的關卡。')}</div>`
+}
+function activityStatus(g){
+  const scan=g.activities||{},last=g.history.find(j=>['events','sync','link'].includes(j.action))
+  const message=cleanText(last?.message)
+  const at=Date.parse(scan.at),start=Date.parse(last?.started),end=Date.parse(last?.updated)
+  // The catalogue may survive an unsuccessful scan. Only the server can confirm its result.
+  if(last&&(!scan.at||at<=end)){
+    if(last.action==='events'&&last.result!=='success')return hint(message||'上次活動掃描未完成。','warn')
+    if(message.includes('保留上次活動紀錄'))return hint(message,'warn')
+  }
+  if(!scan.at||g.catalogue.some(q=>q.event&&!q.unlock&&!ended(q)))return ''
+  const scanned=last?.action==='events'&&last.result==='success'&&at>=start&&at<=end
+  return hint((scanned?'掃描完成，':'')+'目前未有可刷的活動難度。')
 }
 function questPanel(){
   return `<div class="section-head"><h2>選擇關卡</h2>
@@ -230,14 +243,12 @@ function presets(g){
   options.push(g.limit)
   return options.map(n=>`<button type="button" data-act="count" data-n="${n}" aria-pressed="${n===store.choice.count}">${n} 輪</button>`).join('')
 }
-function jevNotice(){
-  return hint('開始刷關後，Drapo 會遮蓋狀態列和角色名牌，透過 OpenRouter 將遊戲畫面傳給 Jev 1.16 判斷下一步操作。畫面可能包含隊友名稱。')
+function controllerNotice(){
+  return hint('Drapo 先自行辨認遊戲畫面。需要協助時，可透過 OpenRouter 把近期畫面交給 Jev 或 Gemini 判讀。傳送前會遮蓋狀態列和角色名牌，畫面仍可能包含隊友名稱。')
 }
-function countPrompt(g,q){
-  const {count,sp}=store.choice,cost=q.stp*count
-  const warning=value('stp')!=null&&value('stp')<cost?'上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。':''
-  const jev=usesVmos(g)&&g.canOperate&&q.id==='grass'&&count===1&&sp==='off'
-  return (warning?hint(warning,'warn'):'')+(jev?jevNotice():'')
+function countPrompt(q){
+  return value('stp')!=null&&value('stp')<q.stp*store.choice.count?
+    hint('上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。','warn'):''
 }
 function runActions(q){
   const c=store.choice,g=current()
@@ -251,8 +262,11 @@ function runActions(q){
 }
 function choicePanel(){
   const g=current(),c=store.choice
-  const q=!!chosen()?.event===(store.filter==='event')?chosen():null
-  if(!q)return `${questBanner(null)}<div class="plan-body">${emptyRow(store.filter==='event'?'選擇一個開放中的活動難度，或掃描新活動。':'請先選擇關卡。')}
+  const event=store.filter==='event',status=event?activityStatus(g):''
+  const notice=usesVmos(g)&&g.canOperate?controllerNotice():''
+  const q=!!chosen()?.event===event?chosen():null
+  if(!q)return `${questBanner(null)}<div class="plan-body">${status||emptyRow(event?'選擇一個開放中的活動難度，或掃描新活動。':'請先選擇關卡。')}
+      ${notice}
       ${store.filter==='event'&&g.canOperate&&g.linked?button('events','掃描活動','refresh','primary wide',taskAttrs(g)):''}
       ${store.filter==='event'?button('category','回到普通關卡','back','wide',pick('value','normal')):''}
       </div>`
@@ -262,6 +276,7 @@ function choicePanel(){
   const skill=g.strategies.find(s=>s.id===c.sp)
   return `${questBanner(q)}
     <div class="plan-body">
+      ${status}
       <div class="rounds">
         <div class="section-head"><h3>刷關輪數</h3>
           <div class="counter">
@@ -280,7 +295,8 @@ function choicePanel(){
         ${!locked?`<div>${saved&&!saved.unlock&&!ended(saved)?button('restore','還原','refresh','text-btn',changed?'':'hidden'):''}
           ${button('prefs','儲存預設','star','text-btn',dis(!changed))}</div>`:''}
       </div>
-      <div id="warning" aria-live="polite">${countPrompt(g,q)}</div>
+      <div id="warning" aria-live="polite">${countPrompt(q)}</div>
+      ${notice}
       <div id="play">${runActions(q)}</div>
     </div>`
 }
@@ -515,12 +531,16 @@ function eventStream(j,limit=70){
 }
 function showLog(j){return isAdmin()||j.action!=='refresh'}
 function logTable(rows,simple=false){
-  return `<div class="logs ${simple?'simple':''}">${rows.map(j=>`<button type="button" data-act="log" data-job="${e(j.job)}" class="logrow">
+  return `<div class="logs ${simple?'simple':''}">${rows.map(j=>{
+    const message=cleanText(j.message)
+    const showMessage=message&&(j.action==='events'||['error','incomplete'].includes(j.result))
+    return `<button type="button" data-act="log" data-job="${e(j.job)}" class="logrow${showMessage?' show-message':''}">
     <span class="logicon ${e(j.action)}">${ico(({credentials:'lock',run:'run',preview:'eye',sync:'cards',refresh:'phone',link:'link',events:'refresh'})[j.action])}</span>
     <span class="loginfo"><b>${e(logTitle(j))}</b><small>${date(j.started)} · ${duration(j.seconds||0)}</small></span>
-    ${simple?'':`<span class="logmsg">${e(cleanText(j.message))}</span>`}
+    ${simple&&!showMessage?'':`<span class="logmsg">${e(message)}</span>`}
     <span class="logcount">${j.action==='run'?number(j.done)+' / '+number(j.count)+' 輪':''}</span>
-    ${logResult(j)}${ico('next',15)}</button>`).join('')||emptyRow('完成一次冒險後，就能在這裡查看結果。')}</div>`
+    ${logResult(j)}${ico('next',15)}</button>`
+  }).join('')||emptyRow('完成一次冒險後，就能在這裡查看結果。')}</div>`
 }
 function historyPage(){
   const g=current(),rows=g.history.filter(j=>showLog(j)&&(store.logFilter==='all'||j.action===store.logFilter))
@@ -535,7 +555,7 @@ function logDetail(j){
   const message=cleanText(j.message)
   const finance=isAdmin()&&j.balanceChangeCents!=null
   popup(logTitle(j),`<div class="facts">${logResult(j)}<span>${date(j.started,true)}</span><span>${duration(j.seconds)}</span></div>
-    ${message?`<p>${e(message)}</p>`:''}
+    ${message&&['error','incomplete'].includes(j.result)?hint(message,'warn'):message?`<p>${e(message)}</p>`:''}
     ${isAdmin()?routeInfo(j):''}
     ${j.action==='run'?`<div class="facts"><span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span>
       <span>${e(strategyLabel(j.sp))}</span></div>`:''}

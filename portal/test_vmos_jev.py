@@ -1,155 +1,121 @@
-"""Jev routing checks without remote calls, a database or a handset."""
+"""Offline regression tests for one-round grassland jobs using the shared V08 stream."""
 
-import os
+from dataclasses import replace
 from threading import Event
-from time import monotonic
+from time import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-import numpy as np
 from django.test import SimpleTestCase
 
-from drapo.device import Frame, PACKAGE
-from drapo.jev import API
-from drapo.jev_engine import JevUnavailableBeforeInput
+from drapo.device import PACKAGE
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from scripts.farm import options
-from . import vmos_jev
 from .jobs import Runner
 from .models import Tenant
 from .provision import SetupError
 from .tests import synthetic_identity
-from .vmos_panels import name_strip
-from .vmos_route import V08Identity
+from .vmos_route import V08Identity, V08Route, V08Snapshot
 from .vmos_runtime import VMOS
 
 
-class JevWorker(SimpleTestCase):
+class SharedV08Controller(SimpleTestCase):
     def setUp(self):
         self.tenant = Tenant(provider="vmos", signature=synthetic_identity().raw)
-        self.runner = SimpleNamespace(action="run", leg_count=1)
+        self.runner = SimpleNamespace(action="run", leg_count=1, stop=Event(), set_device=Mock(), update=Mock())
+        self.vm = VMOS(self.tenant, self.runner)
         self.args = options(1, "off")
         self.args.quest = "grass"
         self.args.quest_entry = CATALOGUE["grass"]
         self.args.identity = V08Identity(self.tenant.signature)
         self.args.finish_round = Event()
         self.args.report = Mock()
-        self.args.vmos_until = 300
-        self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker",
-                                    OPENROUTER_API_KEY="synthetic"))
+        self.args.calibrated = Mock()
+        self.args.snapshot = Mock()
+        self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
+        self.worker = self.enterContext(patch("portal.vmos_runtime.Client.worker"))
+        self.worker.return_value.expires = time() + 3600
+        self.enterContext(patch("portal.vmos_runtime.Rental"))
+        self.enterContext(patch.object(VMOS, "prepare_image", return_value=None))
+        self.handset = self.enterContext(patch("portal.vmos_runtime.handset"))
+        self.phone = self.handset.return_value.__enter__.return_value
+        self.phone.foreground.return_value = PACKAGE
+        self.warm = self.enterContext(patch("portal.vmos_runtime.warm_policy"))
+        self.stream = self.enterContext(patch("portal.vmos_runtime.run_live", return_value=1))
 
-    def selected(self):
-        return vmos_jev.configured(self.tenant, self.runner, self.args)
+    def execute(self):
+        return self.vm.run(self.args, self.runner.stop)
 
-    def test_preflight_is_local_and_closes(self):
-        with patch("requests.Session") as session:
-            self.assertTrue(self.selected())
-            session.return_value.post.assert_not_called()
-            session.return_value.close.assert_called_once()
-        for key in ("", "private invalid", "private\ninvalid"):
-            with patch.dict(os.environ, OPENROUTER_API_KEY=key), self.assertRaises(SetupError) as error:
-                self.selected()
-            self.assertNotIn("private", str(error.exception))
-        with patch.dict(os.environ, DRAPO_COMPONENT="web"), self.assertRaises(SetupError):
-            self.selected()
+    def test_worker_connects_visual_route_and_shared_snapshot_for_single_round(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        with self.settings(TESTING=False, CLOUD=True, LOCAL=False), patch("portal.jobs.keep_awake"), \
+                patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"), \
+                patch.object(V08Route, "prepare") as prepare:
+            runner = Runner(self.tenant, "run")
+            runner.job_id, runner.execution = uuid4(), "worker"
+            runner.update, runner.set_device = Mock(), Mock()
+            self.assertEqual(runner.live("grass", 1, "off", uuid4().hex)[0], "success")
+        _, args, stop = self.stream.await_args.args
+        self.assertIs(stop, runner.stop)
+        self.assertIs(args.finish_round, runner.finish)
+        self.assertIs(args.router, runner.router)
+        self.assertIsInstance(args.calibrated, V08Route)
+        self.assertIs(args.calibrated, args.visual_route)
+        self.assertIs(args.calibrated.identity, args.identity)
+        self.assertIs(args.calibrated.screen_log, runner.screen_log)
+        self.assertIsInstance(args.snapshot, V08Snapshot)
+        prepare.assert_called_once_with(self.phone, runner.update, runner.stop, snapshot=args.snapshot)
 
-    def test_all_vmos_accounts_use_jev_with_their_own_identity(self):
-        for raw in (self.tenant.signature, memoryview(self.tenant.signature)):
-            with patch.object(self.tenant, "id", uuid4()), patch.object(self.tenant, "signature", raw):
-                self.assertTrue(self.selected())
+    def test_one_round_sp_off_warms_policy_and_prepares_once_before_stream(self):
+        self.tenant.signature = memoryview(self.tenant.signature)
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.warm.call_args_list, [call(self.args.team), call("cpu")])
+        self.args.calibrated.prepare.assert_called_once_with(
+            self.phone, self.runner.update, self.runner.stop, snapshot=self.args.snapshot)
+        self.assertFalse(self.args.launch)
+        self.assertEqual((self.args.runs, self.args.sp), (1, "off"))
+        self.stream.assert_awaited_once_with(self.phone, self.args, self.runner.stop)
+        self.phone.act.assert_not_called()
+        self.phone.observe.assert_not_called()
+        self.assertTrue(self.runner.pool_closed)
 
-    def test_nonmatching_jobs_ignore_key(self):
-        del os.environ["OPENROUTER_API_KEY"]
-        for obj, changes in (
-            (self.tenant, dict(provider="adb")),
-            (self.runner, dict(action="link", leg_count=2)),
-            (self.args, dict(quest="blue", runs=2,
-                             sp="absolute", execute=False, inspect_account=Mock())),
-        ):
-            for key, value in changes.items():
-                with self.subTest(key=key), patch.object(obj, key, value, create=True):
-                    self.assertFalse(self.selected())
+    def test_cold_start_opens_dp_only_once_and_honors_stop(self):
+        self.phone.foreground.return_value = "launcher"
+        self.runner.stop.wait = Mock(return_value=True)
+        self.assertEqual(self.execute(), 0)
+        self.phone.act.assert_called_once_with(dict(op="open_app", package=PACKAGE))
+        self.args.calibrated.prepare.assert_not_called()
+        self.stream.assert_not_called()
 
-    def test_selected_but_mismatched_identity_or_stage_never_falls_back(self):
+    def test_mismatched_identity_or_stage_stops_before_rental(self):
         for obj, name, value in ((self.tenant, "signature", b"other"),
                                  (self.args, "identity", None),
-                                 (self.args, "quest_entry", CATALOGUE["red"])):
+                                 (self.args, "quest_entry", CATALOGUE["red"]),
+                                 (self.args, "quest_entry", replace(CATALOGUE["grass"], row=2))):
             with self.subTest(name=name), patch.object(obj, name, value), self.assertRaises(SetupError):
-                self.selected()
+                self.execute()
+        self.worker.assert_not_called()
 
-    def test_last_leg_of_longer_job_skips_jev(self):
-        del os.environ["OPENROUTER_API_KEY"]
-        self.runner.requested_count = 2
-        self.assertFalse(self.selected())
+    def test_insufficient_lease_rejects_before_opening_adb(self):
+        self.worker.return_value.expires = time() + 250
+        with self.assertRaisesRegex(SetupError, "租期"):
+            self.execute()
+        self.handset.assert_not_called()
 
-    @patch("portal.vmos_jev.monotonic", return_value=100)
-    @patch("portal.vmos_jev.JevClient")
-    @patch("drapo.jev_engine.run_round", side_effect=[1, 0, Unrecognized("stop")])
-    def test_run_is_bounded_and_closes_even_on_failure(self, play, client, clock):
-        phone, stop = Mock(), Event()
-        for seconds, deadline, result in ((900, 300, 1), (150, 250, 0)):
-            self.args.seconds = seconds
-            if result == 0:
-                self.args.screen_log = Mock()
-                self.args.live_frame = Mock()
-                self.args.snapshot = Mock()
-            self.assertEqual(vmos_jev.run(phone, self.args, stop), result)
-            play.assert_called_with(phone, client.return_value, identity=self.args.identity, stop=stop,
-                                    finish=self.args.finish_round, deadline=deadline, report=self.args.report,
-                                    screen_log=getattr(self.args, "screen_log", None),
-                                    live_frame=getattr(self.args, "live_frame", None),
-                                    snapshot=getattr(self.args, "snapshot", None))
+    def test_unverified_navigation_never_enters_stream(self):
+        self.args.calibrated.prepare.side_effect = Unrecognized("stop")
         with self.assertRaises(Unrecognized):
-            vmos_jev.run(phone, self.args, stop)
-        self.assertEqual(play.call_count, 3)
-        self.assertEqual(client.return_value.close.call_count, 3)
+            self.execute()
+        self.args.calibrated.prepare.assert_called_once()
+        self.stream.assert_not_called()
+        self.assertTrue(self.runner.pool_closed)
 
-    @patch("portal.vmos_runtime.Client.worker")
-    def test_missing_key_blocks_before_vmos_access(self, worker):
-        del os.environ["OPENROUTER_API_KEY"]
-        with self.assertRaisesRegex(SetupError, "OpenRouter"):
-            VMOS(self.tenant, self.runner).run(self.args, Event())
-        worker.assert_not_called()
-
-    @patch("requests.Session.post")
-    def test_selected_session_skips_legacy_route_even_on_http_failure(self, post):
-        # Jev needs neither a calibrated route nor an ADB video stream.
-        self.args.jev_enabled = self.selected()
-        self.args.vmos_until = monotonic() + 600
-        updates = []
-        self.runner.set_device = lambda state: None
-        self.runner.update = lambda text, **kw: updates.append(text)
-        rental = SimpleNamespace(update=lambda: None)
-        pixels = np.zeros((1200, 540, 3), np.uint8)
-        name_strip(pixels)[:] = self.args.identity.label[:, :, None]
-        phone = Mock(spec=["foreground", "observe", "act", "check_game", "cmd"])
-        phone.cmd.return_value = b"mInputShown=false"
-        phone.foreground.return_value = PACKAGE
-        phone.observe.return_value = Frame(pixels, PACKAGE, 1080, 2400, 1)
-        post.return_value.status_code = 429
-        with self.assertRaisesRegex(JevUnavailableBeforeInput, "Jev"):
-            VMOS(self.tenant, self.runner).session(phone, rental, self.args, None, Event())
-        self.assertTrue(any("Jev" in text for text in updates))
-        post.assert_called_once()
-        self.assertEqual(post.call_args.args, (API,))
-        phone.act.assert_not_called()
-
-    @patch("portal.jobs.keep_awake")
-    @patch("portal.jobs.reader_available", return_value=True)
-    @patch.object(VMOS, "run")
-    def test_only_clean_pre_input_model_outage_avoids_pool_conflict(self, run, reader, awake):
-        self.tenant.handover = {"pool": {"bound": True}}
-        self.tenant.label = "offline"
-        for error, closed, conflict in ((JevUnavailableBeforeInput, True, False),
-                                        (JevUnavailableBeforeInput, False, True),
-                                        (Unrecognized, True, True)):
-            with self.subTest(error=error, closed=closed), self.settings(TESTING=False, CLOUD=False):
-                runner = Runner(self.tenant, "run")
-                runner.current = {"phase": "off"}
-                runner.pool_closed = closed
-                run.side_effect = error("Jev HTTP 429")
-                result = runner.live("grass", 1, "off", uuid4().hex)
-                self.assertEqual(result, ("incomplete", "Jev HTTP 429"))
-                self.assertEqual(getattr(runner, "pool_conflict", False), conflict)
+    def test_unknown_stream_outcome_never_restarts_navigation_or_stream(self):
+        self.stream.side_effect = Unrecognized("stop")
+        with self.assertRaises(Unrecognized):
+            self.execute()
+        self.args.calibrated.prepare.assert_called_once()
+        self.stream.assert_awaited_once()
+        self.assertTrue(self.runner.pool_closed)

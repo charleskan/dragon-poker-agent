@@ -430,9 +430,10 @@ async function applySnapshot(data,source){
     if(stream!==source||current()!==g)return
     clearTransfer()
     setDetail(fresh,{keep:!lost&&!!before})
+    const done=fresh.history.find(item=>item.job===before?.job)
+    if(done?.action==='events')store.filter='event'
     render()
     if(waitingForEdit?.isConnected)resumeEdit(fresh)
-    const done=fresh.history.find(item=>item.job===before?.job)
     if(done)showToast(cleanText(done.message,logTitle(done)+' · '+(results[done.result]||'已結束')),done.result==='error'||done.result==='incomplete')
     return
   }
@@ -906,7 +907,7 @@ async function submitForm(form){
 function updatePrefs(){
   const g=current()
   const warning=$('#warning')
-  if(warning)warning.innerHTML=countPrompt(g,chosen())
+  if(warning)warning.innerHTML=countPrompt(chosen())
   const changed=['count','sp','id'].some(k=>g.prefs[k]!==store.choice[k])
   const save=$('[data-act="prefs"]'),restore=$('[data-act="restore"]')
   if(save)save.disabled=!changed
@@ -1061,7 +1062,7 @@ async function handle(b){
       const run=act==='recover-grass'
       return popup('接續原機 · '+g.character,`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
         <p>只會接回上次的裝置，不會重新還原或另行租機。核對角色後${run?'會刷初始草原 1 輪，預計消耗 9 STP，只出牌。':'只會同步，不會出發。'}</p>
-        ${run?jevNotice():''}`,run?'接續並刷 1 輪':'接續並同步',act)
+        ${controllerNotice()}`,run?'接續並刷 1 輪':'接續並同步',act)
     }
     case 'pool-pause':case 'pool-resume':
       await api(path(g.id,'pool'),{action:act==='pool-pause'?'pause':'resume',revision:g.revision})

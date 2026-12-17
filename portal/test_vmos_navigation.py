@@ -1,0 +1,158 @@
+"""V08 navigation with synthetic frames and a local, sequence-checked handset."""
+from threading import Event
+from unittest.mock import Mock, patch
+
+from django.test import SimpleTestCase
+import numpy as np
+
+from drapo.device import Frame, PACKAGE
+from drapo.registration import Unrecognized
+from .menus import UnsafeMenu
+from .vmos_panels import feature
+from .vmos_visit import VmosVisit, event_menu
+
+
+def screen(*, home=False, role=1, banner=0):
+    image = np.zeros((1200, 540, 3), np.uint8)
+    image[43, 18] = role
+    image[510:680] = banner
+    image[950, 35] = int(home)
+    image[1130:1163, 11:77] = (155, 88, 90)
+    image[1130:1163, 11:77:3] = 240
+    return image
+
+
+def row(text, x=100, y=312, w=220):
+    return dict(text=text, x=x, y=y, w=w, h=20, confidence=.98)
+
+
+class Phone:
+    def __init__(self, *frames):
+        self.frames = iter(frames)
+        self.seq = 0
+        self.actions = []
+
+    def check_game(self):
+        pass
+
+    def observe(self):
+        self.seq += 1
+        return Frame(next(self.frames), PACKAGE, 1080, 2400, self.seq)
+
+    def act(self, action, *, frame, before_input):
+        before_input()
+        self.actions.append((frame.seq, action))
+        self.seq += 1
+        return {"seq": self.seq}
+
+
+class V08Navigation(SimpleTestCase):
+    def setUp(self):
+        self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
+        self.enterContext(patch("portal.vmos_visit._HOME_ICON", feature(screen()[1130:1163, 11:77])))
+        self.enterContext(patch("portal.vmos_visit.seen", side_effect=lambda im, cue:
+                                cue == "home" and im[950, 35, 0] or cue == "notice" and im[400, 99, 0]))
+        self.ocr = self.enterContext(patch("portal.vmos_visit.recognize", return_value=[row("チャレンジダンジョン")]))
+
+    def visit(self, *frames):
+        visit = VmosVisit(Mock(), Mock(), events_only=True)
+        visit.phone, visit.sequence, visit.guard = Phone(*frames), None, Event()
+        visit.identity.owns.side_effect = lambda im: im[43, 18, 0] == 1
+        visit.memory, visit.rental, visit.pause = Mock(), Mock(), Mock()
+        return visit
+
+    def test_scan_reuses_home_pair_despite_changing_banner_and_returns_to_same_role(self):
+        visit = self.visit(screen(home=True), screen(home=True, banner=185), screen(), screen(),
+                           screen(home=True), screen(home=True, banner=180))
+        self.assertEqual(visit.session(), 1)
+        self.assertTrue(visit.scan_home)
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932)),
+                                               (5, dict(op="tap", x=88, y=2290))])
+        self.assertEqual(visit.phone.seq, 8)
+        visit.memory.inspect.assert_not_called()
+        self.assertEqual(self.ocr.call_count, 2)
+        visit.open_special()
+        self.assertEqual(visit.phone.actions[-1][0], 8)
+        with self.assertRaises(Unrecognized):
+            visit.open_special()
+        self.assertEqual(len(visit.phone.actions), 3)
+
+    def test_home_rejects_modal_input_role_and_stale_frame(self):
+        modal, form = screen(home=True), screen(home=True)
+        modal[400, 99] = 1
+        form[450:480, 100:430] = 255
+        for second in (modal, form, screen(home=True, role=2), screen()):
+            visit = self.visit(screen(home=True), second)
+            with self.assertRaises(Unrecognized):
+                visit.login()
+            self.assertFalse(visit.phone.actions)
+        visit = self.visit(screen(home=True), screen(home=True), screen())
+        visit.login()
+        visit.capture()
+        with self.assertRaises(Unrecognized):
+            visit.open_special()
+        self.assertFalse(visit.phone.actions)
+        self.ocr.assert_not_called()
+
+    def test_post_inventory_home_uses_the_observed_frame_and_one_followup(self):
+        visit = self.visit(screen(home=True), screen(home=True, banner=165))
+        first, labels = visit.screen()
+        visit.confirm_home(first, labels)
+        visit.open_special()
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
+        visit.memory.observe.assert_called_once_with("home")
+        visit.memory.inspect.assert_not_called()
+        self.ocr.assert_not_called()
+
+    def test_interrupted_visit_requires_a_recognized_event_page_and_visible_home_button(self):
+        self.assertEqual(event_menu(screen()), ("event_list", "", (44, 1145)))
+        self.ocr.return_value = [row("魔法祭【初級】", 277, 267)]
+        self.assertEqual(event_menu(screen()), ("difficulty", "魔法祭", (44, 1145)))
+        detail = screen()
+        detail[335:385, 93:447, 2] = 180
+        self.ocr.return_value = [row("魔法祭", y=145), row("ダンジョンへ", 155, 350, 230)]
+        self.assertEqual(event_menu(detail), ("collab", "魔法祭", (44, 1145)))
+        detail[1130:1163, 11:77] = 0
+        self.assertIsNone(event_menu(detail))
+        self.assertIsNone(event_menu(screen()))
+        for rows in ([], [row("通常ダンジョン")], [row("魔法祭【初級】", 20, 20)]):
+            self.ocr.return_value = rows
+            self.assertIsNone(event_menu(screen()))
+        self.ocr.return_value = [row("購入")]
+        with self.assertRaises(UnsafeMenu):
+            event_menu(screen())
+        self.ocr.side_effect = Unrecognized("timeout")
+        self.assertIsNone(event_menu(screen()))
+
+    def test_recovery_requires_two_matching_pages_before_returning_home(self):
+        visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
+        visit.login()
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
+        self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
+        visit = self.visit(screen(), screen())
+        with self.assertRaises(Unrecognized):
+            visit.login()
+        self.assertFalse(visit.phone.actions)
+
+    def test_missing_footer_or_changed_page_does_not_repeat_a_tap(self):
+        hidden = screen()
+        hidden[1130:1163, 11:77] = 0
+        for follow in (hidden, screen(home=True)):
+            visit = self.visit(screen(home=True), screen(home=True), screen(), follow)
+            visit.session()
+            self.assertEqual(len(visit.phone.actions), 1)
+            self.assertFalse(visit.scan_home)
+            self.assertEqual(visit.scan_stage, "return_home")
+
+    def test_role_changes_and_missing_acknowledgement_stop_the_visit(self):
+        for steps, count in (([screen(role=2)], 1), ([screen(), screen(home=True), screen(home=True, role=2)], 2)):
+            visit = self.visit(screen(home=True), screen(home=True), screen(), *steps)
+            with self.assertRaises(UnsafeMenu):
+                visit.session()
+            self.assertEqual(len(visit.phone.actions), count)
+            self.assertFalse(visit.scan_home)
+        visit = self.visit(screen(home=True), screen(home=True))
+        visit.phone.act = Mock(return_value=None)
+        with self.assertRaisesRegex(UnsafeMenu, "沒有重送"):
+            visit.session()
+        visit.phone.act.assert_called_once()

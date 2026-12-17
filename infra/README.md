@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 帳號選「初始草原」、1 輪、「只出牌」時，Worker 預設使用 [Jev 1.16](VMOS.md#jev-單輪刷關)。其他關卡、多輪或啟用 SP 的工作沿用原流程。[Gemini 4 Neon](VMOS.md#vmos-畫面判讀)負責選單分類及合資格的未知畫面判讀。兩者共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
+所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。遇到[未知選單](VMOS.md#未知選單)，Worker 先在本機檢查，安全時才將遮罩後的畫面按時間順序交給 Jev 1.16，仍然未知才請 Gemini 4 Neon 判讀。兩者都不能直接操作手機。Gemini 亦可協助選單分類及辨認指定的公開登入提示。兩者共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -98,8 +98,6 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 選單如何學習
 
-[Jev 單輪刷關](VMOS.md#jev-單輪刷關)直接判讀遮罩後的遊戲畫面。以下說明其他工作使用的選單記憶流程。
-
 Worker 先檢查遊戲前景、角色、時序和畫面穩定性，再從指定標籤區域計算梯度方向直方圖向量，按角色和情境比對 [Neon PostgreSQL 內的選單記憶](../portal/visual_memory.py)。沒有匹配記錄時，Worker 才透過 [VisionAgent](VMOS.md#vmos-畫面判讀) 把裁剪後的選單標籤和容許的類別交給 Gemini 4 Neon。
 
 選單分類只可回傳指定類別。Worker 核對最新畫面、按鈕、角色、所選關卡、有效期和 STP。操作獲手機確認並出現預期的穩定後續畫面，才會在工作結束時保存視覺向量和轉移結果。每個角色最多保留 128 筆。記憶表不儲存原圖、點擊座標或模型原文。角色綁定會另外保存原有的名稱局部特徵。
@@ -108,7 +106,7 @@ Worker 先檢查遊戲前景、角色、時序和畫面穩定性，再從指定�
 
 ## 費用與提醒
 
-- Jev 刷關、Gemini 4 Neon 選單分類及未知畫面判讀均按 OpenRouter 實際用量收費。等待過場和重新判讀也可能產生請求。選單分類每次工作最多呼叫 24 次，已核對的記憶可重用。離線試跑不呼叫模型。
+- Jev 和 Gemini 的未知畫面判讀、Gemini 選單分類及登入提示判讀均按 OpenRouter 實際用量收費。等待過場和重新判讀也可能產生請求。選單分類每次工作最多呼叫 24 次，已核對的記憶可重用。離線試跑不呼叫模型。
 - [Cloud Run](https://cloud.google.com/run/pricing) Web 最低為零實例。Worker 執行期間使用 2 vCPU、4 GiB，等待或掃描期間也計時。網絡、跨區資料傳輸和日誌可能另計。
 - [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。前景分頁會保持 SSE 連線，可能延長 Web 和資料庫的活躍時間。頁面切到背景時會斷開連線，返回時重新同步。
 - [Artifact Registry](https://cloud.google.com/artifact-registry/pricing) 會累積不同版本的映像。[Secret Manager](https://cloud.google.com/secret-manager/pricing) 按有效版本及操作計算，[Cloud Storage](https://cloud.google.com/storage/pricing) 保存 state 版本。免費額度可能在同一帳單帳戶共用。GitHub Actions、Clousd 和 Neon 的費用分開計算。
