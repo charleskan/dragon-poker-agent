@@ -16,7 +16,7 @@ ORIGIN = f"https://drapo-web-{NUMBER}.{REGION}.run.app"
 REPO = f"{REGION}-docker.pkg.dev/{PROJECT}/drapo/app@"
 
 
-def runtime(item):
+def runtime(item, jev_versions=None):
     address = item["address"]
     data = item["change"]["after"]
     web = address == WEB
@@ -28,6 +28,7 @@ def runtime(item):
     template, = data["template"]
     expected = {"DRAPO_COMPONENT": component, "DRAPO_ORIGIN": ORIGIN}
     secrets = {"DATABASE_URL": "drapo-database-url"}
+    pins = {}
     if web:
         scale, = template["scaling"]
         if (data.get("invoker_iam_disabled") is not False or scale.get("min_instance_count") != 0
@@ -44,6 +45,12 @@ def runtime(item):
         expected["DRAPO_VISION_MODEL"] = "gemini-3.1-flash-lite"
         secrets["CLOUSD_API_KEY"] = "drapo-clousd-api-key"
         secrets["VMOS_CREDENTIALS"] = "drapo-vmos-credentials"
+        if jev_versions is not None:
+            if (not isinstance(jev_versions, dict) or set(jev_versions) != {"tenant", "key"}
+                    or any(type(n) is not int or n < 1 for n in jev_versions.values())):
+                raise ValueError("Jev 密鑰版本不完整。")
+            secrets.update(DRAPO_JEV_TENANT="drapo-jev-tenant", OPENROUTER_API_KEY="drapo-openrouter-key")
+            pins = {"DRAPO_JEV_TENANT": jev_versions["tenant"], "OPENROUTER_API_KEY": jev_versions["key"]}
     if template.get("service_account") != f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com":
         raise ValueError("執行身份不符。")
     container, = template["containers"]
@@ -64,12 +71,13 @@ def runtime(item):
     for key, name in secrets.items():
         source, = env[key]["value_source"]
         ref, = source["secret_key_ref"]
-        if env[key].get("value") or ref["secret"] != name or not re.fullmatch("[1-9][0-9]*", ref["version"]):
+        if (env[key].get("value") or ref["secret"] != name or not re.fullmatch("[1-9][0-9]*", ref["version"])
+                or key in pins and ref["version"] != str(pins[key])):
             raise ValueError("密鑰參照不符。")
     return image
 
 
-def review(plan, sha, number):
+def review(plan, sha, number, jev_versions=None):
     if number != NUMBER or plan.get("errored") or not plan.get("complete", True):
         raise ValueError("專案號碼不符或計劃未完成。")
     changes = []
@@ -80,7 +88,7 @@ def review(plan, sha, number):
         actions = item["change"]["actions"]
         if address not in ALLOWED or actions not in (["no-op"], ["create"], ["update"]):
             raise ValueError("計劃包括未授權資源、刪除或取代。")
-        images.add(runtime(item))
+        images.add(runtime(item, jev_versions))
         changes.append(item)
         if actions != ["no-op"]:
             verb = "新增" if actions == ["create"] else "更新"
@@ -96,7 +104,8 @@ def main():
     mode, = sys.argv[1:]
     if mode not in ("plan", "verify", "apply"):
         sys.exit("未知計劃步驟。")
-    fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"])
+    pins = json.loads(os.environ.get("TF_VAR_release", "{}")).get("jev_versions")
+    fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"], pins)
     if mode == "plan":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print(f"fingerprint={fingerprint}", file=out)

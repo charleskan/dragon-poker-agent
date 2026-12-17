@@ -27,7 +27,7 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 
 ### 密鑰由誰保管
 
-[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存五個密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
+[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存五個必要密鑰，試用 Jev 時另加兩個。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
 
 | 密鑰 | 來源與用途 | 可讀取的執行身分 |
 | --- | --- | --- |
@@ -36,8 +36,16 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 | `drapo-vmos-credentials` | [VMOS 操作員設定](VMOS.md)，使用本機受保護的憑證檔、備份 ID 及授權的日租機指紋 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
 | `drapo-initial-admin` | 腳本隨機產生，只在空白資料庫建立首個管理員 | Web |
+| `drapo-jev-tenant` | 可選，指定試用 Jev 的租戶 UUID，注入 `DRAPO_JEV_TENANT` | Worker |
+| `drapo-openrouter-key` | 可選，OpenRouter API key，注入 `OPENROUTER_API_KEY` | Worker |
 
 資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
+
+### 選用 Jev
+
+預設部署不查詢或掛載這兩個可選密鑰。啟用前，請確認該租戶已同意將遊戲畫面交由 OpenRouter 處理。由擁有人在 Secret Manager 建立上表兩個密鑰，值均不加換行。逐一授予 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 對該密鑰的 `roles/secretmanager.secretAccessor`。
+
+在 GitHub Actions 的 repository variable `DRAPO_JEV_VERSIONS` 只填兩個版本號，例如 `7,12` 代表租戶第 7 版、金鑰第 12 版。部署時會檢查兩個版本已啟用。更新密鑰後需改填版本號並重新部署。刪除這個變數並重新部署即可撤下 Worker 的兩個環境變數。已啟動的工作會沿用啟動時的設定。
 
 ## 經 GitHub 部署
 

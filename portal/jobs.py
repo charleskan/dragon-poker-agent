@@ -384,6 +384,9 @@ class Runner(Panel):
                 print(json.dumps(dict(data, utc=stamp())), file=self.log, flush=True)
             self.update(self.reason, tone="warn")
             return
+        if data.get("jev_play") and data.get("sent"):
+            self.current["sent"] += 1
+            self.update(f"Jev 已送出普通手牌 · {data['total_ms']} ms", phase="battle")
         super().report(**data)
 
     def live(self, key, count, sp, when):

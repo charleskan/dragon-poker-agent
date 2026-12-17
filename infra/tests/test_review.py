@@ -48,6 +48,29 @@ def example():
 
 
 class AutoApply(unittest.TestCase):
+    def test_jev_requires_explicit_worker_only_pair_and_exact_versions(self):
+        plan = example()
+        web, job = [r["change"]["after"]["template"][0] for r in plan["resource_changes"]]
+        worker = job["template"][0]["containers"][0]["env"]
+        pins = {"tenant": 7, "key": 12}
+        for key, secret, version in (("DRAPO_JEV_TENANT", "drapo-jev-tenant", "7"),
+                                     ("OPENROUTER_API_KEY", "drapo-openrouter-key", "12")):
+            with self.assertRaises(ValueError):
+                review(plan, "one", NUMBER, pins)
+            worker.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=secret, version=version)])]))
+        approved = review(plan, "one", NUMBER, pins)[0]
+        self.assertNotEqual(approved, review(example(), "one", NUMBER)[0])
+        for bad in (None, {"tenant": 7}, {"tenant": 7, "key": 13}):
+            with self.assertRaises(ValueError):
+                review(plan, "one", NUMBER, bad)
+        worker[-1]["value"] = "plaintext"
+        with self.assertRaises(ValueError):
+            review(plan, "one", NUMBER, pins)
+        del worker[-1]["value"]
+        web["containers"][0]["env"].extend(worker[-2:])
+        with self.assertRaises(ValueError):
+            review(plan, "one", NUMBER, pins)
+
     def test_code_binds_actual_changes_and_commit(self):
         plan = example()
         fingerprint = review(plan, "one", NUMBER)[0]

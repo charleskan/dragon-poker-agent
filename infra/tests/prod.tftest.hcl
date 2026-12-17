@@ -58,3 +58,48 @@ run "reject_mutable_image" {
   }
   expect_failures = [var.release]
 }
+
+run "jev_worker_only" {
+  command = plan
+  module { source = "./runtime" }
+  variables {
+    project        = "drapo-prod-12345"
+    region         = "asia-northeast1"
+    repo           = "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo"
+    web_account    = "web"
+    worker_account = "worker"
+    release        = merge(var.release, { jev_versions = { tenant = 7, key = 12 } })
+  }
+  assert {
+    condition = {
+      for e in google_cloud_run_v2_job.worker.template[0].template[0].containers[0].env :
+      e.name => [e.value_source[0].secret_key_ref[0].secret, e.value_source[0].secret_key_ref[0].version]
+      if contains(["DRAPO_JEV_TENANT", "OPENROUTER_API_KEY"], e.name)
+      } == {
+      DRAPO_JEV_TENANT   = ["drapo-jev-tenant", "7"]
+      OPENROUTER_API_KEY = ["drapo-openrouter-key", "12"]
+    }
+    error_message = "Jev worker secrets must reference the pinned versions."
+  }
+  assert {
+    condition = alltrue([
+      for e in google_cloud_run_v2_service.web.template[0].containers[0].env :
+      !contains(["DRAPO_JEV_TENANT", "OPENROUTER_API_KEY"], e.name)
+    ])
+    error_message = "Jev secrets must never be attached to the web service."
+  }
+}
+
+run "reject_bad_jev_version" {
+  command = plan
+  module { source = "./runtime" }
+  variables {
+    project        = "drapo-prod-12345"
+    region         = "asia-northeast1"
+    repo           = "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo"
+    web_account    = "web"
+    worker_account = "worker"
+    release        = merge(var.release, { jev_versions = { tenant = 7, key = 0 } })
+  }
+  expect_failures = [var.release]
+}

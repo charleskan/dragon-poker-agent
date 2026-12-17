@@ -246,7 +246,9 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
                 try:
                     if job.action == "run" or job.options.get("afterLink"):
                         from .jobs import validate_choice
-                        validate_choice(job.tenant, job.detail, live=True)
+                        from .vmos_jev import preflight
+                        choice = validate_choice(job.tenant, job.detail, live=True)
+                        preflight(job.tenant, choice, linking=job.action == "link")
                 except Problem as problem:
                     job.active, job.options, job.result = False, {}, "incomplete"
                     job.detail["message"] = problem.message
@@ -291,6 +293,7 @@ def _launch(job):
         if job.action in ("run", "preview"):
             validate_choice(job.tenant, choice, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
+        runner.requested_count = choice["count"]
         runner.job_id = job.pk
         runner.execution = job.execution
         runner.same_slot = opts.get("sameSlot")

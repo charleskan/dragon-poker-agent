@@ -8,6 +8,7 @@ variable "release" {
     clousd_version = number
     vmos_version   = number
     admin_version  = number
+    jev_versions   = optional(object({ tenant = number, key = number }))
   })
 }
 

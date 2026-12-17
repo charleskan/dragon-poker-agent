@@ -22,6 +22,7 @@ variable "release" {
     django_version = number
     clousd_version = number
     vmos_version   = number
+    jev_versions   = optional(object({ tenant = number, key = number }))
   })
   validation {
     condition = can(regex("^sha256:[0-9a-f]{64}$", var.release.digest)) && alltrue([
@@ -29,6 +30,12 @@ variable "release" {
       n >= 1 && floor(n) == n
     ])
     error_message = "Use an immutable sha256 digest and positive numeric secret versions."
+  }
+  validation {
+    condition = var.release.jev_versions == null ? true : alltrue([
+      for n in values(var.release.jev_versions) : can(regex("^[1-9][0-9]*$", tostring(n)))
+    ])
+    error_message = "Pin both Jev secrets to positive integer versions or omit the pair."
   }
 }
 
@@ -62,11 +69,14 @@ resource "google_cloud_run_v2_job" "worker" {
           value = "gemini-3.1-flash-lite"
         }
         dynamic "env" {
-          for_each = {
+          for_each = merge({
             DATABASE_URL     = ["drapo-database-url", var.release.db_version]
             CLOUSD_API_KEY   = ["drapo-clousd-api-key", var.release.clousd_version]
             VMOS_CREDENTIALS = ["drapo-vmos-credentials", var.release.vmos_version]
-          }
+            }, var.release.jev_versions == null ? {} : {
+            DRAPO_JEV_TENANT   = ["drapo-jev-tenant", var.release.jev_versions.tenant]
+            OPENROUTER_API_KEY = ["drapo-openrouter-key", var.release.jev_versions.key]
+          })
           content {
             name = env.key
             value_source {

@@ -372,6 +372,36 @@ class PoolTest(TestCase):
         self.assertEqual(task.detail["phase"], "waiting")
         self.assertEqual(len(self.cloud.submissions), 2)
 
+    def test_missing_jev_key_neither_rents_nor_quarantines_a_verified_slot(self):
+        for linked in (False, True):
+            if linked:
+                self.link(self.t)
+            task = self.launch(self.t, "run")
+            self.assertEqual(task.action, "run" if linked else "link")
+            before = list(PoolSlot.objects.values())
+            with patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_JEV_TENANT=str(self.t.pk),
+                            OPENROUTER_API_KEY=""), transaction.atomic():
+                self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
+            task.refresh_from_db()
+            self.assertFalse(task.active)
+            self.assertEqual(task.result, "incomplete")
+            self.assertIn("OpenRouter", task.detail["message"])
+            self.assertEqual(list(PoolSlot.objects.values()), before)
+            self.t.refresh_from_db()
+            self.assertFalse(self.t.pool["paused"])
+
+    def test_jev_preserves_requested_count_on_last_leg(self):
+        self.link(self.t)
+        task = self.launch(self.t, "run", 2)
+        task.detail["done"] = 1
+        task.save(update_fields=["detail"])
+        with patch.dict(os.environ, DRAPO_COMPONENT="worker", DRAPO_JEV_TENANT=str(self.t.pk),
+                        OPENROUTER_API_KEY=""):
+            job, _ = self.claim()
+            with patch("portal.cloud_vision.prepare"), patch("portal.dispatch.Thread"), patch("portal.jobs.Runner"):
+                runner, _ = dispatch._launch(job)
+            self.assertEqual(runner.requested_count, 2)
+
     def test_initial_run_verifies_first_and_preserves_nonce(self):
         original = self.launch(self.t, "run", 3)
         job, rental = self.claim()

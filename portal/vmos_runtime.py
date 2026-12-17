@@ -410,8 +410,10 @@ class VMOS:
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
     def run(self, args, stop):
+        from . import vmos_jev
         runner = self.runner
         try:
+            args.jev_enabled = vmos_jev.configured(self.t, runner, args)
             c = Client.worker()
             if self.t.pool:
                 from . import pool_secret
@@ -430,8 +432,9 @@ class VMOS:
             if not inspect:
                 if remaining < args.seconds and not self.t.pool:
                     raise SetupError("租期未能涵蓋所選輪數，請減少輪數。沒有續租。")
-                warm_policy(args.team)
-                warm_policy("cpu")
+                if not args.jev_enabled:
+                    warm_policy(args.team)
+                    warm_policy("cpu")
             args.manage = args.network_check = False
             args.vmos_until = time.monotonic() + remaining
             runner.set_device("connecting")
@@ -493,6 +496,10 @@ class VMOS:
                 args.pool_guard = True
         if inspect:
             inspect.rental = rental
+        elif getattr(args, "jev_enabled", False):
+            from . import vmos_jev
+            runner.update("Jev 1.16 正在核對初始草原，今次只跑一輪。", phase="navigate")
+            return vmos_jev.run(phone, args, stop)
         elif args.quest_entry.key == "grass":
             args.calibrated.prepare(phone, runner.update, stop)
             args.launch = False

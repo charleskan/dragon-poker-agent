@@ -110,6 +110,34 @@ class Owner(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def test_optional_jev_pins_use_metadata_only(self):
+        seen = []
+
+        def fetch(url, token):
+            self.assertNotIn(":access", url)
+            name, selector = url.split("/secrets/")[1].split("/versions/")
+            if name in release.SECRET_NAMES.values():
+                self.assertEqual(selector, "latest")
+                selector = "1"
+            else:
+                seen.append((name, selector))
+            return dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/{selector}", state="ENABLED")
+
+        with patch.object(release, "digest", return_value="sha256:" + "c"*64):
+            for invalid in ("1", "1,", ",1", "4,0", "1,2,3", "latest,2", "1,2\n"):
+                with self.subTest(pair=invalid), self.assertRaises(ValueError):
+                    release.release("sha", "ephemeral", fetch, jev_versions=invalid)
+            self.assertNotIn("jev_versions", release.release("sha", "ephemeral", fetch))
+            self.assertEqual(seen, [])
+            data = release.release("sha", "ephemeral", fetch, jev_versions="7,12")
+            self.assertEqual(seen, [("drapo-jev-tenant", "7"), ("drapo-openrouter-key", "12")])
+            self.assertEqual(data["jev_versions"], {"tenant": 7, "key": 12})
+            for change in ({"state": "DISABLED"}, {"name": f"projects/{release.NUMBER}/secrets/drapo-openrouter-key/versions/13"}):
+                def wrong_key(url, token):
+                    return {**fetch(url, token), **(change if "openrouter" in url else {})}
+                with self.assertRaises(ValueError):
+                    release.release("sha", "ephemeral", wrong_key, jev_versions="7,12")
+
     def test_metadata_only(self):
         sha = "a"*40
         digest = "sha256:" + "b"*64
