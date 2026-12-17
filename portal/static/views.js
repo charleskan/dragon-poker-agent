@@ -385,6 +385,9 @@ function credentialFields(g){
 function poolControls(g){
   if(g.canAutomate&&!g.active)return `<div class="banner pool-controls"><span>此角色沿用舊有登入。</span>${button('automate','設定自動管理','key','quiet',pick('id',g.id))}</div>`
   if(!g.pooled||(!g.poolOwner&&!isAdmin()))return ''
+  if(g.paused&&g.poolOwner&&!g.active&&g.recoverable)return `<div class="banner pool-controls">
+    <span>上次綁定未完成，可接續原機。原機不可用時會停止，不會另租。</span>
+    <div class="actions">${button('recover-sync','原機同步','refresh','quiet')}${button('recover-grass','原機試刷 1 輪','play','primary')}${button('edit-account','編輯帳號','edit','quiet')}</div></div>`
   const control=g.paused?(g.poolOwner&&!g.active?button('pool-resume','恢復管理','play','quiet'):''):button('pool-pause','暫停管理','stop','quiet')
   const text=g.paused?'管理已暫停，請核對角色及最後一輪結果。':g.saved?(g.linked?'自動管理中':'已加密保存。首次同步或刷關時會核對角色，請留意名牌提示。'):'請先保存引繼資料。'
   return `<div class="banner pool-controls"><span>${text}</span>

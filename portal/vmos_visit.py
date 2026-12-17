@@ -15,7 +15,7 @@ from .models import Job
 from .transfer_screen import rectangles
 from .vmos_panels import BUTTONS, header_image, name_strip, seen
 from .vmos_route import V08Identity, fraction, identify
-from .vmos_transfer import Transfer
+from .vmos_transfer import Transfer, transfer_title
 
 
 class VmosLabels(Labels):
@@ -36,6 +36,12 @@ class VmosVisit(CloudVisit):
 
     def _run(self):
         try:
+            if self.enrol is not None and getattr(self.runner, "run_after_link", False):
+                # A queued departure needs the confirmed lobby, not a detour
+                # through deck or event menus that may leave the home screen.
+                self.bind()
+                self.incomplete = True
+                return 1
             return self.session()
         finally:
             connections.close_all()
@@ -90,6 +96,8 @@ class VmosVisit(CloudVisit):
             if rectangles(im):
                 raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
             matches = [kind for kind in BUTTONS if seen(im, kind)]
+            if not matches and transfer_title(im):
+                matches = ["title"]
             if len(matches) != 1:
                 if time.monotonic() - unknown_since > (420 if "download" in sent else 55):
                     raise Unrecognized("未能核對下一個畫面，請直接在 VMOSCloud 查看原機。")
@@ -243,10 +251,10 @@ class VmosVisit(CloudVisit):
     def login(self):
         self.pause(2)
         frame = self.capture()
-        if not self.return_from_menu(frame) and seen(frame.image, "title"):
+        if not self.return_from_menu(frame) and (seen(frame.image, "title") or transfer_title(frame.image)):
             self.pause(.4)
             follow = self.capture()
-            if not seen(follow.image, "title"):
+            if not (seen(follow.image, "title") or transfer_title(follow.image)):
                 raise Unrecognized("遊戲標題頁已改變。")
             self.tap(follow, BUTTONS["title"])
             self.pause(7)

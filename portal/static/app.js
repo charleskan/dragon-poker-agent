@@ -642,6 +642,13 @@ async function submitForm(form){
     showToast('已儲存登入密碼。')
     return
   }
+  if(op==='recover-sync'||op==='recover-grass'){
+    if(current()?.id!==tid||!current().paused||!current().recoverable)return
+    const run=op==='recover-grass'
+    await api(path(tid,'launch'),{action:run?'run':'sync',revision,nonce:d.nonce,recover:true,confirmed:true,
+      ...(run?{id:'grass',count:1,sp:'off'}:{})})
+    return enter(tid,'farm')
+  }
   if(op==='automate'){
     await api(path(tid,'pool'),{revision,action:'automate',confirmed:true})
     return enter(tid,'farm')
@@ -821,6 +828,12 @@ async function handle(b){
     case 'log':return logDetail(g.history.find(j=>j.job===d.job))
     case 'pool-revoke':
       return popup('刪除引繼資料',hint('將停止自動登入並刪除已保存的引繼資料。遊戲角色仍然存在，請先確認你能自行登入。','warn'),'撤銷並刪除','pool-revoke')
+    case 'recover-sync':case 'recover-grass':{
+      if(!g.poolOwner||g.active||!g.paused||!g.recoverable)return
+      const run=act==='recover-grass'
+      return popup('接續原機 · '+g.character,`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
+        <p>只會接回上次的裝置，不會重新還原或另行租機。核對角色後${run?'會刷初始草原 1 輪，預計消耗 9 STP，只出牌。':'只會同步，不會出發。'}</p>`,run?'接續並刷 1 輪':'接續並同步',act)
+    }
     case 'pool-pause':case 'pool-resume':
       await api(path(g.id,'pool'),{action:act==='pool-pause'?'pause':'resume',revision:g.revision})
       return enter(g.id,'farm',{keep:true})

@@ -134,16 +134,19 @@ def adb(*args):
 
 
 @contextmanager
-def tunnel(info, pad, *, production=False):
+def tunnel(info, pad, *, production=False, stage=lambda name: None):
     with local_port() as port, tempfile.TemporaryDirectory() as folder:
         hosts = str(Path(folder)/"known_hosts") if production else "/trial/known_hosts"
+        stage("SSH 參數核對")
         args, secret = tunnel_args(info, pad, port, hosts)
+        stage("ADB 啟動")
         serial = f"127.0.0.1:{port}"
         with _adb_start:
             adb("start-server")
         key = Path(folder)/"key"
         key.write_text(secret+"\n")
         helper = Path(__file__).with_name("vmos_askpass")
+        stage("SSH 連線")
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, start_new_session=True,
                                 env=dict(child_env(), SSH_ASKPASS=str(helper),VMOS_SSH_PASSFILE=str(key),
@@ -152,6 +155,7 @@ def tunnel(info, pad, *, production=False):
             for _ in range(15):
                 time.sleep(1)
                 if proc.poll() is not None:
+                    stage("SSH 連線")
                     reason = proc.stderr.read().lower()
                     for marker in ("bad owner","permission denied","refused","not known",
                                    "host key verification","no matching","no user","not found",
@@ -161,6 +165,7 @@ def tunnel(info, pad, *, production=False):
                             print("SSH",marker,flush=True)
                             break
                     raise ConnectionError("SSH failed")
+                stage("ADB 連線")
                 if adb("connect",serial).strip() in (b"connected to "+serial.encode(),
                                                       b"already connected to "+serial.encode()):
                     break
@@ -168,6 +173,7 @@ def tunnel(info, pad, *, production=False):
                 raise TimeoutError
             key.unlink(missing_ok=True)
             require(adb("-s",serial,"get-state").strip() == b"device")
+            stage("裝置身份核對")
             identity = adb("-s",serial,"shell","settings","get","secure","android_id").strip()
             require(re.fullmatch(rb"[a-fA-F0-9]{8,32}",identity))
             yield V08(serial, identity.decode())
@@ -184,18 +190,26 @@ def tunnel(info, pad, *, production=False):
 
 @contextmanager
 def connect(trial, report, *, preserve_geometry=False, production=False):
+    trial.adb_closed = False
+    trial.connection_stage = "上線核對"
     trial.ready()
     pad = trial.pad
     report("正在為已核對的 V08 建立專用 ADB 連線。")
     try:
+        trial.connection_stage = "開啟連線"
         trial.post("openOnlineAdb", padCodes=[pad], openStatus=1)
         if production:
             require(not trial.stop.wait(4))
         else:
             time.sleep(4)
+        trial.connection_stage = "取得連線資料"
         info = trial.post("adb", padCode=pad, enable=True, expireMinutes=360 if production else 1440)
-        with tunnel(info, pad, production=production) as phone:
+        trial.connection_stage = "ADB 連線"
+        with tunnel(info, pad, production=production,
+                    stage=lambda value: setattr(trial, "connection_stage", value)) as phone:
+            trial.connection_stage = "裝置身份核對"
             phone.pin()
+            trial.connection_stage = "安裝或畫面核對"
             report("正在核對遊戲安裝狀態和 720 × 1600 畫面。")
             if not preserve_geometry and not phone.cmd("shell","wm","size").strip().endswith(b"720x1600"):
                 phone.cmd("shell","wm","size","720x1600")
@@ -210,4 +224,5 @@ def connect(trial, report, *, preserve_geometry=False, production=False):
             trial.post("adb",padCode=pad,enable=False)
         finally:
             trial.post("openOnlineAdb",padCodes=[pad],openStatus=0)
+        trial.adb_closed = True
         print("ADB closed", flush=True)

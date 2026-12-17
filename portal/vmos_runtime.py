@@ -1,10 +1,12 @@
 """VMOSCloud worker. One durable order and restore intent per explicit reservation."""
 import asyncio
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 from zoneinfo import ZoneInfo
 
@@ -191,6 +193,8 @@ class Rental:
                 require(lease["order"] == "dp" + slot.pk.hex and lease["template"] == slot.template
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
+                if changes.get("transfer_confirmed"):
+                    require(lease.get("transfer_sent") and not lease.get("transfer_confirmed"))
                 if changes.get("submitted"):
                     require(not lease.get("submitted") and not slot.device and slot.owner_id is None
                             and slot.sponsor_id == job.actor_id and t.pool.get("automatic")
@@ -327,6 +331,25 @@ class Rental:
     def prepare(self):
         self.just_restored = False
         self.update()
+        pinned = getattr(self.runner, "same_slot", None)
+        if pinned:
+            # Both phases of an explicit same-phone retry are strictly no-spend.
+            require(self.t.pool and self.t.device and self.lease.get("assigned") == self.t.device
+                    and self.lease.get("order") == "dp" + pinned.replace("-", "")
+                    and self.lease.get("restored") and self.lease.get("submitted")
+                    and self.lease.get("batch") and self.lease.get("clone_sent")
+                    and not self.lease.get("imported") and self.t.device not in self.client.imports)
+            self.client.resolve(self.t.device, self.lease)
+            if self.runner.action == "link":
+                batch = self.client.post("queryBackupBatch", batchId=self.lease["batch"])
+                item, = batch["items"]
+                require(batch["taskStatus"] == 2 and not batch.get("failCount")
+                        and batch["successCount"] == 1 and item["status"] == 2
+                        and item["padCode"] == self.client.pad
+                        and (not item.get("backupId") or fingerprint(item["backupId"]) == self.lease["template"]))
+            self.update()
+            self.runner.update("已核對原機及還原紀錄，沒有新租或再次還原。", phase="check")
+            return
         if self.t.vmos_setup == "uncertain":
             raise SetupError(RESTORE)
         if not self.t.device:
@@ -339,6 +362,34 @@ class Rental:
             require(self.t.pool or self.t.vmos_setup and self.runner.action == "link")
             self.restore()
         self.update()
+
+
+@contextmanager
+def handset(rental):
+    """Retry only opening the transport. Never re-enter a yielded game session."""
+    from scripts.vmos_android import connect
+    runner = rental.runner
+    with ExitStack() as stack:
+        for attempt in range(3):
+            rental.update()
+            try:
+                phone = stack.enter_context(connect(rental.client, runner.update,
+                                                    preserve_geometry=not rental.just_restored, production=True))
+                break
+            except (InventoryError, OSError, subprocess.SubprocessError) as exc:
+                stage = getattr(rental.client, "connection_stage", "連線")
+                if (not rental.t.pool or attempt == 2 or rental.stop.is_set()
+                        or stage not in ("開啟連線", "取得連線資料", "ADB 啟動", "SSH 連線", "ADB 連線")
+                        or not getattr(rental.client, "adb_closed", False)):
+                    raise SetupError(f"原機{stage}失敗，未進入遊戲。") from exc
+                runner.update(f"原機{stage}失敗，正在重試同一部手機（{attempt+1}/2）。", phase="login")
+                if rental.stop.wait(5 * (attempt + 1)):
+                    raise SetupError("已停止連線。")
+                rental.client.resolve(rental.t.device, rental.lease)
+            except Exception as exc:
+                stage = getattr(rental.client, "connection_stage", "連線")
+                raise SetupError(f"原機{stage}失敗，未進入遊戲。") from exc
+        yield phone
 
 
 class VMOS:
@@ -356,8 +407,6 @@ class VMOS:
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
     def run(self, args, stop):
-        from scripts.vmos_android import connect
-
         runner = self.runner
         try:
             c = Client.worker()
@@ -384,7 +433,7 @@ class VMOS:
             args.vmos_until = time.monotonic() + remaining
             runner.set_device("connecting")
             # Only a confirmed first restore may need the V08 display override.
-            with connect(c, runner.update, preserve_geometry=not rental.just_restored, production=True) as phone:
+            with handset(rental) as phone:
                 try:
                     result = self.session(phone, rental, args, inspect, stop)
                 except Unrecognized as exc:

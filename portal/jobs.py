@@ -759,6 +759,7 @@ def launch(request, tid):
         "createCloud",
         "rentVmos",
         "poolConsent",
+        "recover",
         "vmosTransfer",
         "vmosDownload",
     }:
@@ -827,6 +828,17 @@ def launch(request, tid):
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
+            recovery = None
+            if "recover" in data:
+                from .pool import retry_slot, update
+                if (not pooled or data["recover"] is not True or action not in ("sync", "run")
+                        or action == "run" and data.get("count") != 1 or data.get("confirmed") is not True):
+                    raise Problem("原機只可接續同步或一輪刷關。", 409)
+                recovery = retry_slot(t, request.user, lock=True)
+                if not recovery:
+                    raise Problem("原機已不可用，沒有另行租機。", 409)
+                t.pool["paused"] = False
+                update(t)
             saving = action == "credentials"
             if saving and not (settings.CLOUD and pooled):
                 raise Problem("此角色未支援保存引繼資料。")
@@ -918,6 +930,7 @@ def launch(request, tid):
                 result="pending" if settings.CLOUD else "running",
                 options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
+                             **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},

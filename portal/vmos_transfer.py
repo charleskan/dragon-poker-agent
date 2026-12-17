@@ -1,4 +1,5 @@
 """Verified, one-shot V08 transfer. No field contents in OCR, subprocess argv, logs or AI."""
+from hashlib import sha256
 from pathlib import Path
 import re
 import time
@@ -11,9 +12,24 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import UNKNOWN, Page, classify, line, rectangles, title_button
+from .transfer_screen import UNKNOWN, Field, Page, classify, line, rectangles, red_ok, title_button
 from .vmos_delivery import Delivery
-from .vmos_panels import BUTTONS, seen
+from .vmos_panels import BUTTONS, crop, seen
+
+# V08 4.13.0. Only public, static UI pixels. Never include either input row.
+TITLE = "7a5c186fb3ef1c7b545db2a12fd4b29acb1d68e2f4a068b0eb82e9f6c03396f3"
+FORM = "346329609816fdfdd258771ef421795776dff412c87895f94bde0a5c35568c18"
+SUBMIT = "77ad64c629cccdc33a3c068c9a2dc6100a644fe74f8a60b821287a5eea891e67"
+DONE = "a29be8ff0a2e76a192998286a52c4809ca3464a85f78dc882d80de292f8dd7bd"
+
+
+def matches(im, digest, *boxes):
+    return sha256(b"".join(crop(im, box).tobytes() for box in boxes)).hexdigest() == digest
+
+
+def transfer_title(im):
+    return matches(im, TITLE, (336, 1096, 158, 19), (493, 1091, 35, 30), (25, 600, 433, 55))
+
 
 
 def keyboard(phone):
@@ -26,6 +42,8 @@ def read_page(image, *, form_only=False):
     bars = rectangles(im)
     if form_only and len(bars) != 2:
         return UNKNOWN
+    if not bars and transfer_title(im):
+        return Page("title", (411, 1106), start=BUTTONS["title"])
     if not bars and seen(im, "title"):
         point = title_button(im)
         if point:
@@ -37,6 +55,15 @@ def read_page(image, *, form_only=False):
             return UNKNOWN
         for x, y, w, h, *_ in bars:
             im[y:y+h, x:x+w] = 255
+        # Validate user authentication heading, instructions, both field labels
+        # and cancel button independently of dynamic text or OCR of the inputs.
+        if matches(im, FORM, (96, 343, 350, 110), (95, 482, 101, 28),
+                   (95, 548, 101, 27), (150, 638, 100, 45)):
+            fields = tuple(Field((x+w//2, y+h//2), bool(ink), False) for x, y, w, h, ink, _ in bars)
+            target = None
+            if all(f.filled for f in fields):
+                target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
+            return Page("form", target, fields, "canvas")
     rows = recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
@@ -50,6 +77,9 @@ def editor(phone, frame):
     im = normalize(frame.image)
     # Never send an editor image to the generic screen reader. Only the
     # rightmost confirmation control is eligible for local label verification.
+    for y in range(615, 781):
+        if matches(im, DONE, (437, y, 77, 45)):
+            return 475, y + 22
     roi = im[615:825, 430:520]
     points = []
     for mask in (cv.inRange(roi, (157,)*3, (255,)*3), cv.inRange(roi, (0,)*3, (90,)*3)):
@@ -159,7 +189,10 @@ class Transfer:
             visit.rental.update()
             visit.tap(frame, page.target)
             frame, page = self.stable({"complete"}, 65)
-        visit.rental.update()
+        if visit.runner.tenant.pool:
+            visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        else:
+            visit.rental.update()
         visit.tap(frame, page.target)
         visit.runner.current.pop("transferStep", None)
         visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")

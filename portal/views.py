@@ -243,6 +243,9 @@ def _detail(t, user):
         catalogue=catalogue(quests), activities=t.activities,
         active=job_info(active, admin), history=history,
     )
+    if settings.CLOUD and t.pool.get("paused") and not active and result.get("poolOwner"):
+        from .pool import retry_slot
+        result["recoverable"] = bool(retry_slot(t, user))
     if not settings.CLOUD:
         result["router"] = {"engine": "local", "codex": can_diagnose,
                             "defaultCodex": can_diagnose and t.original}

@@ -293,6 +293,8 @@ def _launch(job):
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
         runner.execution = job.execution
+        runner.same_slot = opts.get("sameSlot")
+        runner.run_after_link = opts.get("afterLink") is True
         runner.vmos_transfer = opts.get("vmosTransfer") is True
         runner.vmos_download = opts.get("vmosDownload") is True
         job.refresh_from_db(fields=["active", "stop"])

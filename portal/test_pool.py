@@ -171,6 +171,91 @@ class PoolTest(TestCase):
         self.assertFalse(Job.objects.get(pk=task.pk).active)
         self.assertFalse(self.cloud.submissions)
 
+    def failed_binding(self, *, legacy=False):
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        detail = dict(job.detail, phase="restore", result="incomplete", done=0, message="原機連線失敗。",
+                      events=[dict(t=93, text="正在為已核對的 V08 建立專用 ADB 連線。")])
+        jobs.persist(job, rental.runner, "end", detail, {"state": "unknown"}, self.t.profile)
+        job.refresh_from_db()
+        self.assertIn("原機連線失敗", job.detail["message"])
+        self.t.refresh_from_db()
+        slot = PoolSlot.objects.get()
+        if legacy:
+            slot.receipt.pop("retryFor")
+            slot.save(update_fields=["receipt"])
+        return slot
+
+    def test_retry_original_restored_phone_from_previous_release_without_purchase(self):
+        slot = self.failed_binding(legacy=True)
+        self.assertTrue(self.client.get(url(self.t)).json()["recoverable"])
+        body = launch_data(self.t, "run", count=1, confirmed=True, recover=True)
+        reply = send(self.client, url(self.t, "launch"), body)
+        self.assertEqual(reply.status_code, 200, reply.content)
+        self.assertEqual(send(self.client, url(self.t, "launch"), body).json()["job"], reply.json()["job"])
+        for action in ("link", "run"):
+            job, rental = self.claim()
+            self.assertEqual(job.action, action)
+            self.assertEqual(job.options["sameSlot"], str(slot.pk))
+            rental.runner.same_slot = job.options["sameSlot"]
+            rental.prepare()
+            self.assertFalse(rental.just_restored or job.options["rentVmos"])
+            self.assertEqual(rental.t.device, slot.device)
+            self.complete(job, rental)
+        self.assertEqual((job.result, job.detail["done"]), ("success", 1))
+        self.assertEqual([name for name, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"])
+
+    def test_retry_rejects_unconfirmed_transfer_or_different_user_or_expired_slot(self):
+        slot = self.failed_binding()
+        body = launch_data(self.t, "sync", confirmed=True, recover=True)
+        self.assertTrue(self.client.get(url(self.t)).json()["recoverable"])
+        self.assertEqual(send(self.admin, url(self.t,"launch"), body).status_code, 409)
+        slot.receipt["transfer_sent"] = True
+        slot.save(update_fields=["receipt"])
+        self.assertFalse(self.client.get(url(self.t)).json()["recoverable"])
+        self.assertEqual(send(self.client, url(self.t, "launch"), body).status_code, 409)
+        slot.receipt.pop("transfer_sent")
+        slot.expires = timezone.now()
+        slot.save(update_fields=["receipt", "expires"])
+        self.assertEqual(send(self.client, url(self.t, "launch"), body).status_code, 409)
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_recovery_never_falls_back_to_renting_when_original_disappears(self):
+        self.failed_binding()
+        body = launch_data(self.t, "sync", confirmed=True, recover=True)
+        reply = send(self.client, url(self.t, "launch"), body)
+        self.assertEqual(reply.status_code, 200)
+        PoolSlot.objects.update(state="retired")
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
+        self.assertEqual(len(self.cloud.submissions), 2)
+        self.assertFalse(Job.objects.filter(active=True).exists())
+
+    def test_only_pre_session_transport_may_retry(self):
+        from contextlib import contextmanager
+        from .vmos_runtime import handset
+
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        attempts = []
+
+        @contextmanager
+        def connect(client, *args, **kwargs):
+            attempts.append(client.pad)
+            if len(attempts) == 1:
+                client.connection_stage, client.adb_closed = "ADB 連線", True
+                raise ConnectionError()
+            yield "phone"
+
+        with patch("scripts.vmos_android.connect", connect):
+            with self.assertRaises(ConnectionError), handset(rental) as phone:
+                self.assertEqual(phone, "phone")
+                raise ConnectionError("game already entered")
+        self.assertEqual(attempts, [self.cloud.pad, self.cloud.pad])
+        self.assertEqual(len(self.cloud.submissions), 2)
+
     def test_ambiguous_restore_fenced_and_interrupted_job_preserved(self):
         self.launch(self.t)
         job, rental = self.claim()

@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from .accounts import audit
 from .http import Problem
-from .models import Job, Membership, PoolCredential, PoolSlot, Tenant
+from .models import Audit, Job, Membership, PoolCredential, PoolSlot, Tenant
 
 WAIT = "目前沒有可用位置，已排隊。可隨時取消。"
 LOST = "工作中斷，已暫停管理。請核對角色及最後一輪結果。"
@@ -83,13 +83,62 @@ def quarantine(job):
     if not slot:
         return
     t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
-    slot.receipt = t.handover.get("vmos", {})
+    slot.receipt = dict(t.handover.get("vmos", {}))
+    if job.action == "link" and job.options.get("pool"):
+        slot.receipt["retryFor"] = dict(job=str(job.pk), tenant=str(t.pk),
+                                        actor=job.actor_id, grant=job.options["pool"])
     slot.state = "quarantined"
     slot.job = slot.tenant = None
     slot.save()
     if t.pool:
         t.pool["paused"] = True
         detach(t)
+
+
+def retry_slot(t, user, *, lock=False):
+    """Only the same owner and same failed binding can recover a paid handset."""
+    if not (operator(t, user) and t.pool.get("automatic") and t.pool.get("saved")
+            and t.pool.get("paused") and not t.pool["bound"] and not t.device
+            and t.enrollee_id == user.pk and not t.handover.get("vmos")):
+        return
+    job = t.jobs.exclude(action="preview").first()
+    if (not job or job.actor_id != user.pk or job.active or job.action != "link"
+            or job.result != "incomplete" or job.stop or job.detail.get("done") != 0):
+        return
+    slots = PoolSlot.objects.filter(state="quarantined", tenant=None, job=None, owner_id=scope(t),
+                                    updated__range=(job.created, job.updated),
+                                    expires__gt=timezone.now()+timedelta(seconds=SETUP))
+    if lock:
+        slots = slots.select_for_update()
+    matches = []
+    for slot in slots:
+        lease = slot.receipt
+        if not (slot.device and lease.get("assigned") == slot.device and not lease.get("imported")
+                and lease.get("submitted") and lease.get("batch") and lease.get("restored")
+                and lease.get("clone_sent") and lease.get("template") == slot.template
+                and lease.get("order") == "dp" + slot.pk.hex
+                and (not lease.get("transfer_sent") or lease.get("transfer_confirmed"))):
+            continue
+        if "retryFor" in lease:
+            if lease["retryFor"] != dict(job=str(job.pk), tenant=str(t.pk), actor=user.pk,
+                                         grant=t.pool["grant"]):
+                continue
+        else:
+            # Old quarantines have no retry marker. Only an original, newly paid
+            # assignment with an unambiguous audit trail before input qualifies.
+            if (slot.sponsor_id != user.pk or lease.get("transfer_sent") or not lease.get("prior")
+                    or not lease.get("requested") or not job.created.timestamp()-2 <= lease["requested"] <= job.updated.timestamp()
+                    or not any(e.get("text") == "正在為已核對的 V08 建立專用 ADB 連線。"
+                               for e in job.detail.get("events", []))):
+                continue
+            trail = Audit.objects.filter(tenant=t, who=user.username, at__range=(job.created, job.updated))
+            if (not trail.filter(event="分配位置，須先還原", note=slot.pk.hex[:6]).exists()
+                    or not trail.filter(event="已核對並綁定 VMOS 子機").exists()
+                    or not trail.filter(event="VMOS 子機還原完成").exists()):
+                continue
+        matches.append(slot)
+    if len(matches) == 1:
+        return matches[0]
 
 
 def allocate(job, offer=None):
@@ -100,7 +149,21 @@ def allocate(job, offer=None):
     slots = PoolSlot.objects.select_for_update().filter(owner_id=scope(t))
     own = slots.filter(tenant=t, state="idle").first()
     minimum = DRAIN if job.action == "run" else 1200
-    if own and own.expires > now + timedelta(seconds=minimum) and t.pool.get("bound"):
+    pinned = job.options.get("sameSlot")
+    if pinned and job.action == "link":
+        slot = slots.filter(pk=pinned, state="quarantined", job=None, tenant=None,
+                            expires__gt=now + timedelta(seconds=SETUP)).first()
+        if not slot or t.device or not slot.device or slot.receipt.get("assigned") != slot.device:
+            raise Problem("未能核對原機，沒有新租。", 409)
+        lease = dict(slot.receipt)
+        lease.pop("retryFor", None)
+        t.device, t.label = slot.device, "VMOS · V08 · " + slot.pk.hex[:6]
+        t.handover.update(vmos=lease, started=True)
+        update(t)
+    elif pinned and (not own or str(own.pk) != pinned or not t.pool.get("bound")
+                     or own.expires <= now + timedelta(seconds=minimum)):
+        raise Problem("原機不可用，沒有另行租機。", 409)
+    elif own and own.expires > now + timedelta(seconds=minimum) and t.pool.get("bound"):
         slot = own
         if not (t.signature and t.device == slot.device and t.handover.get("vmos", {}).get("verified")):
             raise Problem("角色狀態未確認。")
@@ -148,7 +211,8 @@ def allocate(job, offer=None):
     job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device,
                        vmosTransfer=not own or slot.pk != own.pk, vmosDownload=True)
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
-    audit(job.actor, "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原", t, slot.pk.hex[:6])
+    event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
+    audit(job.actor, "接續原機，禁止新租及還原" if pinned else event, t, slot.pk.hex[:6])
     return True
 
 
@@ -210,8 +274,11 @@ def finish(job, t, runner, detail, device):
         verified = False
     if not verified:
         quarantine(job)
+        reason = detail.get("message") if not success else None
+        if not reason:
+            reason = "未能核對操作結果或角色，已隔離原機。"
         detail.update(phase="paused", result="stopped" if job.stop else "incomplete",
-                      message="未能確認安全交接，已暫停管理。請聯絡管理員核對。")
+                      message=reason + " 已暫停管理。")
         return False
     slot.job = None
     slot.receipt = lease
@@ -230,7 +297,10 @@ def finish(job, t, runner, detail, device):
         t.phone_state = device
         job.action = "run"
         job.execution = ""
+        pinned = job.options.get("sameSlot")
         job.options = dict(pool=t.pool["grant"], revision=t.revision+1, resources=False, restart=False)
+        if pinned:
+            job.options["sameSlot"] = pinned
         detail.pop("result", None)
         detail.update(phase="queued", message="已核對角色，正在準備刷關。")
         migrate = True
