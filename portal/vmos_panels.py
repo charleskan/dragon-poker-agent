@@ -54,6 +54,24 @@ def digest(im):
     return sha256(b"".join(crop(im, b).tobytes() for b in DOWNLOAD)).hexdigest()
 
 
+# On 4.14.0 the backdrop animates behind the white explanatory text.
+# Match the entire glyph mask there, and every RGB pixel of the title,
+# size row (928 MB), Cancel and OK. Do not infer the size via OCR.
+DOWNLOAD_928 = "d342491e92014822f22ecb7732afea359131977336317ccabbd8550f4f8296e8"
+
+
+def download_size(im):
+    if im.shape != (1200, 540, 3):
+        return None
+    if digest(im) == patterns()["download"]:
+        return 923
+    body, *controls = (crop(im, box) for box in DOWNLOAD)
+    data = (body.min(axis=2) > 250).tobytes() + b"".join(control.tobytes() for control in controls)
+    if sha256(data).hexdigest() == DOWNLOAD_928:
+        return 928
+    return None
+
+
 def feature(region):
     """Directional differences plus brightness and contrast. No recoverable label pixels."""
     gray = cv.cvtColor(region, cv.COLOR_BGR2GRAY)
@@ -77,7 +95,7 @@ def seen(im, name):
     if im.shape != (1200, 540, 3):
         return False
     if name == "download":
-        return digest(im) == patterns()["download"]
+        return download_size(im) is not None
     boxes, expected = BOXES[name], patterns()[name]
     return bool(boxes and len(boxes) == len(expected) and
                 all(same(feature(crop(im, box)), ref) for box, ref in zip(boxes, expected)))

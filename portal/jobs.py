@@ -962,7 +962,7 @@ def launch(request, tid):
                 if automatic:
                     note += " · 允許一次加密引繼"
                 if download:
-                    note += " · 允許一次已核對的 923 MB 下載"
+                    note += " · 允許一次已核對的 923 或 928 MB 下載" if pooled else " · 允許一次已核對的 923 MB 下載"
             if allow_codex:
                 mode = "可操作" if control else "只判讀"
                 note = " · ".join(filter(None, (note, f"Codex {mode}，最多 {limit} 次")))

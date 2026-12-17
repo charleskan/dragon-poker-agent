@@ -13,9 +13,10 @@ from .game import read_rows, stamp
 from .menus import Labels
 from .models import Job
 from .transfer_screen import rectangles
-from .vmos_panels import BUTTONS, header_image, name_strip, seen
+from .vmos_panels import BUTTONS, download_size, header_image, name_strip, seen
 from .vmos_route import V08Identity, fraction, identify
 from .vmos_transfer import Transfer, transfer_title
+from .vmos_update import mandatory_update, update_game
 
 
 class VmosLabels(Labels):
@@ -98,6 +99,8 @@ class VmosVisit(CloudVisit):
             matches = [kind for kind in BUTTONS if seen(im, kind)]
             if not matches and transfer_title(im):
                 matches = ["title"]
+            if not matches and mandatory_update(im):
+                matches = ["update"]
             if len(matches) != 1:
                 if time.monotonic() - unknown_since > (420 if "download" in sent else 55):
                     raise Unrecognized("未能核對下一個畫面，請直接在 VMOSCloud 查看原機。")
@@ -105,20 +108,31 @@ class VmosVisit(CloudVisit):
                 self.pause(3)
                 continue
             kind, = matches
-            if kind != previous:
-                previous = kind
+            size = download_size(im) if kind == "download" else None
+            if (kind, size) != previous:
+                previous = (kind, size)
                 self.pause(.6)
                 continue
             if kind in sent:
                 raise Unrecognized("相同提示仍在畫面上，沒有重送。")
+            if kind == "update":
+                update_game(self)
+                sent.add(kind)
+                sent.discard("title")
+                previous = None
+                unknown_since = time.monotonic()
+                continue
             downloaded = self.rental.lease.get("download_sent") is True
             if kind != "title" and not self.runner.vmos_download and not downloaded:
                 raise Unrecognized("登入提示需要管理員核對。")
             if kind == "download":
                 if downloaded or not self.runner.vmos_download:
                     raise Unrecognized("下載提示仍在畫面上，沒有重送。請聯絡管理員。")
-                self.rental.update(download_sent=True, event="確認一次已核對的 923 MB 資源下載")
-                self.update("已核對 923 MB 下載提示，正在等候遊戲資料。", phase="download")
+                if size != 923 and not (size == 928 and self.rental.t.pool
+                                        and self.rental.lease.get("transfer_confirmed")):
+                    raise Unrecognized("未獲授權下載這個大小的遊戲資料。")
+                self.rental.update(download_sent=True, event=f"確認一次已核對的 {size} MB 資源下載")
+                self.update(f"已核對 {size} MB 下載提示，正在等候遊戲資料。", phase="download")
             else:
                 self.rental.update()
             self.tap(frame, BUTTONS[kind])

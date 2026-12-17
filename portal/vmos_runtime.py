@@ -186,6 +186,9 @@ class Rental:
                 if changes.get(marker) and (lease.get(marker) or not lease.get("restored")
                                             or job.options.get(permission) is not True):
                     raise SetupError(ACCESS)
+            if changes.get("play_update_sent"):
+                require(t.pool and lease.get("restored") and lease.get("transfer_confirmed")
+                        and not lease.get("play_update_sent") and job.options.get("vmosDownload") is True)
             if t.pool:
                 from .models import PoolSlot
                 slot = PoolSlot.objects.select_for_update().get(pk=job.options["slot"], state="busy",

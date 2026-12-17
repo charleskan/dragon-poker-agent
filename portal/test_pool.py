@@ -95,6 +95,20 @@ class PoolTest(TestCase):
         t.refresh_from_db()
         return t.device
 
+    def test_play_update_only_once_after_confirmed_transfer(self):
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        rental.update(transfer_sent=True)
+        with self.assertRaises(InventoryError):
+            rental.update(play_update_sent=True)
+        rental.update(transfer_confirmed=True)
+        rental.update(play_update_sent=True)
+        with self.assertRaises(InventoryError):
+            rental.update(play_update_sent=True)
+        self.assertFalse(rental.lease.get("download_sent"))
+        rental.update(download_sent=True)
+
     def test_consent_spending_and_opaque_slot(self):
         self.assertEqual(send(self.admin, "/api/admin/pool/capacity", {}).status_code, 404)
         self.assertEqual(send(self.client, url(self.t, "launch"), launch_data(self.t, "credentials")).status_code, 400)
