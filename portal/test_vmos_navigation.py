@@ -1,4 +1,5 @@
 """V08 navigation with synthetic frames and a local, sequence-checked handset."""
+from datetime import datetime, timedelta
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -6,8 +7,12 @@ from django.test import SimpleTestCase
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
-from drapo.registration import Unrecognized
-from .menus import UnsafeMenu
+from drapo.discovery import listing as read_list
+from drapo.registration import JST, Unrecognized
+from .cloud_vision import event_quests
+from .cloud_visit import CloudVisit
+from .menus import Menu, UnsafeMenu
+from .test_event_scan import banner
 from .vmos_panels import feature
 from .vmos_visit import VmosVisit, event_menu
 
@@ -24,6 +29,13 @@ def screen(*, home=False, role=1, banner=0):
 
 def row(text, x=100, y=312, w=220):
     return dict(text=text, x=x, y=y, w=w, h=20, confidence=.98)
+
+
+def detail(*, red=True):
+    image = screen()
+    if red:
+        image[465:535, 93:447, 2] = 180
+    return image
 
 
 class Phone:
@@ -76,6 +88,176 @@ class V08Navigation(SimpleTestCase):
         with self.assertRaises(Unrecognized):
             visit.open_special()
         self.assertEqual(len(visit.phone.actions), 3)
+
+    def test_scan_reads_three_banners_and_opens_only_the_verified_event(self):
+        other = row("チャレンジダンジョン", y=354)
+        listing = [other, row("タワーダンジョン", y=497), *banner("魔法祭", 787)]
+        entry = [row("魔法祭", 261, 210, 178), row("コラボダンジョンへ", 89, 490, 362)]
+        tiers = [row("魔法祭【初級】", 274, 284), row("STP最大24消費全3戦", 277, 333),
+                 row("魔法祭【上級】", 274, 399), row("STP最大60消費全3戦", 277, 448)]
+        self.ocr.side_effect = [listing, listing, entry, entry, [], []]
+        visit = self.visit(screen(home=True), screen(home=True), screen(), screen(banner=105),
+                           detail(), detail(), screen(), screen(), screen(home=True), screen(home=True))
+        visit.runner = Mock()
+        visit.memory.inspect.side_effect = AssertionError("local event controls do not require a model")
+        with patch("portal.vmos_visit.difficulty_rows", return_value=tiers):
+            self.assertEqual(visit.session(), 1)
+        self.assertTrue(visit.scan_home)
+        self.assertEqual(visit.scan_error, "")
+        self.assertEqual(len(visit.activities["rows"]), 3)
+        self.assertEqual([(q.difficulty, q.stp) for q in event_quests(visit.activities)],
+                         [("初級", 24), ("上級", 60)])
+        self.assertEqual(visit.phone.actions, [
+            (2, dict(op="tap", x=532, y=1932)), (5, dict(op="tap", x=540, y=1382)),
+            (8, dict(op="tap", x=540, y=1000)), (11, dict(op="tap", x=88, y=2290)),
+        ])
+        visit.memory.inspect.assert_not_called()
+        visit.runner.screen_log.failure.assert_not_called()
+
+    def test_changed_name_expiry_or_duplicate_on_second_read_cannot_open_banner(self):
+        first = list(banner("魔法祭"))
+        now = datetime.now(JST)
+        newer = f"{now-timedelta(days=1):%m/%d%H:%M}～{now+timedelta(days=2):%m/%d%H:%M}まで"
+        for second in [list(banner("新魔法祭")), [first[0], dict(first[1], text=newer)],
+                       [*first, *banner("魔法祭", 475)]]:
+            self.ocr.side_effect = [first, second]
+            visit = self.visit(screen(home=True), screen(home=True), screen(), screen())
+            visit.runner = Mock()
+            visit._menu_preview = Mock()
+            visit.session()
+            self.assertFalse(visit.scan_home)
+            self.assertFalse(visit.activities["keys"])
+            self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
+            visit.memory.inspect.assert_not_called()
+            visit._menu_preview.assert_not_called()
+
+    def test_stale_banner_or_detail_without_a_verified_banner_cannot_move(self):
+        self.ocr.side_effect = [list(banner("魔法祭")), [row("魔法祭", y=145), row("ダンジョンへ", 155, 490, 230)]]
+        visit = self.visit(screen(), detail())
+        visit.scan_stage = "event_list"
+        frame, labels = visit.screen()
+        item, = read_list(labels.clear, datetime.now(JST))
+        link = labels.event(item["title"], item["until"], "")
+        frame.captured -= 10
+        with self.assertRaises(Unrecognized):
+            visit.move_verified(frame, link)
+        visit.scan_stage = "collab"
+        frame, labels = visit.screen()
+        link = labels.event(item["title"], item["until"], "")
+        with self.assertRaises(Unrecognized):
+            visit.move_verified(frame, link)
+        self.assertFalse(visit.phone.actions)
+        visit.memory.inspect.assert_not_called()
+
+    def test_local_event_path_cannot_select_a_tier_or_replace_inventory_checks(self):
+        visit = self.visit()
+        frame = Frame(screen(), PACKAGE, 1080, 2400, 1)
+        inventory = Menu("home", "cards", (225, 1145), (), ("cards",))
+        with patch.object(CloudVisit, "move_verified") as general:
+            visit.move_verified(frame, inventory)
+            visit.scan_stage = "difficulty"
+            with self.assertRaises(Unrecognized):
+                visit.move_verified(frame, Menu("difficulty", "depart", (280, 290), (), ("depart",)))
+        general.assert_called_once_with(frame, inventory)
+        self.assertFalse(visit.phone.actions)
+
+    def test_changed_position_rechecks_home_control_instead_of_following_moving_banner(self):
+        original = list(banner("魔法祭"))
+        moved = [dict(r, y=r["y"] + 12) for r in original]
+        self.ocr.side_effect = [original, moved, moved]
+        visit = self.visit(screen(home=True), screen(home=True), screen(), screen(),
+                           screen(), screen(home=True), screen(home=True))
+        visit.runner = Mock()
+        visit._menu_preview = Mock(return_value=b"preview")
+        visit.session()
+        self.assertTrue(visit.scan_home)
+        self.assertNotIn("未能確認已返回", visit.scan_error)
+        self.assertFalse(visit.activities["keys"])
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932)),
+                                               (6, dict(op="tap", x=88, y=2290))])
+        visit._menu_preview.assert_called_once()
+        self.assertEqual(visit._menu_preview.call_args.args[0].seq, 5)
+        visit.runner.screen_log.failure.assert_called_once_with("event_list", "menu_changed", image=b"preview")
+
+    def test_detail_needs_same_title_button_and_red_region_on_both_frames(self):
+        listing = list(banner("魔法祭"))
+        heading, button = row("魔法祭", y=145), row("ダンジョンへ", 155, 490, 230)
+        first = [heading, button]
+        for second, red, returns in (([dict(heading, text="新魔法祭"), button], True, False),
+                                     ([dict(heading, x=121), button], True, True),
+                                     ([heading, dict(button, y=501)], True, True),
+                                     ([heading, button, button], True, True), (first, False, True)):
+            self.ocr.side_effect = [listing, listing, first, second, second]
+            visit = self.visit(screen(home=True), screen(home=True), screen(), screen(),
+                               detail(), detail(red=red), detail(red=red), screen(home=True), screen(home=True))
+            visit.session()
+            self.assertEqual(visit.scan_home, returns)
+            self.assertFalse(visit.activities["keys"])
+            expected = [(2, dict(op="tap", x=532, y=1932)), (5, dict(op="tap", x=540, y=1348))]
+            if returns:
+                expected.append((9, dict(op="tap", x=88, y=2290)))
+            self.assertEqual(visit.phone.actions, expected)
+
+    def test_role_change_or_sensitive_second_frame_never_triggers_recovery(self):
+        listing = list(banner("魔法祭"))
+        form = screen()
+        form[450:480, 100:430] = 255
+        for follow, rows in ((screen(role=2), listing), (screen(), [*listing, row("購入")]), (form, [])):
+            self.ocr.side_effect = [listing, rows]
+            visit = self.visit(screen(home=True), screen(home=True), screen(), follow)
+            with self.assertRaises(UnsafeMenu):
+                visit.session()
+            self.assertEqual(len(visit.phone.actions), 1)
+
+    def test_missing_footer_or_overlay_vetoes_the_banner(self):
+        listing = list(banner("魔法祭"))
+        hidden, overlay = screen(), screen()
+        hidden[1130:1163, 11:77] = 0
+        overlay[400, 99] = 1
+        for follow in (hidden, overlay):
+            self.ocr.side_effect = [listing, listing]
+            visit = self.visit(screen(home=True), screen(home=True), screen(), follow)
+            visit.session()
+            self.assertFalse(visit.scan_home)
+            self.assertEqual(len(visit.phone.actions), 1)
+
+    def test_unacknowledged_event_tap_never_retries_or_sends_home(self):
+        listing = list(banner("魔法祭"))
+        entry = [row("魔法祭", y=145), row("ダンジョンへ", 155, 490, 230)]
+        for missing in (2, 3):
+            self.ocr.side_effect = [listing, listing, entry, entry]
+            visit = self.visit(screen(home=True), screen(home=True), screen(), screen(), detail(), detail())
+            visit.runner = Mock()
+            visit._menu_preview = Mock()
+            send = visit.phone.act
+
+            def lost_reply(*args, **kwargs):
+                reply = send(*args, **kwargs)
+                return None if len(visit.phone.actions) == missing else reply
+
+            visit.phone.act = lost_reply
+            with self.assertRaisesRegex(UnsafeMenu, "沒有重送"):
+                visit.session()
+            self.assertEqual(len(visit.phone.actions), missing)
+            self.assertFalse(visit.scan_home)
+            visit._menu_preview.assert_not_called()
+
+    def test_second_read_that_expires_in_the_input_queue_cannot_authorize_a_tap(self):
+        listing = list(banner("魔法祭"))
+        self.ocr.side_effect = [listing, listing]
+        visit = self.visit(screen(home=True), screen(home=True), screen(), screen())
+        send = visit.phone.act
+
+        def queued(action, *, frame, before_input):
+            if frame.seq == 5:
+                frame.captured -= 10
+            return send(action, frame=frame, before_input=before_input)
+
+        visit.phone.act = Mock(side_effect=queued)
+        visit.session()
+        self.assertEqual(visit.phone.act.call_count, 2)
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
+        self.assertFalse(visit.scan_home)
 
     def test_home_rejects_modal_input_role_and_stale_frame(self):
         modal, form = screen(home=True), screen(home=True)

@@ -168,6 +168,13 @@ class Ticket(models.Model):
     bootstrap = models.BooleanField(default=False)
 
 
+class MCPToken(models.Model):
+    """One revocable read-only credential per administrator, independent of login sessions."""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, primary_key=True, on_delete=models.CASCADE)
+    digest = models.CharField(max_length=64, unique=True, editable=False)
+    auth_hash = models.CharField(max_length=64, editable=False)
+
+
 class Throttle(models.Model):
     digest = models.CharField(max_length=64, primary_key=True)
     since = models.DateTimeField(default=timezone.now)

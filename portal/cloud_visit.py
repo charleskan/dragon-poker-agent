@@ -58,6 +58,7 @@ def live_markers(image):
 class CloudVisit(Visit):
     last_action = None
     tier_offset = 0
+    _menu_frame = None
 
     async def __call__(self, phone, args, stop):
         self.guard = SessionGuard(stop, 820 if self.enrol is None else 1000)
@@ -137,6 +138,55 @@ class CloudVisit(Visit):
         frame = self.capture()
         return frame, Labels(frame.image, recognize(frame.image))
 
+    def note_menu_frame(self, frame, labels, cue):
+        """Hold only the latest owned event menu until the next observation or input."""
+        if not getattr(getattr(self, "runner", None), "screen_log", None):
+            return
+        self._menu_frame = None
+        if cue not in ("event_list", "collab", "difficulty") or not self.identity:
+            return
+        from .vmos_visit import VmosLabels
+        if isinstance(labels, VmosLabels) and labels.image is frame.image:
+            self._menu_frame = frame, labels, cue
+
+    def _scan_failure(self, reason, *, protected=False):
+        log = getattr(getattr(self, "runner", None), "screen_log", None)
+        latest, self._menu_frame = self._menu_frame, None
+        if log is None:
+            return
+        stage = getattr(self, "scan_stage", "events")
+        image = None
+        if latest and not protected and (stage == latest[2] or stage == "return_home"):
+            frame, labels, _ = latest
+            if frame.seq == self.sequence:
+                image = self._menu_preview(frame, labels)
+        log.failure(stage, reason, image=image)
+
+    def _menu_preview(self, frame, labels):
+        # Reuse the local label inspection. A visible public menu, no keyboard,
+        # and no transfer/account prompts are prerequisites for a diagnostic.
+        import re
+        from drapo.device import PACKAGE
+        from .transfer_screen import CONTEXT, DENIED, UNSAFE
+        from .vmos_visit import _event_footer
+        try:
+            if (frame.package != PACKAGE or not self.identity.owns(frame.image)
+                    or not labels.clear or not _event_footer(frame.image)):
+                return None
+            text = "".join(r["text"] for r in labels.rows)
+            if any(pattern.search(text) for pattern in (UNSAFE, CONTEXT, DENIED)):
+                return None
+            self.phone.check_game()
+            shown = re.findall(rb"\bmInputShown=(\S+)", self.phone.cmd("shell", "dumpsys", "input_method"))
+            if not shown or any(v != b"false" for v in shown):
+                return None
+            safe = frame.image.copy()
+            safe[:115] = 0
+            safe[-115:] = 0
+            return safe
+        except Exception:
+            return None
+
     def _read_menu(self, phase, read):
         """Retry only a local read. Never replay a gesture or accept a model target."""
         log = getattr(getattr(self, "runner", None), "screen_log", None)
@@ -147,12 +197,15 @@ class CloudVisit(Visit):
         previous = None
         waited = False
         while True:
+            self._menu_frame = None
             # Acquisition, unsafe labels and ownership failures cannot enter the retry path.
             frame, labels = self.screen()
             if (phase == "events" or log is not None) and (not self.identity or not self.identity.owns(frame.image)):
                 raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
             try:
                 result = read(frame, labels)
+                if phase == "events":
+                    self.note_menu_frame(frame, labels, self.scan_stage)
             except UnsafeMenu:
                 raise
             except Unrecognized:
@@ -322,6 +375,7 @@ class CloudVisit(Visit):
                     entry = _event_link(banner, jp, until, "event_list")
                 except _NoEventLink:
                     item["status"] = "unverified"
+                    self._scan_failure("menu_unverified")
                     retain()
                     continue
                 break
@@ -335,6 +389,7 @@ class CloudVisit(Visit):
             if link is None:
                 item["status"] = "unverified"
                 retain()
+                self._scan_failure("incomplete_tiers")
                 go_home(second, detail, "collab", jp)
             else:
                 self.move_verified(second, link)
@@ -354,6 +409,8 @@ class CloudVisit(Visit):
                     if data["until"] == until:
                         data.pop("regions")
                         found[event_key(data)] = data
+                if not found:
+                    self._scan_failure("incomplete_tiers")
                 events.update(found)
                 item.update(levels=list(found), locked=locked(levels.clear),
                             status="ready" if found else "unverified")
@@ -384,9 +441,16 @@ class CloudVisit(Visit):
                 return 1
         try:
             self.scan()
-        except UnsafeMenu:
+        except UnsafeMenu as exc:
+            unconfirmed = str(exc) in ("未收到 VMOS 操作確認，沒有重送。", "沒有收到手機操作確認，沒有重送。")
+            self._scan_failure("unconfirmed_input" if unconfirmed else "protected", protected=True)
             raise
         except Unrecognized as exc:
+            if not self.scan_home:
+                self._scan_failure({
+                    "選單已變更，沒有繼續操作。": "menu_changed",
+                    "模型與本地選單核對結果不一致，沒有送出操作。": "model_disagreement",
+                }.get(str(exc), "menu_unverified"))
             self.check()
             # Do not forward arbitrary OCR text, account identifiers or upstream errors.
             self.scan_error = {
@@ -399,8 +463,13 @@ class CloudVisit(Visit):
             if str(exc) in ("選單已變更，沒有繼續操作。", "未能核對活動選單或首頁按鈕。",
                             "模型與本地選單核對結果不一致，沒有送出操作。"):
                 self.scan_error += str(exc)
-            if self.scan_stage not in ("home", "return_home"):
+            if self.scan_home:
+                self.scan_error += "已返回角色首頁。"
+            elif self.scan_stage not in ("home", "return_home"):
                 self.scan_error += "未能確認已返回角色首頁。"
+        except Exception:
+            self._scan_failure("worker_error")
+            raise
         if self.scan_error:
             self.update(self.scan_error, tone="warn")
         return 1

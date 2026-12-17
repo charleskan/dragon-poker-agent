@@ -149,9 +149,10 @@ def job_info(job, admin):
         "transferStep",
         "alreadySent",
         "checkDownload",
+        "scanPartial",
     )
     if admin:
-        keys += ("balanceChangeCents",)
+        keys += ("balanceChangeCents", "scanStage", "activityCount", "tierCount")
     data = {k: job.detail[k] for k in keys if k in job.detail}
     if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
         q = CATALOGUE[data["id"]]
@@ -217,7 +218,7 @@ class Runner(Panel):
             **facts,
         }
         self.current["route"] = summary
-        self.current["routes"] = dict(self.router.counts)
+        self.current["routes"] = self.router.counts
         if self.log:
             print(json.dumps(dict(utc=stamp(), route=summary)), file=self.log)
         self.update()
@@ -244,7 +245,7 @@ class Runner(Panel):
             self.router.counts["codex"] = self.router.agent.calls
         if status == "ack":
             self.router.counts["agentInputs"] = self.router.counts.get("agentInputs", 0) + 1
-        self.current["routes"] = dict(self.router.counts)
+        self.current["routes"] = self.router.counts
         self.current["recovery"] = status
         self.update(RECOVERY_STATUS[status], tone="good" if status in ("played", "resumed") else "warn")
 
@@ -293,6 +294,8 @@ class Runner(Panel):
 
     def enqueue(self, msg):
         if msg["type"] in ("progress", "end"):
+            # Menu classification can increment counters after the last route
+            # callback. Snapshot them here with the rest of the live state.
             summary = msg.get("current") or msg["summary"]
             self.updates.put((msg["type"], deepcopy(summary), self.device.copy(), self.profile))
 
@@ -386,6 +389,19 @@ class Runner(Panel):
             return
         super().report(**data)
 
+    def _visit_result(self, visit):
+        stage = getattr(visit, "scan_stage", None)
+        if isinstance(stage, str):
+            scan = visit.activities or {}
+            self.current.update(scanStage=stage, scanPartial=bool(visit.scan_error),
+                                activityCount=len(scan.get("rows", ())), tierCount=len(scan.get("keys", ())))
+
+    def _failure(self, reason):
+        log = getattr(self, "screen_log", None)
+        if log and not log.failed and not self.stop.is_set():
+            phase = self.current.get("scanStage") or self.current["phase"]
+            log.failure(phase, reason)
+
     def live(self, key, count, sp, when):
         if settings.TESTING:
             raise RuntimeError("No network in test mode")
@@ -463,14 +479,18 @@ class Runner(Panel):
                     try:
                         completed = provider.run(args, self.stop)
                     finally:
+                        if visit:
+                            self._visit_result(visit)
                         if self.router.agent:
                             self.router.agent.finish()
                 except SetupError as err:
+                    self._failure("setup_error")
                     if self.current["phase"] not in ("off", "check"):
                         self.set_device("unknown", self.device.get("balance"))
                     return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
                 except Unrecognized as err:
                     from .vmos_route import NavigationIncomplete
+                    self._failure("menu_unverified" if isinstance(err, NavigationIncomplete) else "protected")
                     safe_menu = (isinstance(err, NavigationIncomplete)
                                  and self.current["phase"] == "off" and getattr(self, "pool_closed", False))
                     if t.pool and not self.stop.is_set() and not safe_menu:
@@ -481,6 +501,7 @@ class Runner(Panel):
                         return "stopped", "已停止同步"
                     return "incomplete", str(err)
                 except Exception as error:
+                    self._failure("worker_error")
                     # Keep class and call site only. API error strings and
                     # request parameters may include identifiers or secrets.
                     trace = traceback.extract_tb(error.__traceback__)
@@ -503,6 +524,7 @@ class Runner(Panel):
                 try:
                     readings = visit.read()
                 except Unrecognized as err:
+                    self._failure("profile_unverified")
                     if self.action != "events":
                         return "incomplete", str(err)
                     readings = None
@@ -541,6 +563,7 @@ class Runner(Panel):
                 return "success", "已完成 " + str(completed) + " 輪"
             if self.stop.is_set() or self.finish.is_set():
                 return "stopped", "已依要求停止"
+            self._failure("no_recognized_action")
             return "incomplete", self.reason or "已達本次操作或時間上限"
 
 

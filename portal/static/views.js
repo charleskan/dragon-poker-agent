@@ -158,6 +158,7 @@ function account(){
     ${button('password',u.needsPassword?'設定登入密碼':'更改密碼','key','wide')}
     ${isAdmin()?button('mcp','MCP 連線','link','wide'):''}
     ${button('logout','登出','logout','wide quiet')}
+    ${store.cloud&&!isAdmin()?'<p class="fine">需要協助辨認時，系統可能傳送已遮蓋角色名牌的遊戲畫面。畫面仍可能包含隊友名稱。</p>':''}
     <p class="fine">登出後，已啟動的工作仍會繼續。</p>`)
 }
 
@@ -211,11 +212,12 @@ function stageGrid(){
 }
 function activityStatus(g){
   const scan=g.activities||{},last=g.history.find(j=>['events','sync','link'].includes(j.action))
-  const message=cleanText(last?.message)
+  const {message,partial}=logSummary(last)
   const at=Date.parse(scan.at),start=Date.parse(last?.started),end=Date.parse(last?.updated)
   // The catalogue may survive an unsuccessful scan. Only the server can confirm its result.
-  if(last&&(!scan.at||at<=end)){
+  if(last&&(!scan.at||!Number.isFinite(end)||at<=end)){
     if(last.action==='events'&&last.result!=='success')return hint(message||'上次活動掃描未完成。','warn')
+    if(partial)return hint('部分完成 · '+message,'warn')
     if(message.includes('保留上次活動紀錄'))return hint(message,'warn')
   }
   if(!scan.at||g.catalogue.some(q=>q.event&&!q.unlock&&!ended(q)))return ''
@@ -243,9 +245,6 @@ function presets(g){
   options.push(g.limit)
   return options.map(n=>`<button type="button" data-act="count" data-n="${n}" aria-pressed="${n===store.choice.count}">${n} 輪</button>`).join('')
 }
-function controllerNotice(){
-  return hint('Drapo 先自行辨認遊戲畫面。需要協助時，可透過 OpenRouter 把近期畫面交給 Jev 或 Gemini 判讀。傳送前會遮蓋狀態列和角色名牌，畫面仍可能包含隊友名稱。')
-}
 function countPrompt(q){
   return value('stp')!=null&&value('stp')<q.stp*store.choice.count?
     hint('上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。','warn'):''
@@ -263,10 +262,8 @@ function runActions(q){
 function choicePanel(){
   const g=current(),c=store.choice
   const event=store.filter==='event',status=event?activityStatus(g):''
-  const notice=usesVmos(g)&&g.canOperate?controllerNotice():''
   const q=!!chosen()?.event===event?chosen():null
   if(!q)return `${questBanner(null)}<div class="plan-body">${status||emptyRow(event?'選擇一個開放中的活動難度，或掃描新活動。':'請先選擇關卡。')}
-      ${notice}
       ${store.filter==='event'&&g.canOperate&&g.linked?button('events','掃描活動','refresh','primary wide',taskAttrs(g)):''}
       ${store.filter==='event'?button('category','回到普通關卡','back','wide',pick('value','normal')):''}
       </div>`
@@ -296,7 +293,6 @@ function choicePanel(){
           ${button('prefs','儲存預設','star','text-btn',dis(!changed))}</div>`:''}
       </div>
       <div id="warning" aria-live="polite">${countPrompt(q)}</div>
-      ${notice}
       <div id="play">${runActions(q)}</div>
     </div>`
 }
@@ -469,8 +465,8 @@ function poolControls(g){
   if(g.canAutomate&&!g.active)return `<div class="banner pool-controls"><span>此角色沿用舊有登入。</span>${button('automate','設定自動管理','key','quiet',pick('id',g.id))}</div>`
   if(!g.pooled||(!g.poolOwner&&!isAdmin()))return ''
   if(g.paused&&g.poolOwner&&!g.active&&g.recoverable)return `<div class="banner pool-controls">
-    <span>上次綁定未完成，可接續原機。原機不可用時會停止，不會另租。</span>
-    <div class="actions">${button('recover-sync','原機同步','refresh','quiet',taskAttrs(g))}${button('recover-grass','原機試刷 1 輪','play','primary',taskAttrs(g))}${button('edit-account','編輯帳號','edit','quiet')}</div></div>`
+    <span>上次綁定未完成。請選擇接續後要同步還是試刷。</span>
+    <div class="actions">${button('recover-sync','接續同步','refresh','quiet',taskAttrs(g))}${button('recover-grass','接續試刷 1 輪','play','primary',taskAttrs(g))}${button('edit-account','編輯帳號','edit','quiet')}</div></div>`
   const control=g.paused?(g.poolOwner&&!g.active?button('pool-resume','恢復管理','play','quiet'):''):button('pool-pause','暫停管理','stop','quiet')
   const savedText=g.personal?'已保存引繼資料。首次同步或刷關時會自動引繼。':'已保存引繼資料。首次同步或刷關時會核對角色，請留意名牌提示。'
   const text=g.paused?'管理已暫停，請核對角色及最後一輪結果。':
@@ -520,8 +516,25 @@ function logTitle(j){
   }
   return j.action==='refresh'&&!isAdmin()?'狀態更新':actions[j.action]||'遊戲工作'
 }
-function logResult(j){
+function logSummary(j){
+  const message=cleanText(j?.message)
+  if(j?.result!=='success'||j.scanPartial===false)return {message}
+  // Older scans only recorded their caveat in the message or warning timeline.
+  if(j.scanPartial!==true&&!['events','sync','link'].includes(j.action))return {message}
+  const caveat=/未能核對|未能確認|仍待核對|未能從首頁開啟|未能完整核對活動|活動清單未能更新|保留上次活動紀錄|選單(?:核對)?結果不一致/
+  const warning=(j.events||[]).filter(row=>row.tone==='warn').map(row=>cleanText(row.text)).find(text=>caveat.test(text))
+  if(j.scanPartial!==true&&!caveat.test(message)&&!warning)return {message}
+  const detail=/^(已?完成|成功)[。！]?$/.test(message)?'':message
+  const reason=warning&&!detail.includes(warning)?warning:''
+  return {partial:true,message:[detail,reason].filter(Boolean).join(' ')||'部分活動仍待核對。'}
+}
+function logResult(j,partial){
+  if(partial)return badge('部分完成','amber')
   return badge(results[j.result]||'待確認',j.result==='success'?'mint':j.result==='error'?'rose':j.result==='incomplete'?'amber':'')
+}
+function logId(job){
+  return `<div class="log-id"><span><small>紀錄 ID</small><code>${e(job)}</code></span>
+    ${button('copy-log-id','複製','copy','quiet','aria-label="複製紀錄 ID"')}</div>`
 }
 function eventStream(j,limit=70){
   const rows=(j.events||[]).map(item=>({...item,text:cleanText(item.text)})).filter(item=>item.text)
@@ -532,14 +545,14 @@ function eventStream(j,limit=70){
 function showLog(j){return isAdmin()||j.action!=='refresh'}
 function logTable(rows,simple=false){
   return `<div class="logs ${simple?'simple':''}">${rows.map(j=>{
-    const message=cleanText(j.message)
-    const showMessage=message&&(j.action==='events'||['error','incomplete'].includes(j.result))
+    const {message,partial}=logSummary(j)
+    const showMessage=message&&(partial||j.action==='events'||['error','incomplete'].includes(j.result))
     return `<button type="button" data-act="log" data-job="${e(j.job)}" class="logrow${showMessage?' show-message':''}">
     <span class="logicon ${e(j.action)}">${ico(({credentials:'lock',run:'run',preview:'eye',sync:'cards',refresh:'phone',link:'link',events:'refresh'})[j.action])}</span>
     <span class="loginfo"><b>${e(logTitle(j))}</b><small>${date(j.started)} · ${duration(j.seconds||0)}</small></span>
     ${simple&&!showMessage?'':`<span class="logmsg">${e(message)}</span>`}
     <span class="logcount">${j.action==='run'?number(j.done)+' / '+number(j.count)+' 輪':''}</span>
-    ${logResult(j)}${ico('next',15)}</button>`
+    ${logResult(j,partial)}${ico('next',15)}</button>`
   }).join('')||emptyRow('完成一次冒險後，就能在這裡查看結果。')}</div>`
 }
 function historyPage(){
@@ -552,10 +565,11 @@ function historyPage(){
 }
 function logDetail(j){
   if(!j||!showLog(j))return
-  const message=cleanText(j.message)
+  const {message,partial}=logSummary(j)
   const finance=isAdmin()&&j.balanceChangeCents!=null
-  popup(logTitle(j),`<div class="facts">${logResult(j)}<span>${date(j.started,true)}</span><span>${duration(j.seconds)}</span></div>
-    ${message&&['error','incomplete'].includes(j.result)?hint(message,'warn'):message?`<p>${e(message)}</p>`:''}
+  popup(logTitle(j),`<div class="facts">${logResult(j,partial)}<span>${date(j.started,true)}</span><span>${duration(j.seconds)}</span></div>
+    ${logId(j.job)}
+    ${message&&(partial||['error','incomplete'].includes(j.result))?hint(message,'warn'):message?`<p>${e(message)}</p>`:''}
     ${isAdmin()?routeInfo(j):''}
     ${j.action==='run'?`<div class="facts"><span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span>
       <span>${e(strategyLabel(j.sp))}</span></div>`:''}

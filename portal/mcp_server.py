@@ -1,29 +1,150 @@
 """Stateless Streamable HTTP for multiple Cloud Run instances.
 
 The private FastAPI application has no network listener. fastapi-mcp can only
-reach the three projections below, even if a new console action is added.
+reach the read-only projections below, even if a new console action is added.
 """
+from base64 import b64encode
+import re
 from uuid import UUID
 
 import httpx
 
 from django.conf import settings
 from django.db import close_old_connections
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.responses import Response
 from fastapi_mcp import FastApiMCP
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ImageContent
 
-from scripts.dashboard import catalogue
+from drapo.quests import CATALOGUE
+from drapo.semantic import GROUPS, HANDLERS
+from scripts.dashboard import PAGES, SP, STOPS, catalogue
 from .accounts import visible
 from .audience import PHASES
 from .game import value
-from .jobs import catalogue_for
+from .jobs import RECOVERY_STATUS, catalogue_for
 from .mcp_access import authenticate
+from .models import Job, ScreenIncident
+from .pool import pending_removals
+from .screen_api import _has_image
+from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, normalize_phase, sanitize_decision
 
 
-READ_TOOLS = ("list_characters", "list_stages", "get_progress")
+READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
+JOB_PHASES = {
+    *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
+    "transfer", "handoff", "download", "role", "inventory", "discover", "navigate", "battle",
+    "results", "returned",
+}
+# Historical jobs contain free-form provider errors, OCR, device names and
+# developer diagnostics. Only replay known UI labels and bounded game counts.
+LABELS = {
+    *PAGES.values(), *SP.values(), *STOPS.values(), *RECOVERY_STATUS.values(),
+    "已加入工作佇列。", "檢查本機關卡資料", "已分配位置，正在核對角色。",
+    "已核對報價及備份，正在租用一部香港 V08。", "正在還原已預裝 Dragon Poker 的 V08 備份。",
+    "已核對還原結果，等候 Android 上線。", "正在為已核對的 V08 建立專用 ADB 連線。",
+    "正在核對遊戲標題頁與兩個空白引繼欄。", "已向遊戲送出一次，正在核對結果。",
+    "遊戲已確認引繼完成，正在核對原機首頁。", "已核對下載提示，正在等候遊戲資料。",
+    "已核對原機及還原紀錄，沒有新租或再次還原。", "未能核對原機遊戲版本，已保留原機。",
+    "已接上 VMOS 香港 V08，正在核對遊戲。", "正在核對遊戲首頁及角色名稱", "已核對 VMOS 專屬角色首頁。",
+    "正在讀取主卡組和 SP", "正在核對活動清單", "未能完整核對活動，保留已確認的項目。",
+    "未能核對活動清單，保留上次活動紀錄。", "未能核對活動清單。保留上次活動紀錄。", "部分活動的難度仍待核對。",
+    "已關閉 VMOS ADB，不會續租。", "已結束裝置操作，正在辨認角色資料",
+    "正在核對初始草原入口。", "已確認通關，等待結算", "已確認手牌上場", "正在重連畫面",
+    "已從活動選單返回，正在核對角色首頁。", "已進入普通地下城，等候冒險選單。",
+    "已選擇一起冒險，等候區域清單。", "已選擇一星旅立ちエリア，等候初始草原。",
+    "已核對初始草原，正在確認體力和 9 STP 費用。", "主頁已確認，部分裝備未核對，保留上次裝備資料。",
+    "已停止同步", "已依要求停止", "已達本次操作或時間上限", "重讀後仍無法核對畫面，已停止",
+}
+SCAN_WARNING = (
+    r"(?:未能從首頁開啟特別地下城。|未能核對活動清單或橫幅。|未能核對活動詳情或地下城入口。|"
+    r"未能核對活動難度頁。|未能確認已返回角色首頁。)"
+    r"(?:選單已變更，沒有繼續操作。|未能核對活動選單或首頁按鈕。|模型與本地選單核對結果不一致，沒有送出操作。)?"
+    r"(?:未能確認已返回角色首頁。|已返回角色首頁。)?"
+)
+PROGRESS_LINE = re.compile(
+    r"(?:已回到選單，完成第 |已完成 )[0-9]{1,5} 輪|已讀取 [0-9]{1,3} 個活動。|核對體力 [0-9]{1,4}/[0-9]{1,4} STP|"
+    r"(?:已綁定角色，)?(?:已同步角色首頁|未能讀取首頁數值，保留上次角色資料)(?:、主卡組和 SP 裝備|，部分裝備未能讀取，請重新同步)?"
+    r"。(?:看到 [0-9]{1,3} 個活動，核對到 [0-9]{1,3} 個難度。|保留上次活動紀錄。)"
+    rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。)?|"
+    rf"(?:{SCAN_WARNING}|未能完整核對活動，保留已確認的項目。)(?:保留上次活動紀錄。)?"
+)
+
+
+def _label(text):
+    if type(text) is str and len(text) <= 128 and (text in LABELS or PROGRESS_LINE.fullmatch(text)):
+        return text
+    return None
+
+
+def _choice(value, choices, default="unknown"):
+    return value if type(value) is str and value in choices else default
+
+
+def _counts(data, fields):
+    if type(data) is not dict:
+        return {}
+    return {k: data[k] for k in fields if type(data.get(k)) is int and 0 <= data[k] <= 2**31 - 1}
+
+
+def _summary(job):
+    data = job.detail if type(job.detail) is dict else {}
+    key = data.get("id")
+    stage = key if type(key) is str and (key in CATALOGUE or re.fullmatch(r"(scan|evt)-[a-f0-9]{24}", key)) else None
+    return dict(job_id=str(job.pk), active=job.active, updated=job.updated, id=stage,
+                action=_choice(job.action, {"refresh", "run", "preview", "link", "sync", "events"}),
+                result=_choice(job.result, {"pending", "running", "success", "stopped", "incomplete", "error"}),
+                phase=_choice(data.get("phase", "check"), JOB_PHASES), **_counts(data, ("count", "done")))
+
+
+def _log(job):
+    data = job.detail if type(job.detail) is dict else {}
+    result = dict(**_summary(job), created=job.created, message=_label(data.get("message")),
+                  **_counts(data, ("seconds", "sent", "verified", "victories", "activityCount", "tierCount")))
+    # Missing fields on earlier scans mean unknown, never zero or complete.
+    if type(data.get("scanPartial")) is bool:
+        result["scanPartial"] = data["scanPartial"]
+    if "scanStage" in data:
+        result["scanStage"] = _choice(data["scanStage"], {
+            "home", "event_list", "collab", "difficulty", "return_home", "done"})
+    events = data.get("events")
+    result["events"] = [
+        dict(text=_label(e.get("text")), tone=_choice(e.get("tone"), {"normal", "good", "warn"}, "normal"),
+             **_counts(e, ("t",))) for e in (events[-70:] if type(events) is list else []) if type(e) is dict
+    ]
+    route = data.get("route")
+    if type(route) is dict:
+        result["route"] = dict(cue=_choice(route.get("cue"), HANDLERS),
+                               handler=_choice(route.get("handler"), GROUPS),
+                               source=_choice(route.get("source"), {"local", "memory", "vision", "verified"}),
+                               motion=_choice(route.get("motion"), {"new", "moving", "steady"}),
+                               **_counts(route, ("frames", "span", "epoch", "dropped")))
+    result["routes"] = _counts(data.get("routes"), ("local", "recovery", "memory", "vision", "verified"))
+    return result
+
+
+def _incidents(jobs):
+    if not settings.CLOUD:
+        return ScreenIncident.objects.none()
+    return ScreenIncident.objects.filter(job_id__in=jobs.values("pk"))
+
+
+def _history(jobs):
+    # Prioritize retained images so intervening withheld frames cannot displace
+    # a retrievable screenshot. Never load the binary column in a log query.
+    rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
+        "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
+    incidents = []
+    for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
+        row["incident_id"] = row.pop("id")
+        row["phase"] = normalize_phase(row["phase"])
+        decisions = row["decisions"]
+        recent = decisions[-10:] if type(decisions) is list else []
+        row["decisions"] = [safe for d in recent if (safe := sanitize_decision(d))]
+        incidents.append(row)
+    return dict(incidents=incidents, moreIncidents=len(rows) > MAX_IMAGES)
 
 
 def _admin(request):
@@ -38,6 +159,11 @@ def _game(request, game_id):
     if not tenant:
         raise HTTPException(404, "Unknown game")
     return tenant
+
+
+def _jobs(request, job_id):
+    tenants = visible(_admin(request)).filter(enabled=True).exclude(pk__in=pending_removals().values("pk"))
+    return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
 def tools():
@@ -67,21 +193,71 @@ def tools():
 
     @service.get("/characters/{game_id}/progress", operation_id="get_progress")
     def progress(request: Request, game_id: UUID):
-        """Read the last job, stage and completed round count. No input or gameplay actions."""
+        """Read the latest job_id for get_job_log, stage and completed round count."""
         close_old_connections()
         try:
             t = _game(request, game_id)
             job = t.jobs.only("detail", "action", "active", "result", "updated").first()
             if not job:
                 return {"active": False}
-            phase = job.detail.get("phase", "check")
-            return {"active": job.active, "action": job.action, "result": job.result,
-                    "phase": PHASES.get(phase, phase), "updated": job.updated,
-                    **{key: job.detail.get(key) for key in ("id", "count", "done")}}
+            progress = _summary(job)
+            progress["phase"] = PHASES.get(progress["phase"], progress["phase"])
+            return progress
+        finally:
+            close_old_connections()
+
+    @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
+    def job_log(request: Request, job_id: UUID):
+        """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
+        10 recent decisions per incident. Null messages were withheld. Use has_image to find retained images."""
+        close_old_connections()
+        try:
+            jobs = _jobs(request, job_id)
+            job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
+            if not job:
+                raise HTTPException(404, "Unknown job")
+            return {**_log(job), **_history(jobs)}
+        finally:
+            close_old_connections()
+
+    @service.get("/jobs/{job_id}/incidents/{incident_id}", operation_id="get_job_screenshot")
+    def screenshot(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
+        """Read one retained, masked incident image using its job_id and incident_id from get_job_log."""
+        close_old_connections()
+        try:
+            rows = _incidents(_jobs(request, job_id)).filter(_has_image(), pk=incident_id)
+            raw = rows.values_list("screenshot", flat=True).first()
+            if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
+                raise HTTPException(404, "No retained image")
+            return ImageContent(type="image", mimeType="image/jpeg", data=b64encode(raw).decode("ascii"))
         finally:
             close_old_connections()
 
     return service
+
+
+class _ReadMCP(FastApiMCP):
+    async def _execute_api_tool(self, client, tool_name, arguments, operation_map, http_request_info=None):
+        # fastapi-mcp interpolates path parameters before FastAPI validates
+        # them. Reject alternate paths and query strings before dispatch.
+        if tool_name not in READ_TOOLS or set(arguments) != {p["name"] for p in operation_map[tool_name]["parameters"]}:
+            raise ValueError("Invalid read request")
+        arguments = arguments.copy()
+        for key, value in arguments.items():
+            if key == "incident_id":
+                if type(value) is not int or not 1 <= value < 2**63:
+                    raise ValueError("Invalid incident ID")
+            else:
+                try:
+                    arguments[key] = str(UUID(value))
+                except (ValueError, TypeError, AttributeError):
+                    raise ValueError("Invalid ID") from None
+        result = await super()._execute_api_tool(client, tool_name, arguments, operation_map, http_request_info)
+        # The adapter represents every HTTP response as text. Restore the
+        # typed MCP image only after the authenticated private route succeeds.
+        if tool_name == "get_job_screenshot":
+            return [ImageContent.model_validate_json(result[0].text)]
+        return result
 
 
 def build():
@@ -91,8 +267,8 @@ def build():
     service = tools()
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=service, raise_app_exceptions=False),
                                trust_env=False, base_url="http://drapo.internal", timeout=10)
-    adapter = FastApiMCP(service, http_client=client, name="Drapo", include_operations=list(READ_TOOLS),
-                         headers=["authorization"])
+    adapter = _ReadMCP(service, http_client=client, name="Drapo", include_operations=list(READ_TOOLS),
+                       headers=["authorization"])
     if {t.name for t in adapter.tools} != set(READ_TOOLS):
         raise RuntimeError("Unexpected MCP tool list")
     return adapter, client

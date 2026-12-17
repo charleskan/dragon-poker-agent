@@ -59,7 +59,7 @@ function updateNotice(){
 function cleanText(value,fallback=''){
   if(!value)return fallback
   if(isAdmin())return String(value)
-  return /vm[o0]s|clou[sd]|adb|Google|worker|android|gemini|費用|餘額|日租|租用|供應商|收費|扣費|計費|扣款|雲端|手機|裝置|電源|開機|關機|US\$|租戶/i.test(value)?fallback:String(value)
+  return /vm[o0]s|clou[sd]|adb|Google|worker|android|gemini|jev|open\s*router|opencv|poker engine|記憶命中|視覺記憶|模型|判讀|費用|餘額|日租|租用|供應商|收費|扣費|計費|扣款|雲端|手機|裝置|電源|開機|關機|US\$|租戶/i.test(value)?fallback:String(value)
 }
 function showToast(msg,fail=false){
   clearTimeout(toastTimer)
@@ -434,7 +434,10 @@ async function applySnapshot(data,source){
     if(done?.action==='events')store.filter='event'
     render()
     if(waitingForEdit?.isConnected)resumeEdit(fresh)
-    if(done)showToast(cleanText(done.message,logTitle(done)+' · '+(results[done.result]||'已結束')),done.result==='error'||done.result==='incomplete')
+    if(done){
+      const {message,partial}=logSummary(done)
+      showToast(partial?'部分完成 · '+message:message||logTitle(done)+' · '+(results[done.result]||'已結束'),done.result==='error'||done.result==='incomplete')
+    }
     return
   }
   const changed=!same(j,before)
@@ -734,7 +737,8 @@ async function launch(action,revision=current().revision,form=null,item=null){
     if(inDialog===modal.querySelector('form'))dismiss()
     if(!result.active){
       await enter(g.id,'farm',{same:true,keep:true})
-      return showToast(cleanText(result.message,'已完成檢查。'),result.result==='error')
+      const {message,partial}=logSummary(result)
+      return showToast(partial?'部分完成 · '+message:message||'已完成檢查。',result.result==='error')
     }
     if(item&&pending===item)item.job=result.job
     g.active=result
@@ -1055,14 +1059,23 @@ async function handle(b){
       render()
       return $('[data-act="log-filter"][aria-pressed="true"]')?.focus({preventScroll:true})
     case 'log':return logDetail(g.history.find(j=>j.job===d.job))
+    case 'copy-log-id':{
+      const id=b.closest('.log-id')?.querySelector('code')
+      if(!id?.textContent)return
+      try{await navigator.clipboard.writeText(id.textContent);b.textContent='已複製'}
+      catch{
+        window.getSelection()?.selectAllChildren(id)
+        throw new Error('已選取紀錄 ID，請手動複製。')
+      }
+      return
+    }
     case 'pool-revoke':
       return popup('刪除引繼資料',hint('將停止自動登入並刪除已保存的引繼資料。遊戲角色仍然存在，請先確認你能自行登入。','warn'),'撤銷並刪除','pool-revoke')
     case 'recover-sync':case 'recover-grass':{
       if(!g.poolOwner||g.active||!g.paused||!g.recoverable)return
       const run=act==='recover-grass'
-      return popup('接續原機 · '+g.character,`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
-        <p>只會接回上次的裝置，不會重新還原或另行租機。核對角色後${run?'會刷初始草原 1 輪，預計消耗 9 STP，只出牌。':'只會同步，不會出發。'}</p>
-        ${controllerNotice()}`,run?'接續並刷 1 輪':'接續並同步',act)
+      return popup('接續綁定 · '+g.character,`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
+        <p>只會接續上次未完成的綁定。核對角色後${run?'會刷初始草原 1 輪，預計消耗 9 STP，只出牌。':'只會同步，不會出發。'}</p>`,run?'接續並刷 1 輪':'接續並同步',act)
     }
     case 'pool-pause':case 'pool-resume':
       await api(path(g.id,'pool'),{action:act==='pool-pause'?'pause':'resume',revision:g.revision})

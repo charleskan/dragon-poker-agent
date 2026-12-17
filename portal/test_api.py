@@ -196,9 +196,12 @@ class FastAPIWeb(TransactionTestCase):
         self.assertEqual(result.status_code, 200)
         self.assertIn("tools", result.json()["result"]["capabilities"])
         available = self.rpc(token, "tools/list").json()["result"]["tools"]
-        self.assertEqual({t["name"] for t in available}, {"list_characters", "get_progress", "list_stages"})
+        self.assertEqual({t["name"] for t in available}, {"list_characters", "get_progress", "list_stages",
+                                                          "get_job_log", "get_job_screenshot"})
         for tool in available:
             name = tool["name"]
+            if name in ("get_job_log", "get_job_screenshot"):
+                continue  # Dedicated diagnostics tests provide jobs with and without images.
             args = {} if name == "list_characters" else {"game_id": str(self.t.pk)}
             result = self.rpc(token, "tools/call", {"name": name, "arguments": args}).json()["result"]
             self.assertFalse(result.get("isError"), name)
@@ -208,7 +211,7 @@ class FastAPIWeb(TransactionTestCase):
                 self.assertNotIn(private, text)
         self.assertEqual(Job.objects.count(), 0)
 
-    def test_token_invalidation(self):
+    def test_token_replacement_revocation_and_logout(self):
         self.sign_in("owner")
         first = self.issue().json()["token"]
         second = self.issue().json()["token"]
@@ -216,17 +219,23 @@ class FastAPIWeb(TransactionTestCase):
         self.assertTrue(self.issue("revoke").json()["revoked"])
         self.assertEqual(self.rpc(second, "tools/list").status_code, 401)
         third = self.issue().json()["token"]
-        self.web.post("/api/logout", json={})
+        self.assertEqual(self.web.post("/api/logout", json={}).status_code, 200)
+        self.web.cookies.clear()
+        self.assertEqual(self.rpc(third, "tools/list").status_code, 200)
+        self.sign_in("owner")
+        self.assertTrue(self.issue("revoke").json()["revoked"])
         self.assertEqual(self.rpc(third, "tools/list").status_code, 401)
 
-    def test_token_expiration_and_demotion_without_browser_cookies(self):
+    def test_token_survives_session_expiry_but_not_demotion(self):
         self.sign_in("owner")
-        token = self.issue().json()["token"]
+        issued = self.issue().json()
+        self.assertIsNone(issued["expires"])
+        token = issued["token"]
         self.web.cookies.clear()
         self.assertEqual(self.rpc(token, "tools/list").status_code, 200)
-        future = timezone.now() + timedelta(hours=2)
-        with patch("portal.mcp_access.timezone.now", return_value=future):
-            self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+        future = timezone.now() + timedelta(days=90)
+        with patch("django.utils.timezone.now", return_value=future):
+            self.assertEqual(self.rpc(token, "tools/list").status_code, 200)
         self.owner.is_superuser = False
         self.owner.save()
         self.assertEqual(self.rpc(token, "tools/list").status_code, 401)

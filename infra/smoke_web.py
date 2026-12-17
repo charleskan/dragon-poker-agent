@@ -68,7 +68,8 @@ def check_mcp():
     assert "tools" in call("/mcp", rpc, custom=client)["result"]["capabilities"]
     rpc.update(method="tools/list", params={})
     tools = call("/mcp", rpc, custom=client)["result"]["tools"]
-    assert {t["name"] for t in tools} == {"list_characters", "list_stages", "get_progress"}
+    assert {t["name"] for t in tools} == {"list_characters", "list_stages", "get_progress",
+                                             "get_job_log", "get_job_screenshot"}
     rpc.update(method="tools/call", params={"name": "list_characters", "arguments": {}})
     result = call("/mcp", rpc, custom=client)["result"]
     assert not result.get("isError") and "Example" in result["content"][0]["text"]

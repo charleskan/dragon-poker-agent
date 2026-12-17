@@ -1,8 +1,10 @@
 # Dragon Poker 日版 PvE 助手
 
-[開啟控制台](https://drapo-web-481892049079.asia-northeast1.run.app/) · [玩家操作、管理及 MCP 設定](CONSOLE.md)
+[開啟控制台](https://drapo-web-481892049079.asia-northeast1.run.app/) · [玩家操作](CONSOLE.md#玩家) · [管理員指南](CONSOLE.md#管理員) · [MCP 唯讀查詢](CONSOLE.md#mcp-唯讀查詢)
 
-正式控制台使用 FastAPI、Uvicorn、PostgreSQL 與 SSE。玩家在控制台完成引繼、選關及刷關。管理員可另外設定權限，或建立唯讀 MCP 連線。
+玩家在控制台完成引繼後即可[掃描活動](CONSOLE.md#掃描活動)、選關及刷關。掃描顯示「部分完成」時，已核對的難度仍可使用。需要協助時，打開「紀錄」裡的該次工作，複製「紀錄 ID」交給管理員。
+
+管理員可設定成員權限，或透過 MCP [用紀錄 ID 診斷工作](CONSOLE.md#用紀錄-id-診斷工作)。舊版短期權杖須重新發行。
 
 要用私人 Console、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。這條路線會按角色從空白記憶開始學習，不需要上載 Mac 的私人範本。
 

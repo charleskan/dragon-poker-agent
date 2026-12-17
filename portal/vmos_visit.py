@@ -1,6 +1,8 @@
 """VMOS handoff and resume with bounded, verified UI operations."""
 import asyncio
 from base64 import b64encode
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import re
 import secrets
 import time
@@ -82,6 +84,18 @@ def event_menu(image):
         return None
 
 
+@dataclass(frozen=True)
+class _EventEntry:
+    """A local read of one public navigation control. No stage or departure action."""
+    cue: str
+    action: str
+    target: tuple
+    event: tuple
+    heading: tuple
+    button: tuple
+    labels: Labels = field(compare=False, repr=False)
+
+
 class VmosLabels(Labels):
     detail = None
 
@@ -89,6 +103,40 @@ class VmosLabels(Labels):
         if seen(self.image, "home"):
             return {"dungeon": (88, 966), "special": SPECIAL, "cards": (225, 1145)}
         return super().home()
+
+    def _heading(self, cue, jp, point=None):
+        if cue == "event_list":
+            rows = [r for r in self.clear if 50 <= point[1] + 96 - r["y"] <= 86
+                    and 100 <= r["x"] < 300 and jp in r["text"]]
+        else:
+            rows = [r for r in self.clear if 100 <= r["y"] < 254 and jp in r["text"]]
+        if len(rows) == 1:
+            row, = rows
+            name = re.split(r"ダン[ジシ]ョン", row["text"])[-1].strip("・！!")
+            if name == jp:
+                return row["x"], row["y"], row["w"], row["h"]
+
+    def event_page(self, cue, context):
+        if cue == "collab":
+            return bool(context and self._heading(cue, context))
+        return super().event_page(cue, context)
+
+    def event(self, jp, until, context):
+        # Reuse the dated, unique banner and red ダンジョンへ checks from Labels.
+        link = super().event(jp, until, context)
+        if not link:
+            return None
+        heading = self._heading(link.cue, jp, link.target)
+        if not heading:
+            return None
+        button = ()
+        if link.cue == "collab":
+            controls = [r for r in self.clear if ENTRANCE.fullmatch(r["text"])]
+            if len(controls) != 1:
+                return None
+            row, = controls
+            button = row["text"], row["x"], row["y"], row["w"], row["h"]
+        return _EventEntry(link.cue, link.action, link.target, (jp, until), heading, button, self)
 
 
 def _event_labels(image, rows, cue):
@@ -127,6 +175,7 @@ def _event_labels(image, rows, cue):
 class VmosVisit(CloudVisit):
     tier_offset = 17
     _home_frame = None
+    _opened_event = None
 
     async def __call__(self, phone, args, stop):
         budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
@@ -471,7 +520,52 @@ class VmosVisit(CloudVisit):
         frame, self._home_frame = self._home_frame, None
         if frame is None:
             raise Unrecognized("未能確認角色首頁，沒有開啟活動。")
+        self._opened_event = None
         self.tap(frame, SPECIAL)
+        self.pause(2)
+
+    def move_verified(self, frame, menu):
+        stage = getattr(self, "scan_stage", None)
+        if stage not in ("event_list", "collab", "difficulty") and not isinstance(menu, _EventEntry):
+            return super().move_verified(frame, menu)
+        if (not isinstance(menu, _EventEntry) or menu.cue != stage or frame.image is not menu.labels.image
+                or (menu.cue, menu.action) not in (("event_list", "collab"), ("collab", "difficulty"))
+                or (stage == "collab" and self._opened_event != menu.event)
+                or frame.seq != self.sequence or frame.captured is None
+                or not 0 <= time.monotonic() - frame.captured <= 8):
+            raise Unrecognized("未能核對活動入口，沒有點擊。")
+
+        def verify_page(f):
+            if not self.identity.owns(f.image):
+                raise UnsafeMenu("無法核對活動所屬角色。")
+            if not _event_footer(f.image):
+                raise Unrecognized("未能核對活動選單或首頁按鈕。")
+
+        jp, until = menu.event
+        verify_page(frame)
+        self.note_menu_frame(frame, menu.labels, stage)
+        self.note(frame, stage, (menu.action, *menu.target))
+        self.pause(.35)
+        follow, labels = self.screen()
+        verify_page(follow)
+        current = labels.event(jp, until, jp + until)
+        if current != menu or datetime.fromisoformat(until) <= datetime.now(timezone.utc):
+            # No entry tap has been attempted. Only a separately verified Home
+            # action is safe when the same event's control has moved or vanished.
+            if ((current and current.cue == stage) or
+                    (stage == "collab" and labels.event_page(stage, jp))):
+                self.note_menu_frame(follow, labels, stage)
+                self._scan_failure("menu_changed")
+                self.return_from_event(follow, labels, stage, jp)
+                self.scan_home = True
+            raise Unrecognized("選單已變更，沒有繼續操作。")
+        self.note_menu_frame(follow, labels, stage)
+        self.note(follow, stage, (menu.action, *menu.target))
+        self.stable()
+        self.tap(follow, current.target)
+        self._opened_event = menu.event if stage == "event_list" else None
+        self.last_action = menu.action
+        self.window.reset(time.monotonic())
         self.pause(2)
 
     def return_from_event(self, frame, labels, cue, context):
@@ -481,7 +575,10 @@ class VmosVisit(CloudVisit):
             if not _event_footer(f.image):
                 return False
             page = page or _event_labels(f.image, recognize(f.image), cue)
-            return page.event_page(cue, context)
+            if not page.event_page(cue, context):
+                return False
+            self.note_menu_frame(f, page, cue)
+            return True
 
         if not verified(frame, labels):
             raise Unrecognized("未能核對活動選單或首頁按鈕。")

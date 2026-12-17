@@ -1,6 +1,6 @@
 # Drapo 私人雲端部署
 
-[正式站操作及 MCP](../CONSOLE.md) · [管理員授權及引繼](VMOS.md)
+[正式站操作](../CONSOLE.md) · [管理員授權及引繼](VMOS.md) · [MCP 唯讀診斷](../CONSOLE.md#用紀錄-id-診斷工作)
 
 專案固定為 `drapo-prod-12345`，編號 `481892049079`。Web 和共用 Worker 在東京，Neon Free PostgreSQL 在新加坡。GitHub 使用 OIDC 短期身分。指定擁有人更新 `main` 會觸發自動部署。PR 檢查和一次性設定不會部署。部署只設定服務及工作，不執行 Worker 或開手機。
 
@@ -96,7 +96,15 @@ gcloud iam workload-identity-pools providers update-oidc github \
 - Web 啟動時透過 PostgreSQL advisory lock 執行 Django migrations，完成後才接受連線。Web 在專用專案獲授 `run.jobs.run`，程式只呼叫固定的 `drapo-worker`，不能覆寫 Job 參數。此角色套用在專案層級，請避免在同一專案建立無關 Job。
 - Web 不會直接連 Clousd 或 VMOS。讀取可用裝置會喚起 Worker，只回傳過濾後的清單。工作、停止指令和心跳經 PostgreSQL 傳遞。單次執行最多同時服務四部手機，沒有待辦時退出，不會定時開機。保留既有的六小時 Job 時限，提前兩分鐘預留清理時間。中斷的工作不會自動重送，請在 Clousd 核對電源。
 
+## 管理員 MCP 診斷
+
+升級後，原有短期權杖須到「個人帳號 → MCP 連線」重新產生，並更新用戶端。每位管理員只有一枚有效權杖，不自動到期，登出不影響使用。手動撤銷、重發、帳號停用、失去管理權限或更改密碼都會令舊權杖失效。詳見[連線與撤銷權杖](../CONSOLE.md#連線與撤銷權杖)。
+
+只有管理員可使用 [MCP 唯讀工具](../portal/mcp_server.py)。用「紀錄 ID」作為工作 UUID，也可從 `get_progress(game_id)` 取得最近一筆 `job_id`。以 `get_job_log(job_id)` 查看該工作及截圖可用狀態。只有已遮罩且未過期的圖片才可經 `get_job_screenshot(job_id, incident_id)` 讀取，最長 7 天。無法安全截圖時只保留事件分類。詳見[紀錄 ID 查詢步驟](../CONSOLE.md#用紀錄-id-診斷工作)。
+
 ## 選單如何學習
+
+[VMOS 活動掃描](VMOS.md#掃描活動)在本機連續兩次核對同一角色、活動和入口後，直接按該頁的安全位置。已核對的頁面略過下述選單分類，無須再取得外部模型同意。
 
 Worker 先檢查遊戲前景、角色、時序和畫面穩定性，再從指定標籤區域計算梯度方向直方圖向量，按角色和情境比對 [Neon PostgreSQL 內的選單記憶](../portal/visual_memory.py)。沒有匹配記錄時，Worker 才透過 [VisionAgent](VMOS.md#vmos-畫面判讀) 把裁剪後的選單標籤和容許的類別交給 Gemini 4 Neon。
 

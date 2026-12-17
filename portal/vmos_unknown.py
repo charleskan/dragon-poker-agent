@@ -15,7 +15,12 @@ from .vmos_observer import observe_menu
 
 def _public(image, identity):
     image = normalize(image)
-    if not identity.owns(image) or rectangles(image):
+    return _public_content(image) if identity.owns(image) else None
+
+
+def _public_content(image):
+    """Check a normalized frame only after the caller has established ownership."""
+    if rectangles(image):
         return None
     # Inspect only on device. No label text is a prompt, trace or screenshot caption.
     text = "".join(clean(row["text"]) for row in recognize(image))

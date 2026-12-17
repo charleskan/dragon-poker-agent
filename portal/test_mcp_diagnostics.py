@@ -1,0 +1,170 @@
+"""Exercise the stateless MCP transport with synthetic historical jobs."""
+from base64 import b64encode
+from datetime import timedelta
+import json
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from fastapi.testclient import TestClient
+
+from . import api
+from .models import Job, ScreenIncident
+from .screen_log import IMAGE_TTL, MAX_IMAGES, MAX_IMAGE_BYTES
+from .tests import FAST, STRONG, fixtures, send
+
+
+ORIGIN = "https://testserver"
+JPEG = b"\xff\xd8\xffmasked-frame\xff\xd9"
+IMAGE_DATA = b64encode(JPEG).decode("ascii")
+
+
+@override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)
+class MCPDiagnostics(TransactionTestCase):
+    def setUp(self):
+        fixtures(self)
+        self.owner.set_password(STRONG)
+        self.owner.save()
+        self.admin.force_login(self.owner)
+        token = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.web = self.enterContext(TestClient(api.create_app(), base_url=ORIGIN))
+        self.web.headers.update({"Authorization": "Bearer " + token, "Origin": ORIGIN,
+                                 "Accept": "application/json, text/event-stream"})
+        self.job = Job.objects.create(tenant=self.t, actor=self.u, action="events", result="incomplete",
+                                      active=False, options={"password": "PRIVATE"}, execution="PRIVATE",
+                                      detail={"phase": "off", "seconds": 56, "id": "grass", "count": 1, "done": 0,
+                                              "message": "未能核對活動清單，保留上次活動紀錄。",
+                                              "events": [{"t": 42, "text": "未能完整核對活動，保留已確認的項目。",
+                                                          "tone": "warn", "raw": "PRIVATE"}]})
+        self.job_id = str(self.job.pk)
+        self.incident = ScreenIncident.objects.create(job=self.job, phase="events", screenshot=JPEG)
+
+    def rpc(self, name, **arguments):
+        return self.web.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                          "params": {"name": name, "arguments": arguments}})
+
+    def read(self, name, **arguments):
+        result = self.rpc(name, **arguments).json()["result"]
+        self.assertFalse(result.get("isError"), result)
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertNotIn(IMAGE_DATA, str(result))
+        return json.loads(result["content"][0]["text"])
+
+    def denied(self, name, **arguments):
+        with patch("fastapi_mcp.server.logger.exception"):
+            result = self.rpc(name, **arguments).json()["result"]
+        self.assertTrue(result["isError"])
+        self.assertNotIn(IMAGE_DATA, str(result))
+        self.assertNotIn("PRIVATE", str(result))
+
+    def test_historical_job_id_and_image_content(self):
+        progress = self.read("get_progress", game_id=str(self.t.pk))
+        self.assertEqual(progress["job_id"], self.job_id)
+        Job.objects.create(tenant=self.t, actor=self.u, action="sync")
+        data = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(data["result"], "incomplete")
+        self.assertEqual(data["message"], self.job.detail["message"])
+        self.assertEqual(data["seconds"], 56)
+        self.assertNotIn("scanPartial", data)
+        self.assertEqual(data["events"], [dict(t=42, tone="warn", text=self.job.detail["events"][0]["text"])])
+        incident, = data["incidents"]
+        self.assertTrue(incident["has_image"])
+        self.assertEqual(incident["incident_id"], self.incident.pk)
+        result = self.rpc("get_job_screenshot", job_id=self.job_id, incident_id=incident["incident_id"]).json()["result"]
+        self.assertEqual(result["content"], [{"type": "image", "data": IMAGE_DATA, "mimeType": "image/jpeg"}])
+        self.assertEqual(self.web.get(f"/jobs/{self.job_id}/log").status_code, 404)
+
+    def test_replays_only_known_labels_and_typed_metrics(self):
+        self.job.detail.update(
+            phase="PRIVATE", message="未能核對活動難度頁。PRIVATE", target="PRIVATE", power="PRIVATE",
+            id="PRIVATE", scanStage="event_list", scanPartial=True, activityCount=2, tierCount=3,
+            done=True, verified="PRIVATE", events=[None, {"t": 0, "text": "正在核對活動清單"},
+                                                   {"t": "PRIVATE", "tone": "PRIVATE", "text": "PRIVATE"}],
+            route={"cue": "event_list", "handler": "events", "motion": "PRIVATE", "frames": 2, "secret": "PRIVATE"},
+            routes={"vision": 1, "memory": 2, "verified": 0, "local": 4, "recovery": 0, "other": "PRIVATE"})
+        self.job.save()
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(
+            phase="PRIVATE", decisions=[None, {"model": "PRIVATE", "action": "stop", "outcome": "rejected",
+                                               "reason": "PRIVATE", "timestamp": "PRIVATE", "raw": "PRIVATE"}])
+        data = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual((data["scanStage"], data["scanPartial"], data["activityCount"], data["tierCount"]),
+                         ("event_list", True, 2, 3))
+        self.assertEqual((data["route"]["cue"], data["route"]["frames"]), ("event_list", 2))
+        self.assertEqual(data["routes"], dict(vision=1, memory=2, verified=0, local=4, recovery=0))
+        self.assertIsNone(data["message"])
+        self.assertIsNone(data["id"])
+        self.assertNotIn("done", data)
+        self.assertEqual(data["events"][0]["text"], "正在核對活動清單")
+        self.assertIsNone(data["events"][1]["text"])
+        decision, = data["incidents"][0]["decisions"]
+        self.assertEqual((decision["action"], decision["reason"]), ("stop", "invalid"))
+
+    def test_scan_diagnostics_keep_safe_warning_and_classified_incident(self):
+        warning = "未能核對活動詳情或地下城入口。模型與本地選單核對結果不一致，沒有送出操作。未能確認已返回角色首頁。"
+        message = "已同步角色首頁。看到 2 個活動，核對到 1 個難度。" + warning
+        self.job.detail.update(message=message, scanPartial=True, scanStage="collab",
+                               events=[{"t": 23, "text": warning, "tone": "warn"}])
+        self.job.save()
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(
+            phase="collab", decisions=[{"model": "local", "action": "stop", "outcome": "stopped",
+                                         "reason": "model_disagreement", "raw": "PRIVATE"}])
+        data = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(data["message"], message)
+        self.assertEqual(data["events"][0]["text"], warning)
+        incident, = data["incidents"]
+        self.assertEqual(incident["phase"], "collab")
+        self.assertEqual(incident["decisions"][0]["reason"], "model_disagreement")
+
+    def test_no_cross_job_or_unscoped_reads(self):
+        for tenant in (self.t, self.other):
+            other = Job.objects.create(tenant=tenant, actor=self.u, action="run")
+            self.denied("get_job_screenshot", job_id=str(other.pk), incident_id=self.incident.pk)
+        self.denied("get_job_log", job_id=str(uuid4()))
+        self.denied("get_job_log", job_id=self.job_id, include_options=True)
+        self.denied("get_job_log", job_id=f"{self.job_id}/incidents/{self.incident.pk}?")
+        for invalid in (0, -1, 2**63, True):
+            self.denied("get_job_screenshot", job_id=self.job_id, incident_id=invalid)
+        for handover in ({"removed": True}, {"pool": {"removing": True}}):
+            self.t.handover = handover
+            self.t.save()
+            self.denied("get_job_log", job_id=self.job_id)
+            self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+        self.t.handover, self.t.enabled = {}, False
+        self.t.save()
+        self.denied("get_job_log", job_id=self.job_id)
+        self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+
+    def test_image_retention_and_integrity_checked_on_each_read(self):
+        row = ScreenIncident.objects.filter(pk=self.incident.pk)
+        now = timezone.now()
+        for created in (now - IMAGE_TTL, now + timedelta(hours=1)):
+            row.update(created=created)
+            log = self.read("get_job_log", job_id=self.job_id)
+            self.assertFalse(log["incidents"][0]["has_image"])
+            self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+        for image in (None, b"PRIVATE", b"\xff\xd8\xff" + bytes(MAX_IMAGE_BYTES) + b"\xff\xd9"):
+            row.update(created=now, screenshot=image)
+            self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+
+    def test_bounded_history_keeps_available_images(self):
+        ScreenIncident.objects.bulk_create([ScreenIncident(job=self.job, phase="sync", decisions=[{}] * 18)
+                                            for _ in range(MAX_IMAGES + 1)])
+        data = self.read("get_job_log", job_id=self.job_id)
+        self.assertTrue(data["moreIncidents"])
+        self.assertEqual(len(data["incidents"]), MAX_IMAGES)
+        self.assertEqual(len(data["incidents"][0]["decisions"]), 10)
+        self.assertEqual(data["incidents"][-1]["incident_id"], self.incident.pk)
+
+    @override_settings(CLOUD=False)
+    def test_local_log_excludes_cloud_screens(self):
+        self.assertEqual(self.read("get_job_log", job_id=self.job_id)["incidents"], [])
+        self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+
+    def test_admin_rights_rechecked_for_both_reads(self):
+        self.owner.is_superuser = False
+        self.owner.save()
+        self.assertEqual(self.rpc("get_job_log", job_id=self.job_id).status_code, 401)
+        response = self.rpc("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(IMAGE_DATA, response.text)

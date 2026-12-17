@@ -12,12 +12,18 @@ IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 PHASES = frozenset(("transfer", "login", "download", "home", "everyone", "areas", "stage",
-                    "confirm", "battle", "results", "return", "menu", "sync", "events", "unknown"))
+                    "confirm", "battle", "results", "return", "menu", "sync", "events", "unknown",
+                    "event_list", "collab", "difficulty", "return_home"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
 ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan"))
 OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed"))
 REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unavailable", "invalid",
-                     "stale", "duplicate", "cancelled", "no_action", "blocked", "unknown", "limit"))
+                     "stale", "duplicate", "cancelled", "no_action", "blocked", "unknown", "limit",
+                     "menu_unverified", "menu_changed", "model_disagreement", "unconfirmed_input",
+                     "incomplete_tiers", "no_recognized_action", "home_unverified", "stp_unverified",
+                     "stp_unavailable", "cost_changed", "clear_unverified", "quest_closed", "defeat",
+                     "session_conflict", "login_unavailable", "unknown_screen", "recovery_unverified",
+                     "stream_error", "setup_error", "worker_error", "profile_unverified"))
 
 
 def _enum(value, allowed, default):
@@ -107,6 +113,7 @@ class ScreenLog:
         except ValueError:
             self.job_id = None
         self.execution = execution
+        self.failed = False
         self.known()
 
     def known(self):
@@ -140,6 +147,22 @@ class ScreenLog:
                 older = ScreenIncident.objects.filter(job_id=self.job_id, screenshot__isnull=False).order_by("-id")
                 ScreenIncident.objects.filter(pk__in=older.values("pk")[MAX_IMAGES:]).update(screenshot=None)
         self._incident, self._phase, self._signature = row.pk, normalized, signature
+
+    def failure(self, phase, reason, image=None):
+        """Keep diagnostic failures out of the control path. Never fetch another frame."""
+        self.failed = True
+        try:
+            # Withheld observations must not inherit pixels from a previous
+            # failure in the same phase. unknown() merges matching frames.
+            if phase not in {"menu", "everyone", "areas", "stage", "confirm", "battle", "results",
+                             "return", "event_list", "collab", "difficulty", "return_home", "sync"}:
+                image = None
+            self.unknown(phase, image)
+            self.decision(model="local", action="stop", outcome="failed", reason=reason, called=False)
+        except Exception:
+            # A failing diagnostics store must never interrupt ADB cleanup or
+            # retry an input. No exception text (which can contain user data).
+            self.known()
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True):
         if not self._incident:

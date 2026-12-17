@@ -2,7 +2,7 @@
 'use strict'
 const {chromium}=require('playwright')
 const assert=require('node:assert/strict')
-const {randomBytes}=require('node:crypto')
+const {randomBytes,randomUUID}=require('node:crypto')
 const path=require('node:path')
 const base=process.env.DRAPO_ORIGIN
 assert.equal(process.env.DRAPO_TESTING,'1')
@@ -96,17 +96,36 @@ async function invite(owner,p,name,grants){
   return pwd
 }
 async function mcp(owner){
+  const viewport=owner.viewportSize()
   await click(owner,'account')
   await click(owner,'mcp')
   assert.equal(await owner.inputValue('#mcp-address'),base+'/mcp')
+  const info=await read(owner,'dialog')
+  assert.match(info,/get_job_log\(job_id\)/)
+  assert.match(info,/get_job_screenshot\(job_id, incident_id\)/)
+  assert.match(info,/長期有效，登出不影響使用/)
+  assert.match(info,/舊版短期權杖請重新產生/)
+  await layout(owner)
+  const issued=owner.waitForResponse(r=>r.url()===base+'/api/mcp/token')
   await click(owner,'issue-token')
+  assert.equal((await (await issued).json()).expires,null)
   await owner.waitForSelector('#mcp-token')
   const token=await owner.inputValue('#mcp-token')
   assert.ok(token.length>80)
+  await privateState(owner,[token])
+  await owner.setViewportSize({width:320,height:800})
+  await layout(owner)
   const rpc=()=>owner.request.post(base+'/mcp',{headers:{'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream'},
     data:{jsonrpc:'2.0',id:1,method:'tools/list',params:{}}})
   const tools=(await (await rpc()).json()).result.tools
-  assert.deepEqual(tools.map(t=>t.name).sort(),['get_progress','list_characters','list_stages'])
+  assert.deepEqual(tools.map(t=>t.name).sort(),['get_job_log','get_job_screenshot','get_progress','list_characters','list_stages'])
+  await click(owner,'dismiss')
+  await closed(owner)
+  await privateState(owner,[token])
+  await owner.setViewportSize(viewport)
+  await click(owner,'account')
+  await click(owner,'mcp')
+  assert.equal(await owner.locator('#mcp-token').count(),0)
   await click(owner,'revoke-token')
   await owner.waitForFunction(()=>document.querySelector('#mcp-result')?.textContent.includes('撤銷'))
   assert.equal((await rpc()).status(),401)
@@ -116,6 +135,7 @@ async function mcp(owner){
 const infra=/VMOS|Clousd|雲手機|餘額|費用|扣費|收費|租用|日租|供應商|遠端裝置|Google Play|US\$|Worker/i
 async function clean(p,consent=false){
   assert.doesNotMatch(await read(p,'body'),infra)
+  assert.doesNotMatch(await read(p,'body'),/Jev|Gemini|Open\s*Router|記憶命中|視覺記憶|OpenCV|Poker Engine|模型呼叫|判讀/i)
   assert.equal(await p.locator('input[type=checkbox]').count(),consent?1:0)
   if(consent){
     const notice=await read(p,'[data-form=new-account]')
@@ -309,6 +329,9 @@ async function screenIncidents(owner,player,viewer,id){
   await latest.locator('[data-act=incident-job]').click()
   await owner.getByText('此任務 · 1 次未知畫面 · 模型呼叫 2 次').waitFor()
   assert.equal(await rows.count(),1)
+  assert.equal(await read(owner,'.page.incidents .log-id code'),item.job)
+  assert.ok((await latest.innerText()).includes('事件 ID '+item.id))
+  await layout(owner)
   assert.deepEqual(images,[])
   const screenshot=owner.waitForResponse(r=>r.url()===base+item.image)
   await click(owner,'incident-image')
@@ -429,13 +452,24 @@ async function masterBackup(owner){
   assert.deepEqual((await call(owner,url))[1].master,summary.master)
   console.log('Master confirmation, required update, version retention, review and cleanup passed with simulated updates.')
 }
+async function copyLogId(p,expected){
+  assert.match(expected,/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i)
+  assert.equal(await read(p,'dialog .log-id code'),expected)
+  await p.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText:async value=>{window.__copiedLogId=value}
+  }}))
+  await click(p,'copy-log-id')
+  await p.locator('dialog [data-act=copy-log-id]:has-text("已複製")').waitFor()
+  assert.equal(await p.evaluate(()=>window.__copiedLogId),expected)
+  await p.evaluate(()=>{delete navigator.clipboard;delete window.__copiedLogId})
+}
 async function scanFeedback(p,game){
   // Simulate completed scans using the real snapshot listener and the detail response it reads.
   const url='/api/games/'+game,detail=(await call(p,url))[1],viewport=p.viewportSize()
   const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',locked:[4]}],keys:[]}
   const retained='掃描活動時未能確認難度，保留上次活動紀錄。'
-  const check=async(result,message,started)=>{
-    const job={action:'events',job:'scan-'+result,result,message,started,updated:'2026-01-01T12:02:00Z',seconds:1}
+  const check=async(result,message,started,extra={})=>{
+    const job={action:'events',job:randomUUID(),result,message,started,updated:'2026-01-01T12:02:00Z',seconds:1,...extra}
     const data={...detail,activities:scan,catalogue:detail.catalogue.filter(q=>!q.event),history:[job]}
     await p.route(base+url,route=>route.fulfill({json:data}),{times:1})
     await p.evaluate(job=>{
@@ -450,10 +484,34 @@ async function scanFeedback(p,game){
     assert.equal(await p.getAttribute('#stages [data-value=event]','aria-pressed'),'true')
     assert.equal(await p.locator('[data-act=run]').count(),0)
     await layout(p)
+    await clean(p)
+    return job.job
   }
-  await check('success','已掃描 1 個活動，核對到 0 個難度。','2026-01-01T12:00:00Z')
+  const start='2026-01-01T12:00:00Z'
+  await check('success','已掃描 1 個活動，核對到 0 個難度。',start,{scanPartial:false})
   assert.match(await read(p,'.plan'),/掃描完成，目前未有可刷的活動難度/)
+  const partial='已讀取活動，另有 1 個難度需要重新掃描。'
+  await check('success',partial,start,{scanPartial:true})
+  assert.match(await read(p,'.plan'),/部分完成/)
+  assert.ok((await read(p,'.plan')).includes(partial))
+  assert.doesNotMatch(await read(p,'.plan'),/掃描完成/)
+  assert.equal(await read(p,'.recent .badge.amber'),'部分完成')
+  await check('success','看到 2 個活動。未能確認已返回角色首頁。',start)
+  assert.match(await read(p,'.plan'),/部分完成.*未能確認已返回角色首頁/)
   await p.setViewportSize({width:320,height:800})
+  const warning='部分活動的難度仍待核對。'
+  const id=await check('success','已完成。',start,{events:[
+    {tone:'warn',text:warning,t:1},{tone:'warn',text:'Worker · Jev · Gemini · OpenRouter · 記憶命中',t:2}
+  ]})
+  assert.match(await read(p,'.plan'),/部分完成.*仍待核對/)
+  assert.equal(await read(p,'.recent .logmsg:visible'),warning)
+  await click(p,'log')
+  assert.equal(await read(p,'dialog .badge.amber'),'部分完成')
+  assert.ok((await read(p,'dialog')).includes(warning))
+  await copyLogId(p,id)
+  await layout(p)
+  await clean(p)
+  await click(p,'dismiss')
   await check('incomplete',retained,'2026-01-01T12:01:00Z')
   assert.ok((await read(p,'.plan')).includes(retained))
   assert.doesNotMatch(await read(p,'.plan'),/掃描完成/)
@@ -466,7 +524,7 @@ async function scanFeedback(p,game){
   await click(p,'dismiss')
   await p.setViewportSize(viewport)
   await p.evaluate(game=>enter(game,'farm'),game)
-  console.log('Completed scans with no playable difficulty and preserved results on failure passed.')
+  console.log('Completed, partial and failed scans, legacy warnings and mobile log ID copy passed.')
 }
 async function simulateGameUpdate(p,updateRequired){
   // Inject a change through the snapshot listener without touching the shared test database.
@@ -681,7 +739,10 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await click(p,'finish')
   await p.waitForSelector('.farm-grid')
   await tab(p,'history')
+  const jobId=await button(p,'log').getAttribute('data-job')
   await click(p,'log')
+  await copyLogId(p,jobId)
+  await layout(p)
   await clean(p)
   await click(p,'dismiss')
   const history=(await call(p,path))[1].history
@@ -744,6 +805,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await click(p,'dismiss')
   await p.locator('[data-act=category][data-value=event]').click()
   assert.ok(await button(p,'events').isDisabled())
+  await clean(p)
   await p.locator('#stages [data-act=category][data-value=normal]').click()
   assert.ok(await button(p,'run').isDisabled())
   await tab(p,'accounts')
@@ -754,19 +816,25 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   for(const act of ['run','sync'])assert.ok(await button(p,act).isEnabled())
   console.log('Game update notice preserves transfer inputs, blocks launches and clears on a new snapshot.')
   await scanFeedback(p,owned.id)
-  const disclosure=()=>read(p,'.plan .note:not(.warn)')
-  const notice=await disclosure()
-  assert.match(notice,/需要協助時.*OpenRouter.*遮蓋狀態列和角色名牌/)
-  assert.doesNotMatch(notice,/初始草原|1 輪|只出牌/)
+  await clean(p)
   assert.equal(await p.inputValue('#strategy'),'off')
   await p.locator('[data-act=count][data-n="3"]').click()
-  assert.equal(await disclosure(),notice)
+  await clean(p)
   await p.locator('[data-act=stage][data-id=green]').click()
-  assert.equal(await disclosure(),notice)
+  await clean(p)
   await p.locator('[data-act=count][data-n="1"]').click()
   await p.locator('[data-act=stage][data-id=grass]').click()
-  assert.equal(await disclosure(),notice)
-  console.log('The same disclosure applies across stages and round counts.')
+  await clean(p)
+  // Preview recovery confirmations for a paused account without submitting a task.
+  await p.evaluate(()=>{Object.assign(current(),{paused:true,recoverable:true});render()})
+  for(const action of ['recover-sync','recover-grass']){
+    await click(p,action)
+    assert.match(await read(p,'dialog'),/接續綁定/)
+    await clean(p)
+    await click(p,'dismiss')
+  }
+  await p.evaluate(id=>enter(id,'farm'),owned.id)
+  console.log('Player scan, farming and recovery confirmations stay free of technical diagnostics.')
   await click(p,'pool-pause')
   await p.waitForSelector('[data-act=pool-resume]')
   await click(p,'pool-resume')

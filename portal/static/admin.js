@@ -61,11 +61,12 @@ function localOptions(action){
 }
 function mcp(){
   if(!isAdmin())return
-  popup('MCP 連線',`<p>讓 MCP 用戶端唯讀查詢角色、關卡及進度。使用 HTTP 連線，將存取權杖填入 Bearer Token 欄位。</p>
+  popup('MCP 連線',`<p>管理員可透過 MCP 唯讀查詢角色、關卡、進度及任務紀錄。將權杖填入用戶端的 Bearer Token 欄位，請勿加進網址。</p>
     ${label('伺服器網址',`<input id="mcp-address" readonly value="${e(store.mcpEndpoint||location.origin+'/mcp')}">`)}
     ${button('copy','複製網址','copy','text-btn',pick('field','mcp-address'))}
+    <p class="fine">從「紀錄」複製紀錄 ID，用 <code>get_job_log(job_id)</code> 查詢任務。若有可用的截圖，再用 <code>get_job_screenshot(job_id, incident_id)</code> 讀取相應的遮罩截圖。</p>
     <div id="mcp-result" role="status"></div>
-    <p class="fine">權杖最長有效一小時，登出即失效。產生新權杖會立即取代這次登入的舊權杖。</p>
+    <p class="fine">權杖長期有效，登出不影響使用。重新產生、撤銷、停用帳號、取消管理員權限或更改密碼都會令舊權杖失效。舊版短期權杖請重新產生。</p>
     <div class="actions">${button('issue-token','產生權杖','key','primary')}${button('revoke-token','撤銷權杖','stop','danger')}</div>`)
 }
 async function mcpToken(action){
@@ -73,22 +74,22 @@ async function mcpToken(action){
   if(!box||!isAdmin())return
   const token=box.querySelector('[data-secret]')
   if(token)token.value=''
-  clearTimeout(modal.expiry)
   box.replaceChildren()
-  const data=await api('/api/mcp/token',{action})
+  const controls=$$('#dialog-form [data-act$="-token"]')
+  for(const control of controls)control.disabled=true
+  let data
+  try{data=await api('/api/mcp/token',{action})}
+  finally{for(const control of controls)control.disabled=false}
   if(!box.isConnected||!isAdmin())return
   if(action==='revoke'){
-    box.textContent='這次登入的權杖已撤銷。'
+    box.textContent='此帳號的權杖已撤銷。'
     return
   }
-  if(!data.token||!Number.isFinite(Date.parse(data.expires)))throw new Error('未收到有效的權杖，請重試。')
+  if(typeof data.token!=='string'||!data.token||data.expires!==null)throw new Error('未收到有效的長效權杖，請重試。')
   box.innerHTML=`${label('存取權杖','<input id="mcp-token" readonly autocomplete="off" data-secret>')}
     ${button('copy','複製權杖','copy','wide',pick('field','mcp-token'))}
-    ${hint('只顯示這一次。請勿分享或貼到對話。有效至 '+date(data.expires,true)+'。','warn')}`
+    ${hint('長效權杖只顯示這一次。請妥善保存，切勿分享或貼到對話。','warn')}`
   $('#mcp-token').value=data.token
-  modal.expiry=setTimeout(()=>{
-    if(box.isConnected){box.querySelector('[data-secret]').value='';box.textContent='權杖已到期。'}
-  },Math.max(0,Date.parse(data.expires)-Date.now()))
 }
 const powers={leased:'日租中',connecting:'連線中',stopped:'已關機',busy:'使用中',running:'運作中',starting:'開機中',unknown:'待核對',ready:'自管裝置就緒',attached:'已連接 ADB'}
 function phoneStatus(t){
@@ -387,12 +388,18 @@ function audit(){
 }
 const incidentPath='/api/admin/screen-incidents'
 const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式',areas:'選擇地區',stage:'選擇關卡',confirm:'出發確認',
-  return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',unknown:'未知階段'}
-const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀'}
+  return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',event_list:'活動清單',collab:'活動詳情',
+  difficulty:'選擇難度',return_home:'返回角色首頁',unknown:'未知階段'}
+const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷'}
 const incidentModels={'google/gemini-4-neon':'Gemini 4 Neon','typesafe/jev-1.16':'Jev 1.16',agent:'模型',local:'本機'}
 const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗'}
 const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
-  invalid:'回應無效',stale:'畫面已變更',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限'}
+  invalid:'回應無效',stale:'畫面已變更',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限',
+  menu_unverified:'未能核對選單',menu_changed:'選單已變更',model_disagreement:'模型判讀結果不一致',unconfirmed_input:'未能確認操作結果',
+  incomplete_tiers:'未能核對所有難度',no_recognized_action:'未能辨認可用操作',home_unverified:'未能確認角色首頁',stp_unverified:'未能核對體力',
+  stp_unavailable:'體力不足',cost_changed:'所需體力已變更',clear_unverified:'未能確認通關',quest_closed:'關卡已關閉',defeat:'戰敗',
+  session_conflict:'登入衝突',login_unavailable:'未能登入遊戲',unknown_screen:'未能辨認畫面',recovery_unverified:'未能確認恢復結果',
+  stream_error:'畫面串流異常',setup_error:'準備工作失敗',worker_error:'Worker 執行失敗',profile_unverified:'未能核對角色資料',unknown:'原因不明'}
 const incidentLabel=(labels,key,fallback)=>Object.hasOwn(labels,key)?labels[key]:fallback
 function decisionRow(d){
   // Show only known decision codes. Provider text can contain sensitive data.
@@ -414,7 +421,7 @@ function incidentRow(item,index,filtered){
       ${badge(incidentLabel(incidentPhase,item.phase,'未知階段'),'amethyst')}</div>
     <div>${rows.pop()||'<small>尚未有判斷結果</small>'}
       ${rows.length?`<details><summary>較早的判斷（${rows.length}）</summary>${rows.reverse().join('')}</details>`:''}</div>
-    <div class="incident-tools"><small>模型呼叫 ${number(item.attempts)} 次</small>
+    <div class="incident-tools"><small>事件 ID ${e(item.id)} · 模型呼叫 ${number(item.attempts)} 次</small>
       ${available?button('incident-image','查看截圖','eye','quiet',target):'<small>無可用截圖</small>'}
       ${filtered?'':button('incident-job','只看此任務',null,'text-btn',target)}</div>
     </article>`
@@ -428,8 +435,8 @@ function incidents(){
   const head=header('未知畫面',sub,tools)
   if(!data)return head+`<div role="status">${emptyRow(failed?'未能讀取未知畫面，請重新整理。':'正在讀取未知畫面…')}</div>`
   const rows=data.incidents.map((item,i)=>incidentRow(item,i,!!job)).join('')
-  return head+`<section class="panel incident-list" aria-label="未知畫面紀錄">${rows||emptyRow('暫時沒有未知畫面')}</section>
-    <div class="splitline"><small>截圖最多保留 7 日，按「查看截圖」才載入。</small>
+  return head+(job?logId(job):'')+`<section class="panel incident-list" aria-label="未知畫面紀錄">${rows||emptyRow('暫時沒有未知畫面')}</section>
+    <div class="splitline"><small>截圖最多保留 7 日。按「只看此任務」取得紀錄 ID，管理員可配合事件 ID 透過 MCP 唯讀查詢遮罩截圖。</small>
     <nav class="actions" aria-label="未知畫面分頁">${button('incident-prev','上一頁','back','quiet',dis(!cursors.length))}
       <small>第 ${number(cursors.length+1)} 頁</small>${button('incident-next','下一頁','next','quiet',dis(!data.next))}</nav></div>`
 }
@@ -536,7 +543,7 @@ function advanced(){
   const g=current()
   if(usesVmos(g))return popup('雲端辨認',`<b>共用遊戲控制器</b>
     <p>同步、活動掃描和刷關共用同一套畫面辨認流程。刷關會依照選定的關卡、輪數和 SP 策略執行。</p>
-    ${controllerNotice()}
+    ${hint('Drapo 先自行辨認遊戲畫面。需要協助時，可透過 OpenRouter 把近期畫面交給 Jev 或 Gemini 判讀。傳送前會遮蓋狀態列和角色名牌，畫面仍可能包含隊友名稱。')}
     <p>偵測到引繼輸入欄或鍵盤時會攔截畫面。未完成的任務可到「紀錄」查看原因。</p>`)
   if(store.cloud)return popup('雲端辨認',`
     <b>角色視覺記憶</b>

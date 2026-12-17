@@ -1,7 +1,7 @@
 """Unknown episodes and bounded screenshots, using synthetic public frames."""
 from datetime import datetime, timedelta
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
@@ -31,6 +31,65 @@ class ScreenLogTests(TestCase):
         self.log = ScreenLog(self.job.pk, self.job.execution)
         self.public = np.full((1200, 540, 3), 180, np.uint8)
         cv.putText(self.public, "BEFORE", (50, 610), cv.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
+
+    def event_visit(self):
+        from drapo.device import Frame, PACKAGE
+        from .vmos_visit import VmosLabels, VmosVisit
+
+        self.job.action = "events"
+        self.job.save(update_fields=["action"])
+        visit = VmosVisit(Mock(), Mock(), events_only=True)
+        visit.runner = Mock(screen_log=self.log)
+        visit.phone = Mock()
+        visit.phone.cmd.return_value = b"mInputShown=false"
+        visit.sequence = 5
+        visit.scan_stage = "event_list"
+        visit.identity.owns.return_value = True
+        labels = VmosLabels(self.public, [dict(text="チャレンジダンジョン", confidence=.95, x=110, y=352, w=210, h=18)])
+        visit.note_menu_frame(Frame(self.public, PACKAGE, 1080, 2400, 5), labels, visit.scan_stage)
+        return visit
+
+    def test_partial_scan_saves_the_current_masked_menu_for_its_job(self):
+        visit = self.event_visit()
+        with patch("portal.vmos_visit._event_footer", return_value=True):
+            visit._scan_failure("menu_changed")
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.phase, row.attempts, row.decisions[0]["reason"]), ("event_list", 0, "menu_changed"))
+        image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
+        self.assertLess(image[:110].max(), 8)
+        self.assertLess(image[-110:].max(), 8)
+        self.assertGreater(image[560:620].std(), 20)
+        self.assertEqual(self.public[0, 0].tolist(), [180, 180, 180])
+        visit.phone.act.assert_not_called()
+        visit.phone.observe.assert_not_called()
+
+    def test_stale_unowned_or_private_menu_does_not_reuse_the_last_public_image(self):
+        for state in ("stale", "role", "keyboard", "unknown", "protected", "no_footer"):
+            with self.subTest(state=state):
+                self.log.known()
+                self.log.unknown("event_list", self.public)
+                visit = self.event_visit()
+                if state == "stale":
+                    visit.sequence += 1
+                if state == "role":
+                    visit.identity.owns.return_value = False
+                if state in ("keyboard", "unknown"):
+                    visit.phone.cmd.return_value = b"mInputShown=true" if state == "keyboard" else b""
+                with patch("portal.vmos_visit._event_footer", return_value=state != "no_footer"):
+                    visit._scan_failure("menu_unverified", protected=state == "protected")
+                row, previous = self.job.screen_incidents.order_by("-pk")[:2]
+                self.assertIsNone(row.screenshot)
+                self.assertEqual(row.decisions[0]["reason"], "menu_unverified")
+                self.assertIsNotNone(previous.screenshot)
+                self.assertEqual(previous.decisions, [])
+
+    def test_local_failure_withholds_login_and_diagnostic_errors_do_not_escape(self):
+        self.log.failure("login", "protected", self.public)
+        self.assertIsNone(self.job.screen_incidents.get().screenshot)
+        with patch.object(self.log, "unknown", side_effect=RuntimeError("sensitive")):
+            self.log.failure("battle", "stream_error")
+        self.assertEqual(self.job.screen_incidents.count(), 1)
+        self.assertTrue(self.log.failed)
 
     def test_first_frame_survives_similar_observations_and_execution_confirmation(self):
         self.log.unknown("login", self.public)

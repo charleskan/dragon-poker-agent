@@ -403,6 +403,8 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .loginfo b{font-size:15px}
 .loginfo small{font-size:12px}
 .logmsg{font-size:13px;font-weight:500;color:var(--soft)}
+.log-id{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;background:var(--wash);border-radius:12px}
+.log-id code{display:block;user-select:all;font:600 13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
 .show-message .logmsg{white-space:normal}
 .simple .show-message .logmsg{grid-column:1/-1;grid-row:2}
 .logcount{font-size:13px}
