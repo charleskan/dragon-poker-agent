@@ -26,6 +26,10 @@ BOXES = {
     "stage": ((270, 201, 111, 48), (273, 273, 154, 22), (273, 273, 33, 22),
               (334, 321, 143, 24), (368, 322, 14, 21)),
     "depart": ((178, 164, 183, 28), (356, 651, 108, 52), (207, 206, 126, 26), (222, 655, 102, 48)),
+    # 4.14.0 confirmation sits 8 px higher. Require both grassland
+    # headings, OK, deck selection, Cancel and the monster-list caption.
+    "depart_414": ((178, 156, 183, 28), (356, 643, 108, 52), (207, 198, 126, 26),
+                   (222, 647, 102, 48), (85, 645, 103, 49), (154, 478, 138, 22)),
     "clear": ((61, 422, 419, 44), (174, 422, 163, 44)),
     "results": ((34, 156, 99, 22), (165, 1100, 208, 47), (266, 529, 138, 24)),
     "title": ((272, 670, 189, 24), (86, 580, 327, 84)),
@@ -97,8 +101,17 @@ def seen(im, name):
     if name == "download":
         return download_size(im) is not None
     boxes, expected = BOXES[name], patterns()[name]
-    return bool(boxes and len(boxes) == len(expected) and
-                all(same(feature(crop(im, box)), ref) for box, ref in zip(boxes, expected)))
+    if not boxes or len(boxes) != len(expected):
+        return False
+    for box, ref in zip(boxes, expected):
+        if same(feature(crop(im, box)), ref):
+            continue
+        # The red adventure label shifts 4 px to the right after cancelling
+        # a departure. The other two anchors and stage cost stay fixed.
+        if name == "areas" and box == boxes[1] and same(feature(crop(im, (55, 209, 158, 35))), ref):
+            continue
+        return False
+    return True
 
 
 def name_strip(image):
@@ -114,6 +127,42 @@ def header_image(image):
     aligned[414:462, 303:403] = im[414:462, 303:403]  # power
     aligned[757:815, 452:531] = im[757:815, 452:531]  # independent stone totals
     return aligned
+
+
+def _reward_digits(part, threshold):
+    # The left total is white. The new total is yellow. Isolate one row
+    # and read it without sharing any game pixels with a remote service.
+    mask = np.uint8(part >= threshold) * 255
+    x, y, w, h = cv.boundingRect(mask)
+    if w < 5 or not 8 <= h <= 16:
+        return None
+    large = cv.resize(255-mask[y:y+h, x:x+w], None, fx=6, fy=6, interpolation=cv.INTER_CUBIC)
+    data = cv.copyMakeBorder(large, 32, 32, 32, 32, cv.BORDER_CONSTANT, value=255)
+    try:
+        reply = subprocess.run(["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
+                                "-c", "tessedit_char_whitelist=0123456789"],
+                               input=cv.imencode(".png", data)[1].tobytes(), capture_output=True,
+                               timeout=2, check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw = reply.stdout.strip()
+    return int(raw) if re.fullmatch(rb"(0|[1-9][0-9]{0,10})", raw) else None
+
+
+def grass_rewards(im):
+    """Require the exact pair of earned rewards verified against the stage counter."""
+    if not seen(im, "results"):
+        return False
+    fields = (im[557:584, 339:414, 0], im[557:584, 441:510, 1],
+              im[589:616, 59:184, 0], im[589:616, 209:346, 1])
+    totals = []
+    for field in fields:
+        low = _reward_digits(field, 160)
+        if low is None or low != _reward_digits(field, 180):
+            return False
+        totals.append(low)
+    xp, new_xp, gold, new_gold = totals
+    return new_xp - xp == 9 and new_gold - gold == 225
 
 
 def left_stp(im):

@@ -10,7 +10,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .sync import Snapshot
-from .vmos_panels import fraction, header_image, left_stp, name_strip, seen
+from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
 
 
 class V08Identity(Identity):
@@ -77,19 +77,31 @@ class V08Route(CloudRoute):
     def prepare(self, phone, report, stop):
         deadline = time.monotonic() + 100
         previous = prior_list = None
+        transition_until = 0
         sent = set()
         scrolls = 0
         while not stop.is_set() and time.monotonic() < deadline:
             start = time.monotonic()
             frame = phone.observe()
             im = normalize(frame.image)
+            page = identify(im)
+            # Transitions can briefly show a blank frame or the outgoing
+            # page. Only observe during that interval. Never repeat its tap.
+            if not page:
+                if time.monotonic() < transition_until:
+                    previous = None
+                    stop.wait(.6)
+                    continue
+                raise Unrecognized("未能辨認普通地下城選單，沒有出發。")
             if not self.identity.owns(im):
                 raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
-            page = identify(im)
-            if not page:
-                raise Unrecognized("請先將 VMOS 角色停在遊戲首頁或普通地下城選單。")
             name, action = page
             listing = im[190:1080, 268:490]
+            if time.monotonic() < transition_until and (name in sent and name != "scroll"
+                    or name == "scroll" and prior_list is not None and cv.absdiff(prior_list, listing).mean() < 3):
+                previous = None
+                stop.wait(.6)
+                continue
             if (not previous or previous[0] != page or
                     name in ("area", "scroll") and cv.absdiff(previous[1], listing).mean() >= 3):
                 previous = page, listing.copy()
@@ -114,15 +126,30 @@ class V08Route(CloudRoute):
             reply = phone.act(action, frame=frame)
             if not isinstance(reply, dict) or reply.get("seq", -1) <= frame.seq:
                 break
+            if name != "scroll":
+                report({"dungeon": "已進入普通地下城，等候冒險選單。",
+                        "everyone": "已選擇一起冒險，等候區域清單。",
+                        "area": "已選擇一星旅立ちエリア，等候初始草原。"}[name])
             previous = None
+            transition_until = time.monotonic() + 14
             stop.wait(3)
         raise Unrecognized("已停止或未能核對初始草原，沒有出發。")
+
+    def ready(self, window, now, runs):
+        # During the grassland departure animation the HUD can be read as
+        # unrelated text. No general OCR fallback may propose a confirmation.
+        # Wait for a known departure panel in match(), or stop at the idle limit.
+        if self.quest.key == "grass" and runs.permit:
+            return False
+        return super().ready(window, now, runs)
 
     def match(self, frame):
         if frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400):
             return None
         if self.quest.key == "grass" and self.identity and self.identity.owns(frame.image):
             im = normalize(frame.image)
+            if seen(im, "depart_414"):
+                return "depart", dict(op="tap", x=820, y=1337)
             if seen(im, "depart"):
                 return "depart", dict(op="tap", x=820, y=1353)
             if seen(im, "results"):
@@ -136,6 +163,11 @@ class V08Route(CloudRoute):
         if frame.package == PACKAGE and seen(normalize(frame.image), "clear"):
             return "clear"
         return super().outcome(frame)
+
+    def reward_clear(self, frame):
+        return bool(self.quest.key == "grass" and frame.package == PACKAGE
+                    and self.identity and self.identity.owns(frame.image)
+                    and grass_rewards(normalize(frame.image)))
 
     def balance(self, frame):
         return fraction(frame.image)

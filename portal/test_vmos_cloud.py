@@ -25,7 +25,7 @@ from .tests import fixtures, launch_data, send, synthetic_identity, url
 from .views import compact
 from .vmos import DayOffer, InventoryError, device_key
 from .vmos_delivery import Delivery
-from .vmos_panels import BOXES, fraction, header_image, name_strip, patterns, seen
+from .vmos_panels import BOXES, fraction, grass_rewards, header_image, name_strip, patterns, seen
 from .vmos_route import V08Identity, V08Route, readings
 from .vmos_visit import VmosVisit
 from .vmos_runtime import Client, Rental, VMOS, daily, expiry
@@ -186,6 +186,52 @@ class Contracts(TestCase):
             legacy.assert_not_called()
             legacy.return_value = (8, 120)
             self.assertEqual(fraction(np.roll(im, 105, axis=1)), (8, 120))
+
+    def test_grass_rewards_reject_incomplete_or_ambiguous_readings(self):
+        im = np.zeros((1200, 540, 3), np.uint8)
+        self.assertFalse(grass_rewards(im))
+        samples = [100, 100, 109, 109, 580, 580, 805, 805]
+        with patch("portal.vmos_panels.seen", return_value=True), patch("portal.vmos_panels._reward_digits") as read:
+            read.side_effect = samples
+            self.assertTrue(grass_rewards(im))
+            for values in (samples[:-1]+[None], samples[:-1]+[804], samples[:-2]+[580, 580],
+                           [100, 100, 108, 108]+samples[4:]):
+                read.side_effect = values
+                self.assertFalse(grass_rewards(im))
+
+    def test_departure_only_from_the_verified_grassland_panel(self):
+        from drapo.device import Frame, PACKAGE
+        from drapo.quests import CATALOGUE
+        from .cloud_vision import CloudRoute
+
+        frame = Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, 1)
+        route = V08Route(Mock(), Mock(), CATALOGUE["grass"])
+        with patch.object(CloudRoute, "ready", return_value=True) as probe:
+            self.assertFalse(route.ready(None, 0, SimpleNamespace(permit=True)))
+            probe.assert_not_called()
+            self.assertTrue(route.ready(None, 0, SimpleNamespace(permit=False)))
+        for cue, y in (("depart", 1353), ("depart_414", 1337)):
+            with patch("portal.vmos_route.seen", side_effect=lambda image, key: key == cue):
+                self.assertEqual(route.match(frame), ("depart", dict(op="tap", x=820, y=y)))
+                route.identity.owns.return_value = False
+                self.assertIsNone(route.match(frame))
+                route.identity.owns.return_value = True
+
+    def test_menu_load_waits_without_repeating_a_tap(self):
+        phone, route, stop = Mock(), Mock(), Mock()
+        stop.is_set.return_value = False
+        phone.observe.return_value = SimpleNamespace(image=np.zeros((1200, 540, 3), np.uint8), seq=5)
+        phone.act.return_value = {"seq": 6}
+        go = ("dungeon", {"op": "tap", "x": 177, "y": 1932})
+        ready = ("stage", {"op": "tap", "x": 700, "y": 569})
+        with patch("portal.vmos_route.identify", side_effect=[go, go, None, go, ready, ready]):
+            V08Route.prepare(route, phone, Mock(), stop)
+        phone.act.assert_called_once_with(go[1], frame=phone.observe.return_value)
+        phone.act.reset_mock()
+        route.identity.owns.side_effect = [True, True, False]
+        with patch("portal.vmos_route.identify", side_effect=[go, go, ready]), self.assertRaises(Unrecognized):
+            V08Route.prepare(route, phone, Mock(), stop)
+        self.assertEqual(phone.act.call_count, 1)
 
     def test_failed_connection_still_closes_both_adb_endpoints(self):
         client = Mock(pad="only-this-child")

@@ -283,6 +283,19 @@ class PoolTest(TestCase):
         self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
         self.assertEqual(len(self.cloud.submissions), 2)
 
+    def test_paused_run_keeps_the_reason_for_the_player(self):
+        self.link(self.t)
+        self.launch(self.t, "run")
+        job, rental = self.claim()
+        rental.prepare()
+        rental.runner.pool_conflict = True
+        reason = "未能辨認普通地下城選單，沒有出發。"
+        detail = dict(job.detail, result="incomplete", done=0, phase="off", message=reason)
+        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, rental.t.profile)
+        job.refresh_from_db()
+        self.assertEqual(job.detail["phase"], "paused")
+        self.assertIn(reason, job.detail["message"])
+
     def test_intervention_blocks_until_resume_and_revocation_forgets(self):
         self.link(self.t)
         self.launch(self.t, "run")

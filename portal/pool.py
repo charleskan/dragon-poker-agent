@@ -288,8 +288,9 @@ def finish(job, t, runner, detail, device):
     if not manual_stop and (getattr(runner, "pool_conflict", False) or detail["result"] == "error"):
         migrate = False
         t.pool["paused"] = True
+        reason = detail.get("message") if detail["result"] == "incomplete" else None
         detail.update(phase="paused", result="incomplete",
-                      message="登入或戰鬥狀態不明，已暫停管理。核對後才可恢復。")
+                      message=(reason or "登入或戰鬥狀態不明。") + " 已暫停管理。核對後才可恢復。")
     if (linked and detail["result"] == "success" and job.options.get("afterLink")
             and not job.stop and not t.pool.get("paused")):
         # The player requested a run. Only verified binding may release that run.

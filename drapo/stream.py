@@ -309,7 +309,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     last_frame=0.
     pending=None
     watching=None
-    confirmed=0
+    confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
@@ -536,6 +536,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if not ready:
                 continue
             if runs.steps and page and page[0]=='results' and not victory:
+                # Some V08 streams miss the transient clear banner. Require
+                # this departure, a verified card, and independent reward
+                # evidence on the stable results page. Reacquire fresh frames
+                # before sending Next. Only a menu return can count the round.
+                if (runs.in_battle and runs.started == runs.finished+1
+                        and confirmed > cards_at_departure and hasattr(type(route), 'reward_clear')
+                        and await asyncio.to_thread(route.reward_clear, frame)):
+                    victory = True
+                    event(device=phone.name, victory=runs.started, evidence='rewards')
+                    gate.unsent(board)
+                    window.reset(time.monotonic())
+                    continue
                 event(device=phone.name,stopped='clear_unverified')
                 break
             if runs.returned(page):
@@ -732,6 +744,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                   total_ms=round((last_progress-at)*1000),**info)
             runs.commit(page)
             if runs.steps and page and page[0]==runs.confirm:
+                cards_at_departure=confirmed
                 victory=False
             if count>=args.limit:break
     finally:
