@@ -116,16 +116,34 @@ def header_image(image):
     return aligned
 
 
+def left_stp(im):
+    # 4.14.0 places the numbers immediately after the pink STP label on
+    # the home and stage screens. Ignore the bright bevel at the top of the gauge.
+    return (im[85:95, 183:275].min(axis=2) > 145).sum() >= 75
+
+
 def fraction(image):
     """Use multiple reads on the actual STP strip. Never infer a balance from a full bar."""
-    im = header_image(image)
-    value = recognize(im)
-    if value:
-        return value
-    part = im[72:89, 280:394].min(axis=2)
+    im = normalize(image)
+    if left_stp(im):
+        # Subtract the horizontal gradient before reading pale pink text
+        # from ADB screenshots or H.264. The bevel varies by scan line.
+        part = im[81:98, 183:294, 1]
+        bg = np.percentile(part, 20, axis=1, keepdims=True)
+        masks = []
+        for weight in (.45, .50, .60):
+            mask = np.uint8(part >= np.clip(bg + (178 - bg) * weight, 105, 166)) * 255
+            mask[:2] = mask[15:] = mask[:, :1] = 0
+            masks.append(mask)
+    else:
+        aligned = header_image(im)
+        value = recognize(aligned)
+        if value:
+            return value
+        part = aligned[72:89, 280:394].min(axis=2)
+        masks = [np.uint8(part >= threshold) * 255 for threshold in (158, 160, 163)]
     found = []
-    for threshold in (158, 160, 163):
-        mask = np.uint8(part >= threshold) * 255
+    for mask in masks:
         x, y, w, h = cv.boundingRect(mask)
         if not (38 <= w <= 110 and 11 <= h <= 16):
             continue

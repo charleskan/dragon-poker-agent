@@ -25,8 +25,8 @@ from .tests import fixtures, launch_data, send, synthetic_identity, url
 from .views import compact
 from .vmos import DayOffer, InventoryError, device_key
 from .vmos_delivery import Delivery
-from .vmos_panels import BOXES, header_image, name_strip, patterns, seen
-from .vmos_route import V08Identity, readings
+from .vmos_panels import BOXES, fraction, header_image, name_strip, patterns, seen
+from .vmos_route import V08Identity, V08Route, readings
 from .vmos_visit import VmosVisit
 from .vmos_runtime import Client, Rental, VMOS, daily, expiry
 
@@ -165,6 +165,27 @@ class Contracts(TestCase):
                 patch("portal.vmos_route.fraction", side_effect=[(50, 100), None]):
             self.assertEqual(readings(im), {"stp": 50, "capacity": 100})
             self.assertEqual(readings(im), {})
+
+    def test_stp_left_gauge_requires_three_consistent_reads_and_stable_pixels(self):
+        im = np.zeros((1200, 540, 3), np.uint8)
+        # Synthetic strokes at the left edge of the 4.14.0 STP gauge.
+        for x in (190, 201, 212, 226, 242, 253, 264):
+            im[83:96, x:x+4] = (180, 176, 250)
+        first = SimpleNamespace(image=im)
+        changed = im.copy()
+        changed[86:91, 201:205] = 15
+        self.assertTrue(V08Route.balance_stable(None, first, first))
+        self.assertFalse(V08Route.balance_stable(None, first, SimpleNamespace(image=changed)))
+        self.assertFalse(V08Route.balance_stable(None, first, SimpleNamespace(image=np.roll(im, 105, axis=1))))
+        with patch("portal.vmos_panels.recognize") as legacy, patch("portal.vmos_panels.subprocess.run") as ocr:
+            ocr.return_value.stdout = b"106/320"
+            self.assertEqual(fraction(im), (106, 320))
+            self.assertEqual(ocr.call_count, 3)
+            ocr.side_effect = [SimpleNamespace(stdout=s) for s in (b"106/320", b"105/320", b"106/320")]
+            self.assertIsNone(fraction(im))
+            legacy.assert_not_called()
+            legacy.return_value = (8, 120)
+            self.assertEqual(fraction(np.roll(im, 105, axis=1)), (8, 120))
 
     def test_failed_connection_still_closes_both_adb_endpoints(self):
         client = Mock(pad="only-this-child")

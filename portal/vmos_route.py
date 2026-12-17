@@ -10,7 +10,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .sync import Snapshot
-from .vmos_panels import fraction, header_image, name_strip, seen
+from .vmos_panels import fraction, header_image, left_stp, name_strip, seen
 
 
 class V08Identity(Identity):
@@ -141,8 +141,13 @@ class V08Route(CloudRoute):
         return fraction(frame.image)
 
     def balance_stable(self, first, second):
-        a, b = (normalize(f.image)[81:98, 280:394] for f in (first, second))
-        return cv.absdiff(a, b).mean() < 7 and cv.absdiff(a, b).max() < 70
+        a, b = normalize(first.image), normalize(second.image)
+        left = left_stp(a)
+        if left != left_stp(b):
+            return False
+        region = slice(183, 294) if left else slice(280, 394)
+        diff = cv.absdiff(a[81:98, region], b[81:98, region])
+        return diff.mean() < 7 and diff.max() < 70
 
     def cost_ok(self, page, frame, balance=None):
         if self.quest.key != "grass":
