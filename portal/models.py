@@ -267,11 +267,26 @@ class PoolSlot(models.Model):
 
 
 class PoolCredential(models.Model):
-    """Opaque to Web. Neither transfer values nor the lookup tag enter console projections."""
+    """Personal DP credentials. Never include these fields in any console or job projection."""
     tenant = models.OneToOneField(Tenant, primary_key=True, on_delete=models.CASCADE)
-    account_tag = models.CharField(max_length=64, unique=True)
     lookup_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
-    sealed = models.BinaryField()
+    transfer_code = models.CharField(max_length=96, null=True, editable=False)
+    transfer_password = models.CharField(max_length=96, null=True, editable=False)
+    grant = models.CharField(max_length=32, null=True, editable=False)
+    # Read-only compatibility until the owner explicitly replaces or revokes the prior grant.
+    account_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
+    sealed = models.BinaryField(null=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            name="pool_credential_storage",
+            condition=(
+                models.Q(sealed__isnull=False, account_tag__isnull=False, grant__isnull=True,
+                         transfer_code__isnull=True, transfer_password__isnull=True) |
+                models.Q(sealed__isnull=True, account_tag__isnull=True, grant__isnull=False,
+                         transfer_code__isnull=False, transfer_password__isnull=False, lookup_tag__isnull=False)
+            ),
+        )]
 
 
 class MasterImage(models.Model):

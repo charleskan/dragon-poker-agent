@@ -43,6 +43,7 @@ function ico(id,size=18){
   return `<svg class="icon" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1"><path d="${icons[id]||icons.info}"/></svg>`
 }
 const treasures={
+  cards:'<rect x="4" y="6" width="18" height="23" rx="3" fill="#367adc" transform="rotate(-13 13 17)"/><rect x="10" y="3" width="19" height="25" rx="3" fill="#228bbe"/><rect x="10" y="2" width="19" height="23" rx="3" fill="#71e7ff"/><rect x="12" y="4" width="15" height="19" rx="2" fill="#e3fbff"/><path d="M19.5 6L25 13.5L19.5 21L14 13.5Z" fill="#198bd8"/><path d="M19.5 6L25 13.5H14Z" fill="#4bd9fd"/>',
   stp:'<path fill="#177b72" d="M18 1L4 18L11 22L9 31L27 13L21 10Z"/><path fill="#86ffcd" d="M18 1L4 18H13L9 31L25 12H16Z"/><path fill="#27dba1" d="M4 18L16 12H25L13 18L9 31L25 12H16L18 1Z"/>',
   stones:'<path d="M2 12L8 4H24L30 12L16 29Z" fill="#9154eb"/><path d="M8 4H24L20 12H11Z" fill="#d8c3ff"/><path d="M2 12H30L24 4L20 12L16 29L11 12L8 4Z" fill="#bd87ff"/><path d="M11 12L16 4L20 12Z" fill="#efe6ff"/><path d="M2 12L16 29L11 12Z" fill="#7650de"/><path d="M20 12L30 12L24 4Z" fill="#ddadff"/>',
   gold:'<ellipse cx="16" cy="17" rx="13" ry="13" fill="#bf6b26"/><circle cx="16" cy="14" r="12" fill="#ffdc69"/><circle cx="16" cy="14" r="9" fill="#eda231"/><path d="M16 6L21 14L16 22L11 14Z" fill="#ffeb89"/><path d="M6 6L9 7L7 9Z" fill="white"/>',

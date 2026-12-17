@@ -1,6 +1,5 @@
 """VMOS allocation across master rotations, using only the offline provider."""
 from datetime import datetime
-import json
 import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -9,7 +8,7 @@ from uuid import uuid4
 from django.db import transaction
 from django.test import TestCase, override_settings
 
-from . import dispatch, pool, pool_secret
+from . import dispatch, lookup, pool, pool_secret
 from .models import Job, MasterImage, PoolCredential, PoolSlot
 from .pool_api import new_pool
 from .provision import SetupError
@@ -24,7 +23,7 @@ class MasterAllocationTests(TestCase):
     def setUp(self):
         fixtures(self)
         self.cloud = Offline()
-        self.enterContext(patch.dict(os.environ, VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
+        self.enterContext(patch.dict(os.environ, DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.old_offer = self.cloud.offer()
         self.cloud.backup = "rotated-offline-backup"
@@ -38,10 +37,7 @@ class MasterAllocationTests(TestCase):
         t.provider = "vmos"
         t.handover = {"pool": dict(new_pool(owner), saved=True)}
         t.save()
-        cipher, _, aad = pool_secret.keys(t)
-        nonce = os.urandom(12)
-        sealed = nonce + cipher.encrypt(nonce, b'["synthetic","password"]', aad)
-        PoolCredential.objects.create(tenant=t, account_tag=t.pk.hex, sealed=sealed)
+        pool_secret.store(t, t.pk.hex, "password", lookup.for_code(t.pk.hex))
 
     def idle_slot(self):
         self.account(self.t, self.u)
@@ -152,7 +148,7 @@ class MasterAllocationTests(TestCase):
             ("stop", Job.objects, dict(stop="stop")),
             ("execution", Job.objects, dict(execution="other")),
             ("receipt", PoolSlot.objects, dict(receipt=dict(slot.receipt, transfer_confirmed=False))),
-            ("grant", PoolCredential.objects, dict(sealed=b"unreadable")),
+            ("grant", PoolCredential.objects, dict(grant="0" * 32)),
         ):
             with self.subTest(case=case), transaction.atomic():
                 rows.update(**change)
@@ -170,7 +166,7 @@ class MasterAllocationTests(TestCase):
         slot = self.idle_slot()
         self.account(self.other, self.owner)
         pending = self.queue(self.other)
-        PoolCredential.objects.filter(tenant=self.t).update(sealed=b"unreadable")
+        PoolCredential.objects.filter(tenant=self.t).update(grant="0" * 32)
         self.assertFalse(self.claim(self.offer))
         pending.refresh_from_db()
         self.assertEqual(pending.result, "incomplete")

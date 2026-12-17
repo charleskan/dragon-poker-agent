@@ -33,13 +33,6 @@ def player_worker(cloud):
                 os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=credentials,
                 OPENROUTER_API_KEY="offline-browser-test"):
             job, = dispatch._claim("offline", 1, offer=cloud.offer())
-        if job.action == "credentials":
-            from portal.pool_secret import save_credentials
-            from threading import Event
-            with patch.object(settings, "COMPONENT", "worker"), patch.dict(os.environ, VMOS_CREDENTIALS=credentials):
-                save_credentials(job, Event())
-            Dispatch.objects.update(execution="")
-            return
         t = job.tenant
         rows = Job.objects.filter(pk=job.pk, active=True)
 
@@ -74,8 +67,11 @@ def player_worker(cloud):
                     who.new_identity = type(tag)(cv.imencode(".png", cv.flip(tag.label, 1))[1].tobytes())
                 else:
                     received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
-            expected = "offline-input-changed" if t.pool and t.signature else "offline-input-only"
-            code = "test-transfer-personal" if t.pool else "test-transfer-only"
+            if t.pool:
+                expected = "offline-input-changed" if t.signature else "offline-personal-input"
+                code = "test-transfer-personal"
+            else:
+                code, expected = "test-transfer-only", "offline-input-only"
             assert received == [code, expected]
             rental.update(transfer_sent=True)
             visit = SimpleNamespace(rental=rental, runner=who, update=update, pause=pause,
@@ -87,7 +83,7 @@ def player_worker(cloud):
             else:
                 VmosVisit.confirm_tag(visit, who.new_identity)
             profile = record({}, {"stp": 126, "capacity": 147, "level": 138,
-                                  "stones": 374, "gold": 1284579}, "device")
+                                  "stones": 374, "gold": 1284579, "bag": 123, "bagLimit": 456}, "device")
             result = "success"
         elif job.action == "run":
             if t.pool:
@@ -227,13 +223,25 @@ def run(tmp, mode):
             assigned.refresh_from_db()
             assert not assigned.enabled and assigned.handover.get("removed") and not assigned.members.exists()
             assert not Job.objects.filter(active=True).exists()
-            assert not Job.objects.filter(action__in=("link", "credentials")).exclude(options={}).exists()
-            database = Path(settings.DATABASES["default"]["NAME"]).read_bytes()
-            for secret in (b"test-transfer-only", b"test-transfer-personal", b"offline-input-only",
-                           b"offline-duplicate-password",
-                           b"offline-input-changed", b"test-transfer-main", b"offline-input-main",
-                           b"test-transfer-admin-", b"offline-input-admin-"):
-                assert secret not in database
+            assert not Job.objects.filter(action="credentials").exists()
+            assert not Job.objects.filter(action="link").exclude(options={}).exists()
+            credentials = list(PoolCredential.objects.select_related("tenant"))
+            assert {(c.transfer_code, c.transfer_password) for c in credentials} == {
+                ("test-transfer-main", "offline-input-main"),
+                ("test-transfer-admin-a", "offline-input-admin-a"),
+                ("test-transfer-admin-b", "offline-input-admin-b"),
+            }
+            assert all(c.grant == c.tenant.pool["grant"] and c.lookup_tag for c in credentials)
+            # Inspect live records only. SQLite can retain deleted rows on unused pages.
+            from django.db import connection
+            record = 'INSERT INTO "' + PoolCredential._meta.db_table + '" '
+            for line in connection.connection.iterdump():
+                if line.startswith(record):
+                    continue
+                for secret in ("test-transfer-only", "test-transfer-personal", "offline-input-only",
+                               "offline-personal-input", "offline-duplicate-password", "offline-input-changed",
+                               "test-transfer-main", "offline-input-main", "test-transfer-admin-", "offline-input-admin-"):
+                    assert secret not in line
         else:
             assert not cloud.submissions and not futures
 

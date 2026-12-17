@@ -295,7 +295,7 @@ def _can_start(job):
         return False
     if t.pool:
         # A queued job from the previous release predates automatic rentals.
-        if not t.pool.get("automatic") and job.action != "credentials":
+        if not t.pool.get("automatic"):
             return False
         return pool.granted(t, job)
     if t.provider == "vmos":
@@ -313,29 +313,21 @@ def _can_start(job):
     return allowed(job.actor, t)
 
 
-def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
+def _claim(execution, capacity, exclude=(), *, offer=None):
     claimed = []
-    if not capacity and not saves:
+    if not capacity:
         return claimed
     available = Job.objects.filter(execution="", active=True, result="pending").exclude(pk__in=exclude)
-    if capacity:
-        available = _eligible(available)
-    else:
-        # During maintenance do not lock the queue of games on every heartbeat.
-        available = available.filter(action="credentials")
-    for job in available.select_for_update(of=("self",)).select_related("tenant", "actor").order_by("created"):
-        saving = job.action == "credentials"
-        if not (saves if saving else capacity):
-            continue
-        if not _can_start(job):
-            if saving:
+    for job in _eligible(available).select_for_update(of=("self",)).select_related("tenant", "actor").order_by("created"):
+        if job.action == "credentials" or not _can_start(job):
+            if job.action == "credentials":  # Unclaimed save from the previous release.
                 pool.clear_pending_lookup(Tenant.objects.select_for_update().get(pk=job.tenant_id))
             job.active = False
             job.result = "stopped"
             job.options = {}
             job.detail["message"] = "已取消或授權已變更，未啟動手機。"
         else:
-            if job.tenant.pool and not saving:
+            if job.tenant.pool:
                 # Queued events can expire while all slots are busy. Reject
                 # before evicting another role or consuming rental authority.
                 try:
@@ -364,14 +356,11 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
             job.execution = execution
             job.result = "running"
             claimed.append(job)
-            if saving:
-                saves -= 1
-            else:
-                capacity -= 1
+            capacity -= 1
         job.save(update_fields=["active", "execution", "result", "detail", "options", "updated"])
         if not job.active and job.tenant.removing:
             pool.finalize_removals(tenant_id=job.tenant_id)
-        if not capacity and not saves:
+        if not capacity:
             break
     return claimed
 
@@ -382,13 +371,6 @@ def _launch(job):
 
     opts = job.options
     try:
-        if job.action == "credentials":
-            from types import SimpleNamespace
-            from .pool_secret import save_credentials
-            runner = SimpleNamespace(stop=Event(), action=job.action)
-            thread = Thread(target=save_credentials, args=(job, runner.stop), name="Drapo credential save")
-            thread.start()
-            return runner, thread
         if job.action not in ("refresh", "preview"):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
@@ -506,17 +488,15 @@ def serve(execution, shutdown, *, pause=1):
                 row = lock()
                 if row.execution != execution:
                     return
-                saving = sum(r.action == "credentials" for r, _ in active.values())
                 if updater and not updater.is_alive():
                     updater = None
                 maintenance, start_update = _master_tick(
-                    row, updater, draining=len(active) > saving or bool(catalogue and catalogue.is_alive()))
+                    row, updater, draining=bool(active) or bool(catalogue and catalogue.is_alive()))
                 now = timezone.now()
                 fresh = row.vmos_at and row.vmos_at > now - timedelta(seconds=45)
                 offer = (row.vmos_inventory or {}).get("offer") if fresh else None
-                capacity = 0 if maintenance else max(0, 4-len(active)+saving)
-                pending = _claim(execution, capacity, tuple(active),
-                                 offer=offer, saves=max(0, 2-saving))
+                capacity = 0 if maintenance else max(0, 4-len(active))
+                pending = _claim(execution, capacity, tuple(active), offer=offer)
                 inventory = row.inventory_pending
                 waiting = not maintenance and not MasterImage.blocked() and Job.objects.filter(
                     active=True, execution="", result="pending", options__has_key="pool", detail__phase="waiting").exists()
@@ -525,8 +505,7 @@ def serve(execution, shutdown, *, pause=1):
                     row.save(update_fields=["vmos_pending"])
                 vmos = row.vmos_pending and not maintenance
                 if not maintenance and not waiting and not pending and not inventory and not active and not vmos:
-                    # A save worker can exit between closing its job and deleting
-                    # the account. Drain those intents before retiring the dispatcher.
+                    # Drain pending account removals before retiring the dispatcher.
                     pool.finalize_removals()
                     row.execution = ""
                     row.save(update_fields=["execution"])

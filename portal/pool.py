@@ -70,8 +70,6 @@ def granted(t, job, *, closing=False):
             and job.tenant_id == t.pk and operator(t, job.actor)
             and (closing or not t.pool.get("removing"))):
         return False
-    if job.action == "credentials":
-        return job.options.get("revision") == t.revision
     return (job.action in ("link", "run", "sync", "events")
             and (closing or not t.pool["paused"])
             and (job.action == "link") != t.pool["bound"]
@@ -526,24 +524,19 @@ def finish(job, t, runner, detail, device):
         from .identity import Identity
         tag = runner.new_identity
         saved = t.pool.get("saved") and PoolCredential.objects.filter(tenant=t).exists()
-        secret = getattr(runner, "pool_secret", None)
-        if (not tag or not lease.get("transfer_sent")
-                or not t.character and not t.signature and not (saved and t.confirmed_personal_transfer)
-                or not saved and (not secret or job.options.get("pendingTag") != secret[0]
-                                  or PoolCredential.objects.filter(account_tag=secret[0]).exists())
+        if (not saved or not tag or not lease.get("transfer_sent")
+                or not t.character and not t.signature and not t.confirmed_personal_transfer
                 or t.signature and not Identity(t.signature).matches(tag.label)
                 or any(Identity(raw).matches(tag.label) for raw in Tenant.objects.exclude(pk=t.pk)
                        .exclude(signature=None).values_list("signature", flat=True))):
             verified = False
         else:
-            if not saved:
-                PoolCredential.objects.create(tenant=t, account_tag=secret[0], sealed=secret[1], lookup_tag=secret[2])
             t.signature, t.enrollee = tag.raw, None
             t.pool["bound"] = True
             prior = t.handover.pop("previous", None)
             if prior and prior.get("device"):
                 t.handover.setdefault("retired", []).append(prior["device"])
-            audit(job.actor, "已核對角色並加密保存自動引繼授權", t)
+            audit(job.actor, "已核對角色及自動引繼授權", t)
     elif linked:
         verified = False
     if not verified:

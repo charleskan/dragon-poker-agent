@@ -1,63 +1,96 @@
-"""Offline worker failures while editing an already saved transfer code."""
-from threading import Event
+"""Concurrent and interrupted requests for the direct transfer form."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from threading import Barrier
 from unittest.mock import patch
+from uuid import uuid4
 
-from django.test import TestCase
+from django.db import connections, transaction
+from django.test import Client, TransactionTestCase, override_settings, skipUnlessDBFeature
 
-from . import pool_secret, vmos_delivery
-from .models import Job, PoolCredential, Tenant
+from . import dispatch
+from .models import Dispatch, Job, PoolCredential, Tenant
+from .tests import fixtures, send, url
 
 
-class SaveCredentialsErrors(TestCase):
-    def failed_edit(self, error, *, cancelled=False):
-        original = dict(saved=True, bound=True, grant="previous")
-        tenant = Tenant(provider="vmos", handover={"pool": original.copy()})
-        job = Job(tenant=tenant, action="credentials", execution="worker", result="running",
-                  options={"transfer": {"cipher": "pending"}})
-        stop = Event()
+@override_settings(CLOUD=True, LOCAL=False, COMPONENT="web")
+class DirectSaveTests(TransactionTestCase):
+    def setUp(self):
+        fixtures(self)
+        self.enterContext(patch.dict(os.environ, DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32))
+        self.enterContext(patch.object(dispatch, "invoke", side_effect=AssertionError("unexpected worker")))
+        self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
+        Dispatch.objects.get_or_create(pk=1)
+        self.form = dict(alias="single", nonce=str(uuid4()), code="sample-code", password="sample-secret",
+                         confirmed=True)
 
-        def receive(until, pause, ready):
-            ready()
-            if cancelled:
-                stop.set()
-            raise error
+    def test_lost_reply_is_replayable_but_changed_password_is_a_conflict(self):
+        first = send(self.client, "/api/my-games", self.form)
+        self.assertTrue(first.json()["saved"])
+        retry = Client()
+        retry.force_login(self.u)
+        self.assertEqual(send(retry, "/api/my-games", self.form).json(), first.json())
+        response = send(retry, "/api/my-games", dict(self.form, password="different"))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(PoolCredential.objects.get().transfer_password, self.form["password"])
+        self.assertFalse(Job.objects.exists())
 
-        with (patch.object(Job.objects, "filter") as jobs,
-              patch.object(PoolCredential, "objects") as credentials,
-              patch.object(vmos_delivery.Delivery, "receive", side_effect=receive) as delivery,
-              patch("django.db.connections.close_all")):
-            pool_secret.save_credentials(job, stop)
+    def test_old_incomplete_create_and_background_save_routes_are_closed(self):
+        old = dict(alias="old", nonce=str(uuid4()), lookup="a" * 64, confirmed=True)
+        self.assertEqual(send(self.client, "/api/my-games", old).status_code, 400)
+        self.assertFalse(Tenant.objects.filter(alias="old").exists())
+        result = send(self.client, "/api/my-games", self.form).json()
+        t = Tenant.objects.get(pk=result["id"])
+        payload = dict(action="credentials", revision=t.revision, confirmed=True,
+                       nonce=str(uuid4()), poolConsent=t.pool["grant"])
+        self.assertEqual(send(self.client, url(t, "launch"), payload).status_code, 400)
+        self.assertFalse(Job.objects.exists())
+        legacy = Job.objects.create(tenant=t, actor=self.u, action="credentials",
+                                    options={"pool": t.pool["grant"], "revision": t.revision})
+        with transaction.atomic():
+            dispatch.lock()
+            self.assertFalse(dispatch._claim("worker", 1))
+        legacy.refresh_from_db()
+        self.assertFalse(legacy.active)
+        self.assertEqual(legacy.result, "stopped")
+        self.assertEqual(legacy.options, {})
+        self.assertEqual(PoolCredential.objects.get().transfer_password, self.form["password"])
 
-        delivery.assert_called_once()
-        jobs.assert_called_once_with(pk=job.pk, active=True, execution=job.execution)
-        final = jobs.return_value.update.call_args.kwargs
-        self.assertFalse(final["active"])
-        self.assertEqual(final["result"], "stopped" if cancelled else "incomplete")
-        self.assertEqual(final["options"], {})
-        self.assertEqual(credentials.mock_calls, [])
-        self.assertEqual(tenant.pool, original)
-        self.assertNotIn("pending", str(final["detail"]))
-        return final["detail"]["message"]
+    def race(self, path, left, right):
+        clients = [Client(), Client()]
+        for client in clients:
+            client.force_login(self.u)
+        start = Barrier(2)
 
-    def test_closed_delivery_reports_no_submission(self):
-        message = self.failed_edit(vmos_delivery.Unrecognized(vmos_delivery.CLOSED))
-        self.assertIn("未收到", message)
+        def run(client, payload):
+            try:
+                start.wait(timeout=5)
+                response = send(client, path, payload)
+                return response.status_code, response.json()
+            finally:
+                connections.close_all()
 
-    def test_delivery_timeout_is_not_reported_as_an_expired_code(self):
-        message = self.failed_edit(vmos_delivery.Unrecognized("引繼輸入已逾時，請重新開啟引繼。"))
-        self.assertIn("未收到", message)
-        self.assertNotIn("過期", message)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            return list(executor.map(run, clients, [left, right]))
 
-    def test_invalid_payload_reports_format_problem(self):
-        message = self.failed_edit(vmos_delivery.Unrecognized(vmos_delivery.INVALID))
-        self.assertIn("格式", message)
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_two_tabs_submit_the_same_create(self):
+        first, second = self.race("/api/my-games", self.form, self.form)
+        self.assertEqual(first, second)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(Tenant.objects.filter(owner=self.u, alias="single").count(), 1)
+        self.assertEqual(PoolCredential.objects.count(), 1)
+        self.assertFalse(Job.objects.exists())
 
-    def test_unexpected_failure_hides_exception_and_does_not_claim_expiry(self):
-        message = self.failed_edit(RuntimeError("private diagnostic"))
-        self.assertIn("未能保存", message)
-        self.assertNotIn("private diagnostic", message)
-        self.assertNotIn("RuntimeError", message)
-        self.assertNotIn("過期", message)
-
-    def test_stop_during_delivery_marks_job_stopped(self):
-        self.failed_edit(vmos_delivery.Unrecognized(vmos_delivery.CLOSED), cancelled=True)
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_two_tabs_cannot_overwrite_the_same_revision(self):
+        result = send(self.client, "/api/my-games", self.form).json()
+        t = Tenant.objects.get(pk=result["id"])
+        left = dict(action="save", code=self.form["code"], password="first",
+                    confirmed=True, revision=t.revision)
+        right = dict(left, password="second")
+        responses = self.race(url(t, "pool"), left, right)
+        self.assertEqual(sorted(x[0] for x in responses), [200, 409])
+        expected = left if responses[0][0] == 200 else right
+        self.assertEqual(PoolCredential.objects.get().transfer_password, expected["password"])
+        self.assertFalse(Job.objects.exists())

@@ -117,8 +117,6 @@ def _binding(t, user, current_job=None):
                       selfService=bool(t.pool.get("automatic")))
         if owner:
             result["removing"] = removing
-            if not removing:
-                result["poolConsent"] = t.pool["grant"]
         result.update(pooled=True, paused=t.pool["paused"], poolOwner=owner,
                       canOperate=can and owner and not t.pool["paused"])
     if t.provider == "vmos":
@@ -250,16 +248,6 @@ def _detail(t, user):
         catalogue=catalogue(quests), activities=t.activities,
         active=job_info(active, admin), history=history,
     )
-    # Offer a shortcut only to the saver, while they still own both accounts.
-    # Job history shared with viewers never includes the internal duplicate reference.
-    if settings.CLOUD and not active and result.get("poolOwner") and t.owner_id == user.pk and recent:
-        last = recent[0]
-        target = last.detail.get("duplicateTenant")
-        if (last.action == "credentials" and last.actor_id == user.pk and last.result == "incomplete"
-                and target and Tenant.objects.filter(pk=target, enabled=True, owner=user, provider="vmos",
-                                                      handover__pool__owner=user.pk,
-                                                      handover__pool__saved=True).exists()):
-            history[0]["duplicateAccount"] = target
     if settings.CLOUD and t.pool.get("paused") and not active and result.get("poolOwner"):
         from .pool import retry_slot
         result["recoverable"] = bool(retry_slot(t, user))

@@ -74,6 +74,12 @@ function accountTools(){
     <nav class="account-tabs" aria-label="遊戲帳號選單">${['farm','deck','history'].map(menuItem).join('')}</nav>
   </div>`
 }
+function cardSlots(){
+  const used=value('bag'),limit=value('bagLimit')
+  const hasUsed=Number.isSafeInteger(used)&&used>=0,hasLimit=Number.isSafeInteger(limit)&&limit>0
+  if(!hasUsed&&!hasLimit)return '–'
+  return (hasUsed?number(used):'–')+' / '+(hasLimit?number(limit):'–')
+}
 function titleBar(g){
   const available=Number.isFinite(g.stp)&&g.capacity>0
   const latest=profile('stp')?.at
@@ -85,7 +91,7 @@ function titleBar(g){
     </div>
     <div class="loot">
       <span>${gem('stones')}<b>${number(g.stones)}</b><small>龍石</small></span>
-      <span>${gem('gold')}<b>${number(value('gold'))}</b><small>金幣</small></span>
+      <span data-card-slots title="已用卡位 / 卡位上限">${gem('cards')}<b>${cardSlots()}</b><small>卡位</small></span>
     </div>
     <div class="syncer">${latest?`<small>${profile('stp').beforeBattle?'出發前':'更新於'} ${date(latest)}</small>`:''}
       ${(g.linked||g.saved)&&g.canOperate?button('sync','同步','refresh','',taskAttrs(g,g.active)):badge(g.enabled?'只供檢視':'停用','amber')}
@@ -309,7 +315,7 @@ function overview(){
     <section class="panel stats">
       <div class="gauges">${meter('HP','hp','maxHp','health')}${meter('EXP','exp','nextExp','experience')}</div>
       <div class="statlist">${Object.entries(stats).map(([k,v])=>`<div><span class="metric-icon ${k}">${['level','materials','bag'].includes(k)?ico(k==='level'?'crown':k==='bag'?'bag':'sp',24):gem(k)}</span>
-        <div class="col"><small>${v}</small><b>${number(value(k))}${k==='bag'?' / '+number(value('bagLimit')):''}</b></div></div>`).join('')}</div>
+        <div class="col"><small>${v}</small><b>${k==='bag'?cardSlots():number(value(k))}</b></div></div>`).join('')}</div>
     </section>
     ${!g.linked?'':`<section class="panel recent">${cardHead('最近紀錄',navLink('history','查看全部'))}${logTable(g.history.filter(showLog).slice(0,4))}</section>`}`
 }
@@ -348,7 +354,7 @@ function deck(){
       return `<div class="cardrow group${index}"><div class="element">${name}</div>${group.map(card=>`<div class="realcard ${!card.name?'absent':''}">
         <div class="cardface">${thumb(card.thumb)}${card.rarity?badge(card.rarity,'rarity'):''}</div>
         <div class="caption${card.review?' review':''}">${e(card.name||'待確認')}${card.review?'<small>待覆核</small>':''}</div>
-      </div>`).join('')}${!index?`<div class="aceinfo"><small>ACE</small><b>${e(group[0].name||'待確認')}</b><p>袋內卡片 &nbsp; ${number(value('bag'))} / ${number(value('bagLimit'))}</p></div>`:''}</div>`
+      </div>`).join('')}${!index?`<div class="aceinfo"><small>ACE</small><b>${e(group[0].name||'待確認')}</b><p>袋內卡片 &nbsp; ${cardSlots()}</p></div>`:''}</div>`
     }).join('')}</div>`:emptyRow('未有卡組資料')}
     <p class="fine">${stamp('deck',true)}</p>
     ${review?hint('標示「待覆核」的卡片有遮擋或文字不清。重新同步可更新辨認結果。','warn'):''}</section>
@@ -400,18 +406,28 @@ function myAccounts(){
 function newAccount(){
   popup('新增遊戲帳號',`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
     ${label('帳號別名','<input name="alias" placeholder="例如 主號、小號 1" maxlength="48" required autofocus>')}
-    ${credentialFields({personal:true,name:'',character:'',saved:false})}`,'新增並加密保存','new-account')
+    ${credentialFields({personal:true,name:'',character:'',saved:false})}`,'新增並保存','new-account')
 }
 function editAccount(g){
   if(!g?.poolOwner)return
   if(g.removing)return popup('移除中 · '+g.name,removalNotice(g))
   const target=pick('id',g.id)
-  popup('編輯 · '+g.name,`<p>${g.personal&&g.name===g.character?'':e(g.character)+' · '}${g.saved?'引繼資料已加密保存　••••••••':'請設定引繼資料'}</p>
+  popup('編輯 · '+g.name,`<p>${g.personal&&g.name===g.character?'':e(g.character)+' · '}${g.saved?'引繼資料已保存　••••••••':'請設定引繼資料'}</p>
     ${g.active?`${hint('更新前會先停止目前工作。請核對遊戲進度，未完成的輪數不會自動重送。','warn')}${button('stop-edit','停止並更新引繼資料','stop','wide danger',target)}`:
     `${g.personal?button('rename-account','修改別名','edit','wide'):''}
      ${button('change-credentials',g.saved?'更新引繼資料':'設定引繼資料','key','primary wide')}
      ${g.saved||!g.personal?button('pool-revoke','刪除引繼資料','close','wide quiet'):''}`}
     ${g.personal?button('remove-account','移除遊戲帳號','close','wide danger',target):''}`)
+}
+function editCredentials(g){
+  if(!g?.poolOwner||g.removing||g.active)return
+  popup('更新引繼資料 · '+g.character,credentialFields(g),'保存引繼資料','transfer')
+}
+function resumeEdit(g){
+  const form=modal.querySelector('[data-form=wait-edit]')
+  if(!form)return
+  if(!g?.poolOwner||g.removing||g.id!==form.dataset.tid||g.active&&g.active.job!==form.dataset.job)return dismiss()
+  if(!g.active&&form.dataset.paused==='yes')editCredentials(g)
 }
 function credentialFields(g){
   const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
@@ -419,7 +435,8 @@ function credentialFields(g){
     ${store.cloud&&g.personal&&g.id&&!g.saved?'<small>如已保存過同一引繼碼，請返回帳號列表，在原帳號按「編輯」更新。</small>':''}
     ${label('引繼碼 · PassKey',`<input ${input} aria-label="引繼碼" placeholder="輸入遊戲引繼碼">`)}
     ${label('引繼密碼',`<input ${input} aria-label="引繼密碼" placeholder="輸入引繼密碼">`)}
-    <label class="tick"><input type="checkbox" required>我同意加密保存引繼資料，並授權在我提交任務時自動登入、下載及換機續跑。可隨時暫停或刪除資料。</label>
+    ${hint('引繼碼和密碼會經 HTTPS 傳送，並以明文保存於資料庫。資料庫擁有人可讀取引繼碼和密碼。請勿重用其他服務的密碼。','warn')}
+    <label class="tick"><input type="checkbox" required>我同意保存引繼資料，並授權在我提交任務時自動引繼、登入、下載及換機續跑。可隨時暫停或刪除資料。</label>
     <small>保存時不會登入。${g.personal?'請確認引繼資料屬於此帳號，並保留自行登入的方法。':'首次同步或更新後會重新核對角色，請保留自行登入的方法。'}</small>`
 }
 function credentialAlert(message,other){
@@ -429,32 +446,24 @@ function credentialAlert(message,other){
 }
 function duplicateWarning(g){
   if(g?.removing)return credentialAlert('原帳號正在移除，請等候移除完成後再新增。')
-  if(g&&!g.saved)return credentialAlert('另一個帳號正在使用這組引繼碼，尚未完成保存。請到原帳號查看進度或編輯。',g)
   return credentialAlert('你已使用這組引繼碼。請編輯原帳號以更新引繼資料。',g)
-}
-function credentialWarning(g){
-  const last=g.history[0]
-  if(!store.cloud||!g.poolOwner||g.active||last?.action!=='credentials'||last.result!=='incomplete')return ''
-  const other=g.personal&&last.duplicateAccount&&store.games.find(t=>t.id===last.duplicateAccount&&t.id!==g.id)
-  return credentialAlert(cleanText(last.message,'上次未能保存引繼資料，請核對引繼碼和密碼。'),other)
 }
 function poolControls(g){
   if(g.canAutomate&&!g.active)return `<div class="banner pool-controls"><span>此角色沿用舊有登入。</span>${button('automate','設定自動管理','key','quiet',pick('id',g.id))}</div>`
   if(!g.pooled||(!g.poolOwner&&!isAdmin()))return ''
-  const warning=credentialWarning(g)
   if(g.paused&&g.poolOwner&&!g.active&&g.recoverable)return `<div class="banner pool-controls">
     <span>上次綁定未完成，可接續原機。原機不可用時會停止，不會另租。</span>
-    <div class="actions">${button('recover-sync','原機同步','refresh','quiet',taskAttrs(g))}${button('recover-grass','原機試刷 1 輪','play','primary',taskAttrs(g))}${button('edit-account','編輯帳號','edit','quiet')}</div></div>${warning}`
+    <div class="actions">${button('recover-sync','原機同步','refresh','quiet',taskAttrs(g))}${button('recover-grass','原機試刷 1 輪','play','primary',taskAttrs(g))}${button('edit-account','編輯帳號','edit','quiet')}</div></div>`
   const control=g.paused?(g.poolOwner&&!g.active?button('pool-resume','恢復管理','play','quiet'):''):button('pool-pause','暫停管理','stop','quiet')
-  const savedText=g.personal?'已加密保存。首次同步或刷關時會自動引繼。':'已加密保存。首次同步或刷關時會核對角色，請留意名牌提示。'
+  const savedText=g.personal?'已保存引繼資料。首次同步或刷關時會自動引繼。':'已保存引繼資料。首次同步或刷關時會核對角色，請留意名牌提示。'
   const text=g.paused?'管理已暫停，請核對角色及最後一輪結果。':
-    !g.saved?'請先保存引繼資料。':warning?'仍使用先前保存的引繼資料。':g.linked?'自動管理中':savedText
+    !g.saved?'請先保存引繼資料。':g.linked?'自動管理中':savedText
   return `<div class="banner pool-controls"><span>${text}</span>
-    <div class="actions">${g.saved||g.active||g.paused?control:''}${g.poolOwner?button('edit-account','編輯帳號','edit','quiet'):''}</div></div>${warning}`
+    <div class="actions">${g.saved||g.active||g.paused?control:''}${g.poolOwner?button('edit-account','編輯帳號','edit','quiet'):''}</div></div>`
 }
 function transferForm(g,job=''){
-  if(g.pooled)return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" data-rev="${g.revision}" autocomplete="off">
-    ${credentialFields(g)}<div class="errorbox" role="alert" hidden></div>${btnSubmit('加密保存','lock','pop')}</form>`
+  if(g.pooled)return `<form data-form="transfer" data-tid="${e(g.id)}" data-rev="${g.revision}" autocomplete="off">
+    ${credentialFields(g)}<div class="errorbox" role="alert" hidden></div>${btnSubmit('保存引繼資料','check','pop')}</form>`
   const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
   return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" autocomplete="off">
     <p>在遊戲選單「メニュー → ヘルプ → 機種変更 → パスキー発行」取得引繼碼。</p>
@@ -544,8 +553,7 @@ function workPhase(j){
 }
 function workBadge(job){return badge(workPhase(job),isAdmin()&&needsAdmin(job)?'amber':'mint')}
 function liveInput(g,j){
-  if(j.stopping||!['link','credentials'].includes(j.action))return ''
-  if(j.action==='credentials'&&transferBusy(j.job))return hint('正在加密保存，請保留本頁直到完成。')
+  if(j.stopping||j.action!=='link')return ''
   if(j.phase==='role'&&g.canLink)return `<div class="handoff"><h3>核對遊戲角色名牌</h3>
     <p>請在三分鐘內輸入名牌上的角色名稱。</p>${button('role-check','核對角色名稱','check','primary',pick('job',j.job))}</div>`
   if(canTransfer(g,j.job)&&!transferBusy(j.job))return transferForm(g,j.job)

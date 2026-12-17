@@ -763,7 +763,7 @@ def request_stop(job_id, how):
 def launch(request, tid):
     data = request.data
     action = data.get("action")
-    if action not in ("refresh", "sync", "run", "preview", "link", "events", "credentials"):
+    if action not in ("refresh", "sync", "run", "preview", "link", "events"):
         raise Problem("不支援這個操作。")
     if set(data) - {
         "action",
@@ -780,7 +780,6 @@ def launch(request, tid):
         "agentLimit",
         "createCloud",
         "rentVmos",
-        "poolConsent",
         "recover",
         "vmosTransfer",
         "vmosDownload",
@@ -865,27 +864,18 @@ def launch(request, tid):
                     raise Problem("原機已不可用，沒有另行租機。", 409)
                 t.pool["paused"] = False
                 update(t)
-            saving = action == "credentials"
-            if saving and not (settings.CLOUD and pooled):
-                raise Problem("此角色未支援保存引繼資料。")
-            if "poolConsent" in data and not saving:
-                raise Problem("請在遊戲帳號設定提交引繼資料。")
             initial = False
             if pooled:
                 from .pool import operator
                 if not operator(t, request.user) or action in ("refresh", "link"):
                     raise Problem("只有持有人可管理自己的遊戲帳號。", 403)
-                if saving:
-                    if data.get("confirmed") is not True or data.get("poolConsent") != t.pool["grant"]:
-                        raise Problem("請確認同意加密保存及自動引繼。")
-                else:
-                    if t.pool.get("paused"):
-                        raise Problem("請先恢復管理。", 403)
-                    if not t.pool.get("automatic") or not t.pool.get("saved"):
-                        raise Problem("請先保存引繼資料。", 409)
-                    initial = not t.pool["bound"]
-                    if initial and (action not in ("sync", "run") or not can_link(request.user, t)):
-                        raise Problem("請先同步角色。", 409)
+                if t.pool.get("paused"):
+                    raise Problem("請先恢復管理。", 403)
+                if not t.pool.get("automatic") or not t.pool.get("saved"):
+                    raise Problem("請先保存引繼資料。", 409)
+                initial = not t.pool["bound"]
+                if initial and (action not in ("sync", "run") or not can_link(request.user, t)):
+                    raise Problem("請先同步角色。", 409)
                 if {"rentVmos", "vmosTransfer", "vmosDownload"}.intersection(data):
                     raise Problem("無法指定租機或引繼選項。")
             if action == "link":
@@ -979,9 +969,7 @@ def launch(request, tid):
             )
             if creating:
                 note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
-            if saving:
-                note = "持有人同意加密保存及自動引繼"
-            elif vm_link:
+            if vm_link:
                 note = "VMOS · 已確認日租 US$1，不續租" if rent else "VMOS · 沿用原機"
                 if sponsored:
                     note = "管理員授權的單次引繼 · " + note
@@ -995,7 +983,6 @@ def launch(request, tid):
             audit(
                 request.user,
                 {
-                    "credentials": "更新引繼資料",
                     "run": "開始刷關",
                     "sync": "同步帳號",
                     "refresh": "查詢手機",

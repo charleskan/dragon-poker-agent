@@ -1,5 +1,7 @@
 """Offline checks for exclusive VMOS maintenance in the shared dispatcher."""
 from datetime import timedelta
+import os
+from uuid import uuid4
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,9 +13,8 @@ from django.utils import timezone
 import portal
 from . import dispatch
 from .http import Problem
-from .models import Dispatch, Job, MasterImage, Tenant
-from .pool_api import new_pool
-from .tests import fixtures
+from .models import Dispatch, Job, MasterImage, PoolCredential
+from .tests import fixtures, send
 
 
 class InlineThread:
@@ -91,10 +92,13 @@ class MasterDispatch(TestCase):
                                  result="running", execution="worker")
         waiting = Job.objects.create(tenant=self.t, actor=self.owner, action="refresh",
                                      options={"revision": self.t.revision})
-        saving = Tenant.objects.create(name="third", owner=self.owner, provider="vmos",
-                                       handover={"pool": new_pool(self.owner)})
-        save = Job.objects.create(tenant=saving, actor=self.owner, action="credentials",
-                                  options={"revision": saving.revision, "pool": saving.pool["grant"]})
+        with patch.dict(os.environ, DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32):
+            reply = send(self.client, "/api/my-games", dict(
+                alias="third", nonce=str(uuid4()), code="test-code", password="test-password", confirmed=True))
+        self.assertEqual(reply.status_code, 200, reply.content)
+        self.assertTrue(reply.json()["saved"])
+        self.assertTrue(PoolCredential.objects.filter(tenant=reply.json()["id"]).exists())
+        self.assertFalse(Job.objects.filter(action="credentials").exists())
         Dispatch.objects.update(vmos_pending=True, vmos_inventory={"offer": {"template": "old"}},
                                 vmos_at=timezone.now())
         with self.assertRaises(Problem):
@@ -108,7 +112,6 @@ class MasterDispatch(TestCase):
         def tick(index, shutdown):
             if index == 1:
                 self.master.run.assert_not_called()
-                self.assertTrue(Job.objects.filter(pk=save.pk, active=False).exists())
                 self.assertTrue(Job.objects.filter(pk=waiting.pk, execution="").exists())
                 Job.objects.filter(pk=old.pk).update(active=False)
             if index == 2:
@@ -120,7 +123,7 @@ class MasterDispatch(TestCase):
         self.master.run.side_effect = lambda *_: MasterImage.objects.update(state="ready")
         with patch.object(dispatch, "_launch", side_effect=complete) as launch:
             self.serve(tick=tick)
-        self.assertEqual([c.args[0].pk for c in launch.call_args_list], [save.pk, waiting.pk])
+        self.assertEqual([c.args[0].pk for c in launch.call_args_list], [waiting.pk])
         self.master.run.assert_called_once()
         self.assertIsNone(self.row.vmos_inventory)
         self.assertIsNone(self.row.vmos_at)

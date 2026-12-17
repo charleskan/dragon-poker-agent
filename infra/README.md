@@ -68,7 +68,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
 3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
 4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
-5. 使用 [VMOS](VMOS.md) 時，在「我的遊戲帳號」按「新增遊戲帳號」，一次填寫顯示別名、引繼碼和引繼密碼，勾選同意後加密保存，再按「同步」完成首次綁定。下次登入可在該帳號卡片按「前往刷關」。詳見[玩家操作步驟](../CONSOLE.md#玩家)。舊有具名租戶沿用原有角色名稱核對流程。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
+5. 使用 [VMOS](VMOS.md) 時，在「我的遊戲帳號」按「新增遊戲帳號」，一次填寫顯示別名、引繼碼和引繼密碼，勾選同意後透過 HTTPS 一次提交，資料庫以明文保存遊戲引繼資料，再按「同步」完成首次綁定。下次登入可在該帳號卡片按「前往刷關」。詳見[玩家操作步驟](../CONSOLE.md#玩家)。舊有具名租戶沿用原有角色名稱核對流程。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
 
 ### 手動重跑和預覽
 

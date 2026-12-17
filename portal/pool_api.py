@@ -10,7 +10,7 @@ from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 from django.utils import timezone
 
-from . import dispatch, lookup, pool
+from . import dispatch, lookup, pool, pool_secret
 from .accounts import audit, can_remove_tenant, tenant_for, text
 from .http import api, Problem
 from .models import Job, PoolCredential, PoolSlot, Tenant
@@ -43,65 +43,76 @@ def new_pool(user):
                 bound=False, paused=False, grant=secrets.token_hex(16))
 
 
+@sensitive_variables()
+def _lookup(data, fields):
+    if (set(data) != fields | {"code", "password", "confirmed"} or data["confirmed"] is not True
+            or not pool_secret.valid(data["code"]) or not pool_secret.valid(data["password"])):
+        raise Problem("請確認保存引繼資料，兩欄限 1 至 96 個半形英數或符號，不可含空白。")
+    try:
+        return lookup.for_code(data["code"])
+    except ImproperlyConfigured:
+        raise Problem("暫時未能核對引繼資料，請稍後再試。", 503) from None
+
+
+def _duplicate(user, tag, current=None):
+    """Check legacy records and concurrent saves under Dispatch before any mutation."""
+    if PoolCredential.objects.filter(lookup_tag__isnull=True).exists():
+        raise Problem("正在更新引繼資料索引，請稍後再試。", 503)
+    duplicate = (PoolCredential.objects.filter(lookup_tag=tag).exclude(tenant_id=current)
+                 .values_list("tenant_id", "tenant__owner_id").first())
+    if not duplicate:
+        duplicate = lookup.reservations(tag).exclude(pk=current).values_list("pk", "owner_id").first()
+    if duplicate and duplicate[1] == user.pk:
+        return {"duplicateAccount": str(duplicate[0])}
+    if duplicate or Job.objects.filter(active=True, options__pendingLookup=tag).exists():
+        raise Problem("未能使用這組引繼資料，請核對或聯絡管理員。", 409)
+
+
 @api("POST")
 @transaction.atomic
 @sensitive_variables()
 def create(request):
     cloud()
-    d = request.data
-    if set(d) != {"alias", "nonce", "lookup", "confirmed"} or d["confirmed"] is not True:
-        raise Problem("請填寫別名及引繼資料，並確認授權。")
-    alias = text(d["alias"])
+    data = request.data
+    tag = _lookup(data, {"alias", "nonce"})
+    alias = text(data["alias"])
     try:
-        nonce = UUID(str(d["nonce"]))
-        tag = lookup.for_digest(d["lookup"])
+        nonce = UUID(str(data["nonce"]))
     except ValueError:
-        raise Problem("請核對引繼資料，或重新開啟表單。") from None
-    except ImproperlyConfigured:
-        raise Problem("暫時未能核對引繼資料，請稍後再試。", 503) from None
+        raise Problem("請重新開啟表單。") from None
 
     dispatch.lock()
-    if PoolCredential.objects.filter(lookup_tag__isnull=True).exists():
-        raise Problem("正在更新引繼資料索引，請稍後再試。", 503)
     key = f"u{request.user.pk}-{nonce.hex}"
-    t = Tenant.objects.filter(name=key, owner=request.user).first()
-    now = int(time.time())
+    t = Tenant.objects.select_for_update().filter(name=key, owner=request.user).first()
     if t:
-        reserved = t.pool.get("pendingLookup") == tag and t.pool.get("lookupUntil", 0) > now
-        if (not t.enabled or not t.pool or t.pool.get("removing") or t.alias != alias or
-                not (reserved or PoolCredential.objects.filter(tenant=t, lookup_tag=tag).exists())):
-            raise Problem("這次新增已處理。", 409)
-        return dict(id=str(t.pk))
+        # A lost response can be retried with the same nonce. Never replace a later edit.
+        saved = (PoolCredential.objects.filter(tenant=t, lookup_tag=tag, grant=t.pool.get("grant"))
+                 .values_list("transfer_password", flat=True).first())
+        if (not t.enabled or t.removing or t.alias != alias or not pool.operator(t, request.user)
+                or not t.pool.get("saved") or not saved or not secrets.compare_digest(saved, data["password"])):
+            raise Problem("這次新增已處理。請重新整理。", 409)
+        return dict(id=str(t.pk), saved=True)
 
-    # Cover the gap between creation and the worker's encrypted save. Abandoned
-    # forms cannot reserve a code indefinitely. The worker verifies it again.
-    duplicate = (PoolCredential.objects.filter(lookup_tag=tag)
-                 .values_list("tenant_id", "tenant__owner_id").first())
-    if not duplicate:
-        duplicate = lookup.reservations(tag).values_list("pk", "owner_id").first()
-    if duplicate:
-        other, owner = duplicate
-        if owner == request.user.pk:
-            return dict(duplicateAccount=str(other))
-        raise Problem("未能使用這組引繼資料，請核對或聯絡管理員。", 409)
-    if Job.objects.filter(active=True, options__pendingLookup=tag).exists():
-        raise Problem("未能使用這組引繼資料，請核對或聯絡管理員。", 409)
+    if duplicate := _duplicate(request.user, tag):
+        return duplicate
     if Tenant.objects.filter(owner=request.user, alias__iexact=alias).exists():
         raise Problem("你已使用這個別名，請換一個。", 409)
-    reservation = dict(new_pool(request.user), pendingLookup=tag, lookupUntil=now + 600)
     t = Tenant.objects.create(name=key, alias=alias, character="", owner=request.user,
                               provider="vmos", label="VMOS · V08", enrollee=request.user,
-                              handover={"pool": reservation})
-    audit(request.user, "新增個人遊戲帳號", t)
-    return dict(id=str(t.pk))
+                              handover={"pool": dict(new_pool(request.user), saved=True)})
+    pool_secret.store(t, data["code"], data["password"], tag)
+    audit(request.user, "新增個人遊戲帳號並保存引繼資料", t)
+    return dict(id=str(t.pk), saved=True)
 
 
 @api("POST")
 @transaction.atomic
+@sensitive_variables()
 def manage(request, tid):
     cloud()
     data = request.data
     action = data.get("action")
+    tag = _lookup(data, {"action", "revision"}) if action == "save" else None
     dispatch.lock()
     removing = action == "remove" and set(data) == {"revision", "action"}
     t = tenant_for(request, tid, operate=not (removing and request.user.is_superuser))
@@ -159,6 +170,22 @@ def manage(request, tid):
     owner = pool.operator(t, request.user)
     if not t.pool or not (owner or request.user.is_superuser and action == "pause"):
         raise Problem("只有持有人可以處理。", 403)
+    if action == "save":
+        if not owner or t.provider != "vmos":
+            raise Problem("只有持有人可以保存引繼資料。", 403)
+        if (t.pool.get("pendingLookup") and t.pool.get("lookupUntil", 0) > time.time()
+                and t.pool["pendingLookup"] != tag):
+            raise Problem("請核對新增帳號時提交的引繼資料。", 409)
+        if duplicate := _duplicate(request.user, tag, t.pk):
+            return duplicate
+        pool.clear_pending_lookup(t, save=False)
+        t.pool.update(shared=True, saved=True, bound=False, automatic=True,
+                      paused=False, grant=secrets.token_hex(16))
+        t.enrollee = request.user
+        pool.release(t)
+        pool_secret.store(t, data["code"], data["password"], tag)
+        audit(request.user, "更新引繼資料及自動引繼授權", t)
+        return dict(id=str(t.pk), saved=True)
     if action == "rename" and set(data) == {"action", "revision", "alias"} and t.owner_id:
         alias = text(data["alias"])
         if Tenant.objects.filter(owner=t.owner, alias__iexact=alias).exclude(pk=t.pk).exists():

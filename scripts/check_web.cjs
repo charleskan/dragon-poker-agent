@@ -55,12 +55,19 @@ async function layout(p){
     assert.ok(await p.evaluate(()=>document.querySelector('.modalbody').scrollWidth<=document.querySelector('.modalbody').clientWidth+1))
   }
 }
-async function preview(p,name){
+async function cardSlots(p,expected){
+  const loot=p.locator('.player .loot')
+  assert.equal(await loot.locator('[data-card-slots] b').innerText(),expected)
+  assert.equal(await loot.locator('[data-card-slots] small').innerText(),'卡位')
+  assert.match(await loot.innerText(),/龍石/)
+  assert.doesNotMatch(await loot.innerText(),/金幣|1,284,579|1284579/)
+}
+async function preview(p,name,fullPage=true){
   await layout(p)
   if(!process.env.NEON_QA)return
   const dir=process.env.NEON_QA
   assert.ok(path.basename(dir).startsWith('drapo-neon.'))
-  await p.screenshot({path:path.join(dir,name+'.png'),fullPage:true,animations:'disabled'})
+  await p.screenshot({path:path.join(dir,name+'.png'),fullPage,animations:'disabled'})
 }
 async function setPassword(p){
   const pwd=password()
@@ -111,12 +118,31 @@ async function clean(p,consent=false){
   assert.doesNotMatch(await read(p,'body'),infra)
   assert.equal(await p.locator('input[type=checkbox]').count(),consent?1:0)
   if(consent){
-    assert.match(await read(p,'[data-form=new-account] .tick'),/加密保存/)
+    const notice=await read(p,'[data-form=new-account]')
+    assert.match(notice,/HTTPS/)
+    assert.match(notice,/明文保存於資料庫/)
+    assert.match(notice,/資料庫擁有人可讀取引繼碼和密碼/)
+    assert.doesNotMatch(notice,/加密保存/)
     assert.ok(!await p.isChecked('[data-form=new-account] .tick input:required'))
   }
   assert.equal(await p.locator('a[target=_blank]').count(),0)
 }
-async function createPersonal(p,alias,privateValues,duplicateId){
+async function directSave(p,form,path,expected){
+  const url=base+path
+  const pending=p.waitForResponse(r=>r.request().method()==='POST'&&r.url()===url)
+  await form.locator('button[type=submit]').click()
+  const response=await pending
+  assert.ok(response.request().headers()['x-csrftoken'])
+  assert.deepEqual(response.request().postDataJSON(),{...expected,confirmed:true})
+  assert.equal(response.status(),200)
+  return response.json()
+}
+async function privateState(p,values){
+  for(const v of values){
+    assert.ok(!await p.evaluate(v=>JSON.stringify([localStorage,sessionStorage,document.body.innerHTML,location.href]).includes(v),v))
+  }
+}
+async function createPersonal(p,alias,privateValues,{duplicateId,reloadBeforeReply=false}={}){
   await click(p,'new-account')
   const form=p.locator('dialog form[data-form=new-account]')
   await form.locator('[name=alias]').fill(alias)
@@ -128,25 +154,43 @@ async function createPersonal(p,alias,privateValues,duplicateId){
   await form.locator('input[type=password][aria-label=引繼碼]').fill(privateValues[0])
   await form.locator('input[type=password][aria-label=引繼密碼]').fill(privateValues[1])
   await form.locator('.tick input').check()
-  const pending=p.waitForResponse(r=>r.request().method()==='POST'&&r.url()===base+'/api/my-games')
-  await form.locator('button[type=submit]').click()
-  const response=await pending
-  const data=response.request().postDataJSON()
-  for(const value of privateValues)assert.ok(!JSON.stringify(data).includes(value))
-  assert.match(data.lookup,/^[0-9a-f]{64}$/)
-  assert.deepEqual(data,{alias,nonce,lookup:data.lookup,confirmed:true})
-  assert.equal(response.status(),200)
-  const created=await response.json()
+  if(reloadBeforeReply){
+    // Allow the real POST to finish, but withhold its response from the app until navigation.
+    await p.evaluate(()=>{
+      const send=window.fetch
+      window.fetch=async(...args)=>{
+        const response=await send(...args)
+        if(new URL(response.url).pathname==='/api/my-games'){
+          window.saveInFlight=args[1].keepalive&&args[1].redirect==='error'
+          await response.arrayBuffer()
+          return new Promise(()=>{})
+        }
+        return response
+      }
+    })
+  }
+  const [code,password]=privateValues
+  const created=await directSave(p,form,'/api/my-games',{alias,nonce,code,password})
   if(duplicateId){
     assert.deepEqual(created,{duplicateAccount:duplicateId})
     await form.locator('[data-credential-warning]').waitFor()
     return
   }
   assert.ok(created.id)
+  assert.deepEqual(created,{id:created.id,saved:true})
+  if(reloadBeforeReply){
+    assert.ok(await p.evaluate(()=>window.saveInFlight))
+    assert.ok(await form.locator('[data-private]').evaluateAll(fields=>fields.length===2&&fields.every(f=>!f.value)))
+    await p.reload()
+    await openFarm(p,created.id)
+  }
   await closed(p)
   await p.waitForSelector('.page.farm .farm-grid')
   const saved=(await call(p,'/api/games/'+created.id))[1]
   assert.ok(saved.saved&&!saved.linked&&!saved.active)
+  for(const v of privateValues)assert.ok(!JSON.stringify(saved).includes(v))
+  await privateState(p,privateValues)
+  assert.equal(await p.locator('[data-form=transfer]').count(),0)
   assert.equal(saved.name,alias)
   assert.equal(await read(p,'.identity b'),alias)
   return created.id
@@ -157,17 +201,15 @@ async function duplicateTransfer(p,owned,privateValues,sent){
   const before=await ids()
   const start=sent.length
   const newPassword='offline-duplicate-password'
-  await createPersonal(p,'Alt copy',[privateValues[0],newPassword],owned.id)
+  await createPersonal(p,'Alt copy',[privateValues[0],newPassword],{duplicateId:owned.id})
   const form=p.locator('dialog form[data-form=new-account]')
   const edit=form.locator('[data-act=edit-account][data-id="'+owned.id+'"]')
   assert.ok((await edit.innerText()).includes('編輯'))
   assert.deepEqual(await ids(),before)
   const unchanged=(await call(p,'/api/games/'+owned.id))[1]
   assert.ok(unchanged.saved&&!unchanged.active)
-  for(const v of [...privateValues,newPassword]){
-    assert.ok(!JSON.stringify([sent,unchanged]).includes(v))
-    assert.ok(!await p.evaluate(v=>JSON.stringify([localStorage,sessionStorage,document.body.innerHTML]).includes(v),v))
-  }
+  for(const v of [...privateValues,newPassword])assert.ok(!JSON.stringify([sent,unchanged]).includes(v))
+  await privateState(p,[...privateValues,newPassword])
   await edit.click()
   await p.waitForSelector('dialog [data-act=change-credentials]')
   assert.equal(await p.getAttribute('#dialog-form','data-tid'),owned.id)
@@ -219,7 +261,7 @@ async function slowStart(page,pwd,art){
   console.log('Early sign-in preserved input, waited for CSRF, and reused the session on reload.')
 }
 async function noMasterAccess(page){
-  assert.equal(await page.locator('[data-act=pool],#pool-master,[data-act=master-update],[data-act=master-resume],[data-act=master-abandon]').count(),0)
+  assert.equal(await page.locator('[data-act=pool],[data-act=master-backup],#pool-master,[data-act=master-update],[data-act=master-resume],[data-act=master-abandon]').count(),0)
   assert.equal((await call(page,'/api/admin/pool'))[0],403)
   for(const action of ['update','resume','abandon']){
     assert.equal((await call(page,'/api/admin/pool/master',{action,revision:0,confirmed:true}))[0],403)
@@ -317,9 +359,15 @@ async function masterBackup(owner){
     master={...master,state:abandon?'ready':'queued',step:abandon?'abandoned':'drain',revision:master.revision+1,updated:new Date().toISOString()}
     return route.fulfill({json:{master}})
   })
+  assert.equal(await button(owner,'master-backup').innerText(),'母機備份')
+  await preview(owner,'admin-master-shortcut')
   await owner.setViewportSize({width:390,height:844})
-  await click(owner,'pool')
+  await click(owner,'master-backup')
   await shown('idle',0)
+  await owner.waitForSelector('#pool-master:focus')
+  assert.deepEqual(sent,[])
+  assert.equal(await form.count(),0)
+  await preview(owner,'admin-master-dialog',false)
   await owner.getByText('尚未使用裝置。').waitFor()
   assert.match(await read(owner,'.master-meta'),/未記錄/)
   assert.equal(await owner.locator('[data-act=pool-enrol],[data-form=pool-capacity]').count(),0)
@@ -429,7 +477,16 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await clean(p)
   await preview(p,'player-bind')
   const sent=[]
-  p.on('request',r=>{if(r.method()==='POST')sent.push([r.url(),r.postData()||''])})
+  p.on('request',r=>{
+    if(r.method()!=='POST')return
+    let body=r.postData()||''
+    // Only direct save requests carry these two fields. Never keep them in the trace.
+    if(r.url()===base+'/api/my-games'||r.url().endsWith('/pool')&&r.postDataJSON().action==='save'){
+      const {code,password,...publicFields}=r.postDataJSON()
+      body=JSON.stringify(publicFields)
+    }
+    sent.push([r.url(),body])
+  })
   const fields=p.locator('[data-form=transfer] [data-private]')
   assert.equal(await fields.count(),2)
   for(const [i,v] of privateValues.entries())await fields.nth(i).fill(v)
@@ -462,6 +519,8 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   assert.equal(await viewer.locator('[data-act=run],[data-act=sync],[data-act=preview]').count(),0)
   await clean(viewer)
   await clean(p)
+  await cardSlots(p,'123 / 456')
+  await cardSlots(viewer,'123 / 456')
   assert.ok(!logs.includes('/assets/hero-playing.webp'))
   await preview(p,'player-farm')
   await click(p,'pick-stage')
@@ -531,22 +590,37 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await noMasterAccess(viewer)
   await masterBackup(owner)
   await screenIncidents(owner,p,viewer,id)
-  const personalValues=['test-transfer-personal','offline-input-only']
+  const personalValues=['test-transfer-personal','offline-personal-input']
+  const start=sent.length
+  await p.evaluate(()=>{
+    for(const method of ['importKey','deriveBits','encrypt']){
+      crypto.subtle[method]=()=>{throw new Error('Personal saves cannot require browser key exchange')}
+    }
+  })
   const personalId=await createPersonal(p,'Alt 1',personalValues)
+  await tab(p,'accounts')
+  await p.reload()
+  await openFarm(p,personalId)
+  await p.waitForSelector('.farm-grid')
+  assert.equal(await p.locator('[data-form=transfer]').count(),0)
+  assert.deepEqual(sent.slice(start).map(([url])=>url),[base+'/api/my-games'])
+  assert.ok(!logs.some(url=>url.startsWith('/api/games/'+personalId+'/transfer')))
+  await privateState(p,personalValues)
   assert.equal(await viewer.locator('[data-form=transfer]').count(),0)
   const owned=(await call(p,'/api/console'))[1].games.find(g=>g.id===personalId)
   assert.ok(owned.personal)
-  assert.equal(sent.filter(([url,data])=>url.endsWith('/'+personalId+'/launch')&&JSON.parse(data).action==='credentials').length,1)
   assert.ok(owned.saved&&!owned.linked&&owned.poolOwner)
   assert.equal(owned.name,'Alt 1')
   assert.equal(owned.character,owned.name)
   assert.equal((await call(viewer,'/api/games/'+owned.id))[0],404)
   await duplicateTransfer(p,owned,personalValues,sent)
+  await cardSlots(p,'–')
   assert.equal((await call(owner,'/api/admin/pool'))[1].slots.length,0)
   await click(p,'sync')
   await p.waitForSelector('#live')
   await p.waitForSelector('.farm-grid')
   assert.ok((await call(p,'/api/games/'+owned.id))[1].linked)
+  await cardSlots(p,'123 / 456')
   await preview(p,'personal-farm')
   await simulateGameUpdate(p,true)
   for(const act of ['run','sync'])assert.ok(await button(p,act).isDisabled())
@@ -584,7 +658,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('[data-act=pool-pause]')
   await layout(p)
   await clean(p)
-  assert.equal(sent.filter(([url])=>url.endsWith('/'+owned.id+'/transfer/submit')).length,1)
+  assert.ok(!logs.some(url=>url.startsWith('/api/games/'+owned.id+'/transfer')))
   for(const v of personalValues)assert.ok(!JSON.stringify(sent).includes(v))
   await tab(p,'accounts')
   await preview(p,'personal-accounts')
@@ -626,19 +700,31 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   console.log('Cloud login shows accounts, each card opens its own preferences and launches only that game.')
   await click(p,'edit-account')
   await click(p,'stop-edit')
-  await p.fill('dialog [aria-label=引繼碼]',personalValues[0])
-  await p.fill('dialog [aria-label=引繼密碼]','offline-input-changed')
-  await p.check('dialog .tick input')
-  await submit(p)
-  await p.waitForSelector('#live')
+  const edit=p.locator('dialog [data-form=transfer]')
+  await edit.locator('[aria-label=引繼碼]').fill(personalValues[0])
+  await edit.locator('[aria-label=引繼密碼]').fill('offline-input-changed')
+  await edit.locator('.tick input').check()
+  const url='/api/games/'+owned.id
+  const {revision}=(await call(p,url))[1]
+  const editStart=sent.length
+  const result=await directSave(p,edit,url+'/pool',{action:'save',revision,code:personalValues[0],password:'offline-input-changed'})
+  assert.deepEqual(result,{id:owned.id,saved:true})
+  await closed(p)
+  await tab(p,'accounts')
+  await p.reload()
+  await openFarm(p,owned.id)
   await p.waitForSelector('.farm-grid')
+  assert.equal(await p.locator('[data-form=transfer]').count(),0)
+  assert.deepEqual(sent.slice(editStart).map(([url])=>url),[base+url+'/pool'])
+  assert.ok(!logs.some(entry=>entry.startsWith(url+'/transfer')||entry===url+'/progress'))
+  await privateState(p,[...personalValues,'offline-input-changed'])
   assert.ok(!JSON.stringify(sent).includes('offline-input-changed'))
-  assert.equal(sent.filter(([url])=>url.endsWith('/'+owned.id+'/transfer/submit')).length,2)
   const updated=(await call(p,'/api/games/'+owned.id))[1]
+  for(const v of [...personalValues,'offline-input-changed'])assert.ok(!JSON.stringify(updated).includes(v))
   assert.ok(updated.saved&&!updated.linked&&updated.name==='Alt 2')
   assert.equal(updated.character,updated.name)
   await removeRunning(p,owner,updated,id,sent)
-  console.log('Owner-only creation, encrypted save and edit, automatic rental, pause, resume and removal passed.')
+  console.log('Direct save and edit persisted across navigation and reload. Automatic rental, pause, resume and removal passed.')
   await tab(owner,'users')
   await owner.click('[data-act=edit-user][data-id="'+runner+'"]')
   await owner.selectOption('[name="grant-'+id+'"]','')
@@ -650,7 +736,9 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.setViewportSize({width:390,height:844})
   await p.reload()
   await p.waitForSelector('.blank')
-  const firstId=await createPersonal(p,'主號',['test-transfer-main','offline-input-main'])
+  const firstStart=sent.length
+  const firstId=await createPersonal(p,'主號',['test-transfer-main','offline-input-main'],{reloadBeforeReply:true})
+  assert.deepEqual(sent.slice(firstStart).map(([url])=>url),[base+'/api/my-games'])
   await preview(p,'first-account')
   const first=(await call(p,'/api/console'))[1].games
   assert.equal(first.length,1)
@@ -676,6 +764,24 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
     assert.equal(await owner.locator('[data-form=transfer]').count(),0)
     await tab(owner,'accounts')
   }
+  const [original,other]=adminGames
+  await openFarm(owner,other.game,true)
+  await click(owner,'edit-account')
+  await click(owner,'change-credentials')
+  const form=owner.locator('dialog [data-form=transfer]')
+  const target='/api/games/'+other.game
+  const before=(await call(owner,target))[1]
+  const code='test-transfer-admin-a',password='offline-duplicate-password'
+  await form.locator('[aria-label=引繼碼]').fill(code)
+  await form.locator('[aria-label=引繼密碼]').fill(password)
+  await form.locator('.tick input').check()
+  const duplicate=await directSave(owner,form,target+'/pool',{action:'save',revision:before.revision,code,password})
+  assert.deepEqual(duplicate,{duplicateAccount:original.game})
+  await form.locator('[data-credential-warning] [data-act=edit-account][data-id="'+original.game+'"]').waitFor()
+  await privateState(owner,[code,password])
+  assert.equal((await call(owner,target))[1].revision,before.revision)
+  await click(owner,'dismiss')
+  await tab(owner,'accounts')
   console.log('Administrator account cards keep personal onboarding separate from management.')
   await removeLegacy(owner,viewer,assigned)
   await tab(owner,'audit')

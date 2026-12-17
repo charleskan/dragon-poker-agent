@@ -221,7 +221,7 @@ progress::-webkit-progress-value{background:var(--fill,var(--lime));border-radiu
 progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16px}
 .loot{gap:24px}
 .loot>span{display:grid;grid-template-columns:auto 1fr;gap:0 8px;align-items:center}
-.loot b{font-size:17px;line-height:1.33}
+.loot b{font-size:17px;line-height:1.33;white-space:nowrap}
 .loot small{font-size:12px}
 .loot .gem{grid-row:span 2;width:29px;height:29px}
 .syncer{gap:14px;flex:none}
@@ -593,7 +593,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .character>.icon{margin-left:0}
   .stamina{min-width:0;grid-area:stamina}
   .syncer{grid-area:sync}
-  .loot{grid-area:loot;gap:20px;justify-content:flex-start;border-top:1px solid var(--line);padding-top:9px}
+  .loot{grid-area:loot;gap:20px;flex-wrap:wrap;justify-content:flex-start;border-top:1px solid var(--line);padding-top:9px}
   .loot>span{display:flex;gap:6px}
   .loot .gem{width:20px;height:20px}
   .loot small{font-size:11px}

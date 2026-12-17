@@ -476,12 +476,8 @@ class VMOS:
             c = Client.worker()
             if self.t.pool:
                 from . import pool_secret
-                # A missing key or unreadable grant must not trigger a charge
-                # or an overwrite of a working phone.
-                if self.t.pool["bound"] or self.t.pool.get("saved"):
-                    pool_secret.read(self.t).clear()
-                else:
-                    pool_secret.keys(self.t)
+                # Check a usable grant before taking any action on the rental.
+                pool_secret.read(self.t).clear()
             rental = Rental(self.t, runner, c)
             rental.prepare()
             try:

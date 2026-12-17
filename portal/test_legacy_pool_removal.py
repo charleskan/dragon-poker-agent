@@ -1,6 +1,5 @@
 """Cloud administrators removing assigned VMOS roles after pool migration."""
 from datetime import timedelta
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -108,18 +107,15 @@ class LegacyPoolRemoval(TestCase):
         slot.refresh_from_db()
         self.assertEqual((slot.state, slot.device, slot.job_id), ("idle", "shared", None))
 
-    def test_removal_during_assigned_credential_save_finishes_on_worker_exit(self):
-        from .pool_secret import save_credentials
-        from .vmos_delivery import Delivery
+    def test_removal_during_legacy_credential_save_finishes_on_worker_exit(self):
+        from .dispatch import fail_pool
 
         job = Job.objects.create(tenant=self.t, actor=self.u, action="credentials",
                                  execution="worker", result="running",
                                  options=dict(pool=self.t.pool["grant"], revision=self.t.revision))
         response = self.remove(self.admin)
         self.assertTrue(response.json()["removing"])
-        with (patch.object(Delivery, "receive", side_effect=RuntimeError("revoked")),
-              patch("django.db.connections.close_all")):
-            save_credentials(job, Event())
+        fail_pool(job.pk, "worker")
         self.assert_removed()
         job.refresh_from_db()
         self.assertEqual(job.result, "stopped")

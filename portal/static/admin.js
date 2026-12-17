@@ -346,7 +346,7 @@ function costCalculator(){
   compute()
 }
 function tenants(){
-  return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?button('pool','裝置池','phone')+button('new-account','新增遊戲帳號','plus','primary'):button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary')))}
+  return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?button('pool','裝置池','phone')+button('master-backup','母機備份','refresh','primary')+button('new-account','新增遊戲帳號','plus','primary'):button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary')))}
     <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard"${g.removing?' data-removing':''}>
     <div class="section-head"><h2>${e(g.name)}</h2>${g.removing?badge('移除中','amber'):g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
     <div class="who">${gameBadge(g)}<div>${accountSubtitle(g)}<small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
@@ -710,6 +710,7 @@ async function adminAction(b){
   if(d.act.startsWith('incident-'))return incidentActionClick(b)
   switch(d.act){
     case 'pool':return poolPanel()
+    case 'master-backup':return poolPanel(true)
     case 'master-update':case 'master-resume':case 'master-abandon':return confirmMaster(b)
     case 'mcp':return mcp()
     case 'issue-token':return mcpToken('issue')
@@ -797,13 +798,14 @@ function adminChange(el){
   }
 }
 
-async function poolPanel(){
+async function poolPanel(focusMaster=false){
   if(!store.cloud||!isAdmin())return
   popup('裝置池概況','<p role="status">正在讀取任務及使用狀態…</p>')
   const first=$('#dialog-form')
   const summary=await api('/api/admin/pool')
   if(first!==$('#dialog-form'))return
   showPool(summary)
+  if(focusMaster)$('#pool-master')?.focus()
 }
 function showPool(summary){
   if(!store.cloud||!isAdmin())return
@@ -812,7 +814,7 @@ function showPool(summary){
       <small>${s.days} 日 · ${s.until?e(date(s.until,true))+' 到期':'尚未確認派機'}</small></span></div>`).join('')
   popup('裝置池概況',`<p>執行中 ${summary.busy}　可回收 ${summary.idle}　排隊 ${summary.waiting}　隔離 ${summary.quarantined}</p>
     ${hint('優先重用空閒位置。需要新機時自動租用香港 V08 一日，沒有可用位置時排隊。')}
-    <section id="pool-master" aria-label="Master 備份"></section>
+    <section id="pool-master" tabindex="-1" aria-label="母機備份"></section>
     ${rows||emptyRow('尚未使用裝置。')}${button('pool','重新整理','refresh','wide')}`,'','','',null)
   paintMaster($('#dialog-form'),summary,120)
 }
@@ -833,7 +835,7 @@ function masterAction(m){
 function paintMaster(form,summary,remaining){
   const box=form.querySelector('#pool-master'),m=summary.master
   if(!m||!Object.hasOwn(masterStates,m.state)||!Number.isSafeInteger(m.generation)||m.generation<0){
-    box.innerHTML=hint('暫時未能核對 Master 備份，請重新整理。','warn')
+    box.innerHTML=hint('暫時未能核對母機備份，請重新整理。','warn')
     return
   }
   const action=masterAction(m),busy=['queued','running'].includes(m.state)
@@ -848,7 +850,7 @@ function paintMaster(form,summary,remaining){
   masterForms.set(form,summary)
   box.dataset.masterState=m.state
   box.dataset.masterGeneration=m.generation
-  box.innerHTML=`<div class="master-heading"><h3>Master 備份</h3>${badge(blocked?'需更新遊戲':masterStates[m.state],tone)}</div>
+  box.innerHTML=`<div class="master-heading"><h3>母機備份</h3>${badge(blocked?'需更新遊戲':masterStates[m.state],tone)}</div>
     <div class="master-meta">
       <span><small>目前備份</small><b>${masterGeneration(m.generation)}</b></span>
       <span><small>Dragon Poker（版本代碼）</small><b>${masterGame(m.gameVersion,m.versionCode)}</b></span>
