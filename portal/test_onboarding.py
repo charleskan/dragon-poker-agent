@@ -18,7 +18,7 @@ from .imports import occupied
 from .models import Audit, Job, Membership
 from .provision import SetupError
 from .tests import fixtures, launch_data, send, synthetic_identity, url
-from .test_vmos_cloud import DEVICES, Offline
+from .test_vmos_cloud import Offline
 from .views import snapshot
 from .vmos_access import can_link
 from .vmos_delivery import Delivery
@@ -28,6 +28,20 @@ from .vmos_visit import VmosVisit
 
 def yesterday():
     return (timezone.now() - timedelta(days=1)).isoformat()
+
+
+def legacy_grant(t, user, admin, cloud):
+    """A reservation already issued by the previous release, before self-service."""
+    from uuid import uuid4
+    member = Membership.objects.get(user=user, tenant=t, operate=True)
+    order = "dp" + uuid4().hex
+    template = cloud.offer()["template"]
+    grant = dict(admin=admin.pk, member=user.pk, membership=member.pk, tenant=str(t.pk),
+                 order=order, template=template, price=100,
+                 until=(timezone.now()+timedelta(hours=1)).isoformat())
+    t.provider, t.enrollee, t.label = "vmos", user, "VMOS · legacy"
+    t.handover.update(vmos=dict(order=order, template=template, grant=grant))
+    t.save()
 
 
 @override_settings(CLOUD=True, LOCAL=False)
@@ -42,11 +56,8 @@ class PlayerSetup(TestCase):
         Membership.objects.create(tenant=self.t, user=other, operate=True)
         self.observer.force_login(other)
 
-    def reserve(self, **changes):
-        data = dict(revision=self.t.revision, device="new", provider="vmos", owner=self.u.pk, fundVmos=True)
-        response = send(self.admin, url(self.t, "reserve"), {**data, **changes})
-        self.t.refresh_from_db()
-        return response
+    def reserve(self):
+        legacy_grant(self.t, self.u, self.owner, self.cloud)
 
     def launch(self):
         req = launch_data(self.t, "link")
@@ -67,33 +78,25 @@ class PlayerSetup(TestCase):
                                  activities=None, quests={})
         return job, Rental(self.t, runner, self.cloud)
 
-    def test_admin_only_can_allocate_one_new_assignment_for_a_live_operator(self):
-        self.assertEqual(send(self.client, url(self.t, "reserve"), {"fundVmos": True}).status_code, 403)
-        imported = self.admin.get(DEVICES).json()["devices"][0]["id"]
-        for invalid in ({"device": imported}, {"owner": self.owner.pk}, {"grantOperator": True},
-                        {"fundVmos": "yes"}, {"fundVmos": False}, {"provider": "clousd"}):
-            self.assertIn(self.reserve(**invalid).status_code, (400, 403))
-        self.grant.operate = False
-        self.grant.save()
-        self.assertEqual(self.reserve().status_code, 403)
-        self.grant.operate = True
-        self.grant.save()
-        self.u.is_active = False
-        self.u.save()
-        self.assertEqual(self.reserve().status_code, 403)
+    def test_delegated_rental_endpoint_retired(self):
+        data = dict(revision=self.t.revision, device="new", provider="vmos", owner=self.u.pk)
+        for user in (self.admin, self.client):
+            for extra in ({}, {"fundVmos": True}, {"fundVmos": False}, {"grantOperator": True}):
+                self.assertIn(send(user, url(self.t, "reserve"), {**data, **extra}).status_code, (400, 403))
+        self.t.refresh_from_db()
         self.assertFalse(self.t.reserved)
         self.invoke.assert_not_called()
         self.assertFalse(self.cloud.submissions)
 
     def test_one_assignment_survives_an_interrupted_order_and_resume(self):
-        self.t.device, self.t.label, self.t.enrollee = "legacy", "Old", self.owner
-        self.t.handover = {"cloud_key": "old", "started": True, "submitted": True}
-        self.t.save()
-        self.assertEqual(self.reserve(switchVmos=True).status_code, 200)
+        self.t.handover = {"retired": ["legacy"]}
+        self.reserve()
         self.assertIn("legacy", occupied())
         self.assertTrue(can_link(self.u, self.t))
         self.assertFalse(can_link(self.owner, self.t))
-        self.assertEqual(self.reserve().status_code, 409)
+        self.assertEqual(send(self.admin, url(self.t, "reserve"),
+                              dict(provider="vmos", device="new", owner=self.owner.pk,
+                                   revision=self.t.revision)).status_code, 409)
         for who in (self.admin, self.observer):
             self.assertEqual(send(who, url(self.t, "launch"), launch_data(self.t, "link")).status_code, 403)
         for field in ("rentVmos", "createCloud", "vmosTransfer", "vmosDownload", "fundVmos"):

@@ -70,6 +70,9 @@ def _projection(user, *, latest=False):
     if not user.is_superuser:
         access = Membership.objects.filter(tenant_id=OuterRef("pk"), user=user, operate=True)
         rows = rows.annotate(_operator_membership_id=Subquery(access.values("pk")[:1]))
+    if settings.CLOUD:
+        links = Job.objects.filter(tenant_id=OuterRef("pk"), action="link", result="success")
+        rows = rows.annotate(_last_binder=Subquery(links.values("actor_id")[:1]))
     if latest:
         jobs = Job.objects.filter(tenant_id=OuterRef("pk"))
         rows = rows.annotate(_last=Subquery(jobs.values("pk")[:1])).defer("activities", "preferences")
@@ -84,6 +87,8 @@ def _projection(user, *, latest=False):
 def _can_operate(t, user):
     if user.is_superuser:
         return t.enabled
+    if t.owner_id:
+        return t.enabled and t.owner_id == user.pk
     if hasattr(t, "_operator_membership_id"):
         return bool(t.enabled and t._operator_membership_id)
     return allowed(user, t)
@@ -98,13 +103,17 @@ def _binding(t, user, current_job=None):
         can_link_now = bool(can and t.reserved and t.enrollee_id == user.pk
                             and (user.is_superuser or not settings.CLOUD))
     result = {"canOperate": can, "canLink": can_link_now}
+    if settings.CLOUD and t.provider == "vmos" and t.signature and t.device and not t.pool and not t.reserved:
+        result["canAutomate"] = bool(can and not t.original and getattr(t, "_last_binder", None) == user.pk)
     if t.pool:
         from .pool import operator
         owner = operator(t, user)
-        if owner and can_link_now:
+        result.update(personal=bool(t.owner_id), saved=bool(t.pool.get("saved")),
+                      selfService=bool(t.pool.get("automatic")))
+        if owner:
             result["poolConsent"] = t.pool["grant"]
         result.update(pooled=True, paused=t.pool["paused"], poolOwner=owner,
-                      poolShared=t.pool["shared"], canOperate=can and owner and not t.pool["paused"])
+                      canOperate=can and owner and not t.pool["paused"])
     if t.provider == "vmos":
         lease = t.handover.get("vmos", {})
         result["canTransfer"] = bool(can_link_now and not lease.get("imported") and not lease.get("transfer_sent"))
@@ -122,7 +131,7 @@ def compact(t, user, current_job=None):
     summary = hasattr(t, "_stat_level")
     stats = {k: getattr(t, "_stat_" + k) if summary else value(t.profile, k) for k in STATS}
     result = dict(
-        id=str(t.pk), name=t.name if user.is_superuser or not settings.CLOUD else t.character,
+        id=str(t.pk), name=t.alias or (t.name if user.is_superuser or not settings.CLOUD else t.character),
         character=t.character, enabled=t.enabled,
         linked=bool(t.signature and (t.pool.get("bound") or t.device and t.label) and not t.reserved),
         reserved=t.reserved, moving=bool(t.handover.get("previous")),
@@ -143,7 +152,6 @@ def compact(t, user, current_job=None):
         result["canRelease"] = t.can_release
         result["enrollee"] = t.enrollee_id
         lease = t.handover.get("vmos", {})
-        result["canSponsor"] = settings.CLOUD and not t.original and t.enabled
         result["grantUntil"] = (lease.get("grant", {}).get("until")
                                 if not lease.get("submitted") else None)
         p = t.profile
@@ -362,6 +370,8 @@ def save_game(request):
                 raise Problem("請核對租戶。") from None
             t = tenant_for(request, tid)
             check_version(t, d.get("revision"))
+            if t.owner_id:
+                raise Problem("個人遊戲帳號由持有人編輯。", 403)
             if t.signature and t.character != character:
                 raise Problem("已綁定角色，不能更改名稱。", 409)
             if t.character != character:

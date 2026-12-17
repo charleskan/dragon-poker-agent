@@ -28,7 +28,15 @@ def player_worker(cloud):
 
     try:
         with transaction.atomic():
-            job, = dispatch._claim("offline", 1)
+            job, = dispatch._claim("offline", 1, offer=cloud.offer())
+        if job.action == "credentials":
+            from portal.pool_secret import save_credentials
+            from threading import Event
+            with patch.object(settings, "COMPONENT", "worker"), patch.dict(
+                    os.environ, VMOS_CREDENTIALS='{"secret":"isolated-browser-only-credentials"}'):
+                save_credentials(job, Event())
+            Dispatch.objects.update(execution="")
+            return
         t = job.tenant
         rows = Job.objects.filter(pk=job.pk, active=True)
 
@@ -57,10 +65,13 @@ def player_worker(cloud):
             rental.prepare()
             with patch.object(settings, "COMPONENT", "worker"), patch.dict(
                     os.environ, VMOS_CREDENTIALS='{"secret":"isolated-browser-only-credentials"}'):
-                received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
                 if t.pool:
-                    from portal.pool_secret import seal
-                    who.pool_secret = seal(t, received, job.pk)
+                    import cv2 as cv
+                    received = rental.receive(time.monotonic()+30, pause, next_step)
+                    tag = who.new_identity
+                    who.new_identity = type(tag)(cv.imencode(".png", cv.flip(tag.label, 1))[1].tobytes())
+                else:
+                    received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
             assert received == ["test-transfer-only", "offline-input-only"]
             rental.update(transfer_sent=True)
             visit = SimpleNamespace(rental=rental, runner=who, update=update, pause=pause,
@@ -74,6 +85,9 @@ def player_worker(cloud):
                                   "stones": 374, "gold": 1284579}, "device")
             result = "success"
         elif job.action == "run":
+            if t.pool:
+                assert not job.options["vmosTransfer"]
+                who.pool_closed = True
             update("VMOS 隔離測試", phase="battle", done=1, sent=3, verified=3,
                    events=[{"text": "已完成一輪", "t": 1}, {"text": "Clousd US$99"}])
             wait_until_stopped()
@@ -84,7 +98,7 @@ def player_worker(cloud):
         else:
             raise AssertionError("Unexpected job type")
         jobs.persist(job, who, "end", dict(job.detail, result=result, phase="results",
-                                           message="已綁定角色。" if job.action == "link" else "已停止。"),
+                                           done=int(job.action == "run"), message="已綁定角色。" if job.action == "link" else "已停止。"),
                      {"state": "leased"}, profile)
         Dispatch.objects.update(execution="")
     finally:
@@ -108,17 +122,26 @@ def run(tmp, mode):
     assert settings.STATE == Path(tmp).resolve()
     assert settings.DATABASES["default"]["ENGINE"].endswith("sqlite3")
     call_command("migrate", interactive=False, verbosity=0)
-    User.objects.create_superuser("admin", password=None)
+    admin = User.objects.create_superuser("admin", password=None)
     Tenant.objects.create(name="Staff only", character="Hidden")
     settings.CLOUD = mode == "cloud"
     cloud = Offline()
+    invite = ""
+    if settings.CLOUD:
+        from portal.models import Membership
+        from portal.accounts import issue
+        from portal.test_onboarding import legacy_grant
+        t = Tenant.objects.create(name="Test account", character="Test hero")
+        runner = User.objects.create_user("runner", password=None)
+        Membership.objects.create(tenant=t, user=runner, operate=True)
+        legacy_grant(t, runner, admin, cloud)
+        invite = settings.ORIGIN + "/#invite=" + issue(runner)
     futures = []
     with ExitStack() as stack:
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         stack.enter_context(patch.object(dispatch, "invoke",
                                          side_effect=lambda: futures.append(pool.submit(player_worker, cloud))))
-        stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=lambda: dict(
-            cloud.catalogue(), plans=[dict(cloud.offer(), days=1)])))
+        stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=cloud.catalogue))
         # Simulate a visible, unresolved provider response across several snapshots.
         post = cloud.post
 
@@ -144,7 +167,7 @@ def run(tmp, mode):
                 time.sleep(.02)
             assert server.started
             process = subprocess.run(["node", "scripts/check_web.cjs", mode], timeout=150, text=True,
-                                     input=local_start())
+                                     input=local_start()+"\n"+invite)
         finally:
             server.should_exit = True
             thread.join(6)

@@ -11,12 +11,12 @@ function date(t,year=false) {
   return !isNaN(d)?`${year?d.getFullYear()+'/':''}${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`:'—'
 }
 const duration=n=>n>=60?`${Math.floor(n/60)} 分 ${n%60} 秒`:`${number(n)} 秒`
-const groups={farm:['刷關','run'],overview:['角色','user'],deck:['卡組','cards'],history:['紀錄','time'],
+const groups={accounts:['帳號','grid'],farm:['刷關','run'],overview:['角色','user'],deck:['卡組','cards'],history:['紀錄','time'],
   tenants:['租戶管理','grid'],users:['成員與權限','users'],audit:['操作紀錄','book']}
 const sources={device:'遊戲同步',record:'遊戲紀錄',import:'截圖辨認',manual:'手動紀錄'}
-const actions={preview:'試跑',run:'刷關',sync:'同步遊戲',refresh:'狀態更新',link:'角色綁定',events:'掃描活動'}
+const actions={credentials:'保存引繼資料',preview:'試跑',run:'刷關',sync:'同步遊戲',refresh:'狀態更新',link:'角色綁定',events:'掃描活動'}
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
-const phases={queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
+const phases={saved:'已保存',queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
   results:'結算中',returned:'回到選單',preview:'檢查路線',role:'核對角色名牌',transfer:'遊戲引繼',discover:'掃描活動'}
 const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,tab:'farm',choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
@@ -310,7 +310,7 @@ function connect(){
     const data=JSON.parse(ev.data)
     reconnectCount=0
     if(disconnected){disconnected=false;paintConnection()}
-    if(launching&&launching.g===current()&&data.selected===game&&data.progress?.canOperate){
+    if(launching&&launching.g===current()&&data.selected===game&&(data.progress?.canOperate||data.progress?.poolOwner)){
       launching.update=()=>receive(data)
       return
     }
@@ -339,6 +339,7 @@ async function applySnapshot(data,source){
   const cardsChanged=!same(games,store.games)
   store.games=games
   if(!g){
+    if(modal.querySelector('[data-form="new-account"]')&&modalBusy)return
     if(games.length)return navigate(store.tab,games.find(t=>t.enabled)?.id||games[0].id)
     return
   }
@@ -353,7 +354,7 @@ async function applySnapshot(data,source){
     return connect()
   }
   const before=g.active,j=info.active
-  const switched=j?.job!==before?.job
+  const switched=j?.job!==before?.job||j?.action!==before?.action
   const access=['canOperate','canLink','canTransfer'].some(k=>!!g[k]!==!!info[k])
   const edited=card.character!==g.character
   // An SSE frame can predate a successful launch and arrive with the previous
@@ -396,7 +397,7 @@ async function applySnapshot(data,source){
     if(canTransfer(g,j.job)&&pending&&!pending.inflight)deliver(pending).catch(message)
   }
   if(listOpen)tenantSwitcher()
-  if(cardsChanged&&store.tab==='tenants'&&!switched)render()
+  if(cardsChanged&&['accounts','tenants'].includes(store.tab)&&!switched)render()
   if(cardsChanged&&!!$('.character')&&!!$('button.character')!==(games.length>1))$('.character').outerHTML=identity(g)
 }
 window.addEventListener('pagehide',()=>{disconnect();clearTransfer();dismiss()})
@@ -411,8 +412,9 @@ document.addEventListener('visibilitychange',()=>{
 // after preparation. Seal the two inputs locally until that one-time key arrives.
 // Neither plaintext, the temporary key nor ciphertext enter browser storage.
 function canTransfer(g,job){
-  return store.cloud&&g?.canTransfer&&g.canLink&&g.active?.job===job&&!g.active.stopping&&
-    g.active.action==='link'&&g.active.phase==='transfer'&&g.active.transferStep==='input'
+  const permitted=g?.active?.action==='credentials'?g.poolOwner:g?.canTransfer&&g.canLink&&g.active?.action==='link'&&!g.pooled
+  return store.cloud&&permitted&&g.active?.job===job&&!g.active.stopping&&
+    g.active.phase==='transfer'&&g.active.transferStep==='input'
 }
 function transferBusy(job){return !!pending&&pending.job===job}
 function clearTransfer(){
@@ -427,7 +429,9 @@ function clearTransfer(){
 async function prepareTransfer(form){
   if(pending||!form.reportValidity())return
   const g=current(),{tid,job}=form.dataset
-  if(g?.id!==tid||!g.canLink||!g.canTransfer||!store.cloud||(job?!canTransfer(g,job):g.active))return
+  const save=!!g?.pooled
+  if(g?.id!==tid||!store.cloud||(save?!g.poolOwner:!g.canLink||!g.canTransfer)||(job?!canTransfer(g,job):g.active))return
+  if(save&&Number(form.dataset.rev)!==g.revision)throw new Error('帳號已更新，請重新開啟表單。')
   if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
   const fields=[...form.querySelectorAll('[data-private]')]
   if(fields.length!==2||fields.some(f=>!/^[!-~]{1,96}$/.test(f.value))){
@@ -458,7 +462,7 @@ async function prepareTransfer(form){
     showToast('等候時間已過，已刪除這次輸入。',true)
   },600000)
   try{
-    if(!job)await launch('link',g.revision,null,item)
+    if(!job)await launch(save?'credentials':'link',g.revision,null,item)
     if(pending!==item)return
     if(!item.job){clearTransfer();return}
     if(canTransfer(g,item.job)&&!item.inflight){
@@ -519,11 +523,11 @@ async function checkRole(g,job){
 }
 async function launch(action,revision=current().revision,form=null,item=null){
   const g=current()
-  if(!g?.canOperate||g.active||launching||action==='link'&&!g.canLink)return
+  if(!g||(action==='credentials'?!g.poolOwner:!g.canOperate)||g.active||launching||action==='link'&&!g.canLink)return
   const play=['run','preview'].includes(action)
   const nonce=form?.get('nonce')||crypto.randomUUID()
-  const body={...(play?store.choice:{}),action,revision,nonce,confirmed:['run','sync','link','events'].includes(action)}
-  if(g.pooled&&action==='link'){
+  const body={...(play?store.choice:{}),action,revision,nonce,confirmed:['credentials','run','sync','link','events'].includes(action)}
+  if(action==='credentials'){
     if(!item||!g.poolConsent)throw new Error('請重新確認自動引繼授權。')
     body.poolConsent=g.poolConsent
   }else if(isAdmin())Object.assign(body,operatorLaunch(g,action,form))
@@ -638,6 +642,20 @@ async function submitForm(form){
     showToast('已儲存登入密碼。')
     return
   }
+  if(op==='automate'){
+    await api(path(tid,'pool'),{revision,action:'automate',confirmed:true})
+    return enter(tid,'farm')
+  }
+  if(op==='new-account'){
+    const created=await api('/api/my-games',d)
+    await enter(created.id,'farm')
+    return
+  }
+  if(op==='rename-account'||op==='remove-account'){
+    const remove=op==='remove-account'
+    await api(path(tid,'pool'),remove?{revision,action:'remove'}:{revision,action:'rename',alias:d.alias})
+    return enter(remove?null:tid,'accounts')
+  }
   if(op==='pool-revoke'){
     await api(path(tid,'pool'),{action:'revoke',revision})
     return enter(tid,'farm')
@@ -737,6 +755,38 @@ async function handle(b){
     case 'view-task':return navigate('farm',d.id)
     case 'select-game':return navigate(isSystem()?'farm':store.tab,d.id)
     case 'account':return account()
+    case 'new-account':return newAccount()
+    case 'automate':
+      if(d.id!==g?.id)await navigate('accounts',d.id)
+      if(d.id!==current()?.id||!current()?.canAutomate)return
+      return popup('設定自動管理',hint('將保留原機。下一步請加密保存同一角色的引繼資料，之後會自動安排登入。','warn'),'繼續','automate')
+    case 'stop-edit':{
+      if(!g?.poolOwner||g.id!==d.id)return
+      const requested=g.active?.job
+      if(requested){
+        await api(path(g.id,'pool'),{action:'pause',revision:g.revision})
+        dismiss()
+        showToast('正在停止工作，完成後可更新引繼資料。')
+        for(let i=0;i<30&&current()?.id===g.id;i++){
+          const result=await api(path(g.id,'progress'))
+          if(!result.active)break
+          if(result.active.job!==requested)return
+          await new Promise(resolve=>setTimeout(resolve,1000))
+        }
+      }
+      if(current()?.id!==g.id)return
+      await enter(g.id,'farm')
+      if(current()?.id!==g.id||!current().poolOwner)return
+      if(current().active)return showToast('仍在等待工作停止，請稍後再編輯。')
+      return popup('更新引繼資料 · '+g.character,credentialFields(current()),'加密保存','transfer')
+    }
+    case 'edit-account':
+      if(d.id&&d.id!==g?.id)await navigate('accounts',d.id)
+      if(!d.id||d.id===current()?.id)return editAccount(current())
+      return
+    case 'rename-account':return popup('修改別名',label('帳號別名',`<input name="alias" value="${e(g.name)}" maxlength="48" required autofocus>`),'儲存','rename-account')
+    case 'change-credentials':return popup('更新引繼資料 · '+g.character,credentialFields(g),'加密保存','transfer')
+    case 'remove-account':return popup('移除「'+g.name+'」？',hint('將從 Drapo 移除此帳號及已保存的引繼資料。遊戲角色仍然存在，請先確認你能自行登入。','warn'),'確認移除','remove-account')
     case 'password':return changePassword()
     case 'reveal':return reveal(b)
     case 'logout':{
@@ -770,7 +820,7 @@ async function handle(b){
       return $('[data-act="log-filter"][aria-pressed="true"]')?.focus({preventScroll:true})
     case 'log':return logDetail(g.history.find(j=>j.job===d.job))
     case 'pool-revoke':
-      return popup('撤銷自動引繼',hint('刪除已保存的引繼資料並停止使用現有位置。遊戲角色不會被刪除，請先確認你能在其他地方登入。','warn'),'撤銷並刪除','pool-revoke')
+      return popup('刪除引繼資料',hint('將停止自動登入並刪除已保存的引繼資料。遊戲角色仍然存在，請先確認你能自行登入。','warn'),'撤銷並刪除','pool-revoke')
     case 'pool-pause':case 'pool-resume':
       await api(path(g.id,'pool'),{action:act==='pool-pause'?'pause':'resume',revision:g.revision})
       return enter(g.id,'farm',{keep:true})

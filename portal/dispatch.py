@@ -61,6 +61,11 @@ def check_heartbeat():
             row = lock()
             if row.execution and row.updated < timezone.now() - timedelta(minutes=3):
                 _interrupted(row)
+    # A Cloud Run execution has a finite lifetime. A later console request
+    # reawakens only queued work with no execution, never a submitted order.
+    if (Dispatch.objects.filter(pk=1, execution="", updated__lt=timezone.now()-timedelta(seconds=45)).exists()
+            and Job.objects.filter(active=True, result="pending", execution="", options__has_key="pool").exists()):
+        wake()
 
 
 def invoke():
@@ -153,7 +158,6 @@ def read_vmos(execution):
         try:
             client = Client.worker()
             result = client.catalogue()
-            result["plans"] = client.pool_plans(result.get("offer"))
         except Exception:
             result = None
         Dispatch.objects.filter(pk=1, execution=execution, vmos_pending=True).update(
@@ -189,7 +193,7 @@ def stop(job_id, how):
             job.save()
             return True
         # Revoke open challenges in this transaction, even if the worker is lost.
-        if job.action == "link":
+        if job.action in ("link", "credentials"):
             job.options.pop("transfer", None)
             job.options.pop("roleCheck", None)
         job.save(update_fields=["stop", "options", "updated"])
@@ -202,6 +206,9 @@ def _can_start(job):
             or t.revision != job.options.get("revision")):
         return False
     if t.pool:
+        # A queued job from the previous release predates automatic rentals.
+        if not t.pool.get("automatic") and job.action != "credentials":
+            return False
         return pool.granted(t, job)
     if t.provider == "vmos":
         lease = t.handover.get("vmos")
@@ -218,23 +225,26 @@ def _can_start(job):
     return allowed(job.actor, t)
 
 
-def _claim(execution, capacity, exclude=()):
+def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
     claimed = []
-    if not capacity:
+    if not capacity and not saves:
         return claimed
     for job in (Job.objects.select_for_update(of=("self",)).select_related("tenant", "actor")
                 .filter(execution="", active=True, result="pending").exclude(pk__in=exclude).order_by("created")):
+        saving = job.action == "credentials"
+        if not (saves if saving else capacity):
+            continue
         if not _can_start(job):
             job.active = False
             job.result = "stopped"
             job.options = {}
             job.detail["message"] = "已取消或授權已變更，未啟動手機。"
         else:
-            if job.tenant.pool:
+            if job.tenant.pool and not saving:
                 # Queued events can expire while all slots are busy. Reject
                 # before evicting another role or consuming rental authority.
                 try:
-                    if job.action == "run":
+                    if job.action == "run" or job.options.get("afterLink"):
                         from .jobs import validate_choice
                         validate_choice(job.tenant, job.detail, live=True)
                 except Problem as problem:
@@ -244,7 +254,7 @@ def _claim(execution, capacity, exclude=()):
                     continue
                 try:
                     with transaction.atomic():
-                        if not pool.allocate(job):
+                        if not pool.allocate(job, offer):
                             continue
                 except Problem:
                     pool.interrupted(job)
@@ -252,8 +262,12 @@ def _claim(execution, capacity, exclude=()):
             job.execution = execution
             job.result = "running"
             claimed.append(job)
+            if saving:
+                saves -= 1
+            else:
+                capacity -= 1
         job.save(update_fields=["active", "execution", "result", "detail", "options", "updated"])
-        if len(claimed) == capacity:
+        if not capacity and not saves:
             break
     return claimed
 
@@ -264,6 +278,13 @@ def _launch(job):
 
     opts = job.options
     try:
+        if job.action == "credentials":
+            from types import SimpleNamespace
+            from .pool_secret import save_credentials
+            runner = SimpleNamespace(stop=Event(), action=job.action)
+            thread = Thread(target=save_credentials, args=(job, runner.stop), name="Drapo credential save")
+            thread.start()
+            return runner, thread
         if job.action not in ("refresh", "preview"):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
@@ -332,10 +353,20 @@ def serve(execution, shutdown, *, pause=1):
                 row = lock()
                 if row.execution != execution:
                     return
-                pending = _claim(execution, max(0, 4-len(active)), tuple(active))
+                saving = sum(r.action == "credentials" for r, _ in active.values())
+                now = timezone.now()
+                fresh = row.vmos_at and row.vmos_at > now - timedelta(seconds=45)
+                offer = (row.vmos_inventory or {}).get("offer") if fresh else None
+                pending = _claim(execution, max(0, 4-len(active)+saving), tuple(active),
+                                 offer=offer, saves=max(0, 2-saving))
                 inventory = row.inventory_pending
+                waiting = Job.objects.filter(active=True, execution="", result="pending",
+                                             options__has_key="pool", detail__phase="waiting").exists()
+                if waiting and not fresh and not row.vmos_pending:
+                    row.vmos_pending = True
+                    row.save(update_fields=["vmos_pending"])
                 vmos = row.vmos_pending
-                if not pending and not inventory and not active and not vmos:
+                if not waiting and not pending and not inventory and not active and not vmos:
                     row.execution = ""
                     row.save(update_fields=["execution"])
                     return
@@ -357,7 +388,7 @@ def serve(execution, shutdown, *, pause=1):
             if inventory:
                 Dispatch.objects.filter(pk=1, execution=execution).update(
                     inventory=read_inventory(), inventory_pending=False, inventory_at=timezone.now())
-            shutdown.wait(pause)
+            shutdown.wait(pause if active or vmos or inventory else min(8, pause*8))
     finally:
         for runner, _ in active.values():
             runner.stop.set()

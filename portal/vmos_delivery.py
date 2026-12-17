@@ -63,6 +63,10 @@ def confirm_role(request, tid):
 
 
 def eligible(job, t):
+    if job and job.action == "credentials":
+        from .pool import granted
+        return bool(job.active and job.execution and job.result == "running" and not job.stop
+                    and not job.command and granted(t, job))
     return (
         job
         and job.active
@@ -88,12 +92,12 @@ def _offer(request, tid):
     if not settings.CLOUD:
         raise Problem(CLOSED, 409)
     t = tenant_for(request, tid, operate=True)
-    if request.user.pk != t.enrollee_id:
+    if request.user.pk != t.enrollee_id and request.user.pk != t.pool.get("owner"):
         raise Problem("只有指定持有人可以提交這個角色的引繼資料。", 403)
     job = (
         Job.objects.select_for_update(of=("self",))
         .select_related("actor")
-        .filter(tenant=t, active=True, actor_id=request.user.pk, action="link")
+        .filter(tenant=t, active=True, actor_id=request.user.pk, action__in=("link", "credentials"))
         .first()
     )
     offer = job.options.get("transfer") if job else None
@@ -200,7 +204,8 @@ class Delivery:
             or t.label != self.tenant.label
             or t.revision != self.tenant.revision
             or t.enrollee_id != self.tenant.enrollee_id
-            or t.handover["vmos"]["order"] != self.tenant.handover["vmos"]["order"]
+            or (job.action != "credentials" and
+                t.handover["vmos"]["order"] != self.tenant.handover["vmos"]["order"])
         ):
             raise Unrecognized(CLOSED)
         return job

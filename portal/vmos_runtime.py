@@ -98,19 +98,6 @@ class Client(Inventory):
             offer = None
         return dict(devices=devices, offer=offer)
 
-    def pool_plans(self, offer):
-        plans = []
-        if offer:
-            plans.append(dict(offer, days=1, sku=SKU))
-            try:
-                month = self.quote(30)
-                if month.price_cents > 0:
-                    plans.append(dict(days=30, sku=month.sku, price=month.price_cents,
-                                      template=offer["template"], available=month.in_stock and not month.shortfall_cents))
-            except (InventoryError, KeyError, TypeError, ValueError):
-                pass
-        return plans
-
     def resolve(self, key, lease):
         require(key and (key in self.imports if lease.get("imported") else
                          lease.get("order") and lease.get("assigned") == key))
@@ -199,15 +186,16 @@ class Rental:
                     raise SetupError(ACCESS)
             if t.pool:
                 from .models import PoolSlot
-                from django.utils import timezone as clock
                 slot = PoolSlot.objects.select_for_update().get(pk=job.options["slot"], state="busy",
                                                                tenant=t, job=job, device=t.device)
                 require(lease["order"] == "dp" + slot.pk.hex and lease["template"] == slot.template
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
                 if changes.get("submitted"):
-                    require(not lease.get("submitted") and not slot.device and slot.approved_until > clock.now()
-                            and slot.sponsor.is_superuser and slot.sponsor.is_active)
+                    require(not lease.get("submitted") and not slot.device and slot.owner_id is None
+                            and slot.sponsor_id == job.actor_id and t.pool.get("automatic")
+                            and t.pool.get("saved") and slot.days == 1 and slot.sku == SKU
+                            and slot.price == PRICE and slot.approved_until is None)
                 if changes.get("clone_sent"):
                     require(not lease.get("clone_sent") and not lease.get("restored")
                             and t.device and t.device == slot.device)
@@ -236,7 +224,7 @@ class Rental:
 
     def check(self):
         self.update()
-        require(self.t.pool.get("bound") and self.lease.get("restored")
+        require((self.t.pool.get("bound") or self.t.pool.get("saved")) and self.lease.get("restored")
                 and not self.lease.get("transfer_sent") and not self.lease.get("verified"))
 
     def receive(self, until, pause, ready):
@@ -252,6 +240,7 @@ class Rental:
         offer = client.offer(days)
         if (not offer["available"] or offer["template"] != self.lease["template"]
                 or offer["price"] != price or offer["sku"] != sku):
+            self.runner.pool_unavailable = True
             raise SetupError("VMOS 備份、庫存或餘額已改變，沒有下單。")
         order = self.lease["order"]
         require(re.fullmatch("dp[0-9a-f]{32}", order))
@@ -376,7 +365,7 @@ class VMOS:
                 from . import pool_secret
                 # A missing key or unreadable grant must not trigger a charge
                 # or an overwrite of a working phone.
-                if self.t.pool["bound"]:
+                if self.t.pool["bound"] or self.t.pool.get("saved"):
                     pool_secret.read(self.t).clear()
                 else:
                     pool_secret.keys(self.t)

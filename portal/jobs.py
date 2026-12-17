@@ -538,7 +538,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
     # victory until the stream reports a verified return to the menu.
     final = kind == "end"
     before = job.detail
-    data = dict(detail, started=before["started"], count=before["count"])
+    data = dict(detail, started=before["started"], count=before["count"],
+                requestedAction=before.get("requestedAction", job.action))
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
     data["events"] = (before.get("events", []) + detail.get("events", []))[-70:]
@@ -740,7 +741,7 @@ def request_stop(job_id, how):
 def launch(request, tid):
     data = request.data
     action = data.get("action")
-    if action not in ("refresh", "sync", "run", "preview", "link", "events"):
+    if action not in ("refresh", "sync", "run", "preview", "link", "events", "credentials"):
         raise Problem("不支援這個操作。")
     if set(data) - {
         "action",
@@ -817,7 +818,8 @@ def launch(request, tid):
                 raise Problem("VMOS 只可由雲端 Worker 處理。")
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
-                if previous.actor_id != request.user.pk or previous.action != action:
+                if (previous.actor_id != request.user.pk or
+                        previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
                 return job_info(previous, request.user.is_superuser)
             if Job.objects.filter(tenant=t, active=True).exists():
@@ -825,15 +827,27 @@ def launch(request, tid):
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
-            if "poolConsent" in data and not (pooled and action == "link"):
-                raise Problem("此角色未安排自動引繼。")
+            saving = action == "credentials"
+            if saving and not (settings.CLOUD and pooled):
+                raise Problem("此角色未支援保存引繼資料。")
+            if "poolConsent" in data and not saving:
+                raise Problem("請在遊戲帳號設定提交引繼資料。")
+            initial = False
             if pooled:
                 from .pool import operator
-                if (not operator(t, request.user) or action == "refresh" or t.pool.get("paused")
-                        or (action == "link") == t.pool["bound"]):
-                    raise Problem("只可由指定持有人啟動未暫停的角色。", 403)
-                if action == "link" and data.get("poolConsent") != t.pool["grant"]:
-                    raise Problem("請同意加密保存及自動引繼，或請管理員改用單次引繼。")
+                if not operator(t, request.user) or action in ("refresh", "link"):
+                    raise Problem("只有持有人可管理自己的遊戲帳號。", 403)
+                if saving:
+                    if data.get("confirmed") is not True or data.get("poolConsent") != t.pool["grant"]:
+                        raise Problem("請確認同意加密保存及自動引繼。")
+                else:
+                    if t.pool.get("paused"):
+                        raise Problem("請先恢復管理。", 403)
+                    if not t.pool.get("automatic") or not t.pool.get("saved"):
+                        raise Problem("請先保存引繼資料。", 409)
+                    initial = not t.pool["bound"]
+                    if initial and (action not in ("sync", "run") or not can_link(request.user, t)):
+                        raise Problem("請先同步角色。", 409)
                 if {"rentVmos", "vmosTransfer", "vmosDownload"}.intersection(data):
                     raise Problem("無法指定租機或引繼選項。")
             if action == "link":
@@ -895,15 +909,15 @@ def launch(request, tid):
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
             if pooled:
-                first.update(phase="queued", message="已加入工作佇列。")
+                first.update(phase="queued", message="已加入工作佇列。", requestedAction=action)
             job = Job.objects.create(
                 tenant=t,
                 actor=request.user,
-                action=action,
+                action="link" if initial else action,
                 request_key=key,
                 result="pending" if settings.CLOUD else "running",
                 options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
-                             **({"pool": t.pool["grant"]} if pooled else {}),
+                             **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},
@@ -926,8 +940,8 @@ def launch(request, tid):
             )
             if creating:
                 note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
-            if pooled and action == "link":
-                note = "持有人同意加密保存引繼資料及日後自動引繼"
+            if saving:
+                note = "持有人同意加密保存及自動引繼"
             elif vm_link:
                 note = "VMOS · 已確認日租 US$1，不續租" if rent else "VMOS · 沿用原機"
                 if sponsored:
@@ -942,6 +956,7 @@ def launch(request, tid):
             audit(
                 request.user,
                 {
+                    "credentials": "更新引繼資料",
                     "run": "開始刷關",
                     "sync": "同步帳號",
                     "refresh": "查詢手機",

@@ -18,7 +18,7 @@ OPERATIONS = [
     ("/api/admin/games", views.save_game),
     ("/api/admin/devices", imports.devices),
     ("/api/admin/pool", pool_api.overview),
-    ("/api/admin/pool/capacity", pool_api.capacity),
+    ("/api/my-games", pool_api.create),
     (GAME + "/pool", pool_api.manage),
     ("/api/games", views.games),
     (GAME, views.detail),

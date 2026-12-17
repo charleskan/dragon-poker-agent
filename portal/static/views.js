@@ -47,7 +47,7 @@ function gameBadge(g){
 }
 function identity(g){
   const control=`${gameBadge(g)}<span class="identity"><b>${e(g.character)}</b>
-    <small>Lv. ${number(g.level)}${isAdmin()&&g.character!==g.name?' · '+e(g.name):''}</small></span>`
+    <small>Lv. ${number(g.level)}${(isAdmin()||g.personal)&&g.character!==g.name?' · '+e(g.name):''}</small></span>`
   return store.games.length>1?`<button type="button" class="character" data-act="switch" aria-label="切換角色，目前是 ${e(g.character)}">${control}${ico('switch',18)}</button>`:`<div class="character">${control}</div>`
 }
 function menuItem(tab){
@@ -59,7 +59,7 @@ function topBar(){
   const user=store.u
   return `<header class="mast"><div class="bar">
     <button type="button" class="home" data-act="tab" data-tab="farm" aria-label="Drapo 首頁">${logo()}</button>
-    <nav class="tabs" aria-label="遊戲選單">${['farm','overview','deck','history'].map(menuItem).join('')}
+    <nav class="tabs" aria-label="遊戲選單">${[...(store.cloud?['accounts']:[]),'farm','overview','deck','history'].map(menuItem).join('')}
       ${isAdmin()?`<button class="navitem" type="button" data-act="tab" data-tab="tenants" ${isSystem()?'aria-current="page"':''}>${ico('settings',19)}<span>管理</span></button>`:''}</nav>
     <div class="tools"><span id="connection" role="status" hidden></span>
       <button type="button" class="profile" data-act="account" aria-label="個人帳號 ${e(user.username)}">
@@ -80,7 +80,7 @@ function titleBar(g){
       <span>${gem('gold')}<b>${number(value('gold'))}</b><small>金幣</small></span>
     </div>
     <div class="syncer">${latest?`<small>${profile('stp').beforeBattle?'出發前':'更新於'} ${date(latest)}</small>`:''}
-      ${g.linked&&g.canOperate?button('sync','同步','refresh','',dis(g.active)):badge(g.enabled?'只供檢視':'停用','amber')}
+      ${(g.linked||g.saved)&&g.canOperate?button('sync','同步','refresh','',dis(g.active)):badge(g.enabled?'只供檢視':'停用','amber')}
     </div>
   </section>`
 }
@@ -91,6 +91,8 @@ function emptyRow(title){
   return `<div class="emptyrow">${e(title)}</div>`
 }
 function noGame(){
+  if(store.cloud)return `<section class="blank">${mascot()}<div><h1>新增第一個遊戲帳號</h1>
+      <p>每個小號可獨立保存引繼資料、刷關設定和紀錄。</p>${button('new-account','新增遊戲帳號','plus','primary')}</div></section>`
   return `<section class="blank">${mascot()}<div><h1>${isAdmin()?'加入第一個角色':'還沒有可用角色'}</h1>
     <p>${isAdmin()?'建立租戶後，就可以安排角色綁定。':'請聯絡管理員分配角色，完成後這裡會自動更新。'}</p>
     ${isAdmin()?button('new-game','新增租戶','plus','primary'):button('reload','重新整理','refresh')}</div></section>`
@@ -98,11 +100,12 @@ function noGame(){
 function pageContent(){
   const g=current()
   if(isSystem()&&isAdmin())return adminPage()
+  if(store.tab==='accounts'&&store.cloud)return myAccounts()
   if(!g)return noGame()
-  if(store.tab==='farm'&&!g.active&&!g.linked)return onboarding(g)
+  if(store.tab==='farm'&&!g.active&&(!g.linked&&!g.saved||g.pooled&&!g.selfService&&g.poolOwner))return onboarding(g)
   const banner=g.active&&store.tab!=='farm'?
     `<div class="banner"><i class="pulse"></i><span>${e(logTitle(g.active))} · <b id="background-status">${e(workPhase(g.active))}</b></span>${navLink('farm','查看進度')}</div>`:''
-  return `${g.linked?titleBar(g):`<div class="subhero">${identity(g)}${!g.active?navLink('farm','綁定角色'):''}</div>`}
+  return `${g.linked||g.saved?titleBar(g):`<div class="subhero">${identity(g)}${!g.active?navLink('farm','綁定角色'):''}</div>`}
     ${banner}${({farm,overview,deck,history:historyPage})[store.tab]()}`
 }
 function render(){
@@ -121,15 +124,16 @@ function render(){
 }
 function tenantSwitcher(){
   popup('切換角色',`<div class="listbox">${store.games.map(g=>`<button type="button" class="switchrow" data-act="select-game" data-id="${e(g.id)}">
-    ${gameBadge(g)}<span class="col"><b>${e(g.character)}${isAdmin()&&g.character!==g.name?' · '+e(g.name):''}</b><small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></span>
+    ${gameBadge(g)}<span class="col"><b>${e(g.character)}${(isAdmin()||g.personal)&&g.character!==g.name?' · '+e(g.name):''}</b><small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></span>
     ${g.busy?workBadge(g.work):g.canOperate?'':badge(g.enabled?'只讀':'停用')}
     ${current()?.id===g.id?ico('check'):ico('next',16)}</button>`).join('')}</div>
-    ${isAdmin()?button('new-game','新增租戶','plus','wide'):''}`)
+    ${store.cloud?button('new-account','新增遊戲帳號','plus','wide'):isAdmin()?button('new-game','新增租戶','plus','wide'):''}`)
 }
 function account(){
   const u=store.u
   popup('個人帳號',`<div class="who"><span class="usericon">${e(u.username[0].toUpperCase())}</span>
     <div><b>${e(u.username)}</b><small>${isAdmin()?'管理員':'玩家'} · ${store.games.length} 個角色</small></div></div>
+    ${store.cloud?button('tab','我的遊戲帳號','grid','wide',pick('tab','accounts')):''}
     ${store.games.length>1?button('switch','切換角色','switch','wide'):''}
     ${button('password',u.needsPassword?'設定登入密碼':'更改密碼','key','wide')}
     ${isAdmin()?button('mcp','MCP 連線','link','wide'):''}
@@ -215,8 +219,8 @@ function runActions(q){
   const selected=q&&!q.unlock&&!ended(q)
   if(!g.canOperate)return hint(g.paused?'已暫停管理，恢復後可提交新任務。':'這個角色只供檢視。')
   return `<div class="launch-actions">
-    ${button('run','開始刷關','play','pop launch',dis(!selected||!g.linked||g.active))}
-    ${button('preview','試跑','eye','test-run',dis(!q||q.unlock||g.active)+' title="先檢查關卡路線，不消耗體力"')}
+    ${button('run','開始刷關','play','pop launch',dis(!selected||!(g.linked||g.saved)||g.active))}
+    ${button('preview','試跑','eye','test-run',dis(!q||q.unlock||g.active||!g.linked)+' title="先檢查關卡路線，不消耗體力"')}
     </div>
     <div class="estimate" aria-live="polite"><span>${number(c.count)} 輪</span>${ico('energy',16)}<strong>預計 ${number(q?.stp*c.count)} STP</strong></div>`
 }
@@ -340,19 +344,60 @@ function deck(){
   </div>`
 }
 
+function myAccounts(){
+  const roles=store.games.filter(g=>g.poolOwner||g.canAutomate||!g.pooled&&!isAdmin())
+  if(!roles.length)return noGame()
+  return header('我的遊戲帳號','每個角色獨立保存引繼資料、刷關設定及進度。',button('new-account','新增遊戲帳號','plus','primary'))+
+    `<div class="tenant-grid">${roles.map(g=>{
+      const status=g.busy?workBadge(g.work):g.paused?badge('已暫停','amber'):!g.canOperate&&!g.poolOwner&&!g.canLink?badge('只供檢視','amber'):g.linked?badge('可使用','mint'):badge(g.saved?'待首次同步':'待設定','amber')
+      return `<section class="panel tenantcard"><div class="section-head"><h2>${e(g.name)}</h2>${status}</div>
+        <div class="who">${gameBadge(g)}<div><b>${e(g.character)}</b>
+        <small>Lv. ${number(g.level)} · ${number(g.stp)} / ${number(g.capacity)} STP</small></div></div>
+        ${g.busy==='run'?`<div>刷關進度　${number(g.work?.done)} / ${number(g.work?.count)} 輪</div>`:''}
+        <div class="actions">${button('view-task',g.busy?'查看進度':!g.canOperate&&!g.poolOwner&&!g.canLink?'查看角色':g.linked||g.saved?'前往刷關':'設定引繼','arrow','primary',pick('id',g.id))}
+          ${g.poolOwner?button('edit-account','編輯','edit','quiet',pick('id',g.id)):g.canAutomate?button('automate','設定自動管理','key','quiet',pick('id',g.id)):''}</div></section>`
+    }).join('')}</div>`
+}
+function newAccount(){
+  popup('新增遊戲帳號',`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">
+    ${label('帳號別名','<input name="alias" placeholder="例如 主號、小號 1" maxlength="48" required autofocus>')}
+    ${label('遊戲角色名稱','<input name="character" maxlength="32" required>','請填寫遊戲首頁的完整名牌。不同角色請分開新增。')}
+    ${hint('下一步可加密保存引繼資料。首次同步或刷關時才會登入遊戲。')}`,'下一步','new-account')
+}
+function editAccount(g){
+  if(!g?.poolOwner)return
+  const target=pick('id',g.id)
+  popup('編輯 · '+g.name,`<p>${e(g.character)} · ${g.saved?'引繼資料已加密保存　••••••••':'請設定引繼資料'}</p>
+    ${g.active?`${hint('更新前會先停止目前工作。請核對遊戲進度，未完成的輪數不會自動重送。','warn')}${button('stop-edit','停止並更新引繼資料','stop','wide danger',target)}`:
+    `${g.personal?button('rename-account','修改別名','edit','wide'):''}
+     ${button('change-credentials',g.saved?'更新引繼資料':'設定引繼資料','key','primary wide')}
+     ${g.saved||!g.personal?button('pool-revoke','刪除引繼資料','close','wide quiet'):''}
+     ${g.personal?button('remove-account','移除遊戲帳號','close','wide danger'):''}`}`)
+}
+function credentialFields(g){
+  const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
+  return `<p>請輸入「${e(g.character)}」的引繼資料。可在遊戲「メニュー → ヘルプ → 機種変更 → パスキー発行」取得。</p>
+    ${label('引繼碼 · PassKey',`<input ${input} aria-label="引繼碼" placeholder="輸入遊戲引繼碼">`)}
+    ${label('引繼密碼',`<input ${input} aria-label="引繼密碼" placeholder="輸入引繼密碼">`)}
+    <label class="tick"><input type="checkbox" required>我同意加密保存引繼資料，並授權在我提交任務時自動登入、下載及換機續跑。可隨時暫停或刪除資料。</label>
+    <small>保存時不會登入。首次同步或更新後會重新核對角色，請保留自行登入的方法。</small>`
+}
 function poolControls(g){
+  if(g.canAutomate&&!g.active)return `<div class="banner pool-controls"><span>此角色沿用舊有登入。</span>${button('automate','設定自動管理','key','quiet',pick('id',g.id))}</div>`
   if(!g.pooled||(!g.poolOwner&&!isAdmin()))return ''
   const control=g.paused?(g.poolOwner&&!g.active?button('pool-resume','恢復管理','play','quiet'):''):button('pool-pause','暫停管理','stop','quiet')
-  return `<div class="banner pool-controls"><span>${g.paused?'管理已暫停，請先核對角色及最後一輪結果。':g.poolShared?'共用池 · 換人前會重新初始化':'持有人專用池 · 優先沿用角色'}</span>
-    <div class="actions">${control}${!g.active?button('pool-revoke','撤銷自動引繼','close','text-btn'):''}</div></div>`
+  const text=g.paused?'管理已暫停，請核對角色及最後一輪結果。':g.saved?(g.linked?'自動管理中':'已加密保存。首次同步或刷關時會核對角色，請留意名牌提示。'):'請先保存引繼資料。'
+  return `<div class="banner pool-controls"><span>${text}</span>
+    <div class="actions">${g.saved||g.active||g.paused?control:''}${g.poolOwner?button('edit-account','編輯帳號','edit','quiet'):''}</div></div>`
 }
 function transferForm(g,job=''){
+  if(g.pooled)return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" data-rev="${g.revision}" autocomplete="off">
+    ${credentialFields(g)}<div class="errorbox" role="alert" hidden></div>${btnSubmit('加密保存','lock','pop')}</form>`
   const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
   return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" autocomplete="off">
     <p>在遊戲選單「メニュー → ヘルプ → 機種変更 → パスキー発行」取得引繼碼。</p>
     ${label('引繼碼 · PassKey',`<input ${input} placeholder="輸入遊戲引繼碼" aria-label="引繼碼">`)}
     ${label('引繼密碼',`<input ${input} placeholder="輸入發行引繼碼時設定的密碼" aria-label="引繼密碼">`)}
-    ${g.pooled?`<label class="tick"><input type="checkbox" required>我同意加密保存此角色的引繼資料，並授權在${g.poolShared?'跨玩家共用池':'持有人專用池'}內自動引繼、下載及換機續跑。可隨時暫停或撤銷。</label>`:''}
     <small class="assurance">${ico('lock',15)}瀏覽器加密傳送。引繼後，原本的遊戲登入可能失效。</small>
     <div class="errorbox" role="alert" hidden></div>
     ${btnSubmit('引繼並綁定角色','arrow','pop')}
@@ -362,7 +407,7 @@ function onboarding(g){
   const last=g.history.find(j=>j.action==='link')
   const account=store.games.length>1?`<div class="subhero">${identity(g)}</div>`:''
   let panel=''
-  if(g.pooled&&g.canLink)panel=transferForm(g)
+  if(g.pooled&&g.poolOwner)panel=transferForm(g)
   else if(g.pooled)panel=hint(g.paused?'已暫停管理。':'等候指定持有人確認。')
   else if(isAdmin())panel=adminBinding(g)
   else if(g.canLink){
@@ -374,7 +419,7 @@ function onboarding(g){
   }
   return `${account}${poolControls(g)}<section class="join">
     ${poster('角色綁定','DRAGON POKER  /  LINK')}
-    <div class="bind-body"><small class="kicker">${ico('link',16)}${g.moving?'轉移角色':'首次綁定'}</small>
+    <div class="bind-body"><small class="kicker">${ico('link',16)}${g.pooled?'保存引繼資料':g.moving?'轉移角色':'首次綁定'}</small>
       <h1>${e(g.character)}</h1>
       ${last&&last.result!=='success'?hint(cleanText(last.message,'上次綁定未完成，請確認角色名稱。'),'warn'):''}
       ${panel}
@@ -399,8 +444,8 @@ function eventStream(j,limit=70){
 function showLog(j){return isAdmin()||j.action!=='refresh'}
 function logTable(rows,simple=false){
   return `<div class="logs ${simple?'simple':''}">${rows.map(j=>`<button type="button" data-act="log" data-job="${e(j.job)}" class="logrow">
-    <span class="logicon ${e(j.action)}">${ico(({run:'run',preview:'eye',sync:'cards',refresh:'phone',link:'link',events:'refresh'})[j.action])}</span>
-    <span class="loginfo"><b>${e(logTitle(j))}</b><small>${date(j.started)} · ${duration(j.seconds)}</small></span>
+    <span class="logicon ${e(j.action)}">${ico(({credentials:'lock',run:'run',preview:'eye',sync:'cards',refresh:'phone',link:'link',events:'refresh'})[j.action])}</span>
+    <span class="loginfo"><b>${e(logTitle(j))}</b><small>${date(j.started)} · ${duration(j.seconds||0)}</small></span>
     ${simple?'':`<span class="logmsg">${e(cleanText(j.message))}</span>`}
     <span class="logcount">${j.action==='run'?number(j.done)+' / '+number(j.count)+' 輪':''}</span>
     ${logResult(j)}${ico('next',15)}</button>`).join('')||emptyRow('完成一次冒險後，就能在這裡查看結果。')}</div>`
@@ -437,7 +482,8 @@ function workPhase(j){
 }
 function workBadge(job){return badge(workPhase(job),isAdmin()&&needsAdmin(job)?'amber':'mint')}
 function liveInput(g,j){
-  if(j.stopping||j.action!=='link')return ''
+  if(j.stopping||!['link','credentials'].includes(j.action))return ''
+  if(j.action==='credentials'&&transferBusy(j.job))return hint('正在加密保存，請保留本頁直到完成。')
   if(j.phase==='role'&&g.canLink)return `<div class="handoff"><h3>核對遊戲角色名牌</h3>
     <p>請在三分鐘內輸入名牌上的角色名稱。</p>${button('role-check','核對角色名稱','check','primary',pick('job',j.job))}</div>`
   if(canTransfer(g,j.job)&&!transferBusy(j.job))return transferForm(g,j.job)
@@ -468,7 +514,7 @@ function livePanel(j){
           <div class="splitline"><span id="cards-played">已出牌 ${number(j.verified)} / ${number(j.sent)} 手</span><span>${e(strategyLabel(j.sp))}</span></div>
           </div>`:''}
         <div id="live-input">${liveInput(g,j)}</div>
-        ${g.canOperate&&(j.action!=='link'||isAdmin()||g.canLink)&&j.action!=='refresh'?`<div class="actions live-actions">
+        ${(g.canOperate||g.poolOwner&&j.action==='credentials')&&(j.action!=='link'||isAdmin()||g.canLink)&&j.action!=='refresh'?`<div class="actions live-actions">
           ${run?button('finish','本輪後停止','flag','',dis(j.stopping)):''}${button('stop','立即停止','stop','danger',dis(j.stopping==='stop'))}</div>`:''}
       </div>
     </section>

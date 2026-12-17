@@ -71,7 +71,8 @@ class Transfer:
         self.visit = visit
         self.phone = visit.phone
         runner = visit.runner
-        self.delivery = (visit.rental if runner.tenant.pool and runner.tenant.pool["bound"]
+        self.delivery = (visit.rental if runner.tenant.pool and
+                         (runner.tenant.pool["bound"] or runner.tenant.pool.get("saved"))
                          else Delivery(runner.tenant, runner.job_id, runner.execution))
 
     def stable(self, expected, seconds, *, form_only=False):
@@ -136,7 +137,8 @@ class Transfer:
 
         values = self.delivery.receive(min(time.monotonic()+600, visit.args.vmos_until), visit.pause, ready)
         try:
-            if visit.runner.tenant.pool and not visit.runner.tenant.pool["bound"]:
+            if (visit.runner.tenant.pool and not visit.runner.tenant.pool["bound"]
+                    and not visit.runner.tenant.pool.get("saved")):
                 from .pool_secret import seal
                 visit.runner.pool_secret = seal(visit.runner.tenant, values, visit.runner.job_id)
             visit.runner.current["transferStep"] = "sending"

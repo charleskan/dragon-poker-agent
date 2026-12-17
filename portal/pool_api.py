@@ -1,134 +1,134 @@
-"""Admin capacity approvals and per-character consent controls."""
-from datetime import timedelta
+"""Owned game accounts and a read-only view of rental activity."""
 import secrets
 from uuid import UUID
 
 from django.conf import settings
-from django.contrib.auth.models import User
 from django.db import transaction
 from django.utils import timezone
 
 from . import dispatch, pool
-from .accounts import audit, tenant_for
+from .accounts import audit, tenant_for, text
 from .http import api, Problem
-from .models import Job, Membership, PoolCredential, PoolSlot
+from .models import Job, PoolCredential, PoolSlot, Tenant
 
 
 def cloud():
     if not settings.CLOUD:
-        raise Problem("僅限雲端控制台。", 403)
+        raise Problem("僅限線上控制台。", 403)
 
 
 @api(admin=True)
 def overview(request):
     cloud()
-    plans = dispatch.vmos_catalogue().get("plans", [])
     now = timezone.now()
-    slots = PoolSlot.objects.select_related("owner", "tenant").order_by("-updated")
-    return dict(plans=[{k: p[k] for k in ("price", "days", "available", "sku")} for p in plans],
-                waiting=Job.objects.filter(active=True, result="pending", options__has_key="pool").count(),
-                slots=[dict(id=str(s.pk), days=s.days, price=s.price,
-                            state="expired" if (s.expires or s.approved_until) <= now and
-                            s.state in ("approved", "idle") else s.state,
-                            until=(s.expires or s.approved_until).isoformat(),
-                            owner=s.owner.username if s.owner_id else "",
-                            role=s.tenant.character if s.tenant_id else "") for s in slots[:100]])
+    slots = PoolSlot.objects.select_related("tenant").exclude(state__in=("approved", "cancelled"))
+    queued = Job.objects.filter(active=True, result="pending", options__has_key="pool").exclude(action="credentials")
+    return dict(waiting=queued.count(), busy=slots.filter(state="busy").count(),
+                idle=slots.filter(state="idle", expires__gt=now).count(),
+                quarantined=slots.filter(state="quarantined").count(),
+                slots=[dict(id=str(s.pk), days=s.days,
+                            state="expired" if s.expires and s.expires <= now and s.state == "idle" else s.state,
+                            until=s.expires.isoformat() if s.expires else None,
+                            role=s.tenant.character if s.tenant_id else "") for s in slots.order_by("-updated")[:100]])
 
 
-@api("POST", admin=True)
-def capacity(request):
-    cloud()
-    data = request.data
-    try:
-        key = UUID(str(data.get("id")))
-    except ValueError:
-        raise Problem("請重新核對授權編號。") from None
-    if set(data) == {"id", "action"} and data["action"] == "cancel":
-        with transaction.atomic():
-            dispatch.lock()
-            if not PoolSlot.objects.filter(pk=key, state="approved").update(state="cancelled"):
-                raise Problem("授權已被使用或取消。", 409)
-            audit(request.user, "取消未使用的租機授權", note=key.hex[:6])
-        return {"ok": True}
-    if (set(data) != {"id", "owner", "days", "sku", "price", "confirmed", "shared"}
-            or data["confirmed"] is not True or data["shared"] is not (data["owner"] is None)
-            or any(type(data[x]) is not int for x in ("days", "sku", "price"))
-            or data["days"] not in (1, 30) or data["price"] <= 0):
-        raise Problem("只接受管理員核對過的單次報價。")
-    plans = dispatch.vmos_catalogue().get("plans", [])
-    matches = [p for p in plans if p["available"] and
-               all(p[k] == data[k] for k in ("price", "sku", "days"))]
-    if len(matches) != 1:
-        raise Problem("庫存或報價已變，沒有授權。", 409)
-    with transaction.atomic():
-        dispatch.lock()
-        owner = data["owner"]
-        if owner is not None and (type(owner) is not int or not User.objects.filter(pk=owner, is_active=True).exists()):
-            raise Problem("請選擇有效持有人。")
-        if not User.objects.filter(pk=request.user.pk, is_superuser=True, is_active=True).exists():
-            raise Problem("權限已變更。", 403)
-        if PoolSlot.objects.filter(pk=key).exists():
-            raise Problem("此授權已處理，沒有追加額度。", 409)
-        slot = PoolSlot.objects.create(
-            pk=key, owner_id=owner, sponsor=request.user, price=data["price"], sku=data["sku"],
-            days=data["days"], template=matches[0]["template"], approved_until=timezone.now()+timedelta(days=1))
-        audit(request.user, "授權一次按需租機，不續租",
-              note=f"{slot.pk.hex[:6]} · {slot.days} 日 · US${slot.price/100:.2f}")
-    dispatch.wake()
-    return {"ok": True}
+def new_pool(user):
+    return dict(owner=user.pk, membership=None, shared=True, automatic=True, saved=False,
+                bound=False, paused=False, grant=secrets.token_hex(16))
 
 
 @api("POST")
+@transaction.atomic
+def create(request):
+    cloud()
+    d = request.data
+    if set(d) != {"alias", "character", "nonce"}:
+        raise Problem("請填寫別名和遊戲角色名稱。")
+    alias, character = text(d["alias"]), text(d["character"], 32)
+    try:
+        nonce = UUID(str(d["nonce"]))
+    except ValueError:
+        raise Problem("請重新開啟表單。") from None
+    dispatch.lock()
+    # Alias is private to its owner. The internal legacy name remains globally unique.
+    key = f"u{request.user.pk}-{nonce.hex}"
+    t = Tenant.objects.filter(name=key, owner=request.user).first()
+    if t:
+        if not t.pool or (t.alias, t.character) != (alias, character):
+            raise Problem("這次新增已處理。", 409)
+        return dict(id=str(t.pk))
+    if Tenant.objects.filter(owner=request.user, alias__iexact=alias).exists():
+        raise Problem("你已使用這個別名，請換一個。", 409)
+    t = Tenant.objects.create(name=key, alias=alias, character=character, owner=request.user,
+                              provider="vmos", label="VMOS · V08", enrollee=request.user,
+                              handover={"pool": new_pool(request.user)})
+    audit(request.user, "新增個人遊戲帳號", t)
+    return dict(id=str(t.pk))
+
+
+@api("POST")
+@transaction.atomic
 def manage(request, tid):
     cloud()
     data = request.data
     action = data.get("action")
-    admin = request.user.is_superuser
-    with transaction.atomic():
-        dispatch.lock()
-        t = tenant_for(request, tid, operate=True)
-        if type(data.get("revision")) is not int or data["revision"] != t.revision:
-            raise Problem("角色已更新，請重新整理。", 409)
-        busy = t.jobs.select_for_update().filter(active=True).first()
-        if busy and action != "pause":
-            raise Problem("請先停止現有工作。", 409)
-        if action == "enrol":
-            if not admin:
-                raise Problem("只有管理員可指定持有人。", 403)
-            if (set(data) != {"revision", "action", "owner", "shared", "confirmed"}
-                    or type(data["shared"]) is not bool or data["confirmed"] is not True
-                    or type(data["owner"]) is not int or t.pool or t.original or t.reserved
-                    or not t.enabled or t.device and not (
-                        t.provider == "vmos" and t.signature and t.device)):
-                raise Problem("只接受未預留的新角色或已綁定的 VMOS 角色。")
-            owner = User.objects.filter(pk=data["owner"], is_active=True).first()
-            member = Membership.objects.filter(user=owner, tenant=t, operate=True).first()
-            if not owner or (owner.pk != request.user.pk and (owner.is_superuser or not member)):
-                raise Problem("請選擇自己或具操作權限的成員。", 403)
-            if t.device:
-                t.handover["previous"] = dict(device=t.device, label=t.label, provider=t.provider,
-                                               phone_state=t.phone_state, vmos=t.handover.pop("vmos"))
-            t.provider, t.enrollee = "vmos", owner
-            t.handover["pool"] = dict(owner=owner.pk, admin=request.user.pk, shared=data["shared"],
-                                      membership=None if owner.is_superuser else member.pk,
-                                      bound=False, paused=False, grant=secrets.token_hex(16))
-            pool.detach(t)
-            audit(request.user, "安排共用池引繼" if data["shared"] else "安排持有人專用池引繼", t, owner.username)
+    dispatch.lock()
+    t = tenant_for(request, tid, operate=True)
+    if type(data.get("revision")) is not int or data["revision"] != t.revision:
+        raise Problem("角色已更新，請重新整理。", 409)
+    busy = t.jobs.select_for_update().filter(active=True).first()
+    if busy and action != "pause":
+        raise Problem("請先停止現有工作，待停止後再編輯。", 409)
+    if action == "automate" and set(data) == {"revision", "action", "confirmed"}:
+        # Only the last successful binder can opt a dedicated VMOS role in.
+        previous_actor = t.jobs.filter(action="link", result="success").values_list("actor_id", flat=True).first()
+        if (data["confirmed"] is not True or t.provider != "vmos" or t.original or t.pool or t.reserved
+                or not t.signature or not t.device or previous_actor != request.user.pk
+                or not t.handover.get("vmos")):
+            raise Problem("只接受本人已綁定的角色。", 403)
+        t.handover["previous"] = dict(device=t.device, label=t.label, provider=t.provider,
+                                      phone_state=t.phone_state, vmos=t.handover.pop("vmos"))
+        t.handover["pool"] = new_pool(request.user)
+        if not request.user.is_superuser:
+            t.pool["membership"] = t.members.get(user=request.user, operate=True).pk
+        t.enrollee = request.user
+        pool.detach(t)
+        audit(request.user, "保留原機並設定自動管理", t)
+        return {"ok": True}
+    owner = pool.operator(t, request.user)
+    if not t.pool or not (owner or request.user.is_superuser and action == "pause"):
+        raise Problem("只有持有人可以處理。", 403)
+    if action == "rename" and set(data) == {"action", "revision", "alias"} and t.owner_id:
+        alias = text(data["alias"])
+        if Tenant.objects.filter(owner=t.owner, alias__iexact=alias).exclude(pk=t.pk).exists():
+            raise Problem("你已使用這個別名，請換一個。", 409)
+        t.alias = alias
+        t.revision += 1
+        t.save(update_fields=["alias", "revision"])
+        audit(request.user, "更新遊戲帳號別名", t)
+        return {"ok": True}
+    if set(data) != {"revision", "action"} or action not in ("pause", "resume", "revoke", "remove"):
+        raise Problem("請重新確認操作。")
+    if action in ("remove", "revoke"):
+        if action == "remove" and not t.owner_id:
+            raise Problem("這是舊有指派角色，請使用撤銷。", 409)
+        PoolCredential.objects.filter(tenant=t).delete()
+        pool.release(t)
+        if action == "remove":
+            # Retain a tombstone for job and audit foreign keys, without a playable identity.
+            t.enabled, t.signature, t.enrollee, t.alias = False, None, None, None
+            t.character, t.label, t.handover = "已移除", "", {"removed": True}
+            t.profile, t.preferences, t.activities = {}, {}, {}
+            t.transitions.all().delete()
+            t.revision += 1
+            t.save()
+            audit(request.user, "移除遊戲帳號並刪除引繼資料", t)
             return {"ok": True}
-        if not t.pool or not (admin or pool.operator(t, request.user)):
-            raise Problem("只有持有人或管理員可處理。", 403)
-        if set(data) != {"revision", "action"} or action not in ("pause", "resume", "revoke"):
-            raise Problem("請重新確認操作。")
-        if action == "revoke":
-            slot = PoolSlot.objects.select_for_update().filter(tenant=t).first()
-            if slot:
-                # Revocation does not authorize a new transfer or an overwrite.
-                slot.state, slot.tenant = "quarantined", None
-                slot.save()
-            PoolCredential.objects.filter(tenant=t).delete()
+        if t.owner_id or not t.handover.get("previous"):
+            t.pool.update(saved=False, bound=False, paused=False, grant=secrets.token_hex(16))
+            t.enrollee = request.user
+        else:
             t.handover.pop("pool")
-            t.handover.pop("started", None)
-            t.handover.pop("vmos", None)
             previous = t.handover.pop("previous", {})
             t.device = previous.get("device")
             t.label = previous.get("label", "")
@@ -137,12 +137,11 @@ def manage(request, tid):
             t.phone_state = previous.get("phone_state", {})
             if previous.get("vmos"):
                 t.handover["vmos"] = previous["vmos"]
-        else:
-            if action == "resume" and not pool.operator(t, request.user):
-                raise Problem("只有獲授權持有人可以恢復管理。", 403)
-            if busy:
-                dispatch.stop(busy.pk, "stop")
-            t.pool["paused"] = action == "pause"
-        pool.update(t)
-        audit(request.user, {"pause": "暫停自動管理", "resume": "恢復自動管理", "revoke": "撤銷自動引繼並刪除保存資料"}[action], t)
+    else:
+        if busy:
+            dispatch.stop(busy.pk, "stop")
+        t.pool["paused"] = action == "pause"
+    pool.update(t)
+    audit(request.user, {"pause": "暫停自動管理", "resume": "恢復自動管理",
+                         "revoke": "刪除已保存的引繼資料"}[action], t)
     return {"ok": True}

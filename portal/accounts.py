@@ -11,6 +11,7 @@ from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
+from django.db.models import Q
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
@@ -35,15 +36,18 @@ def audit(user, event, tenant=None, note=""):
 
 
 def visible(user):
+    rows = Tenant.objects.exclude(handover__has_key="removed")
     if user.is_superuser:
-        return Tenant.objects.all()
-    return Tenant.objects.filter(enabled=True, members__user=user)
+        return rows
+    grants = Membership.objects.filter(user=user).values("tenant_id")
+    return rows.filter(Q(owner=user) | Q(owner=None, pk__in=grants), enabled=True)
 
 
 def allowed(user, t):
     return bool(
         t.enabled
-        and (user.is_superuser or Membership.objects.filter(user=user, tenant=t, operate=True).exists())
+        and (user.is_superuser or t.owner_id == user.pk or (
+            not t.owner_id and Membership.objects.filter(user=user, tenant=t, operate=True).exists()))
     )
 
 
@@ -221,7 +225,7 @@ def grants(items):
         if type(item) != dict or type(item.get("id")) != str or type(item.get("operate")) != bool:
             raise Problem("請指定租戶權限。")
         targets[item["id"]] = item["operate"]
-    if len(targets) != len(items) or Tenant.objects.filter(pk__in=targets).count() != len(items):
+    if len(targets) != len(items) or Tenant.objects.filter(pk__in=targets, owner=None).exclude(handover__has_key="removed").count() != len(items):
         raise Problem("租戶重複或已不存在。")
     return targets
 
@@ -286,6 +290,8 @@ def save_user(request):
             for role in roles.select_for_update():
                 role.pool["paused"] = True
                 role.pool["grant"] = secrets.token_hex(16)
+                role.pool["saved"] = False
+                role.pool["bound"] = False
                 role.revision += 1
                 role.save(update_fields=["handover", "revision"])
                 PoolCredential.objects.filter(tenant=role).delete()

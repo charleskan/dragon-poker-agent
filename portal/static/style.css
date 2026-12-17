@@ -135,7 +135,7 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
 .loginform .brand{margin-bottom:8px}
 .loginform h1{font-size:29px}
 .bind-body{gap:16px}
-.bind-body form,[data-form=transfer]{display:grid;gap:16px}
+.bind-body form,[data-form=transfer]:not(#dialog-form){display:grid;gap:16px}
 .bind-body p,[data-form=transfer] p{font-size:14px;color:#47445b}
 .kicker,.assurance{display:flex;align-items:center;gap:6px}
 .kicker{color:#5734ab;font-weight:800}
@@ -803,4 +803,16 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 }
 @media(prefers-reduced-motion:reduce) {
   *,*::before,*::after{transition:none!important;scroll-behavior:auto!important}
+}
+
+.pool-controls{flex-wrap:wrap;justify-content:space-between}
+.pool-controls>span{flex:1 1 230px}
+.pool-controls .actions{display:flex;gap:8px;flex-wrap:wrap}
+.accounts .tenantcard .actions{margin-top:auto}
+@media(min-width:761px) and (max-width:1040px){
+  .tabs:has([data-tab=accounts]) .navitem{padding-inline:8px;gap:5px}
+  .tabs:has([data-tab=accounts]) .navitem .icon{display:none}
+}
+@media(max-width:400px){
+  .tabs:has([data-tab=accounts]) .navitem{padding-inline:2px}
 }

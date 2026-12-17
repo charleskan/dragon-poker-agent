@@ -1,11 +1,9 @@
 """Authority for a single sponsored setup. No browser-supplied spending flags are trusted."""
-from datetime import timedelta
 from django.contrib.auth.models import User
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from .accounts import allowed
-from .http import Problem
 from .models import Membership
 
 PRICE = 100  # USD cents, one day. Renewal is never authorized.
@@ -18,18 +16,6 @@ def _operator_id(user, tenant):
         return tenant._operator_membership_id
     return (Membership.objects.filter(tenant=tenant, user=user, operate=True)
             .values_list("pk", flat=True).first())
-
-
-def sponsor(admin, user, tenant, lease):
-    """Called only in the administrator's locked reservation transaction."""
-    member = _operator_id(user, tenant)
-    if (not admin.is_active or not admin.is_superuser or not user.is_active or user.is_superuser
-            or not member or not tenant.enabled or tenant.original
-            or set(lease) != {"order", "template"}):
-        raise Problem("請指定已獲授此角色操作權限的成員。", 403)
-    return dict(admin=admin.pk, member=user.pk, membership=member, tenant=str(tenant.pk),
-                order=lease["order"], template=lease["template"], price=PRICE,
-                until=(timezone.now() + timedelta(days=1)).isoformat())
 
 
 def _deadline(value):

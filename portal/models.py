@@ -1,4 +1,4 @@
-"""Account membership is the only way a non-administrator reaches a game."""
+"""Owned game accounts and legacy role assignments share one task and profile model."""
 
 from uuid import uuid4
 
@@ -11,6 +11,9 @@ class Tenant(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     name = models.CharField(max_length=48, unique=True)
     character = models.CharField(max_length=32)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                              on_delete=models.PROTECT, related_name="game_accounts")
+    alias = models.CharField(max_length=48, null=True, blank=True)
     enabled = models.BooleanField(default=True)
     # Current assignment only. A device cannot serve two roles concurrently.
     device = models.CharField(max_length=100, null=True, unique=True)
@@ -224,18 +227,18 @@ class VisualTransition(models.Model):
 
 
 class PoolSlot(models.Model):
-    """One approved order, then exactly one immutable VMOS rental. Never an imported phone."""
+    """One immutable rental. For automated orders sponsor records the initiating actor."""
     id = models.UUIDField(primary_key=True, editable=False)
     sponsor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
-    # Null is an explicitly approved shared pool. Private slots never cross owners.
+    # New rentals are shared. Never circulate historical private slots across owners.
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT,
                               related_name="private_slots")
-    approved_until = models.DateTimeField()
+    approved_until = models.DateTimeField(null=True)  # Historical approvals only.
     days = models.PositiveSmallIntegerField()
     sku = models.PositiveIntegerField()
     price = models.PositiveIntegerField()
     template = models.CharField(max_length=64)
-    state = models.CharField(max_length=16, default="approved")
+    state = models.CharField(max_length=16, default="busy")
     device = models.CharField(max_length=100, unique=True, null=True)
     expires = models.DateTimeField(null=True)
     tenant = models.OneToOneField(Tenant, null=True, on_delete=models.PROTECT)
