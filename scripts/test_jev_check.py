@@ -63,8 +63,10 @@ class JevCheckTests(TestCase):
             "model": "typesafe/jev-1.16", "extra": "private-response",
             "answers": {
                 "choice": {"type": "choice", "choice": "stage", "confidence": .99,
-                           "probabilities": {"stage": .99, "wait": .01, "stop": 0}},
+                           "probabilities": {"stage": .99, "wait": .01, "stop": 0, "unknown": 0, "unknown_notice": 0}},
                 "valid_stage": {"type": "noul", "noul": .99},
+                "valid_unknown": {"type": "noul", "noul": .01},
+                "valid_unknown_notice": {"type": "noul", "noul": .01},
                 "target_stage": {"type": "box", "confidence": .96,
                                  "box": {"left": .1, "right": .8, "top": .2, "bottom": .4}},
             }, "usage": {"cost": .0001, "input_tokens": 1900},
@@ -73,7 +75,8 @@ class JevCheckTests(TestCase):
         self.send.assert_called_once()
         request, = self.send.call_args.args
         self.assertEqual(request.headers["Authorization"], "Bearer synthetic-${OTHER}")
-        self.assertEqual(set(json.loads(request.body)["questions"]), {"choice", "valid_stage", "target_stage"})
+        self.assertEqual(set(json.loads(request.body)["questions"]),
+                         {"choice", "valid_stage", "target_stage", "valid_unknown", "valid_unknown_notice"})
         self.assertNotIn("OTHER", os.environ)
         output = self.output.getvalue()
         self.assertEqual(json.loads(output)["choice"], "stage")

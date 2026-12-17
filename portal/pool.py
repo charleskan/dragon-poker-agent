@@ -7,13 +7,29 @@ from django.utils import timezone
 
 from .accounts import audit
 from .http import Problem
-from .models import Audit, Job, Membership, PoolCredential, PoolSlot, Tenant
+from .models import Audit, Job, MasterImage, Membership, PoolCredential, PoolSlot, ScreenIncident, Tenant
 
 WAIT = "目前沒有可用位置，已排隊。可隨時取消。"
 LOST = "工作中斷，已暫停管理。請核對角色及最後一輪結果。"
 # Allow the first restore, download and identity check to finish before a lease ends.
 SETUP = 2100
 DRAIN = 900
+
+
+def restore_version():
+    """Read under the dispatch lock. An empty version uses the original worker backup."""
+    image = MasterImage.objects.only("state", "current").filter(pk=1).first()
+    if not image:
+        return {}
+    if image.state in ("queued", "running"):
+        return None
+    if image.current == {}:
+        return {}
+    if (not isinstance(image.current, dict) or not image.current.get("template")
+            or type(image.current.get("generation")) is not int):
+        raise Problem("母機備份版本未能核對，暫時不能分配。", 409)
+    # Never copy provider identifiers or other maintenance metadata into a lease.
+    return {"template": image.current["template"], "generation": image.current["generation"]}
 
 
 def scope(t):
@@ -109,6 +125,7 @@ def remove(t, *, closed_job=None):
         old.save(update_fields=["receipt"])
     PoolCredential.objects.filter(tenant=t).delete()
     t.transitions.all().delete()
+    ScreenIncident.objects.filter(job__tenant=t, screenshot__isnull=False).update(screenshot=None)
     retired = {"removed": True}
     if admin:
         t.members.all().delete()
@@ -237,6 +254,9 @@ def retry_slot(t, user, *, lock=False):
 
 def allocate(job, offer=None):
     """Called by the single dispatcher. Return False to wait without occupying a thread."""
+    version = restore_version()
+    if version is None:
+        return False
     now = timezone.now()
     t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
     job.tenant = t
@@ -247,7 +267,8 @@ def allocate(job, offer=None):
     if pinned and job.action == "link":
         slot = slots.filter(pk=pinned, state="quarantined", job=None, tenant=None,
                             expires__gt=now + timedelta(seconds=SETUP)).first()
-        if not slot or t.device or not slot.device or slot.receipt.get("assigned") != slot.device:
+        if (not slot or t.device or not slot.device or slot.receipt.get("assigned") != slot.device
+                or slot.receipt.get("imported") or slot.receipt.get("template") != slot.template):
             raise Problem("未能核對原機，沒有新租。", 409)
         lease = dict(slot.receipt)
         lease.pop("retryFor", None)
@@ -268,13 +289,16 @@ def allocate(job, offer=None):
             detach(t)
             job.options["revision"] = t.revision
         # Oldest idle lease first. Never take one with pending work of its own.
-        slot = (slots.filter(state="idle", expires__gt=now + timedelta(seconds=SETUP))
+        slot = (slots.filter(state="idle", job=None, device__isnull=False,
+                             expires__gt=now + timedelta(seconds=SETUP))
+                .filter(Q(receipt__imported__isnull=True) | Q(receipt__imported=False))
                 .exclude(tenant_id__in=Job.objects.filter(active=True).values("tenant_id"))
                 .order_by("updated", "id").first())
         if slot and slot.tenant_id:
             previous = Tenant.objects.select_for_update().get(pk=slot.tenant_id)
             if not (previous.device == slot.device and previous.pool
-                    and scope(previous) == scope(t) and previous.handover.get("vmos", {}).get("verified")):
+                    and scope(previous) == scope(t) and previous.handover.get("vmos", {}).get("verified")
+                    and not previous.handover["vmos"].get("imported")):
                 raise Problem("無法核對上次分配。")
             detach(previous)
             audit(job.actor, "已回收閒置位置，下一次引繼前須還原", previous)
@@ -284,6 +308,7 @@ def allocate(job, offer=None):
             from .vmos_runtime import PRICE, SKU
             if (offer and offer.get("available") is True and offer.get("price") == PRICE
                     and offer.get("sku") == SKU and offer.get("template")
+                    and (not version or offer["template"] == version["template"])
                     and not PoolSlot.objects.filter(state="busy", device=None).exists()):
                 slot = PoolSlot.objects.create(pk=uuid4(), sponsor=job.actor, days=1,
                                                sku=SKU, price=PRICE, template=offer["template"])
@@ -292,8 +317,13 @@ def allocate(job, offer=None):
                 job.detail.update(phase="waiting", message=WAIT)
                 job.save(update_fields=["detail", "options", "updated"])
             return False
+        # Only a fresh restore adopts a rotation. The previous receipt stays pinned
+        # until the replacement closes, even when a paid idle phone is reused.
         lease = dict(order="dp" + slot.pk.hex, template=slot.template, days=slot.days,
                      price=slot.price, sku=slot.sku)
+        if version:
+            slot.template = version["template"]
+            lease.update(version)
         if slot.device:
             lease.update(assigned=slot.device, expires=slot.expires.isoformat(), submitted=True)
         t.handover["vmos"] = lease

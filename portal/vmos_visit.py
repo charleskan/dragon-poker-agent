@@ -6,14 +6,15 @@ import time
 
 from django.db import connections, transaction
 
+from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.stream import SessionGuard, require_foreground
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .menus import Labels
 from .models import Job
-from .transfer_screen import rectangles
-from .vmos_panels import BUTTONS, download_size, header_image, name_strip, seen
+from .transfer_screen import Page, UNKNOWN, rectangles
+from .vmos_panels import BUTTONS, download_point, header_image, name_strip, seen
 from .vmos_route import V08Identity, fraction, identify
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import mandatory_update, update_game
@@ -48,15 +49,21 @@ class VmosVisit(CloudVisit):
             connections.close_all()
 
     def tap(self, frame, point):
-        self.check()
-        if not point or frame.seq != self.sequence or time.monotonic() - frame.captured > 8:
+        def fresh():
+            self.check()
+            if frame.seq != self.sequence or not 0 <= time.monotonic() - frame.captured <= 8:
+                raise Unrecognized("未確認 VMOS 目前的按鈕，已停止。")
+
+        if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
             raise Unrecognized("未確認 VMOS 目前的按鈕，已停止。")
+        fresh()
         require_foreground(self.phone)
-        self.check()
-        reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame)
-        if not isinstance(reply, dict) or reply.get("seq", -1) <= frame.seq:
+        fresh()
+        reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame, before_input=fresh)
+        seq = reply.get("seq") if isinstance(reply, dict) else None
+        if type(seq) is not int or seq != frame.seq + 1:
             raise Unrecognized("未收到 VMOS 操作確認，沒有重送。")
-        self.sequence = reply["seq"]
+        self.sequence = seq
         self.pause(1.3)
 
     def screen(self):
@@ -83,59 +90,126 @@ class VmosVisit(CloudVisit):
         self.update("已收到持有人確認，正在核對遊戲畫面。", phase="login")
         self.sequence = None
 
+    def login_state(self, frame, unknown, deadline, *, before_transfer=False):
+        """Local cues take priority. Only stable, field-free unknowns can reach the model."""
+        im = frame.image
+        if not before_transfer and seen(im, "home"):
+            return frame, Page("home")
+        if rectangles(im):
+            raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
+        if not before_transfer:
+            matches = [kind for kind in BUTTONS if seen(im, kind)]
+            if len(matches) > 1:
+                return frame, Page("wait")
+            if matches:
+                kind, = matches
+                point = download_point(im) if kind == "download" else BUTTONS[kind]
+                return frame, Page(kind, point) if point else Page("wait")
+            if transfer_title(im):
+                return frame, Page("title", BUTTONS["title"])
+            if mandatory_update(im):
+                return frame, Page("update")
+        if unknown is None or not _still(unknown.image, im, None):
+            return frame, UNKNOWN
+
+        from .vmos_fallback import decide
+        self.check()
+        if time.monotonic() >= deadline:
+            raise Unrecognized("已達登入畫面核對時限。")
+        proposal = decide(self, frame, before_transfer=before_transfer)
+        allowed = ("transfer",) if before_transfer else ("notice", "download")
+        try:
+            self.check()
+            if time.monotonic() >= deadline:
+                raise Unrecognized("已達登入畫面核對時限。")
+            if proposal.kind == "wait":
+                return frame, Page("wait")
+            if (proposal.kind not in allowed or not proposal.point or proposal.frame is None
+                    or proposal.frame.seq != frame.seq + 1 or proposal.frame.seq != self.sequence):
+                raise Unrecognized("未能核對登入畫面，沒有操作。")
+        except Unrecognized:
+            if proposal.kind in ("transfer", "notice", "download"):
+                self._outcome(proposal.kind, "rejected")
+            raise
+        return proposal.frame, Page(proposal.kind, proposal.point, source="model")
+
+    def _outcome(self, kind, outcome):
+        if log := getattr(self.runner, "screen_log", None):
+            from drapo.vision_agent import MODEL
+            log.decision(model=MODEL, action=kind, outcome=outcome, called=False)
+
+    def _authorize_prompt(self, kind, sent):
+        if kind in sent:
+            raise Unrecognized("相同提示仍在畫面上，沒有重送。")
+        lease = self.rental.lease
+        downloaded = lease.get("download_sent") is True
+        if kind != "title" and not self.runner.vmos_download and not downloaded:
+            raise Unrecognized("登入提示需要管理員核對。")
+        if kind != "download":
+            self.rental.update()
+            return
+        if downloaded or not self.runner.vmos_download:
+            raise Unrecognized("下載提示仍在畫面上，沒有重送。請聯絡管理員。")
+        if not lease.get("restored") or lease.get("imported") or (
+                self.rental.t.pool and not lease.get("transfer_confirmed")):
+            raise Unrecognized("未能核對引繼完成紀錄，沒有下載。")
+        self.rental.update(download_sent=True, event="確認一次已核對的遊戲資源下載")
+        self.update("已核對下載提示，正在等候遊戲資料。", phase="download")
+
+    def login_tap(self, frame, page, *, sent=(), transfer_check=None):
+        """Record only a bounded action and outcome, including denied or unacknowledged inputs."""
+        outcome = "rejected"
+        try:
+            self.check()
+            if transfer_check:
+                transfer_check()
+            else:
+                self._authorize_prompt(page.kind, sent)
+            outcome = "failed"
+            self.tap(frame, page.target)
+            outcome = "executed"
+        finally:
+            if page.source == "model":
+                self._outcome("transfer" if transfer_check else page.kind, outcome)
+
     def advance(self):
-        """Resume only known login screens. Never send a second transfer or download."""
+        """Use the same one-shot policy for recognized prompts and model proposals."""
         sent = set()
         end = min(self.args.vmos_until, time.monotonic() + 1200)
-        previous = None
+        previous = unknown = None
         unknown_since = time.monotonic()
         while time.monotonic() < end:
-            frame = self.capture()
-            im = frame.image
-            if seen(im, "home"):
-                return
-            if rectangles(im):
-                raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
-            matches = [kind for kind in BUTTONS if seen(im, kind)]
-            if not matches and transfer_title(im):
-                matches = ["title"]
-            if not matches and mandatory_update(im):
-                matches = ["update"]
-            if len(matches) != 1:
-                if time.monotonic() - unknown_since > (420 if "download" in sent else 55):
+            deadline = min(end, unknown_since + (420 if "download" in sent else 55))
+            frame, page = self.login_state(self.capture(), unknown, deadline)
+            unknown = None
+            if page.kind in ("unknown", "wait"):
+                if time.monotonic() >= deadline:
                     raise Unrecognized("未能核對下一個畫面，請直接在 VMOSCloud 查看原機。")
+                if page.kind == "unknown":
+                    unknown = frame
                 previous = None
                 self.pause(3)
                 continue
-            kind, = matches
-            size = download_size(im) if kind == "download" else None
-            if (kind, size) != previous:
-                previous = (kind, size)
+            kind = page.kind
+            if page.source != "model" and (log := getattr(self.runner, "screen_log", None)):
+                log.known()
+            if kind == "home":
+                return
+            # A model target already passed the post-response fresh-frame check.
+            if page.source != "model" and not (previous and page.matches(previous)):
+                previous = page
                 self.pause(.6)
                 continue
-            if kind in sent:
-                raise Unrecognized("相同提示仍在畫面上，沒有重送。")
             if kind == "update":
+                if kind in sent:
+                    raise Unrecognized("相同提示仍在畫面上，沒有重送。")
                 update_game(self)
                 sent.add(kind)
                 sent.discard("title")
                 previous = None
                 unknown_since = time.monotonic()
                 continue
-            downloaded = self.rental.lease.get("download_sent") is True
-            if kind != "title" and not self.runner.vmos_download and not downloaded:
-                raise Unrecognized("登入提示需要管理員核對。")
-            if kind == "download":
-                if downloaded or not self.runner.vmos_download:
-                    raise Unrecognized("下載提示仍在畫面上，沒有重送。請聯絡管理員。")
-                if size != 923 and not (size == 928 and self.rental.t.pool
-                                        and self.rental.lease.get("transfer_confirmed")):
-                    raise Unrecognized("未獲授權下載這個大小的遊戲資料。")
-                self.rental.update(download_sent=True, event=f"確認一次已核對的 {size} MB 資源下載")
-                self.update(f"已核對 {size} MB 下載提示，正在等候遊戲資料。", phase="download")
-            else:
-                self.rental.update()
-            self.tap(frame, BUTTONS[kind])
+            self.login_tap(frame, page, sent=sent)
             sent.add(kind)
             previous = None
             unknown_since = time.monotonic()
@@ -270,14 +344,8 @@ class VmosVisit(CloudVisit):
 
     def login(self):
         self.pause(2)
-        frame = self.capture()
-        if not self.return_from_menu(frame) and (seen(frame.image, "title") or transfer_title(frame.image)):
-            self.pause(.4)
-            follow = self.capture()
-            if not (seen(follow.image, "title") or transfer_title(follow.image)):
-                raise Unrecognized("遊戲標題頁已改變。")
-            self.tap(follow, BUTTONS["title"])
-            self.pause(7)
+        if not self.return_from_menu(self.capture()):
+            self.advance()
         _, _, fresh = self.home_pair()
         self.remember(fresh)
 

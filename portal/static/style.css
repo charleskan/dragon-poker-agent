@@ -438,6 +438,17 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 .userrow>.col{min-width:100px}
 .auditrow{display:grid;grid-template-columns:140px minmax(68px,.8fr) minmax(100px,1fr) minmax(100px,2fr);font-size:14px}
 .auditrow time{padding-top:3px}
+.incident-list{padding-block:5px}
+.incident-row{display:grid;grid-template-columns:minmax(145px,1fr) minmax(0,2fr) auto;gap:22px;align-items:start;padding-block:18px;font-size:14px}
+.incident-row+.incident-row{border-top:1px solid var(--line)}
+.incident-row h2{font-size:17px}
+.incident-row h2+small{margin:3px 0 8px}
+.incident-decision{display:flex;align-items:start;gap:10px;padding-block:5px}
+.incident-decision .badge{flex:none}
+.incident-decision small{margin-top:4px}
+.incident-row summary{cursor:pointer;color:var(--violet);padding-block:7px;font-weight:700}
+.incident-tools{display:flex;flex-direction:column;align-items:center;gap:5px}
+.incident-image{display:block;object-fit:contain;max-width:100%;max-height:70dvh;align-self:center;border-radius:8px}
 .inputgrid,.agent-select{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .large .inputgrid{grid-template-columns:repeat(3,minmax(0,1fr))}
 .manualsection .splitline{margin-bottom:14px;padding:12px 0;border-top:2px dashed var(--line)}
@@ -620,6 +631,9 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .management{align-self:center;gap:2px}
   .management .navitem{font-size:13px;padding:0 8px}
   .management .navitem .icon{display:none}
+  .incident-row{grid-template-columns:minmax(0,1fr);gap:8px}
+  .incident-tools{flex-direction:row;flex-wrap:wrap;gap:6px 9px}
+  .incident-tools .btn{font-size:13px;padding-inline:7px}
   .panel,.player,.blank,.join,.auth-card{border-radius:16px;box-shadow:3px 4px 0 var(--ink)}
   .auth{padding:24px 16px}
   .auth-card,.join{grid-template-columns:minmax(0,1fr);min-height:0;width:min(100%,530px);margin:0 auto}
@@ -742,6 +756,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .management .navitem{flex:1;white-space:nowrap;font-size:12px;padding-inline:4px}
 }
 @media (max-width:365px) {
+  .management:has([data-tab=incidents]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   .bar,.page{width:calc(100% - 24px)}
   .player{padding:11px 10px;gap:8px}
   .player .portrait{width:34px;height:34px}
@@ -809,6 +824,12 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 .pool-controls{flex-wrap:wrap;justify-content:space-between}
 .pool-controls>span{flex:1 1 230px}
 .pool-controls .actions{display:flex;gap:8px;flex-wrap:wrap}
+#pool-master{display:grid;gap:12px;padding:15px;background:var(--wash);border-radius:12px}
+#pool-master .master-heading,#pool-master .master-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px 20px}
+#pool-master .master-heading{justify-content:space-between}
+#pool-master .master-meta>span{flex:1 1 auto}
+#pool-master .master-meta,#pool-master [role=status]{font-size:14px}
+#pool-master [role=status]:empty{display:none}
 .accounts .tenantcard .actions{margin-top:auto}
 
 /* Cloud navigation keeps account selection in the masthead and play controls with the selected game. */

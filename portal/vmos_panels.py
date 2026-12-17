@@ -4,7 +4,6 @@ Only non-personal button and heading fingerprints are packaged. No character,
 balance, account, party, card or full screenshot is part of the calibration.
 """
 from functools import lru_cache
-from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -41,39 +40,18 @@ BOXES = {
     "reminder": ((180, 520, 178, 23), (138, 559, 267, 88), (219, 656, 108, 51)),
     "milestone": ((225, 520, 90, 25), (152, 570, 235, 65), (220, 657, 104, 49)),
 }
-# The data download is stricter. Hash the exact approved text, including the
-# entire size row (923 MB), title, Cancel and OK. One changed digit is a miss.
-DOWNLOAD = ((134, 484, 270, 77), (299, 622, 103, 49), (184, 575, 178, 33),
-            (127, 624, 111, 48), (208, 438, 133, 23))
-BUTTONS = {"title": (250, 622), "download": (350, 647), "bonus": (397, 730), "reward": (266, 800),
+# The title, blue Cancel, red OK and three lines of the game data prompt
+# move together. No region contains the file size, unit or surrounding row.
+_DOWNLOAD_CONTROLS = ((208, 438, 133, 23), (127, 624, 111, 48), (299, 622, 103, 49))
+_DOWNLOAD_LINES = ((134, 484, 270, 25), (134, 509, 270, 23), (134, 532, 270, 29))
+# The download button is located relative to the observed heading.
+BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward": (266, 800),
            "ticket": (265, 749), "notice": (494, 373), "reminder": (273, 681), "milestone": (272, 682)}
 
 
 def crop(im, box):
     x, y, w, h = box
     return im[y:y+h, x:x+w]
-
-
-def digest(im):
-    return sha256(b"".join(crop(im, b).tobytes() for b in DOWNLOAD)).hexdigest()
-
-
-# On 4.14.0 the backdrop animates behind the white explanatory text.
-# Match the entire glyph mask there, and every RGB pixel of the title,
-# size row (928 MB), Cancel and OK. Do not infer the size via OCR.
-DOWNLOAD_928 = "d342491e92014822f22ecb7732afea359131977336317ccabbd8550f4f8296e8"
-
-
-def download_size(im):
-    if im.shape != (1200, 540, 3):
-        return None
-    if digest(im) == patterns()["download"]:
-        return 923
-    body, *controls = (crop(im, box) for box in DOWNLOAD)
-    data = (body.min(axis=2) > 250).tobytes() + b"".join(control.tobytes() for control in controls)
-    if sha256(data).hexdigest() == DOWNLOAD_928:
-        return 928
-    return None
 
 
 def feature(region):
@@ -95,11 +73,55 @@ def same(a, b):
             (int(a[4], 16) ^ int(b[4], 16)).bit_count() <= 34)
 
 
+def _download_heading(im):
+    # Locate the bright lettering on the dark red header. Extra lettering or
+    # an obscured header changes the bounds and invalidates the alignment.
+    window = crop(im, (212, 424, 116, 51))
+    return cv.boundingRect(cv.inRange(window, (221,)*3, (255,)*3))
+
+
+def _ink_profile(region, threshold):
+    # White strokes survive the animated backdrop. Keep only the number
+    # of stroke pixels in each row and column, never a copy of the glyphs.
+    mask = cv.inRange(region, (threshold,)*3, (255,)*3)
+    return np.concatenate([np.count_nonzero(mask, axis=axis) for axis in (0, 1)])
+
+
+def download_reference(im):
+    """Calibrate a reviewed, normalized panel at the original alignment."""
+    return dict(heading=_download_heading(im),
+                controls=[feature(crop(im, box)) for box in _DOWNLOAD_CONTROLS],
+                text=[_ink_profile(crop(im, box), 221 if i < 3 else 251).tolist()
+                      for i, box in enumerate(_DOWNLOAD_CONTROLS + _DOWNLOAD_LINES)])
+
+
+def download_point(im):
+    """Return the verified OK centre on a 540 × 1200 frame, or no action."""
+    if im.shape != (1200, 540, 3) or im.dtype != np.uint8:
+        return None
+    ref = patterns()["download"]
+    x, y, width, height = _download_heading(im)
+    left, top, w, h = ref["heading"]
+    dx, dy = x - left, y - top
+    if (width, height) != (w, h) or abs(dx) > 16 or abs(dy) > 16:
+        return None
+    for i, (x, y, w, h) in enumerate(_DOWNLOAD_CONTROLS + _DOWNLOAD_LINES):
+        region = crop(im, (x + dx, y + dy, w, h))
+        if i < 3 and not same(feature(region), ref["controls"][i]):
+            return None
+        expected = ref["text"][i]
+        profile = _ink_profile(region, 221 if i < 3 else 251)
+        if np.abs(profile - expected).sum() > .01 * sum(expected):
+            return None
+    x, y, w, h = _DOWNLOAD_CONTROLS[-1]
+    return x + w // 2 + dx, y + (h + 1) // 2 + dy
+
+
 def seen(im, name):
     if im.shape != (1200, 540, 3):
         return False
     if name == "download":
-        return download_size(im) is not None
+        return download_point(im) is not None
     boxes, expected = BOXES[name], patterns()[name]
     if not boxes or len(boxes) != len(expected):
         return False

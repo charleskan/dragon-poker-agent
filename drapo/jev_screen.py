@@ -90,11 +90,8 @@ class Screen:
             self._check()
         return frame
 
-    def capture(self):
-        self._pending = None
-        frame = self._observe()
-        # Android.observe checks focus before screencap. Recheck after it, only
-        # for outbound frames. Never log the input method's editor details.
+    def _check_editor(self):
+        # Never log the input method's editor details.
         try:
             self.phone.check_game()
             states = re.findall(rb"\bmInputShown=(\S+)", self.phone.cmd("shell", "dumpsys", "input_method"))
@@ -103,6 +100,12 @@ class Screen:
         if not states or any(state != b"false" for state in states):
             raise Unrecognized("未能確認鍵盤已關閉，沒有傳送畫面。")
         self._check()
+
+    def capture(self):
+        self._pending = None
+        frame = self._observe()
+        # Android.observe checks focus before screencap. Recheck after it.
+        self._check_editor()
         self._pending = frame
         return self._pending
 
@@ -114,7 +117,7 @@ class Screen:
         fresh = self._observe()
         return self._check() - frame.captured <= 10 and _still(frame.image, fresh.image, None)
 
-    def execute(self, frame, box, gesture):
+    def execute(self, frame, box, gesture, *, check_editor=False):
         """Return False only when a fresh proposal is needed and nothing was sent."""
         if frame is None or frame is not self._pending or frame.seq != self._seq:
             raise Unrecognized("畫面已被取代或已經使用。")
@@ -127,10 +130,13 @@ class Screen:
         fresh = self._observe()
         if not _still(frame.image, fresh.image, box):
             return False
-        try:
-            self.phone.check_game()
-        except Exception:
-            raise Unrecognized("未確認遊戲仍在前景，已停止。") from None
+        if check_editor:
+            self._check_editor()
+        else:
+            try:
+                self.phone.check_game()
+            except Exception:
+                raise Unrecognized("未確認遊戲仍在前景，已停止。") from None
         expires = min(frame.captured + total, fresh.captured + latest)
         if self._check() > expires:
             return False

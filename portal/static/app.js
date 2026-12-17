@@ -22,7 +22,7 @@ const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:nu
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
 let pending=null,elapsedTimer,modalBusy=false,reconnectTimer,reconnectCount=0,changingAccount=false
 const isAdmin=()=>store.u?.role==='admin'
-const isSystem=(tab=store.tab)=>['tenants','users','audit'].includes(tab)
+const isSystem=(tab=store.tab)=>['tenants','users','audit','incidents'].includes(tab)
 const current=()=>store.g
 const profile=(k)=>current()?.profile?.[k]
 const value=k=>profile(k)?.value
@@ -176,7 +176,7 @@ function setDetail(g,opts={}){
 }
 const accountPage=tab=>['farm','deck','history','overview'].includes(tab)
 function safeTab(tab){
-  if(!Object.hasOwn(groups,tab)||isSystem(tab)&&!isAdmin())return store.cloud?'accounts':'farm'
+  if(!Object.hasOwn(groups,tab)||isSystem(tab)&&!isAdmin()||tab==='incidents'&&!store.cloud)return store.cloud?'accounts':'farm'
   if(store.cloud&&tab==='overview')return 'farm'
   return tab
 }

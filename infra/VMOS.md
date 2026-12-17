@@ -7,7 +7,7 @@
 - 新增個人帳號時，在同一個視窗填寫別名、引繼碼和引繼密碼，勾選同意後提交。別名僅供控制台顯示。首次同步或刷關時，Worker 用已保存的資料引繼，核對遊戲首頁後保存角色名牌的圖像特徵（HUD signature），供日後比對。新帳號不會用 OCR 比對角色名稱，也毋須手動抄錄。已登記角色名稱的舊帳號沿用原有核對方式。
 - 確認移除個人帳號後，系統先停止任務，再刪除引繼資料。只有已核對裝置及租單、確認 ADB 已關閉的共用機才會回到閒置池，下次指派前須還原。狀態不明的裝置會隔離。移除不會撤回已送出的操作、刪除 Dragon Poker 帳號或取消 VMOS 日租。
 - 先用同一角色的原機，再用最久閒置、無待辦任務的合資格共用機。換角先還原指定母機備份，核對批次和上線狀態，再引繼並核對角色。已匯入的原機、母機和隔離的子機不會取用。
-- 裝置池子機還原並確認引繼後，若辨認到 4.13.0 強制更新，會核對 Google Play 日版遊戲、開發者及「更新」按鈕，最多按一次。只在核實 4.14.0 後繼續。登入或付費提示不會自動處理。遊戲內只會確認一次已核對的 923 或 928 MB 資源下載。
+- 裝置池子機還原並確認引繼後，若辨認到 4.13.0 強制更新，會核對 Google Play 日版遊戲、開發者及「更新」按鈕，最多按一次。只在核實 4.14.0 後繼續。Google Play 登入或付費提示須人工處理。遊戲內只確認一次已核對的免費資源下載，大小不限。
 - 未有可用裝置時，Worker 核對香港 Android 13 V08、每日 SKU 13、US$1 報價、備份、庫存及 VMOS 餘額，送單前再核對一次。每單只買一部，不續租。等待上一張訂單派機後才可新增訂單。回覆不明時隔離，禁止自動重複送單。管理員毋須批准，Owner 在 VMOS 處理充值。
 - 初始草原會核對角色、關卡與 9 STP 費用。使用原有串流流程時，若漏掉通關動畫，必須確認本輪已出發、出牌已上場、角色和結算頁吻合，並以兩次讀數核實這關的 EXP +9 和金幣 +225。獎勵不同或辨認不清時停止。返回選單後才計入完成輪數。
 - 同時最多 4 個手機工作。等候空位時，運行中的 Worker 約每 45 秒重新檢查報價。單次 Cloud Run 執行期限約 6 小時，結束後下次控制台請求可重新喚醒尚未執行的工作。已確認結算並關閉連線後才可換機續跑。原機剩餘 15 分鐘以內不再開始新刷關任務，還原或換角須預留超過 35 分鐘。
@@ -16,9 +16,67 @@
 - 瀏覽器用一次性 RSA-OAEP 公鑰加密提交引繼資料，Web 不持有解密密鑰。Worker 用 AES-GCM 封存憑證，綁定角色、持有人、成員權限、共用範圍及當次授權。Worker 的封存密鑰及再次核對引繼碼的 HMAC 密鑰由 HKDF 分別衍生。來源為 Worker 專用的 `VMOS_CREDENTIALS` 內的 `poolKey`，未另設時取 `secret`。輪換前需保留原衍生來源或安排重新保存。請勿輸出密文、金鑰、查詢值或引繼內容。
 - 回退時先暫停池內任務並確認 ADB 已關閉，保留新增欄位、資料表及訂單紀錄。禁止將已回收的舊指派手動寫回。回退到未支援個人帳號的版本前，先停用相關租戶。
 
+## 母機備份更新
+
+首度啟用前由 Owner [設定母機指紋](#正式專案設定)。之後遊戲改版時，管理員可直接在控制台[更新母機備份](../CONSOLE.md#更新母機備份)，不用重新部署或輪換密鑰。
+
+1. 在指定的香港 V08 母機上更新 Dragon Poker，保持開機及在線。不要啟動或初始化遊戲、執行引繼或登入任何玩家帳號。
+2. 在「管理 → 租戶管理 → 裝置池 → Master 備份」檢查版本及狀態，按「更新母機備份」，勾選確認後按「確認更新」。版本 0 表示初始備份。關閉視窗不會中止工作。
+3. Worker 暫停派發新手機任務，等現有工作完成，核對母機身分、使用狀態與備份容量，再提交備份。完成批次、來源母機、備份名稱和可還原的 ID 均吻合後才切換版本。新版只用於之後的還原，現有角色不會被覆寫。啟用後只清理上一份由 Drapo 管理的備份。
+
+若提交後未收到回應，先按「重新整理」。狀態為「待核對」且有批次編號時，按「繼續核對備份」查核原批次。顯示「待清理舊備份」時，新版已啟用，按「繼續清理舊備份」即可。「更新失敗」則先核對失敗原因及母機狀態，再手動重試。
+
+若「待核對」時缺少批次編號，管理員只可「放棄本次更新」。先到 VMOS 手動核對該母機本次備份的上傳狀態，再勾選確認並按「確認放棄」。Drapo 會沿用原有備份，不會更改 VMOS 上的資料或自動重試。若上傳已產生額外備份，請自行核對及清理。
+
+首次切換後，初始備份也屬清理範圍。[Worker](../portal/master.py) 將目前版本和待處理批次簽署後保存於資料庫。Secret Manager 的 `backup` 仍保留初始值，切勿改成新版本的 ID。回退前請保留 `MasterImage` 紀錄、母機指紋和簽署用的密鑰，並核對現用備份仍可還原。
+
+## VMOS 畫面判讀
+
+Worker 按工作階段限制模型可建議的操作。兩個模型都使用 Worker 的 [OpenRouter 金鑰](README.md#設定-openrouter)，每次呼叫可能產生費用。Worker 在送出遊戲畫面前遮蓋狀態列及角色名牌區，其他位置仍可能顯示隊友名稱及遊戲數值。
+
+```text
+VMOS Screen
+  |
+  +-- Login ------------> Local checks --+----------------------------+--> Worker --> ADB
+  |                                      +-- Public prompt -> Gemini -+
+  |
+  +-- Grass 1x, SP off -> System One ----+----------------------------+--> Engine --> ADB
+  |                       Jev 1.16       +-- Safe unknown ---> Gemini -+
+  |
+  +-- Other VMOS flows -> Safe unknown ----> Gemini --> Wait or stop
+```
+
+[System One 的 Jev 1.16](../portal/vmos_jev.py)（`typesafe/jev-1.16`）負責[初始草原單輪刷關](#jev-單輪刷關)。[Gemini 3.5 Flash](../drapo/vision_agent.py)（`google/gemini-3.5-flash`）協助判讀通過檢查的陌生畫面。它每次只收到一張遮罩截圖，以及該階段容許的操作。它可以建議等候或停止，無權直接操作 ADB。
+
+| 階段 | 可交給 Gemini 判讀的操作 | Worker 或 Engine 的限制 |
+| --- | --- | --- |
+| 引繼前 | 在公開標題頁定位「機種変更」入口 | 只可開啟空白表單，不可按開始遊戲、輸入資料或提交引繼 |
+| 引繼成功後 | 關閉公開公告，或定位免費遊戲資料下載按鈕 | 檢查引繼完成紀錄、下載權限和已送出紀錄，拒絕付款、權限要求和商店更新 |
+| Jev 刷關出發前 | 關閉只有單一關閉按鈕的資訊公告 | 限角色首頁、冒險方式、地區或關卡選單。每輪最多嘗試判讀公告兩次，最多關閉一次 |
+| Jev 刷關各階段的其他未知畫面 | 等候或停止 | 不可點擊、滑動、出發、出牌或確認結算 |
+| 其他 VMOS 流程的導航、串流或遊戲畫面檢查 | 等候或停止 | 只可送出通過檢查的公開畫面，不可操作手機 |
+
+Jev 可在任何刷關階段標記非敏感的未知畫面（`unknown`），只有出發前的指定選單可標記單一關閉按鈕的公告（`unknown_notice`）。兩者均須通過信心檢查，才可請 Gemini 判讀。每輪刷關最多 8 次，連續未知時最多 2 次，公告判讀亦計在內。Jev 回報停止、API 錯誤或判斷信心不足時，不會自動轉交 Gemini。詳見[階段與候選操作](../drapo/jev_prompts.py)及[執行檢查](../drapo/jev_engine.py)。
+
+其他 VMOS 流程使用[唯讀判斷](../portal/vmos_unknown.py)時，Worker 先核對遊戲前景、角色名牌、輸入欄、鍵盤及敏感文字。通過後才把遮罩截圖交給 Gemini。等候後要重新讀取遊戲畫面，模型回覆不能授權任何按鍵。例如[進入普通地下城前](../portal/vmos_route.py)，同一個穩定的未知畫面只可多等一次，之後須由 Worker 重新辨認選單才能繼續。
+
+### VMOS 登入與下載
+
+[登入流程](../portal/vmos_visit.py)先用 Worker 本機辨識。只有已還原且未經匯入的子機，在連續觀察到穩定的陌生畫面後，才可能請 Gemini 協助。[本機檢查](../portal/vmos_fallback.py)會先核對遊戲前景、引繼階段、畫面文字及鍵盤狀態。無可讀文字或只見載入提示時先等候。若模型建議點擊，還要重新截圖，確認畫面與目標未變，並核對目標中心落在前後兩張截圖的同一個 OCR 按鈕範圍內。只有「OK」不足以授權下載，兩張畫面都要讀到「ダウンロード」及「データ」。
+
+[引繼流程](../portal/vmos_transfer.py)由 Worker 自行核對兩個空白欄位、填寫憑證、提交一次並核對遊戲回覆。表單、輸入過程及確認結果不交給模型，也不存入未知畫面截圖。偵測到輸入欄、鍵盤、登入衝突或付費要求時，禁止上傳該畫面供 Gemini 判讀。
+
+引繼後的遊戲資源下載不再限於 923 或 928 MB。Worker 先核對裝置還原及引繼進度，確認下載對話框後，先保存送出紀錄才按鍵。若同一提示再次出現，會停止操作，避免重送。已匯入的原機不會自動確認下載。
+
+### 未知畫面紀錄
+
+只有正式站管理員可到[「管理 → 未知畫面」](../CONSOLE.md#核對未知畫面)查看。可選全部任務或「只看此任務」。[紀錄程式](../portal/screen_log.py)將同一次執行、同一階段連續出現的相似畫面合併為一次事件。頁首合計所選範圍的事件數及模型呼叫次數，不受分頁影響。本機攔截或記錄執行結果不會增加呼叫次數。一般 Jev 刷關請求不列入此統計，請勿以這個數字估算整體 API 帳單。
+
+每次事件最多保存首張通過檢查的遮罩截圖。受保護畫面不留圖。決策只保存指定標籤、時間、信心及耗時等資料，不保存 OCR 原文或模型原始回覆。[管理員 API](../portal/screen_api.py)每次讀取均核對權限和截圖期限，每項任務最多保留最新 32 張截圖。截圖自事件建立起 7 天後無法讀取，Worker 啟動時清除過期圖檔，保留事件及呼叫統計。移除帳號時清除相關截圖，該帳號的事件也會從清單和統計中排除。
+
 ## Jev 單輪刷關
 
-所有 VMOS 遊戲帳號均預設使用以下流程。管理員只需在部署前[設定 OpenRouter](README.md#設定-openrouter)一次。
+所有 VMOS 遊戲帳號都可使用以下流程。
 
 1. 登入控制台後，在「我的遊戲帳號」找到目標帳號的卡片，按「前往刷關」。如已暫停，先按「恢復管理」。
 2. 在該帳號的「刷關」分頁選「初始草原」、1 輪、「只出牌」（SP 關閉），按「開始刷關」。實跑會消耗體力，亦可能產生租機及 API 費用。
@@ -26,9 +84,9 @@
 
 其他關卡、多輪任務或啟用 SP 的工作沿用原流程。多輪任務即使只剩一輪也不會切換至 Jev。
 
-引繼及登入由原流程處理。核對角色後，Worker 遮蓋狀態列及角色名牌區，把其餘完整遊戲畫面經 OpenRouter 傳給 TypeSafe Jev 1.16（`typesafe/jev-1.16`）。畫面仍可能顯示隊友名稱及遊戲數值。若偵測到輸入欄、登入衝突或 API 錯誤，會停止操作，不會改用舊引擎重試。
+核對角色後，Jev 在一次請求中直接判讀遮罩後的完整遊戲畫面，同時辨認場景、檢查候選操作及定位目標。遇到符合條件的[未知畫面](#vmos-畫面判讀)才會額外呼叫 Gemini。[Engine](../drapo/jev_screen.py)只採用所選操作對應的判斷和位置，再截圖核對才操作。若偵測到輸入欄、登入衝突或 API 錯誤，會停止操作，沒有自動改用舊引擎重試。
 
-每次判斷只發一個 API 請求。Jev 同時辨認場景、檢查各個候選操作及定位目標。Engine 只採用所選操作對應的判斷和位置，再截圖核對才操作。出牌時選最左邊可用的普通手牌，滑動後必須見到其他回合或攻擊結算才可再次出牌。若錯過通關動畫，還要確認本輪已出牌並轉入下一回合，以及 EXP 增加 9、金幣增加 225。
+出牌時選最左邊可用的普通手牌，滑動後必須見到其他回合或攻擊結算才可再次出牌。若錯過通關動畫，還要確認本輪已出牌並轉入下一回合，以及 EXP 增加 9、金幣增加 225。
 
 2026-12-17 在東京以遮罩後的實機截圖及變體測試。最後一批共 19 次 API 請求，包含重複畫面在不同階段的判斷。9 個操作的模擬點擊全部落在正確按鈕，1 次辨認到返回選單，9 個反例均被拒絕。模型請求耗時中位數 312 毫秒，未包括 ADB。這批共 46,493 個輸入 token，OpenRouter 回報 US$0.000976353。範圍涵蓋冒險選單、關卡、出發及結算。完整戰鬥流程以模擬回應測試，仍待真機驗證。
 
@@ -38,8 +96,10 @@
 
 ```sh
 python -m unittest discover -s tests -p 'test_jev*.py'
+python -m unittest discover -s tests -p 'test_vision_agent.py'
 python -m unittest scripts.test_jev_check
-python manage.py test portal.test_vmos_jev --noinput
+python manage.py test portal.test_vmos_jev portal.test_vmos_fallback portal.test_vmos_unknown \
+  portal.test_vmos_route_unknown portal.test_screen_log portal.test_screen_api portal.test_jev_check --noinput
 ```
 
 單張測試會呼叫計費 API，不操作手機。CLI 會直接傳送指定圖片，請先人工核對並遮去所有個人資料，切勿使用登入、引繼或含憑證的畫面。將 `OPENROUTER_API_KEY` 放在本人擁有的 `.env`（權限 `0600`），勿將金鑰貼入命令或提交至 Git。以下以已審核的出發確認畫面為例。
@@ -53,9 +113,9 @@ python -m scripts.jev_check --env-file .env --send confirm private/reviewed-conf
 以下只適用於原有專屬流程。舊的 Clousd 工作保留在原供應商。已提交的 VMOS 訂單只可核對同一筆結果。接回原機不會將其轉成共用機。
 
 - **接回已引繼的原機**只列出已核對付款憑據、設備、建立與到期時間的香港 V08。請先核對角色及到期時間。禁止在原機執行購買、還原或再次引繼。到達遊戲首頁後按「核對並同步」。若 OCR 讀不清首次登記的名字，指定管理員須按遊戲名牌逐字輸入，Worker 會再讀兩次名牌。名牌不符請停止工作。已綁定及換機時不能用手動輸入取代原名牌。
-- **新租 V08** 會先核對已指定的 NoNotify 備份、庫存、報價及餘額。管理員確認後只租一部香港 Android 13 V08，US$1、24 小時、不續租。只允許將已核對的備份還原至該訂單獲派的新子機。備份有專用 Google 登入，只限授權的租戶使用。
+- **新租 V08** 會先核對現用的母機備份、庫存、報價及餘額。管理員確認後只租一部香港 Android 13 V08，US$1、24 小時、不續租。只允許將已核對的備份還原至該訂單獲派的新子機。備份有專用 Google 登入，只限授權的租戶使用。
 - **引繼**使用控制台的加密表單。只填遊戲引繼碼和引繼密碼。每個工作使用獨立金鑰，瀏覽器只提交密文，私鑰留在 Worker 記憶體。輸入透過核對雜湊的 scrcpy 元件，貼上後清空剪貼簿，輸入法仍可能留有紀錄。請勿在聊天、命令或日誌中提供密碼。
-- **下載與刷關**只會自動確認一次已核對的 923 MB 下載和已識別的免費登入提示。綁定不會出發。刷關、同步、活動掃描沿用指定裝置，VMOS 的初始草原另有 V08 選單與體力檢查。
+- **下載與刷關**只會在已還原的子機自動確認一次已核對的遊戲資源下載，大小不限。綁定不會出發。刷關、同步、活動掃描沿用指定裝置，VMOS 的初始草原另有 V08 選單與體力檢查。
 - **期限**工作結束時嘗試關閉 ADB，日租繼續至到期。請在到期前自行安排角色轉出。母機備份不含子機登入後的遊戲進度。
 
 ## 中斷與回復
@@ -64,18 +124,28 @@ python -m scripts.jev_check --env-file .env --send confirm private/reviewed-conf
 
 ## 正式專案設定
 
-Google Cloud 專案管理員先完成 [IAM 設定](README.md)，再由已登入 gcloud 的可信任電腦執行一次下列命令。要匯入已核對的舊機才加上 `--reconcile private/vmos-e2e`。命令拒絕覆寫任何已存在的版本。
+Google Cloud 專案管理員先完成 [IAM 設定](README.md)。首次建立 VMOS 密鑰時，由已登入 gcloud 的可信任電腦執行下列命令。`MASTER_PROOF` 指向原始母機備份憑據目錄，內有原母機代號 `v08pad` 和成功備份的批次 `v08finalbatch`。目錄和檔案須由操作者持有，禁止其他人寫入，請勿用符號連結或子機還原批次。只有需要匯入已核對的舊機才加上 `--reconcile private/vmos-e2e`。
 
 ```sh
-python -m infra.vmos_owner --key-file "$HOME/.config/dragon-poker-agent/vmos.env"
+python -m infra.vmos_owner --key-file "$HOME/.config/dragon-poker-agent/vmos.env" --proof "$MASTER_PROOF"
 ```
 
-專用 Secret Manager 密鑰 `drapo-vmos-credentials` 包含 API 憑證、備份 ID 及允許接回的原機指紋。只有 Worker 獲授讀取權。CI 解析版本編號，Terraform 明確指定版本，Web 只請 Worker 傳回過濾後的選項。輪換時要保留尚在使用的備份與原機指紋。停用供應商前先停止新工作並核對已啟動的租期。
+工具核對同名且可還原的初始備份、唯一成功批次及來源母機。核對成功後，以 `portal.master_provider.source_fingerprint` 根據 VMOS 帳戶、母機及設備識別碼計算 `masterSource`。同一部母機續租不會改變指紋。省略 `--proof` 可沿用原有初始設定，控制台更新備份前須補上指紋。
+
+**已有密鑰版本時**，上面的命令會拒絕新增版本。由 Owner 在可信任的本機環境將現用版本完整解析為字典，呼叫 `infra.vmos_owner.with_master_source(config, proof)`，其中 `proof` 為原憑據目錄的 `pathlib.Path`。函式只查詢 VMOS，核對初始備份與現有 `backup` 一致，回傳加入 `masterSource` 的副本。既有指紋不符會中止。請勿輸出字典或將內容寫入命令列。Owner 核對差異只涉及這個欄位後，另行發布密鑰新版本並部署 Worker，保留 `access`、`secret`、`poolKey`（如有）、`backup`、`imports` 及其餘欄位的原值。工具不會自動輪換密鑰。
+
+正式站的 Secret Manager 密鑰 `drapo-vmos-credentials` 只有 Worker 獲授讀取權。CI 解析版本編號，Terraform 明確指定版本，Web 只顯示過濾後的狀態。停用供應商前先停止新工作並核對已啟動的租期。離線測試可執行 `python -m unittest scripts.test_vmos_owner`，不需密鑰或裝置。
 
 部署後可由有權覆寫 Cloud Run Job 參數的管理員執行下列唯讀檢查。檢查不領取佇列工作、不連接手機，也不執行訂單、還原或遊戲操作。
 
 ```sh
 gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=vmos-check --wait
+```
+
+在更新母機前可執行 `master-check`，核對母機指紋、在線狀態、未分配狀態與現役備份。檢查只讀取資料，不會開啟 ADB、建立或刪除備份。管理員仍要自行確認遊戲未初始化。
+
+```bash
+gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=master-check --wait
 ```
 
 要確認東京 Worker 能否使用 Jev，可另行執行下列指令。`jev-check` 只支援 Worker，會將合成的「Loading...」畫面經 OpenRouter 傳給 Jev 作一次真實查詢，可能產生 API 費用。檢查不會連接 VMOS 或資料庫。執行記錄顯示 `Jev check OK wait` 或 `Jev check OK stop` 即表示通過。
@@ -84,7 +154,13 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=jev-check --wait
 ```
 
-以下保留早期本機驗證紀錄，測試指令只適用於隔離的操作員環境。
+另用 `vision-check` 檢查東京 Worker 對 Gemini 3.5 Flash 的存取權。此命令只供 Worker 執行，會將一張合成的載入畫面經 OpenRouter 傳給 Gemini，可能產生一次 API 費用。這項測試不會傳送玩家畫面或操作手機。執行記錄顯示 `Vision agent check OK google/gemini-3.5-flash`，後接 `wait` 或 `stop` 即表示通過。
+
+```sh
+gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=vision-check --wait
+```
+
+以下保留早期本機驗證紀錄，測試指令只適用於隔離的操作員環境。下文的 923 MB 樣本只用於重現當時的測試。
 
 ## 2026-12-16 香港時間 21:43 的實機結果
 

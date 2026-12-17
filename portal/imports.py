@@ -170,7 +170,7 @@ def reserve(request, tid):
         if vmos:
             choices, offer = vmos_inventory()
             if create:
-                if not offer or not offer["available"] or offer["price"] != PRICE:
+                if not offer or not offer["available"] or offer["price"] != PRICE or not offer.get("template"):
                     raise Problem("VMOS 備份、庫存或餘額不足，未預留新機。", 409)
                 device = (None, "VMOS · 香港 V08 · " + secrets.token_hex(3))
                 lease = {"order": "dp" + secrets.token_hex(16), "template": offer["template"]}
@@ -198,6 +198,17 @@ def reserve(request, tid):
             raise Problem("這個租戶的綁定已更新。", 409)
         if not User.objects.filter(pk=request.user.pk, is_active=True, is_superuser=True).exists():
             raise Problem("管理員權限已更改，請重新登入。", 403)
+        if vmos:
+            # The catalogue request precedes the lock. Recheck the version before
+            # changing assignments, including switches away from a parked phone.
+            from .pool import restore_version
+            version = restore_version()
+            if version is None:
+                raise Problem("母機備份正在更新，請完成後再預留。", 409)
+            if create and version:
+                if lease["template"] != version["template"]:
+                    raise Problem("母機備份已更新，請重新整理後再預留。", 409)
+                lease["generation"] = version["generation"]
         if release:
             if t.provider == "vmos" and t.device and t.vmos_setup != "existing":
                 # Only confirmed expired, unfinished rentals can reach this path.

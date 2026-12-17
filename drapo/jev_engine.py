@@ -4,7 +4,7 @@ from time import monotonic
 from portal.menus import normalize
 from portal.transfer_screen import rectangles
 from .jev import JevError
-from .jev_prompts import questions
+from .jev_prompts import NOTICE_PHASES, questions
 from .jev_screen import Screen
 from .registration import Unrecognized
 
@@ -17,6 +17,7 @@ _NEXT = {
 }
 _MAX_REQUESTS = 120
 _MAX_INPUTS = 48
+_MAX_FALLBACKS = 8
 
 
 class JevUnavailableBeforeInput(Unrecognized):
@@ -41,10 +42,71 @@ def accepted(result):
             and (result.choice not in _NEXT or result.box is not None and result.box.confidence >= .80))
 
 
-def run_round(phone, client, *, identity, stop, finish, deadline, report):
+def _fallback(client, image, screen, frame, *, phase, finish, screen_log, veto, notice):
+    """Generic unknowns are observation-only. A verified notice can propose one close."""
+    from portal.vmos_fallback import choose
+    from .vision_agent import MODEL
+
+    def record(action, outcome, *, reason="", called=False, confidence=None, elapsed_ms=0):
+        if screen_log is not None:
+            screen_log.decision(model=MODEL, action=action, outcome=outcome, reason=reason,
+                                confidence=confidence, elapsed_ms=elapsed_ms, called=called)
+
+    def blocked():
+        if finish.is_set() or screen.stop.is_set():
+            return "cancelled"
+        if monotonic() >= min(screen.deadline, frame.captured + 10):
+            return "stale"
+        return ""
+
+    if screen_log is not None:
+        screen_log.unknown(phase, image=None if veto in ("protected", "low_confidence") else image)
+    reason = veto or blocked()
+    if reason:
+        record("stop", "rejected", reason=reason)
+        raise Unrecognized("未能核對遊戲提示，已停止。")
+
+    can_close = notice and phase in NOTICE_PHASES
+    started = monotonic()
+    try:
+        result = choose(client, image, {"notice"} if can_close else set())
+    except JevError as exc:
+        reason = getattr(exc, "reason", "invalid")
+        record("stop", "rejected" if reason == "low_confidence" else "failed",
+               reason=reason, called=getattr(exc, "called", True),
+               elapsed_ms=round((monotonic() - started) * 1000))
+        raise Unrecognized("未能核對遊戲畫面，已停止。") from None
+    metrics = dict(called=True, confidence=result.confidence, elapsed_ms=result.elapsed_ms)
+    if result.choice == "wait":
+        record("wait", "waiting", **metrics)
+        return False
+    if result.choice == "stop":
+        record("stop", "stopped", reason="risk", **metrics)
+        raise Unrecognized("未能確認畫面安全，已停止。")
+    if not (can_close and result.choice == "notice" and result.confidence >= .90 and result.probability >= .90
+            and result.valid >= .95 and result.box is not None and result.box.confidence >= .90):
+        record("stop", "rejected", reason="invalid", **metrics)
+        raise Unrecognized("未確認安全的操作，已停止。")
+    record("notice", "proposed", **metrics)
+    reason = blocked()
+    if reason:
+        record("notice", "rejected", reason=reason)
+        return False
+    try:
+        sent = screen.execute(frame, result.box, "tap", check_editor=True)
+    except Unrecognized:
+        record("notice", "rejected", reason=blocked() or "blocked")
+        raise
+    record("notice", "executed" if sent else "rejected", reason="" if sent else "stale")
+    return sent
+
+
+def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None):
     """Start after login and local binding. Return only confirmed completions."""
     phase = "home"
-    plays = inputs = scrolls = misses = 0
+    plays = inputs = scrolls = misses = notice_checks = 0
+    consecutive_unknowns = fallbacks = 0
+    notice_closed = False
     played = turn_advanced = teammates = checking_rewards = False
     last_action = monotonic()
 
@@ -60,7 +122,8 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report):
     if identity is None:
         raise Unrecognized("未綁定遊戲角色。")
     screen = Screen(phone, stop, deadline, check_frame=guard)
-    for _ in range(_MAX_REQUESTS):
+    requests_left = _MAX_REQUESTS
+    while requests_left:
         if stop.is_set():
             return 0
         if monotonic() - last_action > 100 or inputs >= _MAX_INPUTS:
@@ -68,21 +131,52 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report):
         checking_rewards = False
         frame = screen.capture()
         query = questions(phase)
+        image = model_image(frame.image)
+        requests_left -= 1
         try:
-            result = client.decide(model_image(frame.image), **query)
+            result = client.decide(image, **query)
         except JevError as exc:
             if inputs == 0:
                 raise JevUnavailableBeforeInput(f"Jev 無法判讀，未送出刷關操作。{exc}") from None
             raise Unrecognized(f"Jev 無法判讀，已停止。{exc}") from None
+        choice = result.choice
+        if choice in ("unknown", "unknown_notice"):
+            report(jev=choice, elapsed_ms=result.elapsed_ms, tokens=result.input_tokens, cost=result.cost)
+            notice = choice == "unknown_notice"
+            veto = ""
+            if choice not in query["criteria"] or result.box is not None:
+                veto = "protected"
+            elif not (result.confidence >= .90 and result.probability >= .90 and result.valid >= .95):
+                veto = "low_confidence"
+            elif notice and notice_closed:
+                veto = "duplicate"
+            elif (consecutive_unknowns >= 2 or fallbacks >= _MAX_FALLBACKS
+                  or notice and notice_checks >= 2 or not requests_left):
+                veto = "limit"
+            sent = _fallback(client, image, screen, frame, phase=phase, finish=finish,
+                             screen_log=screen_log, veto=veto, notice=notice)
+            consecutive_unknowns += 1
+            fallbacks += 1
+            notice_checks += int(notice)
+            requests_left -= 1
+            if sent:
+                inputs += 1
+                last_action = monotonic()
+                notice_closed = True
+                report(page="notice", sent=True)
+            stop.wait(1.2 if sent else .45)
+            continue
         if stop.is_set():
             return 0
         if monotonic() >= deadline:
             break
-        choice = result.choice
         if choice not in query["criteria"] or choice == "stop":
             raise Unrecognized("畫面不符、登入中斷或有其他提示，Jev 已停止操作。")
         report(jev=choice, elapsed_ms=result.elapsed_ms, tokens=result.input_tokens, cost=result.cost)
         if choice == "wait":
+            consecutive_unknowns = 0
+            if screen_log is not None:
+                screen_log.known()
             stop.wait(.45)
             continue
 
@@ -93,6 +187,9 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report):
                 raise Unrecognized("Jev 未能確認畫面或操作目標，已停止。")
             stop.wait(.35)
             continue
+        if screen_log is not None:
+            screen_log.known()
+        consecutive_unknowns = 0
         misses = 0
         if choice == "returned":
             if not screen.confirm_return(frame):

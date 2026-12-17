@@ -57,6 +57,8 @@ def unique(rows, child, days=1):
 
 
 class Client(Inventory):
+    _use_active_image = False
+
     @classmethod
     def worker(cls):
         require(os.getenv("DRAPO_COMPONENT") == "worker")
@@ -66,6 +68,7 @@ class Client(Inventory):
         client.imports = set(config["imports"])
         require(isinstance(client.backup, str) and client.backup and
                 all(re.fullmatch(r"vmos-[0-9a-f]{64}", k) for k in client.imports))
+        client._use_active_image = True
         return client
 
     def post(self, name, **data):
@@ -77,12 +80,29 @@ class Client(Inventory):
         require(re.fullmatch("dp[0-9a-f]{32}", order))
         return self._request("getOrderByCustomOrderNo", "GET", "customOrderNo=" + order)
 
+    def _verified_backup(self, lease=None):
+        """Read the worker's current pin at the point of use. Never replace the seed."""
+        if self._use_active_image:
+            from .master import active_image
+            image = active_image()
+            require(isinstance(image, dict))
+            name, template = image.get("name"), image.get("template")
+            require(isinstance(name, str) and name and isinstance(template, str)
+                    and re.fullmatch("[0-9a-f]{64}", template))
+        else:
+            name, template = MASTER, fingerprint(self.backup)
+        if lease is not None:
+            require(lease.get("template") == template)
+        key = self.verify_backup(name)
+        require(fingerprint(key) == template)
+        return key, template
+
     def offer(self, days=1):
-        require(self.verify_backup(MASTER) == self.backup)
+        _, template = self._verified_backup()
         day = self.day_offer() if days == 1 else self.quote(days)
         require(day.price_cents > 0 and (days == 30 or day.sku == SKU and day.price_cents == PRICE))
         return {"price": day.price_cents, "sku": day.sku, "balance": day.balance_cents, "stock": day.in_stock,
-                "available": day.in_stock and not day.shortfall_cents, "template": fingerprint(self.backup)}
+                "available": day.in_stock and not day.shortfall_cents, "template": template}
 
     def catalogue(self):
         rows = self.post("userPadList")
@@ -305,12 +325,12 @@ class Rental:
     def restore(self):
         c = self.client
         if not self.lease.get("clone_sent"):
-            c.ready()
-            require(fingerprint(c.verify_backup(MASTER)) == self.lease["template"] == fingerprint(c.backup))
             require(self.t.device == self.lease["assigned"] and self.t.device not in c.imports)
+            c.ready()
+            backup, _ = c._verified_backup(self.lease)
             self.update(clone_sent=True, event="將已核對 VMOS 備份還原至本訂單子機")
             self.runner.update("正在還原已預裝 Dragon Poker 的 V08 備份。", phase="restore")
-            batch = c.post("clonePadBackup", vcPadBackupList=[{"backupId": c.backup}],
+            batch = c.post("clonePadBackup", vcPadBackupList=[{"backupId": backup}],
                            pads=[{"padCode": c.pad}])
             require(batch.get("batchId"))
             self.update(record=True, batch=str(batch["batchId"]))

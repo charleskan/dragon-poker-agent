@@ -17,10 +17,19 @@ class PhaseQuestions(TestCase):
             "results": {"results"},
             "return": {"returned", "teammates"},
         }
-        passive = {"between", "clear", "returned"}
+        passive = {"between", "clear", "returned", "unknown", "unknown_notice"}
         for phase, allowed in phases.items():
             with self.subTest(phase=phase):
                 packet = questions(phase)
+                allowed = allowed | {"unknown"}
+                self.assertIn("observation only", packet["valid"]["unknown"])
+                for hazard in ("payment", "download", "login", "session conflict", "ambiguous"):
+                    self.assertIn(hazard, packet["valid"]["unknown"])
+                if phase in ("home", "everyone", "areas", "stage"):
+                    allowed = allowed | {"unknown_notice"}
+                    self.assertIn("閉じる", packet["criteria"]["unknown_notice"])
+                    for hazard in ("payment", "download", "login", "session conflict", "ambiguous"):
+                        self.assertIn(hazard, packet["valid"]["unknown_notice"])
                 self.assertEqual(set(packet), {"instructions", "criteria", "valid", "target"})
                 self.assertEqual(set(packet["criteria"]), allowed | {"wait", "stop"})
                 self.assertEqual(set(packet["valid"]), allowed)

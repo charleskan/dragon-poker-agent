@@ -26,6 +26,17 @@ class JevCheckTests(TestCase):
         ):
             self.enterContext(context)
 
+    def test_vision_probe_has_no_worker_startup_or_user_image_input(self):
+        with patch("drapo.vision_agent.check") as check:
+            sys.argv[1] = "vision-check"
+            cloud.main()
+            with patch.dict(os.environ, DRAPO_COMPONENT="web", clear=True), self.assertRaises(RuntimeError):
+                cloud.main()
+            sys.argv.append("user.png")
+            with self.assertRaises(RuntimeError):
+                cloud.main()
+            check.assert_called_once_with()
+
     def test_only_synthetic_loading_frame_and_confirm_questions(self):
         for choice in ("wait", "stop"):
             with (self.subTest(choice=choice), patch("drapo.jev.JevClient") as factory,

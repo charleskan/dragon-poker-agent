@@ -18,7 +18,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse, Response
 
 from .audience import player_error
-from .http import Problem
+from .http import JPEG, Problem
 
 
 log = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ def execute(scope, operation, fields, params, upload=None):
                 operation.authorize(request)
                 request.data = fields
                 data = operation.call(request, **params)
-                response = json_response(data)
+                response = Response(data, media_type="image/jpeg") if isinstance(data, JPEG) else json_response(data)
             except Problem as exc:
                 response = json_response({"error": player_error(request, exc.message)}, exc.status)
             except (RequestDataTooBig, TooManyFilesSent):

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 from django.core.exceptions import DisallowedHost, RequestDataTooBig, TooManyFilesSent, ValidationError
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.db import IntegrityError
 
 
@@ -17,7 +17,13 @@ class Problem(Exception):
         super().__init__(message)
 
 
+class JPEG(bytes):
+    """Explicit binary result for a private screenshot, never a generic file endpoint."""
+
+
 def reply(data, status=200):
+    if isinstance(data, JPEG):
+        return HttpResponse(data, status=status, content_type="image/jpeg")
     return JsonResponse(data, status=status, json_dumps_params={"ensure_ascii": False})
 
 

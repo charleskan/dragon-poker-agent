@@ -3,7 +3,8 @@ import time
 
 import cv2 as cv
 
-from drapo.device import PACKAGE
+from drapo.device import Frame, PACKAGE
+from drapo.jev_screen import _still
 from drapo.registration import Unrecognized
 from .cloud_vision import CloudRoute
 from .game import header, record
@@ -74,9 +75,13 @@ def identify(im):
 class V08Route(CloudRoute):
     """Only pre-navigate a verified, owned lobby. Spending stays in the guarded stream."""
 
+    screen_log = None
+
     def prepare(self, phone, report, stop):
         deadline = time.monotonic() + 100
         previous = prior_list = None
+        unknown = None
+        waited = False
         transition_until = 0
         sent = set()
         scrolls = 0
@@ -87,14 +92,39 @@ class V08Route(CloudRoute):
             page = identify(im)
             # Transitions can briefly show a blank frame or the outgoing
             # page. Only observe during that interval. Never repeat its tap.
+            if not page and time.monotonic() < transition_until:
+                previous = None
+                stop.wait(.6)
+                continue
+            if not self.identity or not self.identity.owns(im):
+                raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
             if not page:
-                if time.monotonic() < transition_until:
-                    previous = None
+                # A model can only request one short wait. Navigation still needs
+                # two new local observations after the unknown screen clears.
+                previous = None
+                now = time.monotonic()
+                if (waited or stop.is_set() or now >= min(start + 6, deadline)
+                        or frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
+                        or type(frame.seq) is not int or frame.seq <= 0):
+                    break
+                current = Frame(im, frame.package, frame.width, frame.height, frame.seq, start, now)
+                if unknown is None or not _still(unknown.image, im, None):
+                    unknown = current
                     stop.wait(.6)
                     continue
-                raise Unrecognized("未能辨認普通地下城選單，沒有出發。")
-            if not self.identity.owns(im):
-                raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
+                if current.seq != unknown.seq + 1:
+                    break
+                from .vmos_unknown import consult
+                decision = consult(phone, current, self.identity, self.screen_log, phase="menu")
+                if decision != "wait" or stop.is_set() or time.monotonic() >= deadline:
+                    raise Unrecognized("未能辨認普通地下城選單，沒有出發。")
+                waited = True
+                stop.wait(3)
+                continue
+            unknown = None
+            waited = False
+            if self.screen_log:
+                self.screen_log.known()
             name, action = page
             listing = im[190:1080, 268:490]
             if time.monotonic() < transition_until and (name in sent and name != "scroll"

@@ -410,6 +410,9 @@ class Runner(Panel):
             if not reader_available(READER):
                 raise RuntimeError("Local Vision reader missing")
             args = options(count, sp)
+            if t.provider == "vmos" and settings.CLOUD:
+                from .screen_log import ScreenLog
+                self.screen_log = args.screen_log = ScreenLog(self.job_id, self.execution)
             args.phone_label = t.label
             args.quest = key
             args.quest_entry = self.quests[key]

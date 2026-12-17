@@ -16,12 +16,30 @@ from django.utils import timezone
 from . import pool
 from .accounts import allowed
 from .http import Problem
-from .models import Dispatch, Job, Tenant
+from .models import Dispatch, Job, MasterImage, Tenant
 from .vmos_access import authorized
 
 
 def lock():
     return Dispatch.objects.select_for_update().get_or_create(pk=1)[0]
+
+
+def _master_work():
+    return MasterImage.objects.filter(pk=1, state__in=("queued", "running"))
+
+
+def _clear_catalogue(row):
+    # Invalidate the writer's pending flag as well as any cached quote. A slow
+    # catalogue request must not republish a template from before the cutover.
+    if row.vmos_pending or row.vmos_inventory is not None or row.vmos_at:
+        row.vmos_pending, row.vmos_inventory, row.vmos_at = False, None, None
+        row.save(update_fields=["vmos_pending", "vmos_inventory", "vmos_at"])
+
+
+def _interrupt_master(row, execution):
+    from . import master
+    _clear_catalogue(row)
+    master.interrupted(execution)
 
 
 @transaction.atomic
@@ -65,6 +83,8 @@ def fail_nonpool(pk, execution, message, *, phone_state=None):
 
 
 def _interrupted(row):
+    if _master_work().exists():
+        _interrupt_master(row, row.execution)
     jobs = Job.objects.filter(active=True)
     for job in jobs.filter(options__has_key="pool").exclude(execution=""):
         pool.interrupted(job)
@@ -104,8 +124,16 @@ def check_heartbeat():
                 pool.finalize_removals()
     # A Cloud Run execution has a finite lifetime. A later console request
     # reawakens only queued work with no execution, never a submitted order.
-    if (idle_at and idle_at < timezone.now()-timedelta(seconds=45)
-            and Job.objects.filter(active=True, result="pending", execution="", options__has_key="pool").exists()):
+    if idle_at and _master_work().exists():
+        with transaction.atomic():
+            row = lock()
+            if not row.execution:
+                orphan = _master_work().filter(state="running").first()
+                if orphan:
+                    _interrupt_master(row, orphan.execution)
+        wake()
+    elif (idle_at and idle_at < timezone.now()-timedelta(seconds=45)
+          and Job.objects.filter(active=True, result="pending", execution="", options__has_key="pool").exists()):
         wake()
 
 
@@ -131,7 +159,9 @@ def invoke():
 def wake():
     with transaction.atomic():
         row = lock()
-        if row.execution or not (row.inventory_pending or row.vmos_pending or Job.objects.filter(active=True, execution="").exists()):
+        if row.execution or not (row.inventory_pending or row.vmos_pending
+                                 or _master_work().filter(state="queued", execution="").exists()
+                                 or Job.objects.filter(active=True, execution="").exists()):
             return
         row.execution = "starting"
         row.updated = timezone.now()
@@ -175,6 +205,8 @@ def vmos_catalogue():
     check_heartbeat()
     with transaction.atomic():
         row = lock()
+        if _master_work().exists():
+            raise Problem("母機備份正在更新，請完成後再查看 VMOS 庫存。", 409)
         if (row.vmos_inventory is not None and row.vmos_at and
                 row.vmos_at > timezone.now() - timedelta(seconds=20)):
             return row.vmos_inventory
@@ -186,7 +218,7 @@ def vmos_catalogue():
         sleep(1)
         row = Dispatch.objects.get(pk=1)
         if not row.vmos_pending:
-            if row.vmos_inventory is None:
+            if row.vmos_inventory is None or _master_work().exists():
                 raise Problem("未能讀取 VMOSCloud，沒有租機。請核對 Worker 的 VMOS 設定。", 502)
             return row.vmos_inventory
     raise Problem("仍在核對 VMOS 庫存，請稍後再試。", 503)
@@ -273,8 +305,11 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
     claimed = []
     if not capacity and not saves:
         return claimed
-    for job in (Job.objects.select_for_update(of=("self",)).select_related("tenant", "actor")
-                .filter(execution="", active=True, result="pending").exclude(pk__in=exclude).order_by("created")):
+    available = Job.objects.filter(execution="", active=True, result="pending").exclude(pk__in=exclude)
+    if not capacity:
+        # During maintenance do not lock the queue of games on every heartbeat.
+        available = available.filter(action="credentials")
+    for job in available.select_for_update(of=("self",)).select_related("tenant", "actor").order_by("created"):
         saving = job.action == "credentials"
         if not (saves if saving else capacity):
             continue
@@ -375,6 +410,46 @@ def _commands(active, execution):
             {"home": runner.ready, "store": runner.store_requested, "resume": runner.play_resume}[command].set()
 
 
+def _master_tick(row, worker, *, draining):
+    """Return whether to pause admissions and whether to start the update.
+
+    Holds Dispatch. A claimed update without a live thread is never replayed.
+    Only the queued state can cross the claim boundary.
+    """
+    image = _master_work().select_for_update().first()
+    if not image:
+        return worker is not None, False
+    _clear_catalogue(row)
+    if image.state == "running":
+        if worker is None or image.execution != row.execution:
+            _interrupt_master(row, image.execution)
+        return True, False
+    if worker is not None or draining:
+        return True, False
+    # A queued game (including a migrated leg) is not using a handset.
+    if Job.objects.filter(active=True).exclude(execution="").exclude(action="credentials").exists():
+        return True, False
+    image.state, image.execution, image.step = "running", row.execution, "verify"
+    image.revision += 1
+    image.save(update_fields=["state", "execution", "step", "revision", "updated"])
+    if not image.actor or not image.actor.is_active or not image.actor.is_superuser:
+        _interrupt_master(row, row.execution)
+        return True, False
+    return True, True
+
+
+def _run_master(execution, stop):
+    try:
+        from . import master
+        master.run(execution, stop)
+    except Exception:
+        # The coordinator handles a thread that exits without a terminal state.
+        # Provider exceptions may contain private request data.
+        pass
+    finally:
+        connections.close_all()
+
+
 def serve(execution, shutdown, *, pause=1):
     if not execution or execution == "starting":
         raise ValueError("Missing execution ID")
@@ -387,8 +462,12 @@ def serve(execution, shutdown, *, pause=1):
         row.save(update_fields=["execution", "updated"])
     active = {}
     catalogue = None
+    updater = None
+    update_stop = Event()
     until = monotonic() + 21600 - 120  # reserve cleanup time before Cloud Run SIGTERM
     try:
+        from .screen_log import purge_expired
+        purge_expired()
         while not shutdown.is_set() and monotonic() < until:
             close_old_connections()
             for pk, (_, thread) in list(active.items()):
@@ -407,19 +486,24 @@ def serve(execution, shutdown, *, pause=1):
                 if row.execution != execution:
                     return
                 saving = sum(r.action == "credentials" for r, _ in active.values())
+                if updater and not updater.is_alive():
+                    updater = None
+                maintenance, start_update = _master_tick(
+                    row, updater, draining=len(active) > saving or bool(catalogue and catalogue.is_alive()))
                 now = timezone.now()
                 fresh = row.vmos_at and row.vmos_at > now - timedelta(seconds=45)
                 offer = (row.vmos_inventory or {}).get("offer") if fresh else None
-                pending = _claim(execution, max(0, 4-len(active)+saving), tuple(active),
+                capacity = 0 if maintenance else max(0, 4-len(active)+saving)
+                pending = _claim(execution, capacity, tuple(active),
                                  offer=offer, saves=max(0, 2-saving))
                 inventory = row.inventory_pending
-                waiting = Job.objects.filter(active=True, execution="", result="pending",
-                                             options__has_key="pool", detail__phase="waiting").exists()
+                waiting = not maintenance and Job.objects.filter(
+                    active=True, execution="", result="pending", options__has_key="pool", detail__phase="waiting").exists()
                 if waiting and not fresh and not row.vmos_pending:
                     row.vmos_pending = True
                     row.save(update_fields=["vmos_pending"])
-                vmos = row.vmos_pending
-                if not waiting and not pending and not inventory and not active and not vmos:
+                vmos = row.vmos_pending and not maintenance
+                if not maintenance and not waiting and not pending and not inventory and not active and not vmos:
                     # A save worker can exit between closing its job and deleting
                     # the account. Drain those intents before retiring the dispatcher.
                     pool.finalize_removals()
@@ -429,6 +513,14 @@ def serve(execution, shutdown, *, pause=1):
                 if row.updated < timezone.now() - timedelta(seconds=10):
                     row.updated = timezone.now()
                     row.save(update_fields=["updated"])
+            if start_update and not shutdown.is_set():
+                update_stop = Event()
+                try:
+                    updater = Thread(target=_run_master, args=(execution, update_stop), name="VMOS master update")
+                    updater.start()
+                except Exception:
+                    # The next locked tick, or shutdown, will close this claim.
+                    updater = None
             for job in pending:
                 if shutdown.is_set():
                     break
@@ -444,10 +536,14 @@ def serve(execution, shutdown, *, pause=1):
             if inventory:
                 Dispatch.objects.filter(pk=1, execution=execution).update(
                     inventory=read_inventory(), inventory_pending=False, inventory_at=timezone.now())
-            shutdown.wait(pause if active or vmos or inventory else min(8, pause*8))
+            shutdown.wait(pause if maintenance or active or vmos or inventory else min(8, pause*8))
     finally:
+        if updater and updater.is_alive():
+            update_stop.set()
         for runner, _ in active.values():
             runner.stop.set()
+        if updater:
+            updater.join()
         for _, thread in active.values():
             thread.join()
         if catalogue:

@@ -272,3 +272,38 @@ class PoolCredential(models.Model):
     account_tag = models.CharField(max_length=64, unique=True)
     lookup_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
     sealed = models.BinaryField()
+
+
+class MasterImage(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    state = models.CharField(max_length=24, default="idle")
+    step = models.CharField(max_length=32, default="")
+    revision = models.PositiveIntegerField(default=0)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    execution = models.CharField(max_length=128, blank=True)
+    current = models.JSONField(default=dict)
+    previous = models.JSONField(default=dict)
+    pending = models.JSONField(default=dict)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(id=1), name="master_image_singleton")]
+
+
+class ScreenIncident(models.Model):
+    """One unrecognized screen and its bounded, public preview."""
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="screen_incidents")
+    phase = models.SlugField(max_length=32, db_index=False)
+    created = models.DateTimeField(default=timezone.now)
+    updated = models.DateTimeField(auto_now=True)
+    attempts = models.PositiveIntegerField(default=0)
+    decisions = models.JSONField(default=list)
+    screenshot = models.BinaryField(null=True)
+
+    class Meta:
+        ordering = ["-created", "-id"]
+        indexes = [
+            models.Index(fields=["job", "-created"], name="incident_job_created"),
+            models.Index(fields=["created"], condition=models.Q(screenshot__isnull=False),
+                         name="incident_image_age"),
+        ]

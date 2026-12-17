@@ -212,6 +212,8 @@ def connect(runner, args, visit):
         from .vmos_route import V08Route
         route = V08Route
     args.visual_route = args.calibrated = route(memory, args.identity, args.quest_entry)
+    if runner.tenant.provider == "vmos":
+        args.visual_route.screen_log = getattr(args, "screen_log", None)
     if visit:
         visit.memory = memory
     return visit

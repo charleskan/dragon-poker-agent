@@ -1,10 +1,13 @@
 'use strict'
 // Loaded only for authenticated administrators. Server permissions are authoritative.
 const adminPhases={boot:'啟動手機',rent:'核對 VMOS 日租',restore:'還原 VMOS 備份',provision:'建立 Clousd 手機',play:'設定 Google Play',shutdown:'關機中',off:'已結束連線'}
+groups.incidents=['未知畫面','eye']
 function adminPage(){
-  const subnav=`<nav class="management" aria-label="管理員選單">${['tenants','users','audit'].map(menuItem).join('')}</nav>`
+  const tabs=['tenants','users','audit']
+  if(store.cloud)tabs.push('incidents')
+  const subnav=`<nav class="management" aria-label="管理員選單">${tabs.map(menuItem).join('')}</nav>`
   if(!store.admin)return subnav+emptyRow('正在載入管理資料…')
-  return subnav+({tenants,users,audit})[store.tab]()
+  return subnav+({tenants,users,audit,incidents})[store.tab]()
 }
 function adminBinding(g){
   if(g.reserved){
@@ -382,6 +385,104 @@ function audit(){
     <span>${e(row.actor)}</span><b>${e(row.event)}</b><span>${e([row.tenant,row.note].filter(Boolean).join(' · '))}</span>
     </div>`).join('')||emptyRow('暫時沒有紀錄')}</section>`
 }
+const incidentPath='/api/admin/screen-incidents'
+const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式',areas:'選擇地區',stage:'選擇關卡',confirm:'出發確認',
+  return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',unknown:'未知階段'}
+const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀'}
+const incidentModels={'google/gemini-3.5-flash':'Gemini 3.5 Flash','typesafe/jev-1.16':'Jev 1.16',agent:'模型',local:'本機'}
+const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗'}
+const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
+  invalid:'回應無效',stale:'畫面已變更',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限'}
+const incidentLabel=(labels,key,fallback)=>Object.hasOwn(labels,key)?labels[key]:fallback
+function decisionRow(d){
+  // Show only known decision codes. Provider text can contain sensitive data.
+  const model=incidentLabel(incidentModels,d.model,'模型')
+  const meta=[date(d.timestamp),d.called?model:'未呼叫模型']
+  if(Number.isFinite(d.confidence))meta.push('信心 '+Math.round(d.confidence*100)+'%')
+  if(Number.isFinite(d.elapsed_ms))meta.push(number(d.elapsed_ms)+' ms')
+  const tone=d.outcome==='executed'?'mint':['failed','rejected','stopped'].includes(d.outcome)?'amber':'blue'
+  return `<div class="incident-decision">
+    ${badge(incidentLabel(incidentOutcome,d.outcome,'待核對'),tone)}
+    <span><b>${incidentLabel(incidentAction,d.action,'未能判斷')}</b>${d.reason?' · '+incidentLabel(incidentReason,d.reason,'原因不明'):''}
+      <small>${meta.join(' · ')}</small></span></div>`
+}
+function incidentRow(item,index,filtered){
+  const target=pick('row',index),rows=item.decisions.map(decisionRow)
+  const available=Number.isSafeInteger(item.id)&&item.id>0&&item.image===incidentPath+'/image?id='+item.id
+  return `<article class="incident-row">
+    <div><h2>${e(item.name||'已移除的帳號')}</h2><small>${date(item.created,true)}</small>
+      ${badge(incidentLabel(incidentPhase,item.phase,'未知階段'),'amethyst')}</div>
+    <div>${rows.pop()||'<small>尚未有判斷結果</small>'}
+      ${rows.length?`<details><summary>較早的判斷（${rows.length}）</summary>${rows.reverse().join('')}</details>`:''}</div>
+    <div class="incident-tools"><small>模型呼叫 ${number(item.attempts)} 次</small>
+      ${available?button('incident-image','查看截圖','eye','quiet',target):'<small>無可用截圖</small>'}
+      ${filtered?'':button('incident-job','只看此任務',null,'text-btn',target)}</div>
+    </article>`
+}
+function incidents(){
+  if(!store.cloud||!isAdmin())return ''
+  if(!store.admin.screenPage)loadIncidents()
+  const {job,cursors,data,failed}=store.admin.screenPage
+  const sub=data?`${job?'此任務':'全部任務'} · ${number(data.episodes)} 次未知畫面 · 模型呼叫 ${number(data.calls)} 次`:''
+  const tools=(job?button('incident-all','全部任務','back','text-btn'):'')+button('incident-refresh','重新整理','refresh','',dis(!data&&!failed))
+  const head=header('未知畫面',sub,tools)
+  if(!data)return head+`<div role="status">${emptyRow(failed?'未能讀取未知畫面，請重新整理。':'正在讀取未知畫面…')}</div>`
+  const rows=data.incidents.map((item,i)=>incidentRow(item,i,!!job)).join('')
+  return head+`<section class="panel incident-list" aria-label="未知畫面紀錄">${rows||emptyRow('暫時沒有未知畫面')}</section>
+    <div class="splitline"><small>截圖最多保留 7 日，按「查看截圖」才載入。</small>
+    <nav class="actions" aria-label="未知畫面分頁">${button('incident-prev','上一頁','back','quiet',dis(!cursors.length))}
+      <small>第 ${number(cursors.length+1)} 頁</small>${button('incident-next','下一頁','next','quiet',dis(!data.next))}</nav></div>`
+}
+async function loadIncidents(job='',cursors=[]){
+  if(!isAdmin()||!store.cloud||store.tab!=='incidents'||!store.admin)return
+  const page={job,cursors},before=cursors.at(-1)
+  const prior=store.admin.screenPage
+  store.admin.screenPage=page
+  if(prior)render()
+  const query=new URLSearchParams({limit:'20'})
+  if(job)query.set('job',job)
+  if(before)query.set('before',before)
+  try{
+    const data=await api(incidentPath+'?'+query)
+    if(Array.isArray(data.incidents))page.data=data
+    else page.failed=true
+  }catch{page.failed=true}
+  if(store.admin?.screenPage===page&&isAdmin()&&store.cloud&&store.tab==='incidents')render()
+}
+async function showIncidentImage(item){
+  if(!Number.isSafeInteger(item?.id)||item.id<=0||item.image!==incidentPath+'/image?id='+item.id)return
+  popup('未知畫面 · '+date(item.created,true),'<p role="status">正在載入截圖…</p><img class="incident-image" alt="未知畫面截圖" hidden>')
+  const img=modal.querySelector('.incident-image'),status=modal.querySelector('[role="status"]')
+  const unavailable=()=>{status.textContent='截圖已過期或暫時無法讀取。'}
+  // Even a no-store <img> may be reused within one document. Recheck access on every click.
+  try{
+    const response=await fetch(item.image,{credentials:'same-origin',cache:'no-store',redirect:'error'})
+    if(!img.isConnected)return
+    if(response.status===401)return revoke()
+    if(!response.ok||response.headers.get('Content-Type')!=='image/jpeg')return unavailable()
+    const file=await response.blob()
+    if(!img.isConnected)return
+    const reader=new FileReader()
+    img.onload=()=>{status.hidden=true;img.hidden=false}
+    img.onerror=reader.onerror=unavailable
+    reader.onload=()=>{if(img.isConnected&&store.cloud&&isAdmin())img.src=reader.result}
+    reader.readAsDataURL(file)
+  }catch{unavailable()}
+}
+function incidentActionClick(b){
+  const page=store.admin?.screenPage
+  if(!isAdmin()||!store.cloud||store.tab!=='incidents'||!page||!b.isConnected)return
+  const {job,cursors,data}=page
+  const item=data?.incidents[Number(b.dataset.row)]
+  switch(b.dataset.act){
+    case 'incident-all':return loadIncidents()
+    case 'incident-refresh':return loadIncidents(job)
+    case 'incident-prev':if(cursors.length)return loadIncidents(job,cursors.slice(0,-1));return
+    case 'incident-next':if(data?.next)return loadIncidents(job,[...cursors,data.next]);return
+    case 'incident-job':if(item?.job)return loadIncidents(item.job);return
+    case 'incident-image':return showIncidentImage(item)
+  }
+}
 function gameForm(t){
   popup(t?'租戶設定':'新增租戶',`
     ${t?`<input type="hidden" name="id" value="${t.id}"><input type="hidden" name="revision" value="${t.revision}">`:''}
@@ -549,6 +650,7 @@ async function provider(t,source){
 
 async function submitAdmin(op,fd,d,tid,revision){
   if(!isAdmin()||op==='estimate')return
+  if(op==='pool-master')return submitMaster(fd,revision)
   if(op==='game'){
     const payload={name:d.name,character:d.character,enabled:fd.has('enabled'),limit:Number(d.limit)}
     if(d.id){payload.id=d.id;payload.revision=Number(d.revision)}
@@ -605,8 +707,10 @@ async function submitAdmin(op,fd,d,tid,revision){
 
 async function adminAction(b){
   const d=b.dataset,g=current()
+  if(d.act.startsWith('incident-'))return incidentActionClick(b)
   switch(d.act){
     case 'pool':return poolPanel()
+    case 'master-update':case 'master-resume':case 'master-abandon':return confirmMaster(b)
     case 'mcp':return mcp()
     case 'issue-token':return mcpToken('issue')
     case 'revoke-token':return mcpToken('revoke')
@@ -694,14 +798,107 @@ function adminChange(el){
 }
 
 async function poolPanel(){
+  if(!store.cloud||!isAdmin())return
   popup('裝置池概況','<p role="status">正在讀取任務及使用狀態…</p>')
   const first=$('#dialog-form')
   const summary=await api('/api/admin/pool')
-  if(!isAdmin()||first!==$('#dialog-form'))return
+  if(first!==$('#dialog-form'))return
+  showPool(summary)
+}
+function showPool(summary){
+  if(!store.cloud||!isAdmin())return
   const states={busy:'執行中',idle:'可回收',retired:'已退役',quarantined:'隔離待核對',expired:'已到期'}
   const rows=summary.slots.map(s=>`<div class="cloud-plan"><span><b>${e(s.id.slice(0,6))} · ${e(s.role||'未分配')} · ${e(states[s.state]||'待核對')}</b>
       <small>${s.days} 日 · ${s.until?e(date(s.until,true))+' 到期':'尚未確認派機'}</small></span></div>`).join('')
   popup('裝置池概況',`<p>執行中 ${summary.busy}　可回收 ${summary.idle}　排隊 ${summary.waiting}　隔離 ${summary.quarantined}</p>
     ${hint('優先重用空閒位置。需要新機時自動租用香港 V08 一日，沒有可用位置時排隊。')}
-    ${rows||emptyRow('尚未使用裝置。')}${button('pool','重新整理','refresh','wide')}`)
+    <section id="pool-master" aria-label="Master 備份"></section>
+    ${rows||emptyRow('尚未使用裝置。')}${button('pool','重新整理','refresh','wide')}`,'','','',null)
+  paintMaster($('#dialog-form'),summary,120)
+}
+
+const masterForms=new WeakMap()
+const masterStates={idle:'可更新',queued:'排隊中',running:'更新中',ready:'已啟用',failed:'更新失敗',review:'待核對',cleanup_pending:'待清理舊備份'}
+const masterSteps={drain:'等候現有工作完成',verify:'核對母機及備份',calculate:'估算備份容量',submitting:'提交備份',
+  backup:'建立備份',publish:'驗證並切換備份',cleanup:'清理上一份備份',done:'完成',source:'核對來源',interrupted:'工作中斷',blocked:'暫時無法更新'}
+function masterAction(m){
+  if(!Number.isSafeInteger(m?.revision)||m.revision<0)return ''
+  if(m.state==='review'&&m.step==='missing_batch')return 'abandon'
+  if(['review','cleanup_pending'].includes(m.state))return 'resume'
+  return ['idle','ready','failed'].includes(m.state)?'update':''
+}
+function paintMaster(form,summary,remaining){
+  const box=form.querySelector('#pool-master'),m=summary.master
+  if(!m||!Object.hasOwn(masterStates,m.state)||!Number.isSafeInteger(m.generation)||m.generation<0){
+    box.innerHTML=hint('暫時未能核對 Master 備份，請重新整理。','warn')
+    return
+  }
+  const action=masterAction(m),busy=['queued','running'].includes(m.state)
+  const abandon=action==='abandon'
+  const label=abandon?'放棄本次更新':action==='resume'?(m.state==='cleanup_pending'?'繼續清理舊備份':'繼續核對備份'):'更新母機備份'
+  const tone=m.state==='ready'?'mint':busy?'blue':m.state==='idle'?'':'amber'
+  const step=Object.hasOwn(masterSteps,m.step)?masterSteps[m.step]:''
+  const generation=m.generation?'第 '+number(m.generation)+' 版':'初始備份'
+  masterForms.set(form,summary)
+  box.dataset.masterState=m.state
+  box.dataset.masterGeneration=m.generation
+  box.innerHTML=`<div class="master-heading"><h3>Master 備份</h3>${badge(masterStates[m.state],tone)}</div>
+    <div class="master-meta"><span><small>目前版本</small><b>${generation}</b></span>
+      <span><small>更新時間</small><b>${m.updated?e(date(m.updated,true)):'尚未更新'}</b></span></div>
+    <div role="status">${step?`<b>${e(step)}</b>`:''}${m.message?`<p>${e(m.message)}</p>`:''}</div>
+    ${button('master-'+(action||'update'),label,abandon?'close':'refresh',abandon?'danger wide':'wide',dis(!action))}
+    ${busy?'<small data-master-poll>自動更新進度，關閉視窗不會中斷工作。</small>':''}`
+  if(!busy)return
+  const note=box.querySelector('[data-master-poll]')
+  if(!remaining){note.textContent='已暫停自動更新，請按「重新整理」查看進度。';return}
+  // dismiss() clears modal.expiry. Never let a late response replace a newer dialog.
+  modal.expiry=setTimeout(async()=>{
+    if(!box.isConnected||!store.cloud||!isAdmin())return
+    try{
+      const fresh=await api('/api/admin/pool')
+      if(!box.isConnected||!store.cloud||!isAdmin())return
+      if(fresh.master?.revision<m.revision)throw new Error()
+      paintMaster(form,fresh,remaining-1)
+    }catch{
+      if(note.isConnected)note.textContent='未能更新進度，請按「重新整理」再核對。'
+    }
+  },5000)
+}
+function confirmMaster(b){
+  const summary=masterForms.get(b.form),m=summary?.master,action=masterAction(m)
+  if(!store.cloud||!isAdmin()||!b.isConnected||!action||b.dataset.act!=='master-'+action)return
+  if(action==='abandon'){
+    popup('放棄本次更新',`<p>未收到備份批次編號。放棄後會繼續使用原有備份，Drapo 不會更改 VMOS 上的資料，也不會自動重試。</p>
+      ${hint('若本次上傳已建立額外備份，請自行在 VMOS 核對及清理。','warn')}
+      <label class="tick"><input name="confirmed" type="checkbox" required>
+        我已在 VMOS 手動核對這部母機本次備份的上傳狀態，確認放棄本次更新。</label>`,
+      '確認放棄','pool-master','',{revision:m.revision})
+    masterForms.set($('#dialog-form'),summary)
+    return
+  }
+  const resume=action==='resume',cleanup=m.state==='cleanup_pending'
+  const title=cleanup?'繼續清理舊備份':resume?'繼續核對備份':'更新母機備份'
+  const detail=cleanup?'新備份已啟用。這次只會繼續核對及清理上一份受管備份。':
+    (resume?'系統會繼續核對上次建立的備份。':'系統會從指定母機建立新備份。')+'驗證成功後才會切換版本，並只刪除上一份由 Drapo 管理的備份。'
+  popup(title,`<p>${e(detail)}</p>
+    ${hint('新版本只用於之後的還原，不影響已開始的還原或正在使用的遊戲帳號。')}
+    <label class="tick"><input name="confirmed" type="checkbox" required>
+      我已在指定的可信母機上更新 Dragon Poker，未啟動或初始化遊戲，也未登入任何玩家帳號。母機已開機、在線且可用。</label>`,
+    resume?'確認繼續':'確認更新','pool-master','',{revision:m.revision})
+  masterForms.set($('#dialog-form'),summary)
+}
+async function submitMaster(fd,revision){
+  const form=$('#dialog-form'),summary=masterForms.get(form),action=masterAction(summary?.master)
+  if(!store.cloud||!isAdmin()||!action||!fd.has('confirmed')||revision!==summary.master.revision)return
+  const submit=form.querySelector('[type=submit]')
+  if(submit.disabled)return
+  submit.disabled=true
+  try{
+    const {master}=await api('/api/admin/pool/master',{action,revision,confirmed:true})
+    if(form.isConnected)showPool({...summary,master})
+  }catch(err){
+    if(!form.isConnected||!store.cloud||!isAdmin())return
+    popup('核對母機備份',hint(err.status===409?'備份狀態已變更，請重新整理再核對。':'未能確認提交結果，請先重新整理查看進度。','warn')+
+      button('pool','重新整理','refresh','wide'))
+  }
 }

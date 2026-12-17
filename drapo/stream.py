@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager, AsyncExitStack
 import time
 import secrets
 
+import cv2 as cv
+
 from .device import Frame, PACKAGE
 from .window import FrameWindow
 from .agent_input import Proposal
@@ -288,6 +290,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
+    # Only the VMOS worker attaches a screen log. Keep this passive fallback
+    # independent of the local menu agent and its input permissions.
+    identity = getattr(args, 'identity', None)
+    screen_log = (getattr(args, 'screen_log', None)
+                  if learning and args.execute and identity is not None else None)
+    first_miss = outcome_sample = None
+    consulted = False
     event=getattr(args,'report',default_event)
     # For a managed launch, the dungeon button includes a per-role label.
     # Landing straight in another character's battle must never enable input.
@@ -371,6 +380,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     learning.reset()
+                    first_miss = outcome_sample = None
                     if outcome_task:
                         outcome_task.cancel()
                         outcome_task=None
@@ -385,6 +395,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             if at-last_frame<.065:
                 continue
+            if screen_log is not None:
+                if at < window.fence:
+                    continue
+                if at - max(last_frame, window.fence) > window.gap:
+                    first_miss = outcome_sample = None
             if last_frame and at-last_frame>.65:
                 gate.previous=None
             last_frame=at
@@ -397,27 +412,57 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     "start", "startup_retry", "startup_timeout"):
                 event(device=phone.name,stopped="session_conflict")
                 break
+            consult_phase = None
+            if screen_log is not None and not window.items:
+                first_miss = outcome_sample = None
             if learning and window.items:
+                sample = window.items[-1]
                 if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
-                    learning.observed(window.items[-1].cue)
+                    learning.observed(sample.cue)
+                    if screen_log is not None:
+                        screen_log.known()
+                        consulted = False
                 if outcome_task and (board or marker>=.58 or outcome_task.done()):
                     if not outcome_task.done():
                         outcome_task.cancel()
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
+                        if not learning.outcome_label and first_miss is None:
+                            first_miss = outcome_sample
                         if getattr(args, "pool_guard", False) and learning.outcome_label=="session_conflict":
                             event(device=phone.name,stopped="session_conflict")
                             break
                     outcome_task=None
+                    outcome_sample = None
+                # Keep just the window thumbnail from the first failed local
+                # read. A change in scene or action sequence restarts the timer.
+                if first_miss is not None:
+                    if (sample.cue != 'unknown' or marker >= .58 or sample.sequence != first_miss.sequence
+                            or cv.absdiff(sample.pixels, first_miss.pixels).mean() > 5):
+                        first_miss = None
                 if not board and not page and marker<.58 and learning.ready(window,time.monotonic(),runs):
-                    if runs.in_battle and not victory:
+                    if (screen_log is not None and runs.home_verified and (frame.width, frame.height) == (1080, 2400)
+                            and not consulted and not outcome_task and not learning.outcome_label
+                            and not runs.permit and not pending and not watching
+                            and first_miss is not None and at - first_miss.at >= 5
+                            and identity.owns(frame.image)):
+                        consult_phase = ('results' if victory or runs.returning else
+                                         'battle' if runs.in_battle else 'menu')
+                    elif runs.in_battle and not victory:
                         if not outcome_task and not learning.outcome_label:
+                            if screen_log is not None and not consulted:
+                                outcome_sample = sample
                             outcome_task=asyncio.create_task(asyncio.to_thread(learning.read_outcome,frame))
                     else:
                         def cancelled_probe():
                             return stop.is_set() or finished() or time.monotonic()>=deadline
                         await asyncio.to_thread(learning.probe,frame,runs,victory,
                                                 lambda: require_foreground(phone),cancelled_probe)
+                        if screen_log is not None and not consulted:
+                            if getattr(learning, 'candidate', None):
+                                first_miss = None
+                            elif first_miss is None:
+                                first_miss = sample
                         # Discard all frames received before the classification finished.
                         window.reset(time.monotonic())
                         gate.previous=gate.last_y=None
@@ -476,7 +521,27 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     break
                 if outcome=='clear':
                     victory=True
+                    if screen_log is not None:
+                        screen_log.known()
+                        first_miss, consulted, consult_phase = None, False, None
                     event(device=phone.name,victory=runs.started)
+            if consult_phase:
+                # Fast local outcome recognition above always has priority. The
+                # model cannot supply a button, authorize input or credit a win.
+                now = time.monotonic()
+                if stop.is_set() or finished() or now >= deadline or now-at > window.max_age:
+                    continue
+                from portal.vmos_unknown import consult
+                frame.captured, frame.received = at, sample.received
+                consulted, first_miss = True, None
+                decision = await asyncio.to_thread(consult, phone, frame, identity, screen_log, phase=consult_phase)
+                if decision != 'wait':
+                    event(device=phone.name, stopped='unknown_screen')
+                    break
+                number = latest.number
+                window.reset(time.monotonic())
+                gate.previous = gate.last_y = None
+                continue
             retry=runs.retry_state(page,at)
             if retry=='exhausted':
                 event(device=phone.name,stopped='login_unavailable')

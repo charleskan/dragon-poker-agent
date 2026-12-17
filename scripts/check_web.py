@@ -117,6 +117,29 @@ def player_worker(cloud):
         connections.close_all()
 
 
+def seed_incidents(tenant, actor):
+    """Two completed jobs, one page boundary and one synthetic portrait JPEG."""
+    import cv2 as cv
+    import numpy as np
+    from django.utils import timezone
+    from portal.models import Job, ScreenIncident
+
+    wait = dict(model="google/gemini-3.5-flash", action="wait", outcome="waiting", called=True,
+                reason="low_confidence", confidence=.45, elapsed_ms=231, timestamp=timezone.now().isoformat())
+    earlier = Job.objects.create(tenant=tenant, actor=actor, action="sync", active=False, result="incomplete")
+    ScreenIncident.objects.bulk_create([
+        ScreenIncident(job=earlier, phase="home", attempts=1, decisions=[wait]) for _ in range(20)
+    ])
+    latest = Job.objects.create(tenant=tenant, actor=actor, action="sync", active=False, result="success")
+    frame = np.zeros((1200, 540, 3), dtype=np.uint8)
+    frame[300:900, 90:450] = (54, 167, 234)
+    ok, encoded = cv.imencode(".jpg", frame)
+    assert ok
+    notice = dict(wait, action="notice", outcome="executed", confidence=.94, elapsed_ms=472, reason="")
+    ScreenIncident.objects.create(job=latest, phase="login", attempts=2,
+                                  decisions=[wait, notice], screenshot=encoded.tobytes())
+
+
 def run(tmp, mode):
     import django
     import uvicorn
@@ -127,7 +150,7 @@ def run(tmp, mode):
     from portal import dispatch
     from portal.api import create_app
     from portal.initialize import local_start
-    from portal.models import Job, Tenant
+    from portal.models import Job, MasterImage, Tenant
     from portal.test_vmos_cloud import Offline, pad
 
     assert settings.LOCAL and settings.TESTING and not settings.CLOUD
@@ -147,6 +170,7 @@ def run(tmp, mode):
         runner = User.objects.create_user("runner", password=None)
         Membership.objects.create(tenant=t, user=runner, operate=True)
         legacy_grant(t, runner, admin, cloud)
+        seed_incidents(t, runner)
         assigned = Tenant.objects.create(name="Assigned tenant", character="Legacy hero", enrollee=admin,
                                          provider="clousd", device="fakecloud-example", label="Assigned phone")
         invite = settings.ORIGIN + "/#invite=" + issue(runner)
@@ -188,6 +212,7 @@ def run(tmp, mode):
         for future in futures:
             future.result(timeout=40)
         process.check_returncode()
+        assert not MasterImage.objects.exclude(state="idle", revision=0).exists()
         if settings.CLOUD:
             from portal.models import PoolCredential, PoolSlot
             assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"] * 2 + [

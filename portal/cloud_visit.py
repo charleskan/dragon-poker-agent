@@ -15,6 +15,17 @@ from .menus import Labels
 from .sync import Visit
 
 
+class _NoEventLink(Unrecognized):
+    """A missing event link ends discovery without discarding earlier results."""
+
+
+def _event_link(labels, jp, until, cue):
+    menu = labels.event(jp, until, jp + until)
+    if not menu or menu.cue != cue:
+        raise _NoEventLink("活動清單沒有已核對難度。")
+    return menu
+
+
 def live_markers(image):
     """Align repeated row controls against one another and the live scrollbar."""
     offset = deck_offset(image)
@@ -118,6 +129,43 @@ class CloudVisit(Visit):
         frame = self.capture()
         return frame, Labels(frame.image, recognize(frame.image))
 
+    def _read_menu(self, phase, read):
+        """Retry only a local read. Never replay a gesture or accept a model target."""
+        log = getattr(getattr(self, "runner", None), "screen_log", None)
+        if log is not None:
+            from .vmos_visit import VmosVisit
+            if not isinstance(self, VmosVisit):
+                log = None
+        previous = None
+        waited = False
+        while True:
+            # Acquisition, unsafe labels and ownership failures cannot enter the retry path.
+            frame, labels = self.screen()
+            if log is not None and (not self.identity or not self.identity.owns(frame.image)):
+                raise Unrecognized("角色或已選選單不符。")
+            try:
+                result = read(frame, labels)
+            except Unrecognized:
+                if log is None or waited:
+                    raise
+                if previous is None:
+                    previous = frame
+                    self.pause(.4)
+                    continue
+                from drapo.jev_screen import _still
+                from .vmos_unknown import consult
+                if not _still(previous.image, frame.image, None):
+                    raise
+                self.check()
+                if consult(self.phone, frame, self.identity, log, phase=phase) != "wait":
+                    raise
+                waited = True
+                self.pause(2)
+                continue
+            if log is not None:
+                log.known()
+            return frame, labels, result
+
     def bind(self):
         from .imports import matches_name
 
@@ -158,29 +206,34 @@ class CloudVisit(Visit):
                 self.pause(2)
         raise Unrecognized("未能核對角色首頁，請手動完成更新或登入。")
 
+    def _inventory_menu(self, frame, labels):
+        cue = labels.inventory()
+        slots = set()
+        if cue == "home":
+            if self.sp is not None:
+                return cue, None, slots
+            action = "cards"
+        elif cue == "cards":
+            action = "sp" if 12 in self.seen_slots else "deck"
+        elif cue == "deck":
+            slots = set(live_markers(frame.image))
+            action = "home" if 12 in slots else "scroll"
+        elif cue == "sp":
+            action = "home"
+        else:
+            raise Unrecognized("未能核對卡組頁。")
+        return cue, labels.navigation(cue, action), slots
+
     def inventory(self):
         self.update("正在讀取主卡組和 SP", phase="inventory")
         self.seen_slots = set()
         for _ in range(16):
-            frame, labels = self.screen()
-            cue = labels.inventory()
+            frame, labels, (cue, menu, slots) = self._read_menu("sync", self._inventory_menu)
             if cue == "home" and self.sp is not None:
                 self.confirm_home(frame, labels)
                 return
-            if cue == "home":
-                action = "cards"
-            elif cue == "cards":
-                action = "sp" if 12 in self.seen_slots else "deck"
-            elif cue == "deck":
-                slots = set(live_markers(frame.image))
-                if not slots - self.seen_slots:
-                    raise Unrecognized("沒有看清新的主卡位置，已停止捲動。")
-                action = "home" if 12 in slots else "scroll"
-            elif cue == "sp":
-                action = "home"
-            else:
-                raise Unrecognized("未能核對卡組頁。")
-            menu = labels.navigation(cue, action)
+            if cue == "deck" and not slots - self.seen_slots:
+                raise Unrecognized("沒有看清新的主卡位置，已停止捲動。")
             self.move_verified(frame, menu)
             if cue == "deck":
                 self.seen_slots.update(slots)
@@ -192,35 +245,41 @@ class CloudVisit(Visit):
     def scan(self):
         self.update("正在核對活動清單", phase="inventory")
         results, events, attempted = [], {}, set()
-        for _ in range(4):
-            home, labels = self.screen()
-            self.move_verified(home, labels.navigation("home", "special"))
-            first, banner = self.screen()
+
+        def event_list(first, banner):
             if not self.identity.owns(first.image):
                 raise Unrecognized("無法核對活動所屬角色。")
             now = datetime.now(timezone.utc)
             items = listing(banner.clear, now)
             if not items:
                 raise Unrecognized("未發現可核對的活動日期。")
-            if not results:
-                results = items
             item = next((i for i in items if candidate(items, i) and
                          (i["title"], i["until"]) not in attempted), None)
+            entry = _event_link(banner, item["title"], item["until"], "event_list") if item else None
+            return now, items, item, entry
+
+        for _ in range(4):
+            home, _, menu = self._read_menu("events", lambda f, labels: labels.navigation("home", "special"))
+            self.move_verified(home, menu)
+            try:
+                first, banner, (now, items, item, entry) = self._read_menu("events", event_list)
+            except _NoEventLink:
+                if self.activities:
+                    break
+                raise
+            if not results:
+                results = items
             if not item:
                 break
             jp, until = item["title"], item["until"]
             attempted.add((jp, until))
-            context = jp + until
-            entry = banner.event(jp, until, context)
-            if not entry or entry.cue != "event_list":
-                break
             self.move_verified(first, entry)
-            second, detail = self.screen()
-            link = detail.event(jp, until, context)
-            if not link or link.cue != "collab":
+            try:
+                second, detail, link = self._read_menu("events", lambda f, d: _event_link(d, jp, until, "collab"))
+            except _NoEventLink:
                 break
             self.move_verified(second, link)
-            third, levels = self.screen()
+            third, levels, back = self._read_menu("events", lambda f, l: l.navigation("difficulty", "home", jp))
             images = [first.image, second.image, third.image]
             rows = [banner.clear, detail.clear, levels.clear]
             if not all(self.identity.owns(im) for im in images):
@@ -238,7 +297,7 @@ class CloudVisit(Visit):
                     data.pop("regions")
                     found[event_key(data)] = data
             # A discovery visit may return home, never select a tier or confirm departure.
-            self.move_verified(third, levels.navigation("difficulty", "home", jp))
+            self.move_verified(third, back)
             events.update(found)
             for entry in results:
                 if (entry["title"], entry["until"]) == (jp, until):

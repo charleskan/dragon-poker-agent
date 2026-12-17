@@ -23,11 +23,13 @@ def cloud():
 
 @api(admin=True)
 def overview(request):
+    from .master_api import summary
     cloud()
+    dispatch.check_heartbeat()
     now = timezone.now()
     slots = PoolSlot.objects.select_related("tenant").exclude(state__in=("approved", "cancelled"))
     queued = Job.objects.filter(active=True, result="pending", options__has_key="pool").exclude(action="credentials")
-    return dict(waiting=queued.count(), busy=slots.filter(state="busy").count(),
+    return dict(master=summary(), waiting=queued.count(), busy=slots.filter(state="busy").count(),
                 idle=slots.filter(state="idle", expires__gt=now).count(),
                 quarantined=slots.filter(state="quarantined").count(),
                 slots=[dict(id=str(s.pk), days=s.days,

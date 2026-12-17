@@ -17,7 +17,7 @@ const submit=p=>p.locator('form:visible button[type=submit]').first().click()
 const closed=p=>p.waitForSelector('dialog',{state:'hidden'})
 const read=(p,selector)=>p.locator(selector).first().innerText()
 const tab=async(p,name)=>{
-  if(['users','audit'].includes(name)&&!await p.locator('.management').count())await tab(p,'tenants')
+  if(['users','audit','incidents'].includes(name)&&!await p.locator('.management').count())await tab(p,'tenants')
   await p.locator('.navitem[data-tab="'+name+'"]:visible').first().click()
   await p.waitForSelector('.page.'+name)
 }
@@ -218,6 +218,144 @@ async function slowStart(page,pwd,art){
   await page.close()
   console.log('Early sign-in preserved input, waited for CSRF, and reused the session on reload.')
 }
+async function noMasterAccess(page){
+  assert.equal(await page.locator('[data-act=pool],#pool-master,[data-act=master-update],[data-act=master-resume]').count(),0)
+  assert.equal((await call(page,'/api/admin/pool'))[0],403)
+  for(const action of ['update','resume']){
+    assert.equal((await call(page,'/api/admin/pool/master',{action,revision:0,confirmed:true}))[0],403)
+  }
+}
+const incidentPath='/api/admin/screen-incidents'
+async function noIncidentAccess(page,image){
+  assert.equal(await page.locator('[data-tab=incidents],[data-act=incident-image]').count(),0)
+  for(const url of [incidentPath,image]){
+    assert.equal(await page.evaluate(async url=>(await fetch(url)).status,url),403)
+  }
+}
+async function screenIncidents(owner,player,viewer,id){
+  const viewport=owner.viewportSize(),images=[]
+  const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}
+  owner.on('request',trace)
+  for(const page of [owner,player]){
+    for(const url of ['/api/console?game='+id,'/api/games','/api/games/'+id]){
+      const [status,body]=await call(page,url)
+      assert.equal(status,200)
+      assert.doesNotMatch(JSON.stringify(body),/screen-incidents|"incidents"|google\/gemini-3\.5-flash|data:image\/jpeg/)
+    }
+  }
+  const listing=owner.waitForResponse(r=>new URL(r.url()).pathname===incidentPath)
+  await tab(owner,'incidents')
+  const data=await (await listing).json()
+  assert.deepEqual([data.episodes,data.calls,data.incidents.length],[21,22,20])
+  assert.doesNotMatch(JSON.stringify(data),/screenshot|data:image|\/9j\//)
+  const item=data.incidents[0]
+  assert.equal(item.image,incidentPath+'/image?id='+item.id)
+  const rows=owner.locator('.incident-row'),latest=rows.first()
+  await latest.waitFor()
+  assert.equal(await rows.count(),20)
+  assert.match(await read(owner,'.page.incidents'),/全部任務 · 21 次未知畫面 · 模型呼叫 22 次/)
+  const text=await latest.innerText()
+  for(const label of ['Test account','登入遊戲','Gemini 3.5 Flash','處理公告','已執行','94%','472 ms']){
+    assert.ok(text.includes(label),'Missing incident detail '+label)
+  }
+  await latest.locator('summary').click()
+  assert.match(await latest.innerText(),/信心不足/)
+  await layout(owner)
+  await owner.setViewportSize({width:390,height:844})
+  await preview(owner,'admin-incidents')
+  await latest.locator('[data-act=incident-job]').click()
+  await owner.getByText('此任務 · 1 次未知畫面 · 模型呼叫 2 次').waitFor()
+  assert.equal(await rows.count(),1)
+  assert.deepEqual(images,[])
+  const screenshot=owner.waitForResponse(r=>r.url()===base+item.image)
+  await click(owner,'incident-image')
+  const response=await screenshot
+  assert.equal(response.status(),200)
+  assert.equal(response.headers()['content-type'],'image/jpeg')
+  assert.match(response.headers()['cache-control'],/no-store/)
+  const img=owner.locator('dialog .incident-image:visible')
+  assert.deepEqual(await img.evaluate(async el=>{await el.decode();return [el.naturalWidth,el.naturalHeight]}),[540,1200])
+  await preview(owner,'admin-incident-image')
+  await click(owner,'dismiss')
+  await closed(owner)
+  assert.equal(await owner.locator('.incident-image').count(),0)
+  assert.doesNotMatch(await owner.evaluate(()=>JSON.stringify([localStorage,sessionStorage])),/screen-incidents|gemini|\/9j\//)
+  await click(owner,'incident-all')
+  await click(owner,'incident-next')
+  await owner.getByText('第 2 頁').waitFor()
+  assert.equal(await rows.count(),1)
+  assert.equal(await owner.locator('[data-act=incident-image]').count(),0)
+  await click(owner,'incident-prev')
+  await owner.getByText('第 1 頁').waitFor()
+  assert.deepEqual(images,[base+item.image])
+  owner.off('request',trace)
+  for(const page of [player,viewer])await noIncidentAccess(page,item.image)
+  await owner.setViewportSize(viewport)
+  await tab(owner,'tenants')
+  console.log('Admin unknown screens, totals, job filter, pagination, on-demand mobile JPEG and player denial passed.')
+}
+async function masterBackup(owner){
+  const url='/api/admin/pool',post=url+'/master'
+  const [status,summary]=await call(owner,url)
+  assert.equal(status,200)
+  assert.deepEqual(summary.master,{state:'idle',step:'',revision:0,generation:0,message:summary.master.message,updated:null})
+  const viewport=owner.viewportSize(),sent=[]
+  const form=owner.locator('dialog [data-form=pool-master]')
+  const confirm=form.locator('input[name=confirmed][type=checkbox]:required')
+  const update=owner.locator('#pool-master [data-act=master-update]')
+  const resume=owner.locator('#pool-master [data-act=master-resume]')
+  const shown=(state,generation)=>owner.waitForSelector(`#pool-master[data-master-state="${state}"][data-master-generation="${generation}"]`)
+  // Only the administrator's writes and subsequent status polls are simulated.
+  let master=summary.master
+  await owner.route(base+post,route=>{
+    const r=route.request()
+    sent.push([r.method(),!!r.headers()['x-csrftoken'],r.postDataJSON()])
+    master={...master,state:'queued',step:'drain',revision:master.revision+1,updated:new Date().toISOString()}
+    return route.fulfill({json:{master}})
+  })
+  await owner.setViewportSize({width:390,height:844})
+  await click(owner,'pool')
+  await shown('idle',0)
+  await owner.getByText('尚未使用裝置。').waitFor()
+  assert.equal(await owner.locator('[data-act=pool-enrol],[data-form=pool-capacity]').count(),0)
+  await layout(owner)
+  await update.click()
+  assert.ok(!await confirm.isChecked())
+  await form.locator('[type=submit]').click()
+  assert.ok(await confirm.evaluate(el=>el.validity.valueMissing))
+  await form.locator('.modalfoot [data-act=dismiss]').click()
+  await closed(owner)
+  assert.deepEqual(sent,[])
+  await click(owner,'pool')
+  await shown('idle',0)
+  await owner.route(base+url,route=>route.fulfill({json:{...summary,master}}))
+  for(const [action,revision,state,step,generation] of [
+    ['update',0,'review','backup',0],['resume',3,'cleanup_pending','cleanup',1],['resume',8,'ready','done',1]
+  ]){
+    assert.equal(await (action==='update'?resume:update).count(),0)
+    await (action==='update'?update:resume).click()
+    await layout(owner)
+    assert.ok(!await confirm.isChecked())
+    await confirm.check()
+    await form.locator('[type=submit]').click()
+    await shown('queued',master.generation)
+    assert.deepEqual(sent.splice(0),[['POST',true,{action,revision,confirmed:true}]])
+    assert.ok(await update.isDisabled())
+    assert.equal(await resume.count(),0)
+    master={...master,state,step,generation,revision:revision===0?3:revision+5}
+    // Check automatic polling once, then exercise manual refresh for both resumptions.
+    if(action==='resume')await owner.locator('dialog [data-act=pool]').click()
+    await shown(state,generation)
+  }
+  assert.ok(await update.isEnabled())
+  assert.equal(await resume.count(),0)
+  await click(owner,'dismiss')
+  await owner.unroute(base+post)
+  await owner.unroute(base+url)
+  await owner.setViewportSize(viewport)
+  assert.deepEqual((await call(owner,url))[1].master,summary.master)
+  console.log('Cloud administrator Master confirmation, polling, review and cleanup passed with simulated updates.')
+}
 async function cloud(owner,p,viewer,id,logs,inviteURL){
   const path='/api/games/'+id
   const privateValues=['test-transfer-only','offline-input-only']
@@ -343,10 +481,10 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await submit(p)
   await accountList(p)
   await tab(owner,'tenants')
-  await click(owner,'pool')
-  await owner.getByText('尚未使用裝置。').waitFor()
-  assert.equal(await owner.locator('[data-act=pool-enrol],[data-form=pool-capacity]').count(),0)
-  await click(owner,'dismiss')
+  await noMasterAccess(p)
+  await noMasterAccess(viewer)
+  await masterBackup(owner)
+  await screenIncidents(owner,p,viewer,id)
   const personalValues=['test-transfer-personal','offline-input-only']
   const personalId=await createPersonal(p,'Alt 1',personalValues)
   assert.equal(await viewer.locator('[data-form=transfer]').count(),0)
@@ -384,7 +522,6 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await clean(p)
   assert.equal(sent.filter(([url])=>url.endsWith('/'+owned.id+'/transfer/submit')).length,1)
   for(const v of personalValues)assert.ok(!JSON.stringify(sent).includes(v))
-  assert.equal((await call(viewer,'/api/admin/pool'))[0],403)
   await tab(p,'accounts')
   await preview(p,'personal-accounts')
   await click(p,'edit-account')
@@ -642,6 +779,8 @@ async function main(){
     await mcp(owner)
     await tab(owner,'tenants')
     if(mode==='local'){
+      await noMasterAccess(owner)
+      await noIncidentAccess(owner,incidentPath+'/image?id=1')
       await click(owner,'new-game')
       await owner.fill('#dialog-form [name=name]','Test account')
       await owner.fill('#dialog-form [name=character]','Test hero')

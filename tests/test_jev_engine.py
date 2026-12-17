@@ -20,7 +20,7 @@ LIST = Box(.10, .16, .90, .90, .99)
 
 def answer(choice, **changes):
     box = {"play": CARD, "scroll": LIST}.get(choice, BUTTON)
-    if choice in ("wait", "stop", "between", "clear", "returned"):
+    if choice in ("wait", "stop", "between", "clear", "returned", "unknown", "unknown_notice"):
         box = None
     return replace(Decision(choice, .99, .99, box), **changes)
 
@@ -66,15 +66,202 @@ class Replay:
             self.pixels[43:63, 18:126] = 40
         return {"seq": self.seq} if self.ack else None
 
-    def run(self):
+    def run(self, screen_log=None):
         return run_round(self, self, identity=self.identity, stop=self.stop, finish=self.finish,
-                         deadline=monotonic() + 360, report=lambda **data: self.events.append(data))
+                         deadline=monotonic() + 360, report=lambda **data: self.events.append(data),
+                         screen_log=screen_log)
 
     def values(self, key):
         return [event[key] for event in self.events if event.get(key)]
 
 
 class JevEngineTests(TestCase):
+    def test_owned_menu_notice_gets_only_the_redacted_frame_and_resumes_same_phase(self):
+        replay = Replay("dungeon", "unknown_notice", "everyone", "area", "stage", "depart", "play",
+                        "clear", "results", "returned")
+        log = Mock()
+
+        def secondary(*args):
+            log.unknown.assert_called_once()
+            self.assertEqual(log.unknown.call_args.args, ("everyone",))
+            self.assertIs(log.unknown.call_args.kwargs["image"], args[1])
+            log.decision.assert_not_called()
+            return answer("notice", elapsed_ms=178)
+
+        with patch("portal.vmos_fallback.choose", side_effect=secondary) as choose:
+            self.assertEqual(replay.run(log), 1)
+        choose.assert_called_once()
+        client, image, actions = choose.call_args.args
+        self.assertIs(client, replay)
+        self.assertEqual(actions, {"notice"})
+        self.assertEqual(image.shape, replay.pixels.shape)
+        self.assertEqual(image[52, 60, 0], 0)
+        self.assertEqual(replay.queries[1][1], replay.queries[2][1])
+        self.assertEqual(replay.values("page")[:3], ["dungeon", "notice", "everyone"])
+        proposed, executed = [c.kwargs for c in log.decision.call_args_list]
+        self.assertEqual(proposed, dict(model="google/gemini-3.5-flash", action="notice", outcome="proposed",
+                                        called=True, reason="", confidence=.99, elapsed_ms=178))
+        self.assertEqual(executed["outcome"], "executed")
+        self.assertFalse(executed["called"])
+        self.assertEqual(log.method_calls[-1][0], "known")
+
+    def test_risk_low_confidence_and_critical_phases_never_reach_notice_fallback(self):
+        for steps in (("stop",), (answer("unknown", valid=.94),), (answer("unknown", probability=.89),),
+                      (answer("unknown", confidence=.89),), (answer("unknown", box=BUTTON),),
+                      ("stage", "unknown_notice"), ("stage", "depart", "unknown_notice"),
+                      ("stage", "depart", "play", "clear", "unknown_notice"),
+                      ("stage", "depart", "play", "clear", "results", "unknown_notice")):
+            replay = Replay(*steps)
+            log = Mock()
+            with self.subTest(steps=steps), patch("portal.vmos_fallback.choose") as fallback:
+                with self.assertRaises(Unrecognized):
+                    replay.run(log)
+                fallback.assert_not_called()
+                if steps == ("stop",):
+                    log.unknown.assert_not_called()
+                    log.decision.assert_not_called()
+                else:
+                    log.unknown.assert_called_once()
+                    self.assertIsNone(log.unknown.call_args.kwargs["image"])
+                    log.decision.assert_called_once()
+                    self.assertEqual(log.decision.call_args.kwargs["action"], "stop")
+                    self.assertFalse(log.decision.call_args.kwargs["called"])
+                self.assertFalse(replay.values("returned"))
+                self.assertEqual(len(replay.actions), len(steps)-1-int("clear" in steps))
+
+    def test_generic_unknowns_in_all_eight_phases_log_before_passive_fallback(self):
+        phases = ["home", "everyone", "areas", "stage", "confirm", "battle", "results", "return"]
+        steps = ("unknown dungeon unknown everyone unknown area unknown stage unknown depart "
+                 "unknown play clear unknown results unknown returned").split()
+        replay = Replay(*steps)
+        log = Mock()
+
+        def wait(client, image, actions):
+            self.assertEqual(actions, set())
+            self.assertEqual(log.unknown.call_count, log.decision.call_count + 1)
+            self.assertIs(log.unknown.call_args.kwargs["image"], image)
+            self.assertEqual(image[52, 60, 0], 0)
+            return answer("wait")
+
+        with patch("portal.vmos_fallback.choose", side_effect=wait) as choose:
+            self.assertEqual(replay.run(log), 1)
+        self.assertEqual(choose.call_count, len(phases))
+        self.assertEqual([c.args[0] for c in log.unknown.call_args_list], phases)
+        self.assertTrue(all(c.kwargs["called"] and c.kwargs["outcome"] == "waiting"
+                            for c in log.decision.call_args_list))
+        self.assertEqual([choice for choice, _ in replay.actions],
+                         ["dungeon", "everyone", "area", "stage", "depart", "play", "results"])
+        self.assertEqual(replay.values("returned"), [True])
+
+    def test_generic_unknowns_cannot_close_tap_play_or_claim_even_if_the_adapter_misbehaves(self):
+        for steps in ("unknown", "stage unknown", "stage depart unknown", "stage depart play clear unknown"):
+            for action in ("notice", "depart", "play", "results", "returned"):
+                replay = Replay(*steps.split())
+                log = Mock()
+                with self.subTest(steps=steps, action=action), patch(
+                        "portal.vmos_fallback.choose", return_value=answer(action)) as choose:
+                    with self.assertRaises(Unrecognized):
+                        replay.run(log)
+                    self.assertEqual(choose.call_args.args[2], set())
+                    self.assertEqual(log.decision.call_args.kwargs["outcome"], "rejected")
+                    self.assertNotIn("unknown", [name for name, _ in replay.actions])
+                    self.assertFalse(replay.values("victory"))
+                    self.assertFalse(replay.values("returned"))
+
+    def test_passive_fallback_limit_stops_consecutive_and_intermittent_unknowns(self):
+        for steps, expected in ((["unknown"] * 4, 2), (["unknown", "wait"] * 9, 8)):
+            replay = Replay(*steps)
+            log = Mock()
+            with self.subTest(expected=expected), patch("portal.vmos_fallback.choose",
+                                                       return_value=answer("wait")) as choose:
+                with self.assertRaises(Unrecognized):
+                    replay.run(log)
+                self.assertEqual(choose.call_count, expected)
+                self.assertFalse(log.decision.call_args.kwargs["called"])
+                self.assertEqual(log.decision.call_args.kwargs["reason"], "limit")
+                self.assertFalse(replay.actions)
+
+    def test_fallback_rejects_out_of_scope_actions_or_unverified_target(self):
+        for result in (answer("download"), answer("transfer"), answer("depart"), answer("stop"),
+                       answer("notice", valid=.94), answer("notice", box=None),
+                       answer("notice", box=replace(BUTTON, confidence=.89))):
+            replay = Replay("unknown_notice")
+            with self.subTest(result=result), patch("portal.vmos_fallback.choose", return_value=result):
+                with self.assertRaises(Unrecognized):
+                    replay.run()
+                self.assertFalse(replay.actions)
+        replay = Replay("unknown")
+        with patch("portal.vmos_fallback.choose", side_effect=JevError("untrusted")), self.assertRaises(Unrecognized):
+            replay.run()
+        self.assertFalse(replay.actions)
+
+    def test_notice_wait_and_dispatch_are_bounded_and_never_repeated(self):
+        replay = Replay("unknown_notice", "unknown_notice", "unknown_notice")
+        with patch("portal.vmos_fallback.choose", side_effect=[answer("wait"), answer("notice")]) as choose:
+            with self.assertRaises(Unrecognized):
+                replay.run()
+        self.assertEqual(choose.call_count, 2)
+        self.assertEqual(replay.values("page"), ["notice"])
+        self.assertEqual(len(replay.actions), 1)
+        replay = Replay("unknown", "stage")
+        with patch("drapo.jev_engine._MAX_REQUESTS", 1), patch("portal.vmos_fallback.choose") as fallback:
+            with self.assertRaises(Unrecognized):
+                replay.run()
+            fallback.assert_not_called()
+        self.assertFalse(replay.actions)
+
+    def test_notice_rechecks_cancellation_freshness_role_and_form_after_model(self):
+        for change in ("stop", "finish", "slow", "overlay", "role", "form", "keyboard"):
+            replay = Replay("unknown_notice")
+            with self.subTest(change=change), patch("drapo.jev_screen.monotonic", return_value=monotonic()) as clock:
+                def decide(*_):
+                    if change == "stop":
+                        replay.stop.set()
+                    elif change == "finish":
+                        replay.finish.set()
+                    elif change == "slow":
+                        clock.return_value += 11
+                    elif change == "overlay":
+                        replay.pixels[640:760] ^= 90
+                    elif change == "role":
+                        replay.pixels[43:63, 18:126] = 45
+                    elif change == "form":
+                        replay.pixels[400:450, 110:430] = 255
+                    elif change == "keyboard":
+                        replay.cmd.return_value = b"mInputShown=true"
+                    return answer("notice")
+
+                log = Mock()
+                with patch("portal.vmos_fallback.choose", side_effect=decide) as choose:
+                    if change == "stop":
+                        self.assertEqual(replay.run(log), 0)
+                    else:
+                        with self.assertRaises(Unrecognized):
+                            replay.run(log)
+                    choose.assert_called_once()
+                self.assertFalse(replay.actions)
+                records = [c.kwargs for c in log.decision.call_args_list]
+                self.assertEqual([r["outcome"] for r in records], ["proposed", "rejected"])
+                self.assertEqual([r["called"] for r in records], [True, False])
+
+    def test_notice_failure_or_model_refusal_has_a_sanitized_decision_and_no_action(self):
+        for reason, called, outcome in (("timeout", True, "failed"), ("unavailable", False, "failed"),
+                                        ("low_confidence", True, "rejected"), ("risk", True, "stopped")):
+            replay = Replay("unknown")
+            log = Mock()
+            failure = JevError("sensitive model error")
+            failure.called, failure.reason = called, reason
+            response = answer("stop") if reason == "risk" else failure
+            with self.subTest(reason=reason), patch("portal.vmos_fallback.choose", side_effect=[response]):
+                with self.assertRaises(Unrecognized):
+                    replay.run(log)
+                log.decision.assert_called_once()
+                item = log.decision.call_args.kwargs
+                self.assertEqual((item["action"], item["outcome"], item["reason"], item["called"]),
+                                 ("stop", outcome, reason, called))
+                self.assertNotIn("sensitive", str(item))
+                self.assertFalse(replay.actions)
+
     def test_model_outage_is_distinct_only_until_first_input(self):
         for steps in ((), ("wait",), ("stage",)):
             replay = Replay(*steps, JevError("Jev HTTP 429"))

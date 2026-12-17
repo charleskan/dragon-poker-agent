@@ -96,6 +96,17 @@ def main():
     if (component == "web" and any(k in os.environ for k in worker_keys) or
             component == "worker" and any(k in os.environ for k in ("DRAPO_INITIAL_ADMIN", "DJANGO_SECRET_KEY"))):
         raise RuntimeError("Mixed credential scopes")
+    if sys.argv[1:2] == ["vision-check"]:
+        if component != "worker" or len(sys.argv) != 2:
+            raise RuntimeError("Invalid vision check command")
+        from drapo.vision_agent import VisionError, check
+        try:
+            check()
+        except VisionError as exc:
+            if exc.reason in ("timeout", "invalid", "unavailable"):
+                print("Vision check failed", exc.reason, flush=True)
+            raise
+        return
     if sys.argv[1:2] == ["jev-check"]:
         if component != "worker" or len(sys.argv) != 2:
             raise RuntimeError("Invalid Jev check command")
@@ -111,6 +122,10 @@ def main():
         _backfill_lookups()
         return
     if component == "worker":
+        if sys.argv[1:] == ["master-check"]:
+            from .master import check_source
+            check_source()
+            return
         if sys.argv[1:] == ["vmos-check"]:
             from .vmos_runtime import check_worker
             check_worker()

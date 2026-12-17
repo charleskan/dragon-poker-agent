@@ -1,0 +1,212 @@
+"""VMOS login policy with synthetic frames and no device, provider or model calls."""
+from threading import Event
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+from django.test import SimpleTestCase
+
+from drapo.device import PACKAGE
+from drapo.jev import Box, Decision
+from drapo.registration import Unrecognized
+from .transfer_screen import Page, UNKNOWN
+from .vmos_fallback import Proposal, decide
+from .vmos_transfer import Transfer
+from .vmos_visit import VmosVisit
+
+
+class VisitTests(SimpleTestCase):
+    def setUp(self):
+        self.v = v = VmosVisit(None, Mock())
+        tenant = SimpleNamespace(pool={"bound": False, "saved": True})
+        v.runner = SimpleNamespace(tenant=tenant, current={}, vmos_download=True, vmos_transfer=True,
+                                   screen_log=Mock())
+        self.lease = dict(restored=True, transfer_sent=True, transfer_confirmed=True)
+        v.rental = SimpleNamespace(t=tenant, lease=self.lease, update=Mock(side_effect=self.lease.update))
+        v.args = SimpleNamespace(vmos_until=time.monotonic()+300)
+        v.guard, v.phone, v.pause, v.sequence = Event(), Mock(), Mock(), 0
+        v.phone.act.side_effect = self.act
+        self.inputs = []
+        self.decide = self.enterContext(patch("portal.vmos_fallback.decide"))
+        self.enterContext(patch("portal.vmos_visit.require_foreground"))
+        self.enterContext(patch("portal.vmos_visit.seen",
+                                side_effect=lambda im, k: self.names.get(int(im[0, 0, 0])) == k))
+        self.target = self.enterContext(patch("portal.vmos_visit.download_point", return_value=(359, 638)))
+        self.enterContext(patch("portal.vmos_transfer.keyboard", return_value=False))
+        self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
+
+    def act(self, action, *, frame, before_input):
+        before_input()
+        self.inputs.append((frame.seq, action))
+        return {"seq": frame.seq + 1}
+
+    def screens(self, *names):
+        self.names = {0: "unknown", 70: "changed", 110: "download", 120: "home", 130: "notice"}
+        levels = {v: k for k, v in self.names.items()}
+        frames = iter(names)
+
+        def capture():
+            self.v.check()
+            image = np.full((1200, 540, 3), levels[next(frames)], np.uint8)
+            image[720:746, 100:170:3] = 230
+            self.v.sequence += 1
+            return SimpleNamespace(image=image, package=PACKAGE, seq=self.v.sequence, captured=time.monotonic())
+
+        self.v.capture = Mock(side_effect=capture)
+
+    def test_local_download_uses_current_location_not_size_then_deduplicates(self):
+        self.screens("download", "download", "download", "download")
+        with self.assertRaisesRegex(Unrecognized, "沒有重送"):
+            self.v.advance()
+        self.assertEqual(self.inputs, [(2, dict(op="tap", x=718, y=1276))])
+        self.assertTrue(self.lease["download_sent"])
+        self.assertNotIn("MB", self.lease["event"])
+        self.decide.assert_not_called()
+
+    def test_unstable_button_must_match_a_second_frame(self):
+        self.screens("download", "download", "download", "home")
+        self.target.side_effect = [(351, 649), (360, 661), (360, 661)]
+        self.v.advance()
+        self.assertEqual(self.inputs, [(3, dict(op="tap", x=720, y=1322))])
+
+    def test_local_download_needs_authority_restore_and_pooled_transfer_confirmation(self):
+        for flags in (dict(download_sent=True), dict(transfer_confirmed=False),
+                      dict(restored=False), dict(imported=True), {}):
+            with self.subTest(flags=flags), patch.dict(self.lease, flags):
+                self.v.runner.vmos_download = bool(flags)
+                self.screens("download", "download")
+                with self.assertRaises(Unrecognized):
+                    self.v.advance()
+        self.assertFalse(self.inputs)
+        self.v.rental.update.assert_not_called()
+
+    def test_unknown_change_and_wait_do_not_authorize_taps(self):
+        self.screens("unknown", "changed", "changed", "home")
+        self.decide.return_value = Proposal("wait")
+        self.v.advance()
+        self.decide.assert_called_once()
+        self.assertEqual(self.decide.call_args.args[1].seq, 3)
+        self.assertFalse(self.inputs)
+
+    def test_fallback_download_uses_fresh_target_and_blocks_local_replay(self):
+        self.screens("unknown", "unknown", "unknown", "download", "download")
+        self.decide.side_effect = lambda v, f, **kw: Proposal("download", v.capture(), (371, 665))
+        with self.assertRaisesRegex(Unrecognized, "沒有重送"):
+            self.v.advance()
+        self.assertEqual(self.inputs, [(3, dict(op="tap", x=742, y=1330))])
+        self.assertTrue(self.lease["download_sent"])
+        log = self.v.runner.screen_log
+        log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="download",
+                                             outcome="executed", called=False)
+        log.known.assert_called()
+
+    def test_integrated_927_mb_download_then_notice_each_count_once(self):
+        self.screens("unknown", "unknown", "unknown", "changed", "changed", "changed", "home")
+        self.decide.side_effect = decide
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+
+        def labels(image):
+            texts = ("データのダウンロード", "927MB", "キャンセル", "OK")
+            if image[0, 0, 0]:
+                self.assertTrue(self.lease["download_sent"])
+                self.v.runner.vmos_download = False
+                texts = ("お知らせ", "閉じる")
+            return [dict(text=text, confidence=.98, x=98, y=718, w=74, h=28) for text in texts]
+
+        responses = [Decision(kind, .99, .99, Box(.19, .60, .31, .62, .99), probability=.98)
+                     for kind in ("download", "notice")]
+        with (patch("portal.vmos_fallback.recognize", side_effect=labels),
+              patch("drapo.vision_agent.decide", side_effect=responses) as model):
+            self.v.advance()
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.inputs, [(seq, dict(op="tap", x=270, y=1464)) for seq in (3, 7)])
+        records = [call.kwargs for call in self.v.runner.screen_log.decision.call_args_list]
+        self.assertEqual([(row["action"], row["outcome"], row["called"]) for row in records],
+                         [("download", "proposed", True), ("download", "executed", False),
+                          ("notice", "proposed", True), ("notice", "executed", False)])
+
+    def test_fallback_cannot_bypass_download_policy_or_infer_home(self):
+        for kind in ("home", "transfer", "stop", "download"):
+            with self.subTest(kind=kind):
+                self.screens("unknown", "unknown", "unknown")
+                self.decide.side_effect = lambda v, f, **kw: Proposal(kind, v.capture(), (365, 648))
+                self.lease["download_sent"] = True
+                with self.assertRaises(Unrecognized):
+                    self.v.advance()
+        self.assertFalse(self.inputs)
+        self.v.rental.update.assert_not_called()
+        self.v.runner.screen_log.decision.assert_called_with(model="google/gemini-3.5-flash", action="download",
+                                                            outcome="rejected", called=False)
+
+    def test_daily_login_dismisses_notice_only_then_requires_identity(self):
+        self.screens("unknown", "unknown", "unknown", "unknown", "home")
+        self.v.runner.vmos_download = False
+        self.lease["download_sent"] = True
+        self.v.return_from_menu = Mock(return_value=None)
+        self.v.home_pair = Mock(side_effect=Unrecognized("different identity"))
+        self.decide.side_effect = lambda v, f, **kw: Proposal("notice", v.capture(), (413, 424))
+        with self.assertRaisesRegex(Unrecognized, "different identity"):
+            self.v.login()
+        self.assertEqual(self.inputs, [(4, dict(op="tap", x=826, y=848))])
+        self.assertFalse(self.v.images)
+
+    def test_cancelled_stale_and_rejected_model_responses_cannot_tap(self):
+        def cancelled(v, frame, **kwargs):
+            fresh = v.capture()
+            v.guard.set()
+            return Proposal("notice", fresh, (411, 420))
+
+        for reply in (cancelled, lambda v, f, **kw: Proposal("notice", f, (411, 420)), Unrecognized("stop")):
+            self.v.guard.clear()
+            self.screens("unknown", "unknown", "unknown")
+            self.decide.side_effect = reply
+            with self.assertRaises(Unrecognized):
+                self.v.advance()
+        self.assertFalse(self.inputs)
+
+    def test_last_foreground_roundtrip_and_acknowledgement_are_guarded(self):
+        self.screens("notice", "notice")
+        frame = self.v.capture()
+
+        def delayed(action, *, frame, before_input):
+            frame.captured -= 9
+            before_input()
+            self.fail("stale tap")
+
+        self.v.phone.act.side_effect = delayed
+        with self.assertRaises(Unrecognized):
+            self.v.tap(frame, (300, 600))
+        self.v.phone.act.side_effect = None
+        self.v.phone.act.return_value = {"seq": 7}
+        with self.assertRaisesRegex(Unrecognized, "沒有重送"):
+            self.v.login_tap(self.v.capture(), Page("notice", (300, 600), source="model"))
+        self.v.runner.screen_log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="notice",
+                                                                 outcome="failed", called=False)
+
+    def test_title_fallback_opens_only_a_blank_form(self):
+        self.lease.clear()
+        self.lease["restored"] = True
+        self.decide.side_effect = lambda v, f, **kw: Proposal("transfer", v.capture(), (401, 1095))
+        self.v.rental.check = Mock()
+        self.screens("unknown", "unknown", "unknown", "unknown", "unknown")
+        with (patch("portal.vmos_transfer.read_page", side_effect=[UNKNOWN, UNKNOWN, Page("form"), Page("form")]),
+              self.assertRaisesRegex(Unrecognized, "空白")):
+            Transfer(self.v).run()
+        self.assertTrue(self.decide.call_args.kwargs["before_transfer"])
+        self.assertEqual(self.inputs, [(3, dict(op="tap", x=802, y=2190))])
+        log = self.v.runner.screen_log
+        log.decision.assert_called_once_with(model="google/gemini-3.5-flash", action="transfer",
+                                             outcome="executed", called=False)
+        log.known.assert_called()
+
+    def test_no_model_for_fields_or_transfer_outcomes(self):
+        for expected, known, form_only in (({"form"}, Page("form"), True),
+                                           ({"complete"}, Page("complete"), False)):
+            self.screens("unknown", "unknown", "unknown", "unknown")
+            with patch("portal.vmos_transfer.read_page", side_effect=[UNKNOWN, UNKNOWN, known, known]):
+                Transfer(self.v).stable(expected, 20, form_only=form_only)
+        self.screens("unknown")
+        with patch("portal.vmos_visit.rectangles", return_value=[(95, 512, 346, 30)]), self.assertRaises(Unrecognized):
+            self.v.advance()
+        self.decide.assert_not_called()

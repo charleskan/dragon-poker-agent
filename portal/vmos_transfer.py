@@ -107,15 +107,29 @@ class Transfer:
 
     def stable(self, expected, seconds, *, form_only=False):
         until = time.monotonic() + seconds
-        last = None
+        last = unknown = None
+        public_title = "title" in expected and not form_only
         while time.monotonic() < until:
             self.visit.check()
             if keyboard(self.phone):
                 raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
             frame = self.visit.capture()
             page = read_page(frame.image, form_only=form_only)
+            if page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
+                log.known()
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
+            # Only the initial public title can be resolved remotely. Never
+            # propose a transfer, enter data or judge an outcome from the model.
+            if page.kind not in ("title", "unknown"):
+                public_title = False
+            if public_title and page == UNKNOWN:
+                frame, state = self.visit.login_state(frame, unknown, until, before_transfer=True)
+                if state.kind == "transfer":
+                    return frame, Page("title", state.target, source=state.source)
+                unknown = frame if state.kind == "unknown" else None
+            else:
+                unknown = None
             if page.kind in expected:
                 if last and page.matches(last):
                     return frame, page
@@ -155,8 +169,7 @@ class Transfer:
         visit.update("正在核對遊戲標題頁與兩個空白引繼欄。", phase="transfer")
         frame, page = self.stable({"title", "form"}, 80)
         if page.kind == "title":
-            self.delivery.check()
-            visit.tap(frame, page.target)
+            visit.login_tap(frame, page, transfer_check=self.delivery.check)
             _, page = self.stable({"form"}, 35, form_only=True)
         if len(page.fields) != 2 or any(f.filled for f in page.fields):
             raise Unrecognized("引繼欄並非空白，已停止。")
@@ -193,7 +206,6 @@ class Transfer:
             raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
         visit.rental.update()
         visit.tap(frame, page.target)
-        if visit.runner.tenant.pool:
-            visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
         visit.runner.current.pop("transferStep", None)
         visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")
