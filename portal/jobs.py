@@ -33,7 +33,7 @@ from .accounts import allowed, audit, tenant_for
 from .game import modes, record, stamp, value
 from .http import Problem, api
 from .identity import Identity
-from .models import Job, Tenant
+from .models import Job, MasterImage, Tenant
 from .sync import Visit, Snapshot
 from .update import PACKS
 from .vmos_access import can_link, lease_current
@@ -847,6 +847,8 @@ def launch(request, tid):
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
                 return job_info(previous, request.user.is_superuser)
+            if t.provider == "vmos" and action in dispatch.GAME_ACTIONS and MasterImage.blocked():
+                raise Problem(dispatch.UPDATE_REQUIRED, 409)
             if Job.objects.filter(tenant=t, active=True).exists():
                 raise Problem("這個帳號已有工作正在執行。", 409)
             if type(data.get("revision")) != int or data["revision"] != t.revision:

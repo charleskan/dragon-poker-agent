@@ -16,7 +16,7 @@ from .audience import PHASES
 from .game import modes, record, value, strategies
 from .http import Problem, api, error
 from .jobs import catalogue_for, job_info, validate_choice
-from .models import Job, Membership, Tenant
+from .models import Job, MasterImage, Membership, Tenant
 
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
@@ -300,7 +300,8 @@ def console(request):
     listing, rows, _ = _cards(request.user)
     t = (_selected(rows, request.GET.get("game")) or next((t for t in rows if t.enabled), None)
          or next(iter(rows), None))
-    data.update(listing, detail=_detail(t, request.user) if t else None)
+    data.update(listing, updateRequired=settings.CLOUD and MasterImage.blocked(),
+                detail=_detail(t, request.user) if t else None)
     return data
 
 
@@ -326,7 +327,8 @@ def snapshot(user, game):
     listing, rows, work = _cards(user, latest=True)
     t = _selected(rows, game)
     job = work.get(t.pk) if t else None
-    data = dict(games=listing["games"], selected=str(t.pk) if t else None,
+    data = dict(updateRequired=settings.CLOUD and MasterImage.blocked(),
+                games=listing["games"], selected=str(t.pk) if t else None,
                 progress=_progress(t, user, job, job.pk if job else t._last) if t else None)
     return data, [row.pk for row in rows]
 

@@ -14,11 +14,11 @@ from django.utils import timezone
 
 from drapo.registration import Unrecognized
 from . import dispatch, jobs, lookup, pool_secret
-from .models import Job, PoolCredential, PoolSlot, Tenant
+from .models import Dispatch, Job, MasterImage, PoolCredential, PoolSlot, Tenant
 from .test_vmos_cloud import Offline, pad
 from .tests import fixtures, launch_data, send, synthetic_identity, url
 from .vmos import DayOffer, InventoryError
-from .vmos_runtime import Rental
+from .vmos_runtime import Rental, VMOS, fingerprint
 from .vmos_delivery import Delivery
 
 
@@ -29,7 +29,7 @@ class PoolTest(TestCase):
         self.cloud = Offline()
         self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="synthetic",
                                     DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32,
-                                    VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
+                                    VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5, "backup": self.cloud.backup})))
         self.enterContext(patch("portal.dispatch.invoke"))
         self.t = self.account("Rowan", "主號")
         self.other = self.account("Reed", "小號")
@@ -352,7 +352,7 @@ class PoolTest(TestCase):
         rental.update(verified=True)
         self.assertTrue(rental.lease["verified"])
 
-    def test_play_update_only_once_after_confirmed_transfer(self):
+    def test_child_never_updates_from_play_even_after_confirmed_transfer(self):
         self.launch(self.t)
         job, rental = self.claim()
         rental.prepare()
@@ -360,11 +360,168 @@ class PoolTest(TestCase):
         with self.assertRaises(InventoryError):
             rental.update(play_update_sent=True)
         rental.update(transfer_confirmed=True)
-        rental.update(play_update_sent=True)
         with self.assertRaises(InventoryError):
             rental.update(play_update_sent=True)
         self.assertFalse(rental.lease.get("download_sent"))
         rental.update(download_sent=True)
+
+    def publish_image(self, code=321):
+        from .master import _seal
+        self.cloud.backup = "worker-only-backup"
+        image = _seal("image", dict(version_code=code, game_version="6.7.8", generation=1,
+                                    template=fingerprint(self.cloud.backup), name="private-label"))
+        return MasterImage.objects.create(state="ready", current=image)
+
+    def test_mandatory_update_freezes_real_queue_and_public_snapshots(self):
+        from django.test import Client
+        from .views import snapshot
+        from .vmos_update import check_prompt, UpdateRequired, suspend
+
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        waiting = self.launch(self.other)
+        Dispatch.objects.update(vmos_pending=True, vmos_inventory={"offer": self.cloud.offer()})
+        self.assertFalse(self.client.get("/api/console").json()["updateRequired"])
+        phone = Mock()
+        phone.cmd.return_value = b"  versionCode=320 minSdk=20\n  versionName=6.7.7\n"
+        phone.image.return_value = im = cv.cvtColor(synthetic_identity().label, cv.COLOR_GRAY2BGR)
+        with patch("portal.vmos_update.mandatory_update", return_value=True) as prompt, \
+                self.assertRaisesRegex(UpdateRequired, "已暫停新工作"):
+            check_prompt(phone, rental, im)
+        self.assertEqual(prompt.call_count, 2)
+        phone.act.assert_not_called()
+        self.assertEqual(phone.cmd.call_count, 1)
+        image = MasterImage.objects.get()
+        self.assertEqual((image.update_required, image.blocked_version, image.revision), (True, 320, 1))
+        self.assertTrue(suspend(rental, ("6.7.7", 320)))
+        image.refresh_from_db()
+        self.assertEqual(image.revision, 1)
+        self.assertIsNone(Dispatch.objects.get().vmos_inventory)
+        self.assertFalse(Dispatch.objects.get().vmos_pending)
+        self.assertTrue(self.client.get("/api/console").json()["updateRequired"])
+        self.assertNotIn("updateRequired", Client().get("/api/console").json())
+        data, _ = snapshot(self.u, self.t.pk)
+        self.assertTrue(data["updateRequired"])
+        self.assertNotIn("blockedVersion", data)
+        with transaction.atomic():
+            self.assertEqual(dispatch._claim("worker", 4, offer=self.cloud.offer()), [])
+        waiting.refresh_from_db()
+        self.assertEqual((waiting.active, waiting.result, waiting.execution), (True, "pending", ""))
+        self.assertEqual(len(self.cloud.submissions), 2)
+        self.assertTrue(job.active)
+
+    def test_blocked_leases_never_purchase_clone_transfer_or_rewake_dispatcher(self):
+        from .provision import SetupError
+        task = self.launch(self.t)
+        job, rental = self.claim()
+        MasterImage.objects.create(update_required=True, blocked_version=320)
+        with self.assertRaisesRegex(SetupError, "已暫停新工作"):
+            rental.prepare()
+        self.assertTrue(rental.runner.pool_unavailable)
+        self.assertFalse(self.cloud.submissions)
+        self.assertFalse(rental.lease.get("submitted"))
+        for marker in ("clone_sent", "transfer_sent"):
+            with self.assertRaisesRegex(SetupError, "已暫停新工作"):
+                rental.update(**{marker: True})
+        self.complete_without_purchase(job, rental)
+        task.refresh_from_db()
+        self.assertTrue(task.active)
+        self.assertFalse(PoolSlot.objects.exists())
+        Dispatch.objects.update(execution="")
+        with patch.object(dispatch, "invoke") as wake:
+            dispatch.wake()
+            wake.assert_not_called()
+        MasterImage.objects.update(update_required=False, blocked_version=None)
+        resumed, _ = self.claim()
+        self.assertEqual(resumed.pk, task.pk)
+
+    def complete_without_purchase(self, job, rental):
+        jobs.persist(job, rental.runner, "end", dict(job.detail, result="incomplete", done=0),
+                     {"state": "unknown"}, rental.t.profile)
+
+    def test_block_rejects_new_jobs_but_leaves_credential_storage_available(self):
+        MasterImage.objects.create(update_required=True)
+        for action in ("sync", "run", "link", "events"):
+            body = launch_data(self.t, action, confirmed=True)
+            response = send(self.client, url(self.t, "launch"), body)
+            self.assertEqual(response.status_code, 409, response.content)
+            self.assertIn("已暫停新工作", response.json()["error"])
+        self.launch(self.t, "credentials")
+        job, = dispatch._claim("worker", 1)
+        self.assertEqual(job.action, "credentials")
+        self.assertFalse(PoolSlot.objects.exists())
+
+    def test_fresh_clone_older_than_published_stops_before_transfer_and_further_spend(self):
+        from .vmos_update import verify_installation, UpdateRequired
+        image = self.publish_image()
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        phone = Mock()
+        phone.cmd.return_value = b"  versionCode=320 minSdk=20\n  versionName=6.7.7\n"
+        with self.assertRaises(UpdateRequired):
+            verify_installation(phone, rental, ("6.7.8", 321))
+        self.assertNotIn("transfer_sent", rental.lease)
+        phone.act.assert_not_called()
+        image.refresh_from_db()
+        self.assertEqual((image.update_required, image.blocked_version), (True, 320))
+        self.assertEqual([name for name, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"])
+
+    def test_current_signed_build_blocks_only_matching_authorized_handset(self):
+        from .vmos_update import suspend
+        from .provision import SetupError
+        self.link(self.t)
+        image = self.publish_image()
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        self.assertFalse(suspend(rental, ("6.7.7", 320)))
+        self.assertFalse(suspend(rental, ("6.7.9", 321)))
+        Job.objects.filter(pk=job.pk).update(stop="stop")
+        with self.assertRaises(SetupError):
+            suspend(rental, ("6.7.8", 321))
+        self.assertFalse(MasterImage.blocked())
+        Job.objects.filter(pk=job.pk).update(stop="")
+        self.assertTrue(suspend(rental, ("6.7.8", 321)))
+        image.refresh_from_db()
+        self.assertEqual((image.update_required, image.blocked_version), (True, 321))
+
+    def test_block_finishes_active_round_without_aborting(self):
+        self.link(self.t)
+        self.launch(self.t, "run")
+        job, rental = self.claim()
+        runner = Mock()
+        MasterImage.objects.create(update_required=True)
+        dispatch._commands({job.pk: (runner, None)}, "worker")
+        runner.finish.set.assert_called_once_with()
+        runner.stop.set.assert_not_called()
+
+    def test_runtime_refresh_cross_checks_android_and_reuses_paid_order(self):
+        from .pool import RecoveryRequired
+        self.link(self.t)
+        self.publish_image()
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        vm = VMOS(rental.t, rental.runner)
+        order = rental.lease["order"]
+        with patch("portal.master_provider.game_version", return_value=("6.7.8", 321)), \
+                patch("portal.vmos_runtime.handset") as adb:
+            self.assertEqual(vm.prepare_image(rental), ("6.7.8", 321))
+            adb.assert_not_called()
+        with patch("portal.master_provider.game_version", return_value=("6.7.7", 320)), \
+                patch("portal.vmos_runtime.handset"), \
+                patch("portal.vmos_update.installed_version", side_effect=[("6.7.8", 321), ("6.7.7", 320)]):
+            with self.assertRaises(RecoveryRequired):
+                vm.prepare_image(rental)
+            self.assertTrue(rental.lease["verified"])
+            self.assertEqual(vm.prepare_image(rental), ("6.7.8", 321))
+        self.assertEqual([name for name, body in self.cloud.submissions],
+                         ["createMoneyOrder", "clonePadBackup", "clonePadBackup"])
+        self.assertEqual(rental.lease["order"], order)
+        self.assertTrue(rental.runner.vmos_transfer and rental.just_restored)
+        self.assertNotIn("verified", rental.lease)
 
     def test_consent_spending_and_opaque_slot(self):
         self.assertEqual(send(self.admin, "/api/admin/pool/capacity", {}).status_code, 404)

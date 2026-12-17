@@ -1,56 +1,49 @@
-"""Offline checks for post-transfer update and resource prompts."""
-import time
-from unittest.mock import Mock, call, patch
+"""Offline release gate, actual Android package parsing and mandatory update checks."""
+from unittest.mock import Mock, patch
 
+import numpy as np
 from django.test import SimpleTestCase
 
 from drapo.device import PACKAGE
 from drapo.registration import Unrecognized
-from .vmos_update import MARKET, update_game, verified_listing
+from . import vmos_update as updates
 
 
-LISTING = f"""<hierarchy>
-<node package="{MARKET}" bounds="[243,209][675,288]" text="ドラゴンポーカー"/>
-<node package="{MARKET}" bounds="[243,262][366,338]" text="ASOBISM,Inc."/>
-<node package="{MARKET}" bounds="[502,436][564,481]" enabled="true" text="更新" content-desc="更新"/>
-</hierarchy>"""
+class VersionChecks(SimpleTestCase):
+    def test_one_installed_android_version_required(self):
+        phone = Mock()
+        ok = b"  versionCode=123 minSdk=23 targetSdk=35\r\n    versionName=5.6.7\r\n"
+        phone.cmd.return_value = ok
+        self.assertEqual(updates.installed_version(phone), ("5.6.7", 123))
+        phone.cmd.assert_called_once_with("shell", "dumpsys", "package", PACKAGE)
+        phone.pin.assert_called_once()
+        for raw in (b"", ok + ok, ok.replace(b"123", b"0"), ok.replace(b"123", b"true"),
+                    ok.replace(b"5.6.7", b"bad"), ok.replace(b"5.6.7", b"5.6.7-dev")):
+            phone.cmd.return_value = raw
+            with self.subTest(raw=raw), self.assertRaises(Unrecognized):
+                updates.installed_version(phone)
 
+    def test_version_independent_local_cues_must_agree(self):
+        im = np.zeros((1200, 540, 3), dtype=np.uint8)
+        def detected(heading, logo):
+            with patch.object(updates, "recognize", side_effect=[[dict(text=heading)], [dict(text=logo)]]):
+                return updates.mandatory_update(im)
+        self.assertTrue(detected("新しいバージョンにアップデートしてください", "GooglePlay"))
+        self.assertFalse(detected("更新してください", "Cancel"))
+        self.assertFalse(detected("データダウンロード", "GooglePlay"))
+        self.assertFalse(detected("アップデートのお知らせ", "GooglePlay"))
+        with patch.object(updates, "rectangles", return_value=[(1, 2)]), patch.object(updates, "recognize") as ocr:
+            self.assertFalse(updates.mandatory_update(im))
+            ocr.assert_not_called()
 
-class UpdateTests(SimpleTestCase):
-    def setUp(self):
-        self.v = v = Mock()
-        v.runner.vmos_download = True
-        v.rental.lease = dict(restored=True, transfer_confirmed=True)
-        v.phone.size = (720, 1600)
-        v.phone.foreground.return_value = MARKET
-        v.args.vmos_until = time.monotonic() + 1000
-        self.old = b"versionName=4.13.0\n"
-        self.new = b"versionName=4.14.0\n"
-        self.tap = call("shell", "input", "tap", "533", "458")
-
-    def test_exact_free_listing(self):
-        self.assertTrue(verified_listing(LISTING.encode()))
-        for old, new in (("更新", "購入"), ("更新", "ログイン"), ("true", "false"),
-                         ("ドラゴンポーカー", "ドラゴンポーカー 2"), ("ASOBISM", "wrong"),
-                         (MARKET, "wrong"), ("502", "503"), ("</hierarchy>", LISTING[11:].replace("502", "503"))):
-            self.assertFalse(verified_listing(LISTING.replace(old, new).encode()))
-        self.assertFalse(verified_listing(b""))
-
-    def test_two_reads_then_one_tap_and_return_to_game(self):
-        phone = self.v.phone
-        phone.cmd.side_effect = [self.old, b"", LISTING.encode(), LISTING.encode(), b"", self.old, self.new, self.new]
-        update_game(self.v)
-        self.assertEqual(phone.cmd.call_args_list.count(self.tap), 1)
-        phone.act.assert_called_once_with(dict(op="open_app", package=PACKAGE))
-        self.assertTrue(self.v.rental.update.call_args_list[1].kwargs["play_update_sent"])
-
-    def test_reject_drift_and_replay(self):
-        self.v.phone.cmd.side_effect = [self.old, b"", LISTING.encode(), LISTING.replace("更新", "購入").encode()]
-        with self.assertRaises(Unrecognized):
-            update_game(self.v)
-        self.assertNotIn(self.tap, self.v.phone.cmd.call_args_list)
-        self.v.phone.reset_mock()
-        for flag, value in (("play_update_sent", True), ("transfer_confirmed", False), ("restored", False)):
-            with patch.dict(self.v.rental.lease, {flag: value}), self.assertRaises(Unrecognized):
-                update_game(self.v)
-            self.v.phone.cmd.assert_not_called()
+    def test_unstable_prompt_or_cancel_never_blocks_or_opens_play(self):
+        phone, rental = Mock(), Mock()
+        phone.image.return_value = im = np.zeros((1200, 540, 3), dtype=np.uint8)
+        for stopped in (False, True):
+            rental.stop.wait.return_value = stopped
+            with patch.object(updates, "mandatory_update", side_effect=[True, False]), \
+                    patch.object(updates, "suspend") as suspend, self.assertRaises(Unrecognized):
+                updates.check_prompt(phone, rental, im)
+            suspend.assert_not_called()
+        phone.act.assert_not_called()
+        phone.cmd.assert_not_called()

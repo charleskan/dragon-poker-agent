@@ -95,15 +95,23 @@ class Inventory:
             raise InventoryError(f"{name} failed")
         return result["data"]
 
-    def verify_backup(self, name):
-        """Name lookup is for diagnostics only. Do not grant clone rights by name."""
+    def verify_backup(self, name=None, *, backup_id=None):
+        """Resolve an explicit name or a receipt ID against the cloneable inventory."""
+        require((name is None) != (backup_id is None))
         entries = self._query("listPadBackups")
         available = self._query("listPadBackupIds")
-        if not name or not isinstance(entries, list) or not isinstance(available, list):
+        if (not isinstance(entries, list) or not isinstance(available, list)
+                or not all(isinstance(x, dict) for x in entries)):
             raise InventoryError("Invalid backup inventory")
+        if backup_id is not None:
+            require(isinstance(backup_id, str) and backup_id.strip())
+            match = _one((x for x in entries if x.get("backupId") == backup_id), "backup by ID")
+            name = match.get("name")
+        require(isinstance(name, str) and name.strip())
         record = _one((x for x in entries if x.get("name") == name), "named backup")
         key = record.get("backupId")
-        if not isinstance(key, str) or not key or available.count(key) != 1:
+        if (not isinstance(key, str) or not key.strip() or available.count(key) != 1
+                or sum(x.get("backupId") == key for x in entries) != 1):
             raise InventoryError("Backup not available for cloning")
 
         return key

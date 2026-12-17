@@ -20,6 +20,16 @@ from .models import Dispatch, Job, MasterImage, Tenant
 from .vmos_access import authorized
 
 
+GAME_ACTIONS = ("run", "link", "events", "sync")
+UPDATE_REQUIRED = "Dragon Poker 需要更新，已暫停新工作。管理員發布新版後即可繼續。"
+
+
+def _eligible(jobs):
+    if MasterImage.blocked():
+        return jobs.exclude(tenant__provider="vmos", action__in=GAME_ACTIONS)
+    return jobs
+
+
 def lock():
     return Dispatch.objects.select_for_update().get_or_create(pk=1)[0]
 
@@ -161,7 +171,7 @@ def wake():
         row = lock()
         if row.execution or not (row.inventory_pending or row.vmos_pending
                                  or _master_work().filter(state="queued", execution="").exists()
-                                 or Job.objects.filter(active=True, execution="").exists()):
+                                 or _eligible(Job.objects.filter(active=True, execution="")).exists()):
             return
         row.execution = "starting"
         row.updated = timezone.now()
@@ -205,6 +215,8 @@ def vmos_catalogue():
     check_heartbeat()
     with transaction.atomic():
         row = lock()
+        if MasterImage.blocked():
+            raise Problem(UPDATE_REQUIRED, 409)
         if _master_work().exists():
             raise Problem("母機備份正在更新，請完成後再查看 VMOS 庫存。", 409)
         if (row.vmos_inventory is not None and row.vmos_at and
@@ -306,7 +318,9 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
     if not capacity and not saves:
         return claimed
     available = Job.objects.filter(execution="", active=True, result="pending").exclude(pk__in=exclude)
-    if not capacity:
+    if capacity:
+        available = _eligible(available)
+    else:
         # During maintenance do not lock the queue of games on every heartbeat.
         available = available.filter(action="credentials")
     for job in available.select_for_update(of=("self",)).select_related("tenant", "actor").order_by("created"):
@@ -339,6 +353,11 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
                     with transaction.atomic():
                         if not pool.allocate(job, offer):
                             continue
+                except pool.RecoveryRequired as problem:
+                    job.active, job.options, job.result = False, {}, "incomplete"
+                    job.detail.update(phase="paused", message=problem.message)
+                    job.save()
+                    continue
                 except Problem:
                     pool.interrupted(job)
                     continue
@@ -400,11 +419,13 @@ def _launch(job):
 def _commands(active, execution):
     # Only the coordinator polls PostgreSQL. No database round trip on the frame path.
     rows = Job.objects.filter(pk__in=active, execution=execution, active=True)
-    for pk, stop_request, command in rows.values_list("pk", "stop", "command"):
+    blocked = MasterImage.blocked()
+    for pk, stop_request, command, action, provider in rows.values_list(
+            "pk", "stop", "command", "action", "tenant__provider"):
         runner, _ = active[pk]
         if stop_request == "stop":
             runner.stop.set()
-        elif stop_request == "finish":
+        elif stop_request == "finish" or (blocked and provider == "vmos" and action == "run"):
             runner.finish.set()
         if command and not stop_request and rows.filter(pk=pk, command=command, stop="").update(command=""):
             {"home": runner.ready, "store": runner.store_requested, "resume": runner.play_resume}[command].set()
@@ -497,7 +518,7 @@ def serve(execution, shutdown, *, pause=1):
                 pending = _claim(execution, capacity, tuple(active),
                                  offer=offer, saves=max(0, 2-saving))
                 inventory = row.inventory_pending
-                waiting = not maintenance and Job.objects.filter(
+                waiting = not maintenance and not MasterImage.blocked() and Job.objects.filter(
                     active=True, execution="", result="pending", options__has_key="pool", detail__phase="waiting").exists()
                 if waiting and not fresh and not row.vmos_pending:
                     row.vmos_pending = True

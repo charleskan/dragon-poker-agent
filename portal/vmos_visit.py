@@ -17,7 +17,7 @@ from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_panels import BUTTONS, download_point, header_image, name_strip, seen
 from .vmos_route import V08Identity, fraction, identify
 from .vmos_transfer import Transfer, transfer_title
-from .vmos_update import mandatory_update, update_game
+from .vmos_update import check_prompt, UpdateRequired
 
 
 class VmosLabels(Labels):
@@ -107,11 +107,10 @@ class VmosVisit(CloudVisit):
                 return frame, Page(kind, point) if point else Page("wait")
             if transfer_title(im):
                 return frame, Page("title", BUTTONS["title"])
-            if mandatory_update(im):
-                return frame, Page("update")
         if unknown is None or not _still(unknown.image, im, None):
             return frame, UNKNOWN
 
+        check_prompt(self.phone, self.rental, im)
         from .vmos_fallback import decide
         self.check()
         if time.monotonic() >= deadline:
@@ -199,15 +198,6 @@ class VmosVisit(CloudVisit):
             if page.source != "model" and not (previous and page.matches(previous)):
                 previous = page
                 self.pause(.6)
-                continue
-            if kind == "update":
-                if kind in sent:
-                    raise Unrecognized("相同提示仍在畫面上，沒有重送。")
-                update_game(self)
-                sent.add(kind)
-                sent.discard("title")
-                previous = None
-                unknown_since = time.monotonic()
                 continue
             self.login_tap(frame, page, sent=sent)
             sent.add(kind)
@@ -300,6 +290,8 @@ class VmosVisit(CloudVisit):
         elif automatic:
             try:
                 Transfer(self).run()
+            except UpdateRequired:
+                raise
             except Unrecognized:
                 self.check()
                 if delegated or self.runner.current.get("transferStep") or self.rental.lease.get("transfer_sent"):
@@ -312,6 +304,8 @@ class VmosVisit(CloudVisit):
         if resume or automatic or self.runner.vmos_download:
             try:
                 self.advance()
+            except UpdateRequired:
+                raise
             except Unrecognized:
                 self.check()
                 if delegated or resume:

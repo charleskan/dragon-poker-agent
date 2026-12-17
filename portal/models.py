@@ -275,6 +275,10 @@ class PoolCredential(models.Model):
 
 
 class MasterImage(models.Model):
+    @classmethod
+    def blocked(cls):
+        return cls.objects.filter(pk=1, update_required=True).exists()
+
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
     state = models.CharField(max_length=24, default="idle")
     step = models.CharField(max_length=32, default="")
@@ -284,6 +288,9 @@ class MasterImage(models.Model):
     current = models.JSONField(default=dict)
     previous = models.JSONField(default=dict)
     pending = models.JSONField(default=dict)
+    cleanup = models.JSONField(default=dict)
+    update_required = models.BooleanField(default=False)
+    blocked_version = models.PositiveBigIntegerField(null=True, blank=True)
     updated = models.DateTimeField(auto_now=True)
 
     class Meta:

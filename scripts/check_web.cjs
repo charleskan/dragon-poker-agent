@@ -219,9 +219,9 @@ async function slowStart(page,pwd,art){
   console.log('Early sign-in preserved input, waited for CSRF, and reused the session on reload.')
 }
 async function noMasterAccess(page){
-  assert.equal(await page.locator('[data-act=pool],#pool-master,[data-act=master-update],[data-act=master-resume]').count(),0)
+  assert.equal(await page.locator('[data-act=pool],#pool-master,[data-act=master-update],[data-act=master-resume],[data-act=master-abandon]').count(),0)
   assert.equal((await call(page,'/api/admin/pool'))[0],403)
-  for(const action of ['update','resume']){
+  for(const action of ['update','resume','abandon']){
     assert.equal((await call(page,'/api/admin/pool/master',{action,revision:0,confirmed:true}))[0],403)
   }
 }
@@ -299,7 +299,9 @@ async function masterBackup(owner){
   const url='/api/admin/pool',post=url+'/master'
   const [status,summary]=await call(owner,url)
   assert.equal(status,200)
-  assert.deepEqual(summary.master,{state:'idle',step:'',revision:0,generation:0,message:summary.master.message,updated:null})
+  assert.deepEqual(summary.master,{state:'idle',step:'',revision:0,generation:0,message:summary.master.message,updated:null,
+    gameVersion:null,versionCode:null,previousGeneration:null,previousGameVersion:null,previousVersionCode:null,
+    updateRequired:false,blockedVersion:null})
   const viewport=owner.viewportSize(),sent=[]
   const form=owner.locator('dialog [data-form=pool-master]')
   const confirm=form.locator('input[name=confirmed][type=checkbox]:required')
@@ -311,27 +313,34 @@ async function masterBackup(owner){
   await owner.route(base+post,route=>{
     const r=route.request()
     sent.push([r.method(),!!r.headers()['x-csrftoken'],r.postDataJSON()])
-    master={...master,state:'queued',step:'drain',revision:master.revision+1,updated:new Date().toISOString()}
+    const abandon=r.postDataJSON().action==='abandon'
+    master={...master,state:abandon?'ready':'queued',step:abandon?'abandoned':'drain',revision:master.revision+1,updated:new Date().toISOString()}
     return route.fulfill({json:{master}})
   })
   await owner.setViewportSize({width:390,height:844})
   await click(owner,'pool')
   await shown('idle',0)
   await owner.getByText('尚未使用裝置。').waitFor()
+  assert.match(await read(owner,'.master-meta'),/未記錄/)
   assert.equal(await owner.locator('[data-act=pool-enrol],[data-form=pool-capacity]').count(),0)
   await layout(owner)
   await update.click()
+  assert.match(await read(owner,'[data-form=pool-master]'),/保留上一版/)
   assert.ok(!await confirm.isChecked())
   await form.locator('[type=submit]').click()
   assert.ok(await confirm.evaluate(el=>el.validity.valueMissing))
   await form.locator('.modalfoot [data-act=dismiss]').click()
   await closed(owner)
   assert.deepEqual(sent,[])
-  await click(owner,'pool')
-  await shown('idle',0)
+  master={...master,state:'ready',generation:1,gameVersion:'3.7.4',versionCode:374,previousGeneration:0,updateRequired:true,blockedVersion:374}
   await owner.route(base+url,route=>route.fulfill({json:{...summary,master}}))
+  await click(owner,'pool')
+  await shown('ready',1)
+  assert.match(await read(owner,'#pool-master'),/版本代碼須高於 374/)
+  assert.match(await read(owner,'.master-meta'),/初始備份/)
+  await layout(owner)
   for(const [action,revision,state,step,generation] of [
-    ['update',0,'review','backup',0],['resume',3,'cleanup_pending','cleanup',1],['resume',8,'ready','done',1]
+    ['update',0,'review','backup',1],['resume',3,'cleanup_pending','cleanup',2],['resume',8,'ready','done',2]
   ]){
     assert.equal(await (action==='update'?resume:update).count(),0)
     await (action==='update'?update:resume).click()
@@ -344,18 +353,49 @@ async function masterBackup(owner){
     assert.ok(await update.isDisabled())
     assert.equal(await resume.count(),0)
     master={...master,state,step,generation,revision:revision===0?3:revision+5}
+    if(state==='cleanup_pending')Object.assign(master,{gameVersion:'3.7.5',versionCode:375,previousGeneration:1,
+      previousGameVersion:'3.7.4',previousVersionCode:374,updateRequired:false,blockedVersion:null})
     // Check automatic polling once, then exercise manual refresh for both resumptions.
     if(action==='resume')await owner.locator('dialog [data-act=pool]').click()
     await shown(state,generation)
   }
   assert.ok(await update.isEnabled())
   assert.equal(await resume.count(),0)
+  assert.match(await read(owner,'.master-meta'),/3\.7\.5（375）[\s\S]+3\.7\.4（374）/)
+  assert.doesNotMatch(await read(owner,'#pool-master'),/版本代碼須高於/)
+  await layout(owner)
+  master={...master,state:'review',step:'changed_version',revision:14}
+  await owner.locator('dialog [data-act=pool]').click()
+  await shown('review',2)
+  assert.equal(await resume.count(),0)
+  await click(owner,'master-abandon')
+  assert.match(await read(owner,'[data-form=pool-master]'),/無法啟用此批次/)
+  await confirm.check()
+  await form.locator('[type=submit]').click()
+  await shown('ready',2)
+  assert.deepEqual(sent.splice(0),[['POST',true,{action:'abandon',revision:14,confirmed:true}]])
   await click(owner,'dismiss')
   await owner.unroute(base+post)
   await owner.unroute(base+url)
   await owner.setViewportSize(viewport)
   assert.deepEqual((await call(owner,url))[1].master,summary.master)
-  console.log('Cloud administrator Master confirmation, polling, review and cleanup passed with simulated updates.')
+  console.log('Master confirmation, required update, version retention, review and cleanup passed with simulated updates.')
+}
+async function simulateGameUpdate(p,updateRequired){
+  // Inject a change through the snapshot listener without touching the shared test database.
+  await p.evaluate(updateRequired=>{
+    const g=current(),progress={...g,last:g.history[0]?.job||null}
+    if(updateRequired)stream.close()
+    const data=JSON.stringify({games:store.games,selected:g.id,progress,updateRequired})
+    stream.dispatchEvent(new MessageEvent('snapshot',{data}))
+    if(!updateRequired)connect()
+  },updateRequired)
+  await p.waitForSelector('[data-update-notice]',{state:updateRequired?'visible':'hidden'})
+  if(updateRequired){
+    assert.match(await read(p,'[data-update-notice]'),/已排隊的任務/)
+    await clean(p)
+    await layout(p)
+  }
 }
 async function cloud(owner,p,viewer,id,logs,inviteURL){
   const path='/api/games/'+id
@@ -372,6 +412,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   const [status,info]=await call(p,'/api/console')
   assert.equal(status,200)
   assert.deepEqual(info.games.map(g=>g.id),[id])
+  assert.equal(info.updateRequired,false)
   assert.ok(!('billing' in info)&&!('provider' in info.detail)&&!('mcpEndpoint' in info))
   assert.equal((await call(p,'/api/mcp/token',{action:'issue'}))[0],403)
   assert.equal((await call(p,'/api/admin'))[0],403)
@@ -392,6 +433,10 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   const fields=p.locator('[data-form=transfer] [data-private]')
   assert.equal(await fields.count(),2)
   for(const [i,v] of privateValues.entries())await fields.nth(i).fill(v)
+  await simulateGameUpdate(p,true)
+  assert.ok(await p.locator('[data-form=transfer] [type=submit]').isDisabled())
+  await simulateGameUpdate(p,false)
+  for(const [i,v] of privateValues.entries())assert.equal(await fields.nth(i).inputValue(),v)
   await submit(p)
   await p.waitForSelector('#live')
   await clean(p)
@@ -503,6 +548,24 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('.farm-grid')
   assert.ok((await call(p,'/api/games/'+owned.id))[1].linked)
   await preview(p,'personal-farm')
+  await simulateGameUpdate(p,true)
+  for(const act of ['run','sync'])assert.ok(await button(p,act).isDisabled())
+  for(const act of ['preview','edit-account'])assert.ok(await button(p,act).isEnabled())
+  await click(p,'edit-account')
+  await click(p,'change-credentials')
+  assert.ok(await p.locator('dialog [data-form=transfer] [type=submit]').isEnabled())
+  await click(p,'dismiss')
+  await p.locator('[data-act=category][data-value=event]').click()
+  assert.ok(await button(p,'events').isDisabled())
+  await p.locator('#stages [data-act=category][data-value=normal]').click()
+  assert.ok(await button(p,'run').isDisabled())
+  await tab(p,'accounts')
+  assert.match(await read(p,'.tenant-grid'),/等候更新/)
+  await simulateGameUpdate(p,false)
+  assert.doesNotMatch(await read(p,'.tenant-grid'),/等候更新/)
+  await openFarm(p,owned.id)
+  for(const act of ['run','sync'])assert.ok(await button(p,act).isEnabled())
+  console.log('Game update notice preserves transfer inputs, blocks launches and clears on a new snapshot.')
   const jevNotice=/OpenRouter.*Jev 1\.16/
   assert.equal(await p.inputValue('#strategy'),'off')
   assert.match(await read(p,'#warning:visible'),jevNotice)

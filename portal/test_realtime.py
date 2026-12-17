@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from . import realtime
 from .http import Problem
-from .models import Job, Membership, Tenant
+from .models import Job, MasterImage, Membership, Tenant
 
 
 async def next_frame(stream):
@@ -41,6 +41,16 @@ class RealtimeTests(TransactionTestCase):
     async def progress(self):
         job = await Job.objects.only("detail").aget(pk=self.job.pk)
         return {"step": job.detail["step"]}, [self.tenant.pk]
+
+    async def test_release_gate_notifies_every_reader_after_commit(self):
+        async def status():
+            return {"blocked": await MasterImage.objects.filter(update_required=True).aexists()}, []
+        async with self.subscribe(status) as stream:
+            self.assertEqual(data(await next_frame(stream)), {"blocked": False})
+            await MasterImage.objects.acreate(update_required=True, blocked_version=320)
+            self.assertEqual(data(await next_frame(stream)), {"blocked": True})
+            await MasterImage.objects.aupdate(update_required=False, blocked_version=None)
+            self.assertEqual(data(await next_frame(stream)), {"blocked": False})
 
     async def test_commit_coalesces_queryset_writes_and_rollback_is_silent(self):
         @sync_to_async

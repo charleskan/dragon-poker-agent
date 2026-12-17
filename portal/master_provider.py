@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import os
+import re
 import time
 
 from .vmos import InventoryError, device_key, require
@@ -10,6 +11,31 @@ from .vmos import InventoryError, device_key, require
 def _text(value):
     require(isinstance(value, str) and value and value.strip() == value)
     return value
+
+
+def valid_version(name, code):
+    """Only expose a numeric game release label and a positive Android version code."""
+    return (isinstance(name, str) and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", name) is not None
+            and type(code) is int and 0 < code <= 2_147_483_647)
+
+
+def game_version(client, pad):
+    """Read a completed DP install from exactly the requested phone, never another row."""
+    from drapo.device import PACKAGE
+
+    result = MasterProvider(client)._post("listInstalledApp", {"padCodes": [_text(pad)]})
+    require(isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict))
+    row = result[0]
+    require(row.get("padCode") == pad and isinstance(row.get("apps"), list))
+    games = [app for app in row["apps"] if isinstance(app, dict) and app.get("packageName") == PACKAGE]
+    require(len(games) == 1)
+    game = games[0]
+    require(type(game.get("appState")) is int and game["appState"] == 0)
+    name, code = game.get("versionName"), game.get("versionCode")
+    if isinstance(code, str) and re.fullmatch("[1-9][0-9]{0,9}", code):
+        code = int(code)
+    require(valid_version(name, code))
+    return name, code
 
 
 def source_fingerprint(row):
@@ -28,7 +54,7 @@ class MasterProvider:
 
     def _post(self, name, body):
         require(os.getenv("DRAPO_COMPONENT") == "worker")
-        require(name in ("userPadList", "backupCalculate", "queryBackupCalculateResult", "addBackup",
+        require(name in ("userPadList", "listInstalledApp", "backupCalculate", "queryBackupCalculateResult", "addBackup",
                          "queryBackupBatch", "listPadBackups", "listPadBackupIds", "deleteUploadFiles"))
         payload = json.dumps(body, separators=(",", ":"))
         return self.client._request(name, "POST", payload)

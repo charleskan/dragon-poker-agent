@@ -26,15 +26,17 @@ def player_worker(cloud):
     from portal.vmos_runtime import Rental
     from portal.vmos_visit import VmosVisit
 
+    credentials = '{"secret":"isolated-browser-only-credentials"}'
     try:
-        with transaction.atomic(), patch.dict(os.environ, DRAPO_COMPONENT="worker",
-                                                OPENROUTER_API_KEY="offline-browser-test"):
+        # Allocation now validates the saved transfer grant before reserving a slot.
+        with transaction.atomic(), patch.object(settings, "COMPONENT", "worker"), patch.dict(
+                os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=credentials,
+                OPENROUTER_API_KEY="offline-browser-test"):
             job, = dispatch._claim("offline", 1, offer=cloud.offer())
         if job.action == "credentials":
             from portal.pool_secret import save_credentials
             from threading import Event
-            with patch.object(settings, "COMPONENT", "worker"), patch.dict(
-                    os.environ, VMOS_CREDENTIALS='{"secret":"isolated-browser-only-credentials"}'):
+            with patch.object(settings, "COMPONENT", "worker"), patch.dict(os.environ, VMOS_CREDENTIALS=credentials):
                 save_credentials(job, Event())
             Dispatch.objects.update(execution="")
             return
@@ -64,8 +66,7 @@ def player_worker(cloud):
         if job.action == "link":
             rental = Rental(t, who, cloud)
             rental.prepare()
-            with patch.object(settings, "COMPONENT", "worker"), patch.dict(
-                    os.environ, VMOS_CREDENTIALS='{"secret":"isolated-browser-only-credentials"}'):
+            with patch.object(settings, "COMPONENT", "worker"), patch.dict(os.environ, VMOS_CREDENTIALS=credentials):
                 if t.pool:
                     import cv2 as cv
                     received = rental.receive(time.monotonic()+30, pause, next_step)

@@ -16,10 +16,10 @@ from django.utils import timezone
 
 from . import dispatch
 from .accounts import audit
-from .master_provider import MasterProvider
+from .master_provider import MasterProvider, game_version, valid_version
 from .models import Job, MasterImage, PoolSlot, Tenant
 from .vmos import require
-from .vmos_runtime import Client, MASTER, fingerprint
+from .vmos_runtime import Client, fingerprint
 
 
 def _config():
@@ -45,7 +45,8 @@ def _check(kind, record):
 
 def _current(record):
     if record == {}:
-        return dict(generation=0, name=MASTER, template=fingerprint(_config()["backup"]))
+        # The configured bootstrap ID is authoritative.
+        return dict(generation=0, template=fingerprint(_config()["backup"]))
     return _check("image", record)
 
 
@@ -55,7 +56,10 @@ def active_image():
 
 
 def _available(client, image):
-    key = client.verify_backup(image["name"])
+    if image["generation"] == 0:
+        key = client.verify_backup(backup_id=client.backup)
+    else:
+        key = client.verify_backup(image["name"])
     require(fingerprint(key) == image["template"])
     return key
 
@@ -64,8 +68,9 @@ def check_source():
     """Read only. Check the configured source and active clone without touching the phone."""
     client = Client.worker()
     _available(client, active_image())
-    MasterProvider(client).source(_config()["masterSource"])
-    print("Master source and active backup verified", flush=True)
+    pad = MasterProvider(client).source(_config()["masterSource"])
+    name, code = game_version(client, pad)
+    print("Master source and active backup verified. Source DP", name, code, flush=True)
 
 
 def _unused(template):
@@ -93,13 +98,26 @@ def _save(image):
 
 
 def _halt(image, step):
-    image.state = "cleanup_pending" if image.previous else "review" if image.pending else "failed"
+    image.state = "cleanup_pending" if image.cleanup else "review" if image.pending else "failed"
     if image.state == "review" and not image.pending.get("batch"):
         step = "missing_batch"
+    elif image.state == "review" and step == "outdated":
+        step = "changed_version"
     image.execution, image.step = "", step
     _save(image)
     if image.actor_id:
         audit(image.actor, "母機備份待處理", note=image.state + " / " + step)
+
+
+def _predecessor(current, older):
+    old = _check("image", older)
+    require(current["generation"] == old["generation"] + 1 and current["parent"] == old["template"]
+            and current["template"] != old["template"])
+    return old
+
+
+def _done(image):
+    image.cleanup, image.state, image.execution, image.step = {}, "ready", "", "done"
 
 
 def interrupted(execution):
@@ -132,17 +150,31 @@ class Rotation:
             _save(image)
             self.revision = image.revision
 
+    def check_version(self, image, old, game):
+        """A failed or stale publication must never release the update gate."""
+        name, code = game
+        step, self.step = self.step, "outdated"
+        require(valid_version(name, code))
+        if "version_code" in old:
+            require(code > old["version_code"] or
+                    (code == old["version_code"] and name == old["game_version"]))
+        if image.update_required and image.blocked_version is not None:
+            require(code > image.blocked_version)
+        self.step = step
+
     def execute(self):
         with self.change("verify") as image:
             old = _current(image.current)
-            require(not (image.pending and image.previous))
-            if not image.previous:
+            if image.previous:
+                _predecessor(old, image.previous)
+            require(not (image.cleanup and image.pending))
+            if not image.cleanup:
                 self.step = "blocked"
                 _unused(old["template"])
         self.step = "verify"
         self.client = Client.worker()
         self.provider = MasterProvider(self.client)
-        if image.previous:
+        if image.cleanup:
             self.clean()
             return
         _available(self.client, old)
@@ -154,59 +186,109 @@ class Rotation:
             self.step = "backup"
             pending = _check("pending", image.pending)
             require(pending["parent"] == old["template"] and pending.get("batch"))
+            # A legacy backup receipt cannot prove which game build was captured.
+            self.step = "changed_version"
+            require(valid_version(pending.get("game_version"), pending.get("version_code")))
         else:
+            with self.change("version"):
+                pass
+            game = game_version(self.client, pad)
+            self.check_version(image, old, game)
             with self.change("calculate"):
                 pass
             require(self.provider.calculate(pad, self.stop) > 0)
             before = [fingerprint(key) for key in self.provider.available()]
             require(old["template"] in before and self.provider.source(source) == pad)
-            pending = dict(name="Drapo-V08-" + secrets.token_hex(8), parent=old["template"], before=before)
+            self.step = "version"
+            require(game_version(self.client, pad) == game)
+            pending = dict(name="Drapo-V08-" + secrets.token_hex(8), parent=old["template"], before=before,
+                           game_version=game[0], version_code=game[1])
             with self.change("submitting") as image:
-                require(_current(image.current) == old and not image.pending and not image.previous)
+                require(_current(image.current) == old and not image.pending and not image.cleanup)
+                self.check_version(image, old, game)
                 _unused(old["template"])
                 image.pending = _seal("pending", pending)
             self.step = "backup"
             pending["batch"] = self.provider.create(pad, pending["name"])
             with self.change("backup", receipt=True) as image:
                 image.pending = _seal("pending", pending)
+        self.step = "backup"
         require(not self.stop.is_set())
         key = self.provider.verify(pad, pending["name"], pending["batch"], self.stop)
-        new = dict(generation=old["generation"] + 1, name=pending["name"], template=fingerprint(key),
-                   parent=old["template"])
-        require(new["template"] not in pending["before"])
+        self.step = "source"
+        require(self.provider.source(source) == pad)
+        self.step = "version"
+        game = game_version(self.client, pad)
+        self.step = "changed_version"
+        require(game == (pending["game_version"], pending["version_code"]))
         self.step = "publish"
+        new = dict(generation=old["generation"] + 1, name=pending["name"], template=fingerprint(key),
+                   parent=old["template"], game_version=game[0], version_code=game[1])
+        require(new["template"] not in pending["before"])
+        _available(self.client, old)
         _available(self.client, new)
         with self.change("publish") as image:
             require(_current(image.current) == old and _check("pending", image.pending) == pending)
+            if image.previous:
+                _predecessor(old, image.previous)
             _unused(old["template"])
-            image.current, image.previous, image.pending = _seal("image", new), _seal("image", old), {}
+            self.check_version(image, old, game)
+            # Atomically release waiting jobs with the verified build and keep one rollback image.
+            image.cleanup, image.previous = image.previous, _seal("image", old)
+            image.current, image.pending = _seal("image", new), {}
+            image.update_required, image.blocked_version = False, None
             dispatch._clear_catalogue(dispatch.lock())
-            audit(image.actor, "已啟用新母機備份", note=str(new["generation"]))
-        self.clean()
+            audit(image.actor, "已啟用新母機備份", note=f'{new["generation"]} DP {game[0]} ({game[1]})')
+            if not image.cleanup:
+                _done(image)
+        if image.cleanup:
+            self.clean()
 
     def clean(self):
+        """Delete only a verified grandparent, after preserving the current and previous images."""
         with self.change("cleanup") as image:
-            old, current = _check("image", image.previous), _check("image", image.current)
-            require(current["generation"] == old["generation"] + 1 and current["parent"] == old["template"]
-                    and current["template"] != old["template"] and not image.pending)
-            _unused(old["template"])
+            current = _check("image", image.current)
+            previous = _predecessor(current, image.previous)
+            require(not image.pending)
+            legacy = image.cleanup == {"legacy": True}
+            if not legacy:
+                retired = _predecessor(previous, image.cleanup)
+                require(retired["template"] != current["template"])
+                _unused(retired["template"])
         active = _available(self.client, current)
         inventory = self.provider.available()
         require(active in inventory)
-        if any(fingerprint(key) == old["template"] for key in inventory):
-            previous = _available(self.client, old)
-            require(previous in inventory and active == _available(self.client, current))
+        if legacy:
+            # Old workers may already have deleted the previous image before losing the ACK.
+            # Preserve it if it still exists. A legacy marker never authorizes a delete.
+            missing = not any(fingerprint(key) == previous["template"] for key in inventory)
+            if not missing:
+                _available(self.client, previous)
             with self.change("cleanup") as image:
-                require(_current(image.current) == current and _check("image", image.previous) == old)
-                _unused(old["template"])
-            self.provider.delete(previous)
+                if missing:
+                    image.previous = {}
+                _done(image)
+            return
+        retained = _available(self.client, previous)
+        require(retained in inventory)
+        if any(fingerprint(key) == retired["template"] for key in inventory):
+            target = _available(self.client, retired)
+            require(target in inventory and active == _available(self.client, current)
+                    and retained == _available(self.client, previous))
+            with self.change("cleanup") as image:
+                require(_current(image.current) == current and _check("image", image.previous) == previous
+                        and _check("image", image.cleanup) == retired and not image.pending)
+                _unused(retired["template"])
+            self.provider.delete(target)
             inventory = self.provider.available()
-        require(active in inventory and all(fingerprint(key) != old["template"] for key in inventory))
-        require(active == _available(self.client, current))
+        require(active in inventory and retained in inventory
+                and all(fingerprint(key) != retired["template"] for key in inventory))
+        require(active == _available(self.client, current) and retained == _available(self.client, previous))
         with self.change("done") as image:
-            require(_current(image.current) == current and _check("image", image.previous) == old)
-            image.previous, image.state, image.execution = {}, "ready", ""
-            audit(image.actor, "已核對母機備份及完成清理", note=str(current["generation"]))
+            require(_current(image.current) == current and _check("image", image.previous) == previous
+                    and _check("image", image.cleanup) == retired and not image.pending)
+            _done(image)
+            audit(image.actor, "已保留上一版並清理更早的母機備份", note=str(current["generation"]))
 
 
 def run(execution, stop):

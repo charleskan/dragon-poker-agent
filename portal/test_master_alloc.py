@@ -1,5 +1,7 @@
 """VMOS allocation across master rotations, using only the offline provider."""
 from datetime import datetime
+import json
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -7,20 +9,22 @@ from uuid import uuid4
 from django.db import transaction
 from django.test import TestCase, override_settings
 
-from . import dispatch, pool
-from .models import Job, MasterImage, PoolSlot
+from . import dispatch, pool, pool_secret
+from .models import Job, MasterImage, PoolCredential, PoolSlot
 from .pool_api import new_pool
+from .provision import SetupError
 from .test_vmos_cloud import DEVICES, Offline
 from .tests import fixtures, send, synthetic_identity, url
-from .vmos import device_key
+from .vmos import InventoryError, device_key
 from .vmos_runtime import Rental, expiry
 
 
-@override_settings(CLOUD=True, LOCAL=False)
+@override_settings(CLOUD=True, LOCAL=False, COMPONENT="worker")
 class MasterAllocationTests(TestCase):
     def setUp(self):
         fixtures(self)
         self.cloud = Offline()
+        self.enterContext(patch.dict(os.environ, VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.old_offer = self.cloud.offer()
         self.cloud.backup = "rotated-offline-backup"
@@ -34,6 +38,10 @@ class MasterAllocationTests(TestCase):
         t.provider = "vmos"
         t.handover = {"pool": dict(new_pool(owner), saved=True)}
         t.save()
+        cipher, _, aad = pool_secret.keys(t)
+        nonce = os.urandom(12)
+        sealed = nonce + cipher.encrypt(nonce, b'["synthetic","password"]', aad)
+        PoolCredential.objects.create(tenant=t, account_tag=t.pk.hex, sealed=sealed)
 
     def idle_slot(self):
         self.account(self.t, self.u)
@@ -62,7 +70,177 @@ class MasterAllocationTests(TestCase):
             dispatch.lock()
             return dispatch._claim("worker", 1, offer=offer)
 
+    def publish(self):
+        self.master.current.update(game_version="4.2.0", version_code=420, proof="worker-only")
+        self.master.save(update_fields=["current"])
+
+    def reuse(self, *, pinned=False):
+        slot = self.idle_slot()
+        self.queue(self.t, **({"sameSlot": str(slot.pk)} if pinned else {}))
+        job, = self.claim(self.offer)
+        runner = SimpleNamespace(stop=self.cloud.stop, job_id=job.pk, action=job.action, update=Mock(),
+                                 execution=job.execution, tenant=job.tenant, vmos_transfer=False,
+                                 same_slot=job.options.get("sameSlot"))
+        rental = Rental(job.tenant, runner, self.cloud)
+        rental.prepare()
+        self.assertFalse(self.cloud.submissions)
+        return slot, job, rental
+
+    def test_old_install_refreshes_on_the_same_paid_order_after_probe_only(self):
+        self.publish()
+        slot, job, rental = self.reuse()
+        prior, revision = slot.receipt, rental.t.revision
+        self.assertEqual(rental.lease, prior)
+        self.assertTrue(pool.refresh_after_probe(rental, 419))
+        self.assertFalse(self.cloud.submissions)
+        job.refresh_from_db()
+        slot.refresh_from_db()
+        self.assertEqual(slot.receipt, prior)
+        self.assertEqual((slot.template, slot.job_id), (self.offer["template"], job.pk))
+        self.assertEqual(job.options["revision"], revision + 1)
+        self.assertTrue(job.options["vmosTransfer"] and rental.runner.vmos_transfer)
+        self.assertFalse(job.options["rentVmos"])
+        self.assertEqual((rental.lease["generation"], rental.lease["game_version"],
+                          rental.lease["version_code"]), (2, "4.2.0", 420))
+        self.assertNotIn("proof", rental.lease)
+        self.assertNotIn("backup", rental.lease)
+        for key in ("order", "submitted", "assigned", "expires", "days", "price", "sku"):
+            self.assertEqual(rental.lease[key], prior[key])
+        for key in ("clone_sent", "batch", "restored", "verified", "transfer_sent", "transfer_confirmed"):
+            self.assertNotIn(key, rental.lease)
+        rental.prepare()
+        self.assertTrue(rental.just_restored)
+        with self.assertRaises(pool.RecoveryRequired):
+            pool.refresh_after_probe(rental, 419)
+        rental.update(transfer_sent=True)
+        rental.update(transfer_confirmed=True)
+        rental.update(verified=True, installed_code=420)
+        rental.runner.pool_closed = True
+        with transaction.atomic():
+            dispatch.lock()
+            pool.finish(job, rental.t, rental.runner, dict(result="success"), {"state": "leased"})
+        slot.refresh_from_db()
+        self.assertEqual((slot.state, slot.tenant_id, slot.receipt), ("idle", self.t.pk, rental.lease))
+        self.assertEqual([kind for kind, _ in self.cloud.submissions], ["clonePadBackup"])
+
+    def test_legacy_release_unknown_equal_or_newer_install_never_triggers_restore(self):
+        slot, job, rental = self.reuse()
+        self.assertFalse(pool.refresh_after_probe(rental, 419))
+        self.publish()
+        for code in (None, True, 0, "419"):
+            with self.assertRaises(pool.RecoveryRequired):
+                pool.refresh_after_probe(rental, code)
+        for code in (420, 421):
+            self.assertFalse(pool.refresh_after_probe(rental, code))
+        self.assertEqual(rental.lease, slot.receipt)
+        self.assertFalse(self.cloud.submissions)
+
+    def test_pinned_reuse_cannot_refresh_an_older_game(self):
+        self.publish()
+        slot, job, rental = self.reuse(pinned=True)
+        with self.assertRaises(pool.RecoveryRequired):
+            pool.refresh_after_probe(rental, 419)
+        self.assertEqual(rental.lease, slot.receipt)
+        self.assertFalse(self.cloud.submissions)
+
+    def test_racing_changes_block_refresh_without_modifying_assignment(self):
+        self.publish()
+        slot, job, rental = self.reuse()
+        for case, rows, change in (
+            ("rotation", MasterImage.objects, dict(state="queued")),
+            ("update", MasterImage.objects, dict(update_required=True)),
+            ("stop", Job.objects, dict(stop="stop")),
+            ("execution", Job.objects, dict(execution="other")),
+            ("receipt", PoolSlot.objects, dict(receipt=dict(slot.receipt, transfer_confirmed=False))),
+            ("grant", PoolCredential.objects, dict(sealed=b"unreadable")),
+        ):
+            with self.subTest(case=case), transaction.atomic():
+                rows.update(**change)
+                with self.assertRaises(pool.RecoveryRequired):
+                    pool.refresh_after_probe(rental, 419)
+                self.t.refresh_from_db()
+                self.assertEqual(self.t.handover["vmos"], slot.receipt)
+                self.assertEqual(rental.lease, slot.receipt)
+                self.assertFalse(rental.runner.vmos_transfer)
+                self.assertFalse(self.cloud.submissions)
+                transaction.set_rollback(True)
+
+    def test_unreadable_recovery_grant_prevents_eviction_or_replacement_purchase(self):
+        self.publish()
+        slot = self.idle_slot()
+        self.account(self.other, self.owner)
+        pending = self.queue(self.other)
+        PoolCredential.objects.filter(tenant=self.t).update(sealed=b"unreadable")
+        self.assertFalse(self.claim(self.offer))
+        pending.refresh_from_db()
+        self.assertEqual(pending.result, "incomplete")
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.device, slot.device)
+        self.assertEqual(self.t.handover["vmos"], slot.receipt)
+        self.assertEqual(PoolSlot.objects.get().tenant_id, self.t.pk)
+        self.assertFalse(self.cloud.submissions)
+
+    def test_paused_role_is_not_reclaimed_or_allowed_to_block_another_eligible_slot(self):
+        self.publish()
+        held = self.idle_slot()
+        self.t.pool["paused"] = True
+        self.t.save(update_fields=["handover"])
+        key = uuid4()
+        receipt = dict(held.receipt, order="dp" + key.hex, assigned="other-paid-handset")
+        available = PoolSlot.objects.create(pk=key, sponsor=self.u, state="idle", device=receipt["assigned"],
+                                            expires=held.expires, days=held.days, sku=held.sku, price=held.price,
+                                            template=held.template, receipt=receipt)
+        self.account(self.other, self.owner)
+        self.queue(self.other)
+        job, = self.claim(self.offer)
+        self.assertEqual(job.options["slot"], str(available.pk))
+        self.assertFalse(job.options["rentVmos"])
+        held.refresh_from_db()
+        self.assertEqual((held.state, held.tenant_id), ("idle", self.t.pk))
+
+    def test_ambiguous_original_receipt_stops_before_prepare(self):
+        self.publish()
+        slot = self.idle_slot()
+        slot.receipt.pop("restored")
+        slot.save(update_fields=["receipt"])
+        self.t.handover["vmos"] = slot.receipt
+        self.t.save(update_fields=["handover"])
+        pending = self.queue(self.t)
+        self.assertFalse(self.claim(self.offer))
+        pending.refresh_from_db()
+        self.assertEqual(pending.result, "incomplete")
+        slot.refresh_from_db()
+        self.assertEqual((slot.state, slot.tenant_id), ("idle", self.t.pk))
+        self.assertFalse(self.cloud.submissions)
+
+    def test_reuse_has_time_for_sync_but_not_a_full_restore(self):
+        self.publish()
+        for field in ("createTime", "signExpirationTime"):
+            self.cloud.created[field] -= 84_600_000  # 30 minutes remain.
+        slot, job, rental = self.reuse()
+        with self.assertRaises(pool.RecoveryRequired):
+            pool.refresh_after_probe(rental, 419)
+        self.assertEqual(rental.lease, slot.receipt)
+        self.assertFalse(self.cloud.submissions)
+
+    def test_refresh_lost_ack_quarantines_without_repeating_order_or_clone(self):
+        self.publish()
+        slot, job, rental = self.reuse()
+        self.assertTrue(pool.refresh_after_probe(rental, 419))
+        self.cloud.lost_restore = True
+        with self.assertRaises(InventoryError):
+            rental.prepare()
+        with self.assertRaises(SetupError):
+            rental.prepare()
+        dispatch.fail_pool(job.pk, job.execution)
+        slot.refresh_from_db()
+        self.assertEqual(slot.state, "quarantined")
+        self.assertTrue(slot.receipt["clone_sent"])
+        self.assertNotIn("restored", slot.receipt)
+        self.assertEqual([kind for kind, _ in self.cloud.submissions], ["clonePadBackup"])
+
     def test_cross_account_reuse_restores_current_backup_without_balance(self):
+        self.publish()
         slot = self.idle_slot()
         self.account(self.other, self.owner)
         self.queue(self.other)
@@ -79,6 +257,7 @@ class MasterAllocationTests(TestCase):
         runner = SimpleNamespace(stop=self.cloud.stop, job_id=job.pk, action=job.action, update=Mock())
         rental = Rental(job.tenant, runner, self.cloud)
         self.assertEqual((rental.lease["template"], rental.lease["generation"]), (slot.template, 2))
+        self.assertEqual((rental.lease["game_version"], rental.lease["version_code"]), ("4.2.0", 420))
         self.assertNotIn(self.cloud.backup, str(rental.lease))
         self.assertNotIn("verified", rental.lease)
         rental.prepare()
@@ -142,6 +321,7 @@ class MasterAllocationTests(TestCase):
         self.assertEqual(job.pk, pending.pk)
 
     def test_stale_quote_cannot_start_order_but_fresh_quote_can(self):
+        self.publish()
         self.account(self.t, self.u)
         pending = self.queue(self.t)
         self.assertFalse(self.claim(self.old_offer))
@@ -151,6 +331,7 @@ class MasterAllocationTests(TestCase):
         self.assertTrue(job.options["rentVmos"])
         lease = job.tenant.handover["vmos"]
         self.assertEqual((lease["template"], lease["generation"]), (self.offer["template"], 2))
+        self.assertEqual((lease["game_version"], lease["version_code"]), ("4.2.0", 420))
         self.assertFalse(self.cloud.submissions)
 
     def test_submitted_order_from_before_first_rotation_is_not_rewritten_or_repeated(self):

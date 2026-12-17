@@ -38,7 +38,8 @@ class TrialTest(TestCase):
     def post(self,name,**body):
         if name=="queryBackupBatch":
             pad = "source" if body["batchId"]=="batch" else "new"
-            return dict(taskStatus=2,successCount=1,items=[dict(status=2,padCode=pad,backupId="pinned")])
+            return dict(batchId=body["batchId"], taskStatus=2, successCount=1, failCount=0, deviceCount=1,
+                        items=[dict(status=2, padCode=pad, backupId="pinned")])
         if name=="userPadList":
             return self.existing + ([self.child] if self.allocated else [])
         if name=="createMoneyOrder":
@@ -62,6 +63,8 @@ class TrialTest(TestCase):
         self.timeout = True
         self.trial.provision(Mock())
         self.trial.lookup.assert_called_once()
+        self.assertEqual(self.trial.verify_backup.call_count, 2)
+        self.trial.verify_backup.assert_called_with(backup_id="pinned")
         self.assertEqual((self.state/"clone.batch").read_text(),"clone")
         with self.assertRaises(InventoryError):
             self.trial.provision(Mock())

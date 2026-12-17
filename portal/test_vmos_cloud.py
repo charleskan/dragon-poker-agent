@@ -60,7 +60,7 @@ class Offline(Client):
     def _request(self, *args):
         raise AssertionError("unexpected provider call")
 
-    def verify_backup(self, name):
+    def verify_backup(self, name=None, *, backup_id=None):
         return self.backup
 
     def day_offer(self):
@@ -439,6 +439,8 @@ class ConsoleTests(TestCase):
         runner.set_device = Mock()
         worker = VMOS(self.t, runner)
         args = SimpleNamespace(inspect_account=Mock())
+        self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker",
+                                    VMOS_CREDENTIALS=json.dumps({"backup": self.cloud.backup})))
         with patch.object(Client, "worker", return_value=self.cloud), \
                 patch("scripts.vmos_android.connect") as tunnel, patch.object(worker, "session", return_value=0):
             self.assertEqual(worker.run(args, runner.stop), 0)

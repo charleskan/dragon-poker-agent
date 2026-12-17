@@ -14,7 +14,6 @@ from scripts.vmos_preflight import load_keys
 STATE = Path("/trial")
 ORDER_FILE = STATE / "order.ref"
 ORDER = ORDER_FILE.read_text().strip() if ORDER_FILE.is_file() else ""
-MASTER = "Drapo-V08-Master-20261216-NoNotify"
 
 
 def require(value):
@@ -31,17 +30,28 @@ class Trial(Inventory):
     def lookup(self):
         return self._request("getOrderByCustomOrderNo","GET","customOrderNo="+ORDER)
 
+    def master_backup(self, pad, batch):
+        """The original pad and batch, never the newest label, identify the seed."""
+        require(pad and batch)
+        task = self.post("queryBackupBatch", batchId=batch)
+        require(isinstance(task, dict) and task.get("batchId") == batch
+                and all(type(task.get(field)) is int and task[field] == expected
+                        for field, expected in (("taskStatus", 2), ("deviceCount", 1),
+                                                ("successCount", 1), ("failCount", 0))))
+        items = task.get("items")
+        require(isinstance(items, list) and len(items) == 1)
+        item = items[0]
+        require(isinstance(item, dict) and type(item.get("status")) is int and item["status"] == 2
+                and item.get("padCode") == pad and item.get("backupId"))
+        require(self.verify_backup(backup_id=item["backupId"]) == item["backupId"])
+        return item
+
     def check(self):
         require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", ORDER))
         require(not (STATE/"order.lock").exists())
         master = (STATE/"v08pad").read_text().strip()
         batch = (STATE/"v08finalbatch").read_text().strip()
-        require(master and batch)
-        backup = self.verify_backup(MASTER)
-        task = self.post("queryBackupBatch", batchId=batch)
-        item, = task["items"]
-        require(task["taskStatus"] == 2 and task["successCount"] == 1 and
-                item["padCode"] == master and item["status"] == 2 and item["backupId"] == backup)
+        backup = self.master_backup(master, batch)["backupId"]
         devices = self.post("userPadList")
         self.prior = {d["padCode"] for d in devices}
         self.existing = {str(d["equipmentId"]) for d in devices}
@@ -108,8 +118,8 @@ class Trial(Inventory):
         backup = self.check()
         self.buy(report)
         self.ready()
-        require(self.verify_backup(MASTER) == backup)
-        report("正在將已關閉通知的母機備份還原至新機。")
+        require(self.verify_backup(backup_id=backup) == backup)
+        report("正在將已核對的母機備份還原至新機。")
         batch = self.post("clonePadBackup", vcPadBackupList=[{"backupId":backup}],
                           pads=[{"padCode":self.pad}])
         batch_id = str(batch["batchId"])

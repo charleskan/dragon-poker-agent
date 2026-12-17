@@ -10,7 +10,6 @@ from portal.master_provider import source_fingerprint
 from portal.vmos import device_key, require
 from scripts.vmos_handoff import Handoff, receipt
 from scripts.vmos_preflight import load_keys
-from scripts.vmos_trial import MASTER
 
 PROJECT = "drapo-prod-12345"
 NAME = "drapo-vmos-credentials"
@@ -38,19 +37,16 @@ def _master_receipt(proof):
 def with_master_source(config, proof):
     """Return a verified copy for the owner. No writes, secret rotation or repinning."""
     require(not os.getenv("DRAPO_COMPONENT") and not os.getenv("GITHUB_ACTIONS"))
-    pad, batch = _master_receipt(proof)
+    require(config.get("backup"))
     client = Handoff(config["access"], config["secret"])
-    require(client.verify_backup(MASTER) == config["backup"])
-    task = client.post("queryBackupBatch", batchId=batch)
-    require(isinstance(task, dict) and task.get("batchId") == batch
-            and all(type(task.get(field)) is int and task[field] == expected
-                    for field, expected in (("taskStatus", 2), ("deviceCount", 1),
-                                            ("successCount", 1), ("failCount", 0))))
-    items = task.get("items")
-    require(isinstance(items, list) and len(items) == 1)
-    item = items[0]
-    require(isinstance(item, dict) and item.get("status") == 2
-            and item.get("padCode") == pad and item.get("backupId") == config["backup"])
+    return _pinned_config(client, config, proof)
+
+
+def _pinned_config(client, config, proof):
+    pad, batch = _master_receipt(proof)
+    item = client.master_backup(pad, batch)
+    backup = item["backupId"]
+    require(config.get("backup", backup) == backup)
     rows = client.post("userPadList")
     require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows))
     matches = [r for r in rows if r.get("padCode") == pad]
@@ -63,13 +59,14 @@ def with_master_source(config, proof):
             and isinstance(config["imports"], list) and device_key(row) not in config["imports"])
     pin = source_fingerprint(row)
     require(config.get("masterSource", pin) == pin)
-    return dict(config, masterSource=pin)
+    return dict(config, backup=backup, masterSource=pin)
 
 
-def payload(keyfile, existing=None, proof=None):
+def payload(keyfile, existing=None, proof=None, bootstrap_name=None):
+    require(not os.getenv("DRAPO_COMPONENT") and not os.getenv("GITHUB_ACTIONS"))
+    require((proof is None) != (bootstrap_name is None))
     access, secret = load_keys(keyfile)
     client = Handoff(access, secret)
-    backup = client.verify_backup(MASTER)
     imports = []
     if existing:
         # Only the previously reconciled rental. Never enumerate unclaimed phones in the UI.
@@ -78,9 +75,11 @@ def payload(keyfile, existing=None, proof=None):
         child, = [r for r in client.post("userPadList") if r["padCode"] == client.pad]
         client.validate(child)
         imports.append(device_key(child))
-    config = dict(access=access, secret=secret, backup=backup, imports=imports)
+    config = dict(access=access, secret=secret, imports=imports)
     if proof is not None:
-        config = with_master_source(config, proof)
+        config = _pinned_config(client, config, proof)
+    else:
+        config["backup"] = client.verify_backup(bootstrap_name)
     return json.dumps(config).encode()
 
 
@@ -92,10 +91,10 @@ def cloud(*args, data=None):
     return result.stdout.strip()
 
 
-def install(keyfile, existing=None, proof=None):
+def install(keyfile, existing=None, proof=None, bootstrap_name=None):
     require(not os.getenv("DRAPO_COMPONENT") and not os.getenv("GITHUB_ACTIONS"))
     require(cloud("projects", "describe", PROJECT, "--format=value(projectNumber)") == b"481892049079")
-    body = payload(keyfile, existing, proof)
+    body = payload(keyfile, existing, proof, bootstrap_name)
     names = cloud("secrets", "list", "--format=value(name)").decode().splitlines()
     if NAME not in {name.split("/")[-1] for name in names}:
         cloud("secrets", "create", NAME, "--replication-policy=automatic")
@@ -110,9 +109,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--reconcile", type=Path, help="Private directory containing a reconciled handoff receipt")
-    parser.add_argument("--proof", type=Path, help="Original master receipt directory with v08pad and v08finalbatch")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--proof", type=Path, help="Original master receipt directory with v08pad and v08finalbatch")
+    source.add_argument("--bootstrap-name", help="Explicit seed label for legacy setup without a master source")
     args = parser.parse_args()
     try:
-        install(args.key_file, args.reconcile, args.proof)
+        install(args.key_file, args.reconcile, args.proof, args.bootstrap_name)
     except Exception:
         raise SystemExit("VMOS provisioning stopped. Check the pinned backup, receipt, IAM and versions.") from None

@@ -9,7 +9,7 @@ from django.test import SimpleTestCase
 
 from .provision import SetupError
 from .vmos import DayOffer, InventoryError
-from .vmos_runtime import Client, MASTER, Rental, fingerprint
+from .vmos_runtime import Client, Rental, fingerprint
 
 
 class MasterRuntime(SimpleTestCase):
@@ -37,13 +37,13 @@ class MasterRuntime(SimpleTestCase):
     def test_worker_reads_each_current_pin_lazily_without_changing_seed(self):
         self.active.assert_not_called()
         self.assertEqual(self.client.imports, {self.imported})
-        seed = dict(generation=0, name=MASTER, template=fingerprint("seed-id"))
+        seed = dict(generation=0, template=fingerprint("seed-id"))
         self.active.side_effect = [seed, self.image]
         self.client.verify_backup.side_effect = ["seed-id", "new-id"]
         self.assertEqual(self.client.offer()["template"], seed["template"])
         offer = self.client.offer()
         self.assertEqual(offer["template"], self.image["template"])
-        self.assertEqual(self.client.verify_backup.call_args_list, [call(MASTER), call("rotated")])
+        self.assertEqual(self.client.verify_backup.call_args_list, [call(backup_id="seed-id"), call("rotated")])
         self.assertEqual(self.client.backup, "seed-id")
         for private in ("new-id", "seed-id", "rotated"):
             self.assertNotIn(private, str(offer))
@@ -114,5 +114,5 @@ class MasterRuntime(SimpleTestCase):
         direct.verify_backup = Mock(return_value=direct.backup)
         direct.day_offer = self.client.day_offer
         self.assertEqual(direct.offer()["template"], fingerprint(direct.backup))
-        direct.verify_backup.assert_called_once_with(MASTER)
+        direct.verify_backup.assert_called_once_with(backup_id=direct.backup)
         self.active.assert_not_called()

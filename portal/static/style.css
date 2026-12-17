@@ -827,7 +827,7 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 #pool-master{display:grid;gap:12px;padding:15px;background:var(--wash);border-radius:12px}
 #pool-master .master-heading,#pool-master .master-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px 20px}
 #pool-master .master-heading{justify-content:space-between}
-#pool-master .master-meta>span{flex:1 1 auto}
+#pool-master .master-meta>span{flex:1 1 42%;min-width:0;overflow-wrap:anywhere}
 #pool-master .master-meta,#pool-master [role=status]{font-size:14px}
 #pool-master [role=status]:empty{display:none}
 .accounts .tenantcard .actions{margin-top:auto}

@@ -2,8 +2,10 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 
 from .accounts import audit
 from .http import Problem
@@ -16,20 +18,34 @@ SETUP = 2100
 DRAIN = 900
 
 
+class RecoveryRequired(Problem):
+    """Refuse an unsafe handoff before changing the original assignment."""
+
+    def __init__(self, message="未能核對原機或自動引繼授權，沒有還原或新租。請核對引繼資料。"):
+        super().__init__(message, 409)
+
+
 def restore_version():
     """Read under the dispatch lock. An empty version uses the original worker backup."""
-    image = MasterImage.objects.only("state", "current").filter(pk=1).first()
+    image = MasterImage.objects.only("state", "current", "update_required").filter(pk=1).first()
     if not image:
         return {}
-    if image.state in ("queued", "running"):
+    if image.update_required or image.state in ("queued", "running"):
         return None
     if image.current == {}:
         return {}
     if (not isinstance(image.current, dict) or not image.current.get("template")
             or type(image.current.get("generation")) is not int):
-        raise Problem("母機備份版本未能核對，暫時不能分配。", 409)
+        raise RecoveryRequired("母機備份版本未能核對，暫時不能分配。")
     # Never copy provider identifiers or other maintenance metadata into a lease.
-    return {"template": image.current["template"], "generation": image.current["generation"]}
+    version = {"template": image.current["template"], "generation": image.current["generation"]}
+    if "game_version" in image.current or "version_code" in image.current:
+        from .master_provider import valid_version
+        name, code = image.current.get("game_version"), image.current.get("version_code")
+        if not valid_version(name, code):
+            raise RecoveryRequired("母機遊戲版本未能核對，暫時不能分配。")
+        version.update(game_version=name, version_code=code)
+    return version
 
 
 def scope(t):
@@ -252,6 +268,93 @@ def retry_slot(t, user, *, lock=False):
         return matches[0]
 
 
+@sensitive_variables("values")
+def _can_transfer(t):
+    """The worker must still be able to open the grant for this exact account."""
+    from .identity import Identity
+    from .pool_secret import read
+
+    if (not t.enabled or t.removing or t.pool.get("paused") or not t.pool.get("automatic")
+            or not t.pool.get("saved") or not t.pool.get("grant")):
+        return False
+    try:
+        if t.pool.get("bound"):
+            if not t.signature:
+                return False
+            Identity(t.signature)
+        values = read(t)
+    except ValueError:
+        return False
+    if not isinstance(values, list):
+        return False
+    try:
+        return len(values) == 2 and all(isinstance(value, str) and value for value in values)
+    finally:
+        values.clear()
+
+
+def _closed_assignment(slot, t=None, *, retiring=False):
+    """Only a completed handoff can authorize overwriting a player's phone."""
+    lease = slot.receipt
+    if t and not (t.pool.get("shared") and t.pool.get("bound") and t.device == slot.device
+                  and t.handover.get("vmos") == lease):
+        return False
+    return (not slot.owner_id and slot.device and slot.expires and isinstance(lease, dict)
+            and not lease.get("imported") and not lease.get("retryFor")
+            and lease.get("assigned") == slot.device and lease.get("order") == "dp" + slot.pk.hex
+            and lease.get("template") == slot.template
+            and (retiring or lease.get("expires") == slot.expires.isoformat())
+            and lease.get("days") == slot.days and lease.get("price") == slot.price and lease.get("sku") == slot.sku
+            and lease.get("batch") and all(lease.get(key) is True for key in (
+                "submitted", "clone_sent", "restored", "transfer_sent", "transfer_confirmed", "verified")))
+
+
+def _idle_slot(slots, now, actor):
+    """Try eligible idle slots in order without disturbing a non-recoverable role."""
+    from django.contrib.auth.models import User
+
+    candidates = (slots.filter(state="idle", job=None, device__isnull=False,
+                               expires__gt=now + timedelta(seconds=SETUP))
+                  .filter(Q(receipt__imported__isnull=True) | Q(receipt__imported=False))
+                  .exclude(tenant_id__in=Job.objects.filter(active=True).values("tenant_id"))
+                  .order_by("updated", "id"))
+    unsafe = False
+    for slot in candidates:
+        previous = Tenant.objects.select_for_update().get(pk=slot.tenant_id) if slot.tenant_id else None
+        if previous and (previous.pool.get("paused") or previous.removing):
+            continue
+        if not _closed_assignment(slot, previous):
+            unsafe = True
+            continue
+        if not previous:
+            return slot
+        if (not operator(previous, User.objects.filter(pk=previous.pool.get("owner")).first())
+                or not _can_transfer(previous)):
+            unsafe = True
+            continue
+        detach(previous)
+        audit(actor, "已回收閒置位置，下一次引繼前須還原", previous)
+        return slot
+    if unsafe:
+        raise RecoveryRequired("閒置位置未能安全交接，沒有還原或新租。請聯絡管理員。")
+
+
+def _prepare_restore(t, slot, version):
+    # Keep only the paid order. The previous receipt stays pinned until the
+    # replacement closes, including a same-account DP upgrade on a paid phone.
+    lease = dict(order="dp" + slot.pk.hex, template=slot.template, days=slot.days,
+                 price=slot.price, sku=slot.sku)
+    if version:
+        slot.template = version["template"]
+        lease.update(version)
+    if slot.device:
+        lease.update(assigned=slot.device, expires=slot.expires.isoformat(), submitted=True)
+    t.handover["vmos"] = lease
+    t.device = slot.device
+    t.label = "VMOS · V08 · " + slot.pk.hex[:6]
+    update(t)
+
+
 def allocate(job, offer=None):
     """Called by the single dispatcher. Return False to wait without occupying a thread."""
     version = restore_version()
@@ -261,9 +364,16 @@ def allocate(job, offer=None):
     t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
     job.tenant = t
     slots = PoolSlot.objects.select_for_update().filter(owner_id=scope(t))
-    own = slots.filter(tenant=t, state="idle").first()
-    minimum = DRAIN if job.action == "run" else 1200
+    own = PoolSlot.objects.select_for_update().filter(tenant=t).first()
+    minimum = now + timedelta(seconds=DRAIN if job.action == "run" else 1200)
     pinned = job.options.get("sameSlot")
+    if not _can_transfer(t):
+        raise RecoveryRequired()
+    if own and (own.state != "idle" or own.job_id or not own.expires
+                or not _closed_assignment(own, t, retiring=own.expires <= minimum)):
+        raise RecoveryRequired()
+    if not own and (t.device or t.handover.get("vmos")):
+        raise RecoveryRequired()
     if pinned and job.action == "link":
         slot = slots.filter(pk=pinned, state="quarantined", job=None, tenant=None,
                             expires__gt=now + timedelta(seconds=SETUP)).first()
@@ -275,33 +385,17 @@ def allocate(job, offer=None):
         t.device, t.label = slot.device, "VMOS · V08 · " + slot.pk.hex[:6]
         t.handover.update(vmos=lease, started=True)
         update(t)
-    elif pinned and (not own or str(own.pk) != pinned or not t.pool.get("bound")
-                     or own.expires <= now + timedelta(seconds=minimum)):
+    elif pinned and (not own or str(own.pk) != pinned or own.expires <= minimum):
         raise Problem("原機不可用，沒有另行租機。", 409)
-    elif own and own.expires > now + timedelta(seconds=minimum) and t.pool.get("bound"):
+    elif own and own.expires > minimum:
         slot = own
-        if not (t.signature and t.device == slot.device and t.handover.get("vmos", {}).get("verified")):
-            raise Problem("角色狀態未確認。")
     else:
         if own:
             own.state, own.tenant = "retired", None
             own.save()
             detach(t)
             job.options["revision"] = t.revision
-        # Oldest idle lease first. Never take one with pending work of its own.
-        slot = (slots.filter(state="idle", job=None, device__isnull=False,
-                             expires__gt=now + timedelta(seconds=SETUP))
-                .filter(Q(receipt__imported__isnull=True) | Q(receipt__imported=False))
-                .exclude(tenant_id__in=Job.objects.filter(active=True).values("tenant_id"))
-                .order_by("updated", "id").first())
-        if slot and slot.tenant_id:
-            previous = Tenant.objects.select_for_update().get(pk=slot.tenant_id)
-            if not (previous.device == slot.device and previous.pool
-                    and scope(previous) == scope(t) and previous.handover.get("vmos", {}).get("verified")
-                    and not previous.handover["vmos"].get("imported")):
-                raise Problem("無法核對上次分配。")
-            detach(previous)
-            audit(job.actor, "已回收閒置位置，下一次引繼前須還原", previous)
+        slot = _idle_slot(slots, now, job.actor)
         if not slot and t.pool.get("automatic") and t.pool.get("saved"):
             # Only an authenticated worker quote can create a new order. Serialize
             # purchases until assignment, including when two jobs see the last dollar.
@@ -317,19 +411,7 @@ def allocate(job, offer=None):
                 job.detail.update(phase="waiting", message=WAIT)
                 job.save(update_fields=["detail", "options", "updated"])
             return False
-        # Only a fresh restore adopts a rotation. The previous receipt stays pinned
-        # until the replacement closes, even when a paid idle phone is reused.
-        lease = dict(order="dp" + slot.pk.hex, template=slot.template, days=slot.days,
-                     price=slot.price, sku=slot.sku)
-        if version:
-            slot.template = version["template"]
-            lease.update(version)
-        if slot.device:
-            lease.update(assigned=slot.device, expires=slot.expires.isoformat(), submitted=True)
-        t.handover["vmos"] = lease
-        t.device = slot.device
-        t.label = "VMOS · V08 · " + slot.pk.hex[:6]
-        update(t)
+        _prepare_restore(t, slot, version)
     slot.state, slot.job, slot.tenant = "busy", job, t
     slot.save()
     job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device,
@@ -337,6 +419,57 @@ def allocate(job, offer=None):
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
     event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
     audit(job.actor, "接續原機，禁止新租及還原" if pinned else event, t, slot.pk.hex[:6])
+    return True
+
+
+def refresh_after_probe(rental, installed_code):
+    """Convert one verified reuse to a fresh restore after a live DP version check.
+
+    The caller probes the original phone and closes ADB first. Queue admission,
+    job authority, handoff and recovery are checked again before retiring its lease.
+    The provider restore still goes through Rental.prepare outside the transaction.
+    """
+    from .dispatch import lock
+
+    runner = rental.runner
+    with transaction.atomic():
+        lock()
+        version = restore_version()
+        if version is None:
+            raise RecoveryRequired("母機備份待更新，已保留原機。")
+        if "version_code" not in version:
+            return False
+        if type(installed_code) is not int or not 0 < installed_code <= 2_147_483_647:
+            raise RecoveryRequired("未能核對原機遊戲版本，沒有還原。")
+        if installed_code >= version["version_code"]:
+            return False
+        t = Tenant.objects.select_for_update().get(pk=rental.t.pk)
+        job = (Job.objects.select_for_update(of=("self",)).select_related("actor")
+               .filter(pk=runner.job_id, tenant=t, action=runner.action,
+                       active=True, result="running", stop="", command="").first())
+        if getattr(runner, "same_slot", None) or (job and job.options.get("sameSlot")):
+            raise RecoveryRequired("本次只獲授權接續原機，沒有還原或新租。")
+        if (not job or job.action not in ("sync", "run", "events")
+                or not job.execution or job.execution != getattr(runner, "execution", None)
+                or rental.stop.is_set() or rental.just_restored or not granted(t, job)
+                or job.options.get("rentVmos") is not False or job.options.get("vmosTransfer") is not False
+                or job.options.get("revision") != t.revision or t.revision != rental.t.revision
+                or t.device != rental.t.device or t.handover.get("vmos") != rental.lease
+                or t.device in rental.client.imports):
+            raise RecoveryRequired("原機任務或授權已變更，沒有還原。")
+        slot = PoolSlot.objects.select_for_update().filter(state="busy", job=job, tenant=t).first()
+        if (not slot or str(slot.pk) != job.options.get("slot") or not _closed_assignment(slot, t)
+                or not _can_transfer(t)):
+            raise RecoveryRequired()
+        if slot.expires <= timezone.now() + timedelta(seconds=SETUP):
+            raise RecoveryRequired("原機租期不足以完成還原及引繼，沒有還原或新租。")
+        _prepare_restore(t, slot, version)
+        slot.save(update_fields=["template", "updated"])
+        job.options.update(revision=t.revision, vmosTransfer=True, vmosDownload=True)
+        job.save(update_fields=["options", "updated"])
+        audit(job.actor, "原機遊戲版本較舊，須還原母機備份並重新引繼", t, slot.pk.hex[:6])
+    rental.t.handover, rental.t.revision = t.handover, t.revision
+    runner.vmos_transfer = runner.vmos_download = True
     return True
 
 

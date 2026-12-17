@@ -168,7 +168,7 @@ function vmosPrompt(g){
   return `<section class="panel onboarding"><div><h2>${e(g.character)} · VMOS 香港 V08</h2>
     <p>${e(expired?'這部裝置的租期已結束。':blocked||g.canLink?notes[status]:'等待指定持有人完成角色綁定。')}</p>
     <small>${e(vmosTime(g))} · 請在租期結束前安排角色轉出</small></div>
-    ${g.canLink&&!blocked?button('link',status==='new'?'核對日租安排':status==='existing'?'接回原機':'繼續原工作','link','primary'):''}
+    ${g.canLink&&!blocked?button('link',status==='new'?'核對日租安排':status==='existing'?'接回原機':'繼續原工作','link','primary',taskAttrs(g)):''}
     ${grantStatus(g)}${blocked?vmosLink():''}</section>`
 }
 async function vmosSetup(t){
@@ -819,11 +819,14 @@ function showPool(summary){
 
 const masterForms=new WeakMap()
 const masterStates={idle:'可更新',queued:'排隊中',running:'更新中',ready:'已啟用',failed:'更新失敗',review:'待核對',cleanup_pending:'待清理舊備份'}
-const masterSteps={drain:'等候現有工作完成',verify:'核對母機及備份',calculate:'估算備份容量',submitting:'提交備份',
-  backup:'建立備份',publish:'驗證並切換備份',cleanup:'清理上一份備份',done:'完成',source:'核對來源',interrupted:'工作中斷',blocked:'暫時無法更新'}
+const masterSteps={drain:'等候現有工作完成',verify:'核對母機及備份',version:'核對遊戲版本',calculate:'估算備份容量',submitting:'提交備份',
+  backup:'建立備份',publish:'驗證並啟用備份',cleanup:'清理更早的備份',done:'完成',source:'核對來源',interrupted:'工作中斷',blocked:'暫時無法更新',
+  outdated:'遊戲版本過舊',changed_version:'無法核對備份的遊戲版本'}
+const masterGeneration=n=>n?'第 '+number(n)+' 版':'初始備份'
+const masterGame=(version,code)=>version?`${e(version)}${Number.isSafeInteger(code)?'（'+code+'）':''}`:'未記錄'
 function masterAction(m){
   if(!Number.isSafeInteger(m?.revision)||m.revision<0)return ''
-  if(m.state==='review'&&m.step==='missing_batch')return 'abandon'
+  if(m.state==='review'&&['missing_batch','changed_version'].includes(m.step))return 'abandon'
   if(['review','cleanup_pending'].includes(m.state))return 'resume'
   return ['idle','ready','failed'].includes(m.state)?'update':''
 }
@@ -836,16 +839,25 @@ function paintMaster(form,summary,remaining){
   const action=masterAction(m),busy=['queued','running'].includes(m.state)
   const abandon=action==='abandon'
   const label=abandon?'放棄本次更新':action==='resume'?(m.state==='cleanup_pending'?'繼續清理舊備份':'繼續核對備份'):'更新母機備份'
-  const tone=m.state==='ready'?'mint':busy?'blue':m.state==='idle'?'':'amber'
+  const blocked=m.updateRequired&&['idle','ready'].includes(m.state)
+  const tone=blocked?'amber':m.state==='ready'?'mint':busy?'blue':m.state==='idle'?'':'amber'
   const step=Object.hasOwn(masterSteps,m.step)?masterSteps[m.step]:''
-  const generation=m.generation?'第 '+number(m.generation)+' 版':'初始備份'
+  const previous=Number.isSafeInteger(m.previousGeneration)&&m.previousGeneration>=0
+  const instruction=busy?'備份期間請勿操作母機。':action==='update'?'請先更新母機上的 Dragon Poker，再發布備份。':''
+  const required=Number.isSafeInteger(m.blockedVersion)?'版本代碼須高於 '+m.blockedVersion+'。':''
   masterForms.set(form,summary)
   box.dataset.masterState=m.state
   box.dataset.masterGeneration=m.generation
-  box.innerHTML=`<div class="master-heading"><h3>Master 備份</h3>${badge(masterStates[m.state],tone)}</div>
-    <div class="master-meta"><span><small>目前版本</small><b>${generation}</b></span>
-      <span><small>更新時間</small><b>${m.updated?e(date(m.updated,true)):'尚未更新'}</b></span></div>
-    <div role="status">${step?`<b>${e(step)}</b>`:''}${m.message?`<p>${e(m.message)}</p>`:''}</div>
+  box.innerHTML=`<div class="master-heading"><h3>Master 備份</h3>${badge(blocked?'需更新遊戲':masterStates[m.state],tone)}</div>
+    <div class="master-meta">
+      <span><small>目前備份</small><b>${masterGeneration(m.generation)}</b></span>
+      <span><small>Dragon Poker（版本代碼）</small><b>${masterGame(m.gameVersion,m.versionCode)}</b></span>
+      <span><small>保留的上一版</small><b>${previous?masterGeneration(m.previousGeneration):'尚無'}</b>
+        ${previous?`<small>Dragon Poker ${masterGame(m.previousGameVersion,m.previousVersionCode)}</small>`:''}</span>
+      <span><small>更新時間</small><b>${m.updated?e(date(m.updated,true)):'尚未更新'}</b></span>
+    </div>
+    ${m.updateRequired?hint('已暫停新的 VMOS 遊戲任務。'+instruction+required,'warn'):''}
+    <div role="status">${!blocked&&step?`<b>${e(step)}</b>`:''}${!blocked&&m.message?`<p>${e(m.message)}</p>`:''}</div>
     ${button('master-'+(action||'update'),label,abandon?'close':'refresh',abandon?'danger wide':'wide',dis(!action))}
     ${busy?'<small data-master-poll>自動更新進度，關閉視窗不會中斷工作。</small>':''}`
   if(!busy)return
@@ -868,7 +880,8 @@ function confirmMaster(b){
   const summary=masterForms.get(b.form),m=summary?.master,action=masterAction(m)
   if(!store.cloud||!isAdmin()||!b.isConnected||!action||b.dataset.act!=='master-'+action)return
   if(action==='abandon'){
-    popup('放棄本次更新',`<p>未收到備份批次編號。放棄後會繼續使用原有備份，Drapo 不會更改 VMOS 上的資料，也不會自動重試。</p>
+    const reason=m.step==='changed_version'?'遊戲版本記錄缺失、與母機不符或版本過舊，無法啟用此批次。':'未收到備份批次編號。'
+    popup('放棄本次更新',`<p>${reason}放棄後保留原有備份，Drapo 不會更改 VMOS 上的資料，也不會自動重試。</p>
       ${hint('若本次上傳已建立額外備份，請自行在 VMOS 核對及清理。','warn')}
       <label class="tick"><input name="confirmed" type="checkbox" required>
         我已在 VMOS 手動核對這部母機本次備份的上傳狀態，確認放棄本次更新。</label>`,
@@ -878,12 +891,14 @@ function confirmMaster(b){
   }
   const resume=action==='resume',cleanup=m.state==='cleanup_pending'
   const title=cleanup?'繼續清理舊備份':resume?'繼續核對備份':'更新母機備份'
-  const detail=cleanup?'新備份已啟用。這次只會繼續核對及清理上一份受管備份。':
-    (resume?'系統會繼續核對上次建立的備份。':'系統會從指定母機建立新備份。')+'驗證成功後才會切換版本，並只刪除上一份由 Drapo 管理的備份。'
+  const detail=cleanup?'新備份已啟用。系統會保留上一版，只清理更早由 Drapo 管理的備份。':
+    (resume?'系統會繼續核對上一次的備份，不會再建立一份。':'系統會等現有任務完成，從指定母機建立新備份。')+'核對遊戲版本及備份後才會啟用，保留上一版，只清理更早由 Drapo 管理的備份。'
+  const confirm=cleanup?'我已核對目前及保留的備份，確認繼續清理。':
+    '我已在指定母機更新 Dragon Poker。遊戲已清除資料或從未啟動，沒有玩家登入或引繼資料，通知提示已停用。母機已開機且在線。'
   popup(title,`<p>${e(detail)}</p>
-    ${hint('新版本只用於之後的還原，不影響已開始的還原或正在使用的遊戲帳號。')}
+    ${cleanup?'':hint('備份期間請勿操作母機。共用機會在下次派發任務時核對版本，需要時才還原及重新引繼。')}
     <label class="tick"><input name="confirmed" type="checkbox" required>
-      我已在指定的可信母機上更新 Dragon Poker，未啟動或初始化遊戲，也未登入任何玩家帳號。母機已開機、在線且可用。</label>`,
+      ${e(confirm)}</label>`,
     resume?'確認繼續':'確認更新','pool-master','',{revision:m.revision})
   masterForms.set($('#dialog-form'),summary)
 }

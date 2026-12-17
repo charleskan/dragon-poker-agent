@@ -18,7 +18,7 @@ const actions={credentials:'保存引繼資料',preview:'試跑',run:'刷關',sy
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
 const phases={saved:'已保存',queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
   results:'結算中',returned:'回到選單',preview:'檢查路線',role:'核對角色名牌',transfer:'遊戲引繼',discover:'掃描活動'}
-const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,tab:null,choice:null,filter:'normal',invite:'',logFilter:'all'}
+const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,updateRequired:false,tab:null,choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
 let pending=null,elapsedTimer,modalBusy=false,reconnectTimer,reconnectCount=0,changingAccount=false
 const isAdmin=()=>store.u?.role==='admin'
@@ -33,13 +33,28 @@ const badge=(label,style='')=>`<span class="badge ${style}">${e(label)}</span>`
 const iconBtn=(act,icon,text,extra='')=>`<button type="button" class="iconbtn" data-act="${act}" aria-label="${e(text)}" title="${e(text)}" ${extra}>${ico(icon)}</button>`
 const button=(act,title,icon,cls='',attrs='')=>`<button type="button" data-act="${act}" class="btn ${cls}" ${attrs}>${icon?ico(icon,17):''}${e(title)}</button>`
 const label=(title,control,desc='')=>`<label class="input"><span>${e(title)}</span>${control}${desc?`<small>${e(desc)}</small>`:''}</label>`
-const btnSubmit=(title,icon='check',cls='primary')=>`<button class="btn ${cls}" type="submit">${ico(icon,17)}${e(title)}</button>`
+const btnSubmit=(title,icon='check',cls='primary',attrs='')=>`<button class="btn ${cls}" type="submit" ${attrs}>${ico(icon,17)}${e(title)}</button>`
 const sel=(v,s)=>v===s?'selected':''
 const dis=v=>v?'disabled':''
 const pick=(k,v)=>`data-${k}="${e(v)}"`
 const hint=(text,tone='')=>`<p class="note ${tone}">${ico('info',17)}<span>${e(text)}</span></p>`
 const cardHead=(title,rest='')=>`<div class="section-head"><h2>${e(title)}</h2>${rest}</div>`
 const navLink=(to,title)=>`<button type="button" class="txtlink" data-act="tab" data-tab="${to}">${e(title)}${ico('next',14)}</button>`
+
+// Player views hide provider. Only VMOS exposes canTransfer, even when it is false.
+const usesVmos=g=>store.cloud&&g&&(g.provider?g.provider==='vmos':g.pooled||'canTransfer' in g)
+const updateMessage='Dragon Poker 需要更新，受影響的帳號暫停提交新任務。已排隊的任務會在更新後繼續。'
+function taskAttrs(g,disabled=false){
+  if(disabled||!usesVmos(g))return dis(disabled)
+  return 'data-game-task '+dis(store.updateRequired)
+}
+function checkGameUpdate(g){
+  if(store.updateRequired&&usesVmos(g))throw new Error(updateMessage)
+}
+function updateNotice(){
+  const admin=isAdmin()?'請到「管理 → 租戶管理 → 裝置池」查看母機備份。':''
+  return `<div class="banner" role="status" data-update-notice ${store.updateRequired?'':'hidden'}>${ico('info',17)}<span>${e(updateMessage+admin)}</span></div>`
+}
 
 function cleanText(value,fallback=''){
   if(!value)return fallback
@@ -81,10 +96,12 @@ function popup(title,content,submit='',action='',size='',g=current()){
   dismiss()
   modal.className=size
   const removal=action==='remove-tenant'||action==='remove-account'
+  const startsGame=['recover-sync','recover-grass','paid-link'].includes(action)&&usesVmos(g)
+  const submitButton=removal?btnSubmit(submit,'close','danger'):btnSubmit(submit,action==='confirm'?'play':'check','primary',startsGame?taskAttrs(g):'')
   modal.innerHTML=`<form id="dialog-form" data-form="${action}" data-tid="${e(g?.id)}" data-rev="${e(g?.revision)}">
     <div class="modalhead"><h2 id="modal-title">${e(title)}</h2>${iconBtn('dismiss','close','關閉')}</div>
-    <div class="modalbody">${content}<div class="errorbox" role="alert" hidden></div></div>
-    ${submit?`<div class="modalfoot">${button('dismiss','取消',null,'quiet')}${removal?btnSubmit(submit,'close','danger'):btnSubmit(submit,action==='confirm'?'play':'check')}</div>`:''}</form>`
+    <div class="modalbody">${startsGame?updateNotice():''}${content}<div class="errorbox" role="alert" hidden></div></div>
+    ${submit?`<div class="modalfoot">${button('dismiss','取消',null,'quiet')}${submitButton}</div>`:''}</form>`
   modal.showModal()
   const auto=modal.querySelector('[autofocus]')
   if(auto)auto.focus()
@@ -102,7 +119,7 @@ function reset(){
   $('#toast').textContent=''
   launching=loadingAdmin=null
   disconnected=false
-  Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:null,logFilter:'all'})
+  Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:null,logFilter:'all',updateRequired:false})
   root.replaceChildren()
 }
 async function api(url,body){
@@ -200,7 +217,7 @@ async function enter(tid=current()?.id,tab=store.tab,opts={}){
   dismiss()
   // Never show another game's launch form after losing access to the selected account.
   if(store.cloud&&accountPage(tab)&&(!info.detail||tid&&tid!==info.detail.id))tab='accounts'
-  Object.assign(store,{games:info.games,mcpEndpoint:info.mcpEndpoint||'',billing:info.billing,admin:null,tab:safeTab(tab)})
+  Object.assign(store,{games:info.games,mcpEndpoint:info.mcpEndpoint||'',billing:info.billing,admin:null,tab:safeTab(tab),updateRequired:!!info.updateRequired})
   setDetail(info.detail,opts)
   render()
   connect()
@@ -341,6 +358,13 @@ function same(a,b){return JSON.stringify(a)===JSON.stringify(b)}
 async function applySnapshot(data,source){
   const g=current()
   const {games,selected,progress:info}=data
+  const updateChanged=typeof data.updateRequired==='boolean'&&store.updateRequired!==data.updateRequired
+  if(updateChanged){
+    // Preserve unsent private fields and leave unrelated disabled controls alone.
+    store.updateRequired=data.updateRequired
+    for(const el of $$('[data-update-notice]'))el.hidden=!store.updateRequired
+    for(const el of $$('[data-game-task]'))el.disabled=store.updateRequired
+  }
   const cardsChanged=!same(games,store.games)
   const removed=cardsChanged&&store.games.find(t=>t.removing&&!games.some(card=>card.id===t.id))
   if(removed)showToast(isAdmin()&&!removed.personal?'已移除租戶。':'已移除遊戲帳號。')
@@ -411,7 +435,7 @@ async function applySnapshot(data,source){
     if(canTransfer(g,j.job)&&pending&&!pending.inflight)deliver(pending).catch(message)
   }
   if(listOpen)tenantSwitcher()
-  if(cardsChanged&&['accounts','tenants'].includes(store.tab)&&!switched)render()
+  if(!switched&&(cardsChanged&&['accounts','tenants'].includes(store.tab)||updateChanged&&store.tab==='accounts'))render()
   if(cardsChanged&&!!$('.character')&&!!$('button.character')!==(games.length>1))$('.character').outerHTML=identity(g)
 }
 window.addEventListener('pagehide',()=>{disconnect();clearTransfer();dismiss()})
@@ -515,6 +539,7 @@ async function prepareTransfer(form){
   const g=current(),{tid,job}=form.dataset
   const save=!!g?.pooled
   if(g?.id!==tid||!store.cloud||(save?!g.poolOwner:!g.canLink||!g.canTransfer)||(job?!canTransfer(g,job):g.active))return
+  if(!save&&!job)checkGameUpdate(g)
   if(save&&Number(form.dataset.rev)!==g.revision)throw new Error('帳號已更新，請重新開啟表單。')
   const item=await sealTransfer(form)
   if(pending||g!==current()||!form.isConnected||g.removing||
@@ -595,6 +620,7 @@ async function checkRole(g,job){
 async function launch(action,revision=current().revision,form=null,item=null){
   const g=current()
   if(!g||g.removing||(action==='credentials'?!g.poolOwner:!g.canOperate)||g.active||launching||action==='link'&&!g.canLink)return
+  if(['link','run','sync','events'].includes(action))checkGameUpdate(g)
   const play=['run','preview'].includes(action)
   const nonce=form?.get('nonce')||crypto.randomUUID()
   const body={...(play?store.choice:{}),action,revision,nonce,confirmed:['credentials','run','sync','link','events'].includes(action)}
@@ -725,6 +751,7 @@ async function submitForm(form){
   }
   if(op==='recover-sync'||op==='recover-grass'){
     if(current()?.id!==tid||!current().paused||!current().recoverable)return
+    checkGameUpdate(current())
     const run=op==='recover-grass'
     await api(path(tid,'launch'),{action:run?'run':'sync',revision,nonce:d.nonce,recover:true,confirmed:true,
       ...(run?{id:'grass',count:1,sp:'off'}:{})})

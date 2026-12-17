@@ -5,7 +5,7 @@ from unittest.mock import Mock, call, patch
 
 from django.test import SimpleTestCase
 
-from .master_provider import MasterProvider, source_fingerprint
+from .master_provider import MasterProvider, game_version, source_fingerprint
 from .test_vmos_cloud import pad
 from .vmos import InventoryError, device_key
 from .vmos_runtime import Client
@@ -50,6 +50,31 @@ class MasterProviderTests(SimpleTestCase):
             self.request.return_value = [renewed, other]
             with self.assertRaises(InventoryError):
                 self.provider.source(self.pin)
+
+    def test_installed_game_version_is_scoped_to_one_pad_and_one_ready_package(self):
+        game = dict(packageName="jp.co.asobism.drapoker", versionName="7.23.5", versionCode=321, appState=0)
+        phone = dict(padCode="master", apps=[dict(packageName="other"), game])
+        self.request.return_value = [phone]
+        self.assertEqual(game_version(self.client_mock, "master"), ("7.23.5", 321))
+        self.request.assert_called_once_with("listInstalledApp", "POST", '{"padCodes":["master"]}')
+        self.request.return_value = [dict(phone, apps=[dict(game, versionCode="321")])]
+        self.assertEqual(game_version(self.client_mock, "master"), ("7.23.5", 321))
+        for result in (None, [], [phone, phone], [dict(phone, padCode="other")],
+                       [dict(phone, apps=[game, game])], [dict(phone, apps=[])]):
+            self.request.return_value = result
+            with self.subTest(result=result), self.assertRaises(InventoryError):
+                game_version(self.client_mock, "master")
+        for invalid in (dict(versionName="private"), dict(versionName=None), dict(versionCode=-1),
+                        dict(versionCode=0), dict(versionCode=True), dict(versionCode="1.2.3"),
+                        dict(versionCode=2 ** 31), dict(appState=1), dict(appState=False),
+                        dict(packageName="jp.co.asobism.drapoker.demo")):
+            self.request.return_value = [dict(phone, apps=[dict(game, **invalid)])]
+            with self.subTest(invalid=invalid), self.assertRaises(InventoryError):
+                game_version(self.client_mock, "master")
+        self.request.reset_mock()
+        with patch.dict(os.environ, DRAPO_COMPONENT="web"), self.assertRaises(InventoryError):
+            game_version(self.client_mock, "master")
+        self.request.assert_not_called()
 
     def test_invalid_or_assigned_sources_are_never_selected(self):
         for field, value in dict(userId=2, padCode="child", equipmentId="other", countryCode="JP",

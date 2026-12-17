@@ -15,7 +15,9 @@ from .tests import fixtures, send
 POOL = "/api/admin/pool"
 MASTER = POOL + "/master"
 UPDATE = dict(action="update", revision=0, confirmed=True)
-KEYS = {"generation", "state", "step", "revision", "updated", "message"}
+RELEASE = {"gameVersion", "versionCode", "previousGeneration", "previousGameVersion",
+           "previousVersionCode", "blockedVersion"}
+KEYS = {"generation", "state", "step", "revision", "updated", "message", "updateRequired"} | RELEASE
 
 
 @override_settings(CLOUD=True, LOCAL=False)
@@ -30,6 +32,8 @@ class MasterApi(TestCase):
             initial = self.admin.get(POOL).json()["master"]
             check.assert_called_once_with()
         self.assertEqual(set(initial), KEYS)
+        self.assertFalse(initial["updateRequired"])
+        self.assertTrue(all(initial[field] is None for field in RELEASE))
         self.assertEqual((initial["generation"], initial["state"], initial["revision"], initial["updated"]),
                          (0, "idle", 0, None))
         self.assertFalse(MasterImage.objects.exists())
@@ -75,7 +79,8 @@ class MasterApi(TestCase):
         for data in (*missing, dict(UPDATE, action="delete"), dict(UPDATE, action=[]),
                      dict(UPDATE, revision=False), dict(UPDATE, revision="0"),
                      dict(UPDATE, confirmed=1), dict(UPDATE, confirmed=False),
-                     dict(UPDATE, padCode="private-input"), dict(UPDATE, backupId="private-input")):
+                     dict(UPDATE, padCode="private-input"), dict(UPDATE, backupId="private-input"),
+                     dict(UPDATE, gameVersion="7.25.0"), dict(UPDATE, versionCode=700)):
             with self.subTest(data=data):
                 response = send(self.admin, MASTER, data)
                 self.assertEqual(response.status_code, 400)
@@ -98,18 +103,33 @@ class MasterApi(TestCase):
             self.assertTrue(status["message"])
             self.assertNotIn("private", str(status))
             self.assertNotIn(self.owner.username, str(status))
-        MasterImage.objects.update(state="private-error", step="private-note", current={"generation": "private-id"})
+        MasterImage.objects.update(state="private-error", step="private-note", current={"generation": "private-id"},
+                                   previous=dict(generation=3, game_version="private", version_code=10))
         response = self.admin.get(POOL)
         self.assertNotIn(b"private", response.content)
         self.assertEqual(response.json()["master"]["generation"], 0)
+
+    def test_overview_reports_only_active_and_retained_versions_and_gate(self):
+        MasterImage.objects.create(
+            state="ready", step="done", update_required=True, blocked_version=311,
+            current=dict(generation=3, name="private-new", game_version="7.23.0", version_code=311),
+            previous=dict(generation=2, proof="private-old", game_version="7.22.1", version_code=310),
+            cleanup=dict(generation=1, name="private-delete"))
+        release = self.admin.get(POOL).json()["master"]
+        self.assertEqual({k: release[k] for k in RELEASE}, dict(gameVersion="7.23.0", versionCode=311,
+                         previousGeneration=2, previousGameVersion="7.22.1", previousVersionCode=310,
+                         blockedVersion=311))
+        self.assertTrue(release["updateRequired"])
+        self.assertNotIn("private", str(release))
+        MasterImage.objects.update(previous={"generation": 0})
+        self.assertEqual(self.admin.get(POOL).json()["master"]["previousGeneration"], 0)
 
     def test_stale_revision_or_incompatible_action_preserves_pending_record(self):
         row = MasterImage.objects.create(revision=2, pending={"batch": "private-batch"})
         for state in ("idle", "queued", "running", "ready", "failed", "review", "cleanup_pending"):
             MasterImage.objects.update(state=state)
             for action in ("update", "resume"):
-                if (action == "update" and state in ("idle", "ready", "failed") or
-                        action == "resume" and state in ("review", "cleanup_pending")):
+                if action == "resume" and state == "review":
                     continue
                 with self.subTest(action=action, state=state):
                     self.assertEqual(send(self.admin, MASTER, dict(UPDATE, action=action, revision=2)).status_code, 409)
@@ -129,6 +149,7 @@ class MasterApi(TestCase):
                 ("ready", "update", {}, {})):
             with self.subTest(state=state):
                 row.state, row.execution, row.pending, row.previous = state, "private-worker", pending, previous
+                row.cleanup = {}
                 row.save()
                 before = row.revision
                 response = send(self.admin, MASTER, dict(UPDATE, action=action, revision=before))
@@ -138,6 +159,7 @@ class MasterApi(TestCase):
                 self.assertEqual((row.revision, row.state, row.step, row.execution), (before + 1, "queued", "drain", ""))
                 self.assertEqual(row.current, dict(generation=3, id="private-current"))
                 self.assertEqual(row.previous, previous)
+                self.assertEqual(row.cleanup, {"legacy": True} if state == "cleanup_pending" else {})
                 self.assertEqual(row.pending, pending if action == "resume" else {})
         self.assertEqual(Audit.objects.count(), 4)
         for audit in Audit.objects.all():
@@ -155,6 +177,17 @@ class MasterApi(TestCase):
         self.assertEqual(send(self.admin, MASTER, command).status_code, 409)
         row.refresh_from_db()
         self.assertEqual((row.current, row.state, row.pending), (current, "ready", {}))
+        self.invoke.assert_not_called()
+
+    def test_abandon_unverifiable_batch_preserves_retention_and_gate(self):
+        current, previous = dict(generation=4), dict(generation=3)
+        row = MasterImage.objects.create(state="review", step="changed_version", pending={"batch": "private"},
+                                         current=current, previous=previous, update_required=True, blocked_version=311)
+        self.assertEqual(send(self.admin, MASTER, dict(UPDATE, action="resume")).status_code, 409)
+        self.assertEqual(send(self.admin, MASTER, dict(UPDATE, action="abandon")).status_code, 200)
+        row.refresh_from_db()
+        self.assertEqual((row.state, row.current, row.previous, row.pending), ("ready", current, previous, {}))
+        self.assertEqual((row.update_required, row.blocked_version), (True, 311))
         self.invoke.assert_not_called()
 
     def test_resume_needs_prior_work(self):

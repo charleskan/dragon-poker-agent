@@ -22,7 +22,6 @@ from .provision import ACCESS, SetupError
 from .vmos import Inventory, InventoryError, device_key, require
 from .vmos_access import PRICE, authorized
 
-MASTER = "Drapo-V08-Master-20261216-NoNotify"
 SKU = 13
 UNSURE = "未能核對 VMOS 原訂單。請稍後重試，只會查詢同一筆訂單。"
 RESTORE = "VMOS 還原結果未明，請在 VMOSCloud 核對原批次。系統不會再次覆寫手機。"
@@ -81,19 +80,20 @@ class Client(Inventory):
         return self._request("getOrderByCustomOrderNo", "GET", "customOrderNo=" + order)
 
     def _verified_backup(self, lease=None):
-        """Read the worker's current pin at the point of use. Never replace the seed."""
+        """Resolve the authoritative ID on every quote and clone, without a fallback."""
         if self._use_active_image:
             from .master import active_image
             image = active_image()
-            require(isinstance(image, dict))
+            require(isinstance(image, dict) and type(image.get("generation")) is int and image["generation"] >= 0)
+            seed = image["generation"] == 0
             name, template = image.get("name"), image.get("template")
-            require(isinstance(name, str) and name and isinstance(template, str)
+            require((seed or isinstance(name, str) and name) and isinstance(template, str)
                     and re.fullmatch("[0-9a-f]{64}", template))
         else:
-            name, template = MASTER, fingerprint(self.backup)
+            seed, template = True, fingerprint(self.backup)
         if lease is not None:
             require(lease.get("template") == template)
-        key = self.verify_backup(name)
+        key = self.verify_backup(backup_id=self.backup) if seed else self.verify_backup(name)
         require(fingerprint(key) == template)
         return key, template
 
@@ -188,6 +188,14 @@ class Rental:
         from .imports import occupied
 
         with transaction.atomic():
+            if any(changes.get(k) for k in ("submitted", "clone_sent", "transfer_sent")):
+                from . import dispatch
+                from .models import MasterImage
+                dispatch.lock()
+                if MasterImage.blocked():
+                    if changes.get("submitted"):
+                        self.runner.pool_unavailable = True
+                    raise SetupError(dispatch.UPDATE_REQUIRED)
             t = Tenant.objects.select_for_update().get(pk=self.t.pk)
             job = Job.objects.select_for_update(of=("self",)).select_related("actor").get(
                 pk=self.runner.job_id, tenant=t)
@@ -206,9 +214,7 @@ class Rental:
                 if changes.get(marker) and (lease.get(marker) or not lease.get("restored")
                                             or job.options.get(permission) is not True):
                     raise SetupError(ACCESS)
-            if changes.get("play_update_sent"):
-                require(t.pool and lease.get("restored") and lease.get("transfer_confirmed")
-                        and not lease.get("play_update_sent") and job.options.get("vmosDownload") is True)
+            require("play_update_sent" not in changes)
             if t.pool:
                 from .models import PoolSlot
                 slot = PoolSlot.objects.select_for_update().get(pk=job.options["slot"], state="busy",
@@ -431,8 +437,39 @@ class VMOS:
         self.runner.set_device("leased" if item.get("status") == 1 else "unknown")
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
+    def prepare_image(self, rental):
+        """Check a bound phone before changing a paid lease. Close the probe before any clone."""
+        from . import master, pool
+        from .master_provider import game_version
+        from .vmos_update import installed_version
+
+        if not self.t.pool and not rental.just_restored:
+            return None
+        image = master.active_image()
+        if "version_code" not in image:
+            return None  # Unversioned bootstrap and signed pre-OTA images.
+        target = image["game_version"], image["version_code"]
+        if rental.lease.get("verified") and not rental.just_restored:
+            try:
+                installed = game_version(rental.client, rental.client.pad)
+            except (InventoryError, KeyError, ValueError, TypeError):
+                raise pool.RecoveryRequired("未能核對原機遊戲版本，已保留原機。") from None
+            if installed[1] < target[1]:
+                # Provider inventory can lag after a manual update. Confirm on Android too.
+                with handset(rental) as phone:
+                    try:
+                        actual = installed_version(phone)
+                    except Unrecognized:
+                        actual = None
+                if installed != actual:
+                    raise pool.RecoveryRequired("原機與 VMOS 遊戲版本紀錄不符，沒有還原。")
+                if pool.refresh_after_probe(rental, actual[1]):
+                    rental.prepare()
+        return target
+
     def run(self, args, stop):
-        from . import vmos_jev
+        from . import pool, vmos_jev
+        from .vmos_update import verify_installation, UpdateRequired
         runner = self.runner
         try:
             args.jev_enabled = vmos_jev.configured(self.t, runner, args)
@@ -447,6 +484,14 @@ class VMOS:
                     pool_secret.keys(self.t)
             rental = Rental(self.t, runner, c)
             rental.prepare()
+            try:
+                target = self.prepare_image(rental)
+            except pool.RecoveryRequired as exc:
+                # No game input or restore occurred and any read-only ADB probe closed cleanly.
+                runner.set_device("leased")
+                runner.pool_closed = True
+                runner.update(exc.message, phase="off")
+                raise SetupError(exc.message) from None
             remaining = int(c.expires - time.time()) - 90
             if remaining < 120:
                 raise SetupError("VMOS 租期即將結束，沒有開啟 ADB 或續租。")
@@ -463,12 +508,18 @@ class VMOS:
             # Only a confirmed first restore may need the V08 display override.
             with handset(rental) as phone:
                 try:
+                    if target:
+                        verify_installation(phone, rental, target)
                     result = self.session(phone, rental, args, inspect, stop)
                 except Unrecognized as exc:
                     result = exc
             runner.set_device("leased")
             runner.pool_closed = True
             runner.update("已關閉 VMOS ADB，不會續租。", phase="off")
+            if isinstance(result, UpdateRequired) and rental.lease.get("verified"):
+                # The account was verified before this visit. The update gate
+                # prevents another admission until a newer image is published.
+                raise SetupError(str(result))
             if isinstance(result, Unrecognized):
                 raise result
             return result
@@ -506,6 +557,8 @@ class VMOS:
                 require(rental.lease.get("verified"))
             rental.update()
             if not inspect:
+                from .vmos_update import check_prompt
+                check_prompt(phone, rental)
                 # Bound a leg by the remaining lease. The normal stream limit
                 # ends only after an acknowledged results -> menu transition.
                 budget = int(args.vmos_until - time.monotonic()) - 200

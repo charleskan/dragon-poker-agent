@@ -52,7 +52,7 @@ class _Reader:
         elif topic.startswith("t:"):
             if self.tenants is not None and topic not in self.tenants:
                 return
-        elif topic != "local":
+        elif topic not in ("local", "ota"):
             return
         self.wake.set()
 
@@ -209,7 +209,7 @@ async def events(snapshot, *, user_id, session_key=None, is_admin=False):
 # SQLite is used only by the single-process local server. Observe committed
 # writes, including QuerySet.update(), without a database polling thread.
 _WRITES = re.compile(r'^\s*(?:UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM)\s+"?'
-                     r'(portal_job|portal_tenant|portal_membership|auth_user|django_session)\b', re.I)
+                     r'(portal_job|portal_masterimage|portal_tenant|portal_membership|auth_user|django_session)\b', re.I)
 
 
 def _changed(topic):
@@ -227,7 +227,7 @@ def _observe(execute, sql, params, many, context):
     write = _WRITES.match(sql)
     if write:
         table = write.group(1).lower()
-        auth_change = table != "portal_job" and (table != "portal_tenant" or "enabled" in sql.lower())
+        auth_change = table not in ("portal_job", "portal_masterimage") and (table != "portal_tenant" or "enabled" in sql.lower())
         context["connection"].on_commit(partial(_changed, None if auth_change else "local"))
     return result
 

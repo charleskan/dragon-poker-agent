@@ -23,7 +23,7 @@ class MasterSourceTests(TestCase):
         self.item = dict(status=2, padCode="master", backupId="seed")
         self.task = dict(batchId="batch", taskStatus=2, successCount=1, failCount=0,
                          deviceCount=1, items=[self.item])
-        self.data = dict(listPadBackups=[dict(name=owner.MASTER, backupId="seed")],
+        self.data = dict(listPadBackups=[dict(name="Seed Label", backupId="seed")],
                          listPadBackupIds=["seed"], queryBackupBatch=self.task,
                          userPadList=[self.row, dict(padCode="child", equipmentId="eq-child")])
         self.request = self.enterContext(patch.object(
@@ -37,9 +37,11 @@ class MasterSourceTests(TestCase):
         self.assertNotIn("masterSource", self.config)
         self.assertEqual(updated, dict(self.config, masterSource=source_fingerprint(self.row)))
         self.assertEqual(self.request.call_args_list, [
+            call("queryBackupBatch", "POST", '{"batchId":"batch"}'),
             call("listPadBackups", "POST", "{}"), call("listPadBackupIds", "POST", "{}"),
-            call("queryBackupBatch", "POST", '{"batchId":"batch"}'), call("userPadList", "POST", "{}"),
+            call("userPadList", "POST", "{}"),
         ])
+        self.data["listPadBackups"][0]["name"] = "Renamed Seed"
         self.row["signExpirationTime"] += 100
         self.assertEqual(owner.with_master_source(updated, self.proof), updated)
         self.cloud.assert_not_called()
@@ -67,6 +69,16 @@ class MasterSourceTests(TestCase):
             with self.subTest(rows=rows), self.assertRaises(InventoryError):
                 owner.with_master_source(self.config, self.proof)
 
+    def test_receipt_requires_unique_cloneable_backup_id(self):
+        entry = self.data["listPadBackups"][0]
+        for entries, ids in (([], ["seed"]), ([entry], []), ([entry], ["seed", "seed"]),
+                             ([entry, dict(entry, name="other")], ["seed"]),
+                             ([entry, dict(entry, backupId="other")], ["seed", "other"]),
+                             ([dict(entry, backupId="other")], ["other"])):
+            self.data.update(listPadBackups=entries, listPadBackupIds=ids)
+            with self.subTest(entries=entries, ids=ids), self.assertRaises(InventoryError):
+                owner.with_master_source(self.config, self.proof)
+
     def test_bad_receipt_stops_before_network(self):
         path = self.proof / "v08finalbatch"
         path.write_text("x\ny")
@@ -80,7 +92,11 @@ class MasterSourceTests(TestCase):
 
     def test_provisioning_is_opt_in_and_refuses_rotation(self):
         with patch.object(owner, "load_keys", return_value=("test", "offline")):
-            base = json.loads(owner.payload(None))
+            with self.assertRaises(InventoryError):
+                owner.payload(None)
+            with self.assertRaises(InventoryError):
+                owner.payload(None, proof=self.proof, bootstrap_name="Seed Label")
+            base = json.loads(owner.payload(None, bootstrap_name="Seed Label"))
             self.assertNotIn("masterSource", base)
             self.assertEqual(json.loads(owner.payload(None, proof=self.proof)),
                              dict(base, masterSource=source_fingerprint(self.row)))
