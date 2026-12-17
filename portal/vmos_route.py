@@ -11,6 +11,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .sync import Snapshot
+from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
 
 
@@ -30,14 +31,16 @@ class V08Identity(Identity):
 
 
 def readings(image):
+    # Keep the V08 digits independent of OCR for the other optional fields.
+    result = read_stats(image)
+    if "stp" not in result:
+        balance = fraction(image)
+        if balance:
+            result.update(stp=balance[0], capacity=balance[1])
     try:
-        result = header(header_image(image), True)
+        return header(header_image(image), True, hud=result)
     except Unrecognized:
-        result = {}
-    balance = fraction(image)
-    if balance:
-        result.update(stp=balance[0], capacity=balance[1])
-    return result
+        return result
 
 
 class V08Snapshot(Snapshot):
@@ -46,7 +49,7 @@ class V08Snapshot(Snapshot):
             image, at = self.home
             if self.identity.owns(image) and seen(normalize(image), "home"):
                 profile = record(profile, readings(image), "device", at)
-        if self.latest:
+        if self.latest and (not self.home or self.latest[0] is not self.home[0]):
             image, at, name = self.latest
             value = fraction(image)
             if value:
@@ -77,7 +80,7 @@ class V08Route(CloudRoute):
 
     screen_log = None
 
-    def prepare(self, phone, report, stop):
+    def prepare(self, phone, report, stop, *, snapshot=None):
         deadline = time.monotonic() + 100
         previous = prior_list = None
         unknown = None
@@ -156,6 +159,8 @@ class V08Route(CloudRoute):
             reply = phone.act(action, frame=frame)
             if not isinstance(reply, dict) or reply.get("seq", -1) <= frame.seq:
                 break
+            if name == "dungeon" and snapshot is not None:
+                snapshot(name, frame.image)
             if name != "scroll":
                 report({"dungeon": "已進入普通地下城，等候冒險選單。",
                         "everyone": "已選擇一起冒險，等候區域清單。",

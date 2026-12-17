@@ -602,9 +602,9 @@ class Snapshot:
         if not self.identity.owns(image):
             return
         at = stamp()
-        if name in ("dungeon", "special") and self.home is None:
-            self.home = (image.copy(), at)
         self.latest = (image.copy(), at, name)
+        if name in ("dungeon", "special") and self.home is None:
+            self.home = self.latest[:2]
 
     def merge(self, profile):
         if self.home:

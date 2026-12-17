@@ -39,7 +39,7 @@ class MasterAllocationTests(TestCase):
         t.save()
         pool_secret.store(t, t.pk.hex, "password", lookup.for_code(t.pk.hex))
 
-    def idle_slot(self):
+    def idle_slot(self, **version):
         self.account(self.t, self.u)
         self.cloud.rows.append(self.cloud.created)
         device = device_key(self.cloud.created)
@@ -48,7 +48,7 @@ class MasterAllocationTests(TestCase):
         lease = dict(order="dp" + key.hex, template=self.old_offer["template"], generation=1,
                      days=1, sku=self.offer["sku"], price=self.offer["price"], assigned=device,
                      expires=until, submitted=True, clone_sent=True, batch="original-batch",
-                     restored=True, transfer_sent=True, transfer_confirmed=True, verified=True)
+                     restored=True, transfer_sent=True, transfer_confirmed=True, verified=True, **version)
         self.t.device, self.t.signature = device, synthetic_identity().raw
         self.t.pool["bound"] = True
         self.t.handover["vmos"] = lease
@@ -70,8 +70,8 @@ class MasterAllocationTests(TestCase):
         self.master.current.update(game_version="4.2.0", version_code=420, proof="worker-only")
         self.master.save(update_fields=["current"])
 
-    def reuse(self, *, pinned=False):
-        slot = self.idle_slot()
+    def reuse(self, *, pinned=False, **version):
+        slot = self.idle_slot(**version)
         self.queue(self.t, **({"sameSlot": str(slot.pk)} if pinned else {}))
         job, = self.claim(self.offer)
         runner = SimpleNamespace(stop=self.cloud.stop, job_id=job.pk, action=job.action, update=Mock(),
@@ -133,7 +133,8 @@ class MasterAllocationTests(TestCase):
 
     def test_pinned_reuse_cannot_refresh_an_older_game(self):
         self.publish()
-        slot, job, rental = self.reuse(pinned=True)
+        slot, job, rental = self.reuse(pinned=True, version_code=419)
+        self.assertFalse(job.options.get("upgrade"))
         with self.assertRaises(pool.RecoveryRequired):
             pool.refresh_after_probe(rental, 419)
         self.assertEqual(rental.lease, slot.receipt)
@@ -263,11 +264,12 @@ class MasterAllocationTests(TestCase):
         self.assertEqual(data["vcPadBackupList"], [{"backupId": self.cloud.backup}])
 
     def test_same_account_retains_verified_lease_and_receipt(self):
-        slot = self.idle_slot()
+        self.publish()
+        slot = self.idle_slot(game_version="4.2.0", version_code=420)
         prior = slot.receipt
         self.queue(self.t)
         job, = self.claim(self.offer)
-        self.assertFalse(job.options["vmosTransfer"] or job.options["rentVmos"])
+        self.assertFalse(job.options["vmosTransfer"] or job.options["rentVmos"] or job.options.get("upgrade"))
         slot.refresh_from_db()
         self.assertEqual(slot.template, self.old_offer["template"])
         self.assertEqual(job.tenant.handover["vmos"], prior)

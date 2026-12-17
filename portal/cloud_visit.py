@@ -328,10 +328,13 @@ class CloudVisit(Visit):
             self.update("未能完整核對活動，保留已確認的項目。", tone="warn")
         return 1
 
+    def read_home(self, image):
+        return header(image, True)
+
     def read(self):
         if not self.images:
             raise Unrecognized("未確認角色首頁。")
-        result = header(self.images[0], True)
+        result = self.read_home(self.images[0])
         if self.deck and self.sp is not None and not self.incomplete:
             try:
                 deck = deck_data(self.deck, locate=live_markers)

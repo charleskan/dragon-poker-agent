@@ -13,6 +13,7 @@ from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from drapo.device import PACKAGE
 from drapo.registration import Unrecognized
 from . import dispatch, jobs, lookup, pool_secret
 from .models import Audit, Dispatch, Job, MasterImage, PoolCredential, PoolSlot, Tenant
@@ -75,7 +76,7 @@ class PoolTest(TestCase):
             tag = type(tag)(cv.imencode(".png", cv.flip(tag.label, 1))[1].tobytes())
         who = SimpleNamespace(stop=self.cloud.stop, action=job.action, execution="worker", job_id=job.pk,
                               tenant=t, update=Mock(), new_identity=tag, activities=None, quests={},
-                              pool_closed=True)
+                              pool_closed=True, upgrade=job.options.get("upgrade") is True)
         return job, Rental(t, who, self.cloud)
 
     def complete(self, job, rental, count=1, **changes):
@@ -357,12 +358,13 @@ class PoolTest(TestCase):
         self.assertFalse(rental.lease.get("download_sent"))
         rental.update(download_sent=True)
 
-    def publish_image(self, code=321):
+    def publish_image(self, code=321, game="6.7.8", generation=1):
         from .master import _seal
-        self.cloud.backup = "worker-only-backup"
-        image = _seal("image", dict(version_code=code, game_version="6.7.8", generation=1,
+        self.cloud.backup = f"worker-only-backup-{generation}"
+        image = _seal("image", dict(version_code=code, game_version=game, generation=generation,
                                     template=fingerprint(self.cloud.backup), name="private-label"))
-        return MasterImage.objects.create(state="ready", current=image)
+        row, _ = MasterImage.objects.update_or_create(pk=1, defaults=dict(state="ready", current=image))
+        return row
 
     def test_mandatory_update_freezes_real_queue_and_public_snapshots(self):
         from django.test import Client
@@ -488,31 +490,61 @@ class PoolTest(TestCase):
         runner.finish.set.assert_called_once_with()
         runner.stop.set.assert_not_called()
 
-    def test_runtime_refresh_cross_checks_android_and_reuses_paid_order(self):
-        from .pool import RecoveryRequired
+    def claim_upgrade(self):
+        self.publish_image(320, "6.7.7")
         self.link(self.t)
-        self.publish_image()
+        self.publish_image(generation=2)
         self.launch(self.t)
         job, rental = self.claim()
+        self.assertTrue(rental.runner.upgrade)
         rental.prepare()
-        vm = VMOS(rental.t, rental.runner)
+        self.assertFalse(rental.just_restored)
+        return job, rental
+
+    def test_known_old_build_checks_android_once_before_restoring_the_same_order(self):
+        _, rental = self.claim_upgrade()
         order = rental.lease["order"]
-        with patch("portal.master_provider.game_version", return_value=("6.7.8", 321)), \
-                patch("portal.vmos_runtime.handset") as adb:
-            self.assertEqual(vm.prepare_image(rental), ("6.7.8", 321))
-            adb.assert_not_called()
-        with patch("portal.master_provider.game_version", return_value=("6.7.7", 320)), \
-                patch("portal.vmos_runtime.handset"), \
-                patch("portal.vmos_update.installed_version", side_effect=[("6.7.8", 321), ("6.7.7", 320)]):
-            with self.assertRaises(RecoveryRequired):
-                vm.prepare_image(rental)
-            self.assertTrue(rental.lease["verified"])
-            self.assertEqual(vm.prepare_image(rental), ("6.7.8", 321))
+        with patch("portal.vmos_runtime.handset") as adb:
+            # The second restore must wait for the read-only session to close.
+            adb.return_value.__exit__.side_effect = lambda *_: self.assertEqual(len(self.cloud.submissions), 2)
+            phone = adb.return_value.__enter__.return_value
+            phone.cmd.return_value = b"versionName=6.7.7\nversionCode=320\n"
+            self.assertEqual(VMOS(rental.t, rental.runner).prepare_image(rental), ("6.7.8", 321))
+        adb.return_value.__exit__.assert_called_once_with(None, None, None)
+        phone.cmd.assert_called_once_with("shell", "dumpsys", "package", PACKAGE)
         self.assertEqual([name for name, body in self.cloud.submissions],
                          ["createMoneyOrder", "clonePadBackup", "clonePadBackup"])
         self.assertEqual(rental.lease["order"], order)
         self.assertTrue(rental.runner.vmos_transfer and rental.just_restored)
         self.assertNotIn("verified", rental.lease)
+
+    def test_manual_upgrade_is_remembered_without_downgrade_or_another_probe(self):
+        job, rental = self.claim_upgrade()
+        with patch("portal.vmos_runtime.handset") as adb:
+            phone = adb.return_value.__enter__.return_value
+            phone.cmd.return_value = b"versionName=6.7.9\nversionCode=322\n"
+            self.assertIsNone(VMOS(rental.t, rental.runner).prepare_image(rental))
+            self.assertEqual(rental.lease["installed_code"], 322)
+            self.complete(job, rental)
+            self.launch(self.t, "events")
+            _, again = self.claim()
+            self.assertFalse(again.runner.upgrade)
+            again.prepare()
+            self.assertIsNone(VMOS(again.t, again.runner).prepare_image(again))
+        phone.cmd.assert_called_once_with("shell", "dumpsys", "package", PACKAGE)
+        self.assertTrue(again.lease["verified"])
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_unreadable_android_build_does_not_authorize_overwriting_an_old_lease(self):
+        from .pool import RecoveryRequired
+        _, rental = self.claim_upgrade()
+        before = rental.lease.copy()
+        with patch("portal.vmos_runtime.handset") as adb:
+            adb.return_value.__enter__.return_value.cmd.return_value = b""
+            with self.assertRaises(RecoveryRequired):
+                VMOS(rental.t, rental.runner).prepare_image(rental)
+        self.assertEqual(rental.lease, before)
+        self.assertEqual(len(self.cloud.submissions), 2)
 
     def test_consent_spending_and_opaque_slot(self):
         self.assertEqual(send(self.admin, "/api/admin/pool/capacity", {}).status_code, 404)

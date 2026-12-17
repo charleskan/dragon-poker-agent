@@ -66,10 +66,10 @@ class Replay:
             self.pixels[43:63, 18:126] = 40
         return {"seq": self.seq} if self.ack else None
 
-    def run(self, screen_log=None, *, live_frame=None):
+    def run(self, screen_log=None, *, live_frame=None, snapshot=None):
         return run_round(self, self, identity=self.identity, stop=self.stop, finish=self.finish,
                          deadline=monotonic() + 360, report=lambda **data: self.events.append(data),
-                         screen_log=screen_log, live_frame=live_frame)
+                         screen_log=screen_log, live_frame=live_frame, snapshot=snapshot)
 
     def values(self, key):
         return [event[key] for event in self.events if event.get(key)]
@@ -275,7 +275,12 @@ class JevEngineTests(TestCase):
     def test_round_with_scroll_two_turns_and_confirmed_return(self):
         steps = "dungeon everyone scroll area stage depart play between play clear results returned".split()
         replay = Replay(*steps)
-        self.assertEqual(replay.run(), 1)
+        home, snapshot = replay.pixels.copy(), Mock()
+        self.assertEqual(replay.run(snapshot=snapshot), 1)
+        snapshot.assert_called_once()
+        self.assertEqual(snapshot.call_args.args[0], "dungeon")
+        np.testing.assert_array_equal(snapshot.call_args.args[1], home)
+        self.assertEqual(replay.seq, len(steps) + 2 * len(replay.actions) + 1)
         self.assertEqual([q[0] for q in replay.queries], steps)
         for choice, criteria, name_pixel in replay.queries:
             self.assertIn(choice, criteria)
@@ -482,6 +487,13 @@ class JevEngineTests(TestCase):
             replay.run()
         self.assertFalse(replay.values("returned"))
         self.assertFalse(replay.values("results"))
+
+    def test_unacknowledged_home_tap_does_not_publish_a_snapshot(self):
+        replay, snapshot = Replay("dungeon"), Mock()
+        replay.ack = False
+        with self.assertRaises(Unrecognized):
+            replay.run(snapshot=snapshot)
+        snapshot.assert_not_called()
 
     def test_unknown_ack_terminates_without_retry(self):
         replay = Replay("stage", "stage", "depart")

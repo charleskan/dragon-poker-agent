@@ -101,7 +101,8 @@ def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
     return sent
 
 
-def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None, live_frame=None):
+def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None, live_frame=None,
+              snapshot=None):
     """Start after login and local binding. Return only confirmed completions."""
     phase = "home"
     plays = inputs = scrolls = misses = notice_checks = 0
@@ -220,6 +221,8 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
         if not screen.execute(frame, result.box, gesture):
             stop.wait(.25)
             continue
+        if choice == "dungeon" and snapshot is not None:
+            snapshot(choice, frame.image)
         inputs += 1
         last_action = monotonic()
         phase = _NEXT[choice]

@@ -94,11 +94,13 @@ class JevWorker(SimpleTestCase):
             if result == 0:
                 self.args.screen_log = Mock()
                 self.args.live_frame = Mock()
+                self.args.snapshot = Mock()
             self.assertEqual(vmos_jev.run(phone, self.args, stop), result)
             play.assert_called_with(phone, client.return_value, identity=self.args.identity, stop=stop,
                                     finish=self.args.finish_round, deadline=deadline, report=self.args.report,
                                     screen_log=getattr(self.args, "screen_log", None),
-                                    live_frame=getattr(self.args, "live_frame", None))
+                                    live_frame=getattr(self.args, "live_frame", None),
+                                    snapshot=getattr(self.args, "snapshot", None))
         with self.assertRaises(Unrecognized):
             vmos_jev.run(phone, self.args, stop)
         self.assertEqual(play.call_count, 3)

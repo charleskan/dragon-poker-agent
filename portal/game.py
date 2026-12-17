@@ -140,8 +140,9 @@ def parse_number(s):
         return int(s)
 
 
-def header(image, home=False):
-    result = {}
+def header(image, home=False, *, hud=None):
+    """A layout-specific HUD reader can supply level, stones, slots and stamina."""
+    result = {} if hud is None else dict(hud)
     rows = recognize(image)
 
     def number(x, y, w, h, minimum=0.65):
@@ -156,31 +157,33 @@ def header(image, home=False):
         if len(candidates) == 1:
             return int(candidates[0])
 
-    result["level"] = number(43, 51, 58, 16)
+    if hud is None:
+        result["level"] = number(43, 51, 58, 16)
+        if not home:
+            result["stones"] = number(447, 50, 78, 16)
+        total = stamina(image)
+        if total:
+            result["stp"], result["capacity"] = total
     result["gold"] = number(449, 31, 79, 19)
-    result["stones"] = number(447, 50, 78, 16)
     result["materials"] = number(442, 66, 85, 17)
     if home:
         result["power"] = number(311, 422, 84, 32)
         # Single glyphs (notably zero) can be scored low. Require both
         # independent displays to agree, including when their value is 0.
         owned = number(460, 765, 63, 20, 0.25)
-        if owned is not None and number(447, 50, 78, 16, 0.25) == owned:
-            result["stones"] = owned
+        if hud is None:
+            result["stones"] = owned if number(447, 50, 78, 16, 0.25) == owned else None
+        if owned is not None and result.get("stones") == owned:
             paid = number(460, 785, 63, 22, 0.25 if owned == 0 else 0.65)
             if paid is not None and paid <= owned:
                 result["paidStones"] = paid
-        else:
-            result.pop("stones", None)
-    total = stamina(image)
-    if total:
-        result["stp"], result["capacity"] = total
-    if home:
         # Extra numbers are optional. Never infer a missing reading from a maximum.
-        cuts = [image[70:89, 38:130], image[37:55, 245:398], image[55:72, 251:392]]
-        for group, raw in zip(
-            (("bag", "bagLimit"), ("hp", "maxHp"), ("exp", "nextExp")), read_rows(cuts)
-        ):
+        cuts = {}
+        if hud is None:
+            cuts["bag", "bagLimit"] = image[70:89, 38:130]
+        cuts["hp", "maxHp"] = image[37:55, 245:398]
+        cuts["exp", "nextExp"] = image[55:72, 251:392]
+        for group, raw in zip(cuts, read_rows(cuts.values())):
             raw = raw.rstrip("_.")
             if re.fullmatch(r"[0-9]{1,5}/[1-9][0-9]{0,5}", raw):
                 a, b = map(int, raw.split("/"))

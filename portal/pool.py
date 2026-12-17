@@ -387,6 +387,10 @@ def allocate(job, offer=None):
         raise Problem("原機不可用，沒有另行租機。", 409)
     elif own and own.expires > minimum:
         slot = own
+        # Unknown legacy builds can keep playing until DP requests an update.
+        installed = own.receipt.get("installed_code", own.receipt.get("version_code"))
+        if not pinned and type(installed) is int and 0 < installed < version.get("version_code", 0):
+            job.options["upgrade"] = True
     else:
         if own:
             own.state, own.tenant = "retired", None

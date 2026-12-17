@@ -147,7 +147,7 @@ def header_image(image):
     aligned[:100] = im[9:109]
     aligned[35:55, 18:126] = name_strip(im)
     aligned[414:462, 303:403] = im[414:462, 303:403]  # power
-    aligned[757:815, 452:531] = im[757:815, 452:531]  # independent stone totals
+    aligned[757:815, 452:531] = im[772:830, 452:531]  # V08 stone totals sit 15px lower
     return aligned
 
 

@@ -62,4 +62,5 @@ def run(phone, args, stop) -> int:
         return run_round(phone, client, identity=args.identity, stop=stop, finish=args.finish_round,
                          deadline=min(args.vmos_until, monotonic() + args.seconds), report=args.report,
                          screen_log=getattr(args, "screen_log", None),
-                         live_frame=getattr(args, "live_frame", None))
+                         live_frame=getattr(args, "live_frame", None),
+                         snapshot=getattr(args, "snapshot", None))

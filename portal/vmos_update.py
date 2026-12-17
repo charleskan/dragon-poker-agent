@@ -10,6 +10,7 @@ from . import dispatch
 from .master_provider import valid_version
 from .models import Audit, MasterImage
 from .transfer_screen import rectangles
+from .vmos_access import lease_current
 from .vmos_panels import seen
 from .vmos_transfer import matches, transfer_title
 
@@ -59,12 +60,18 @@ def suspend(rental, version, *, stale_restore=False):
     """Block the current release only on verified evidence from an authorized pool job."""
     from .master import _current
     row = dispatch.lock()
-    rental.update()  # Recheck the job, grant, tenant revision, device and lease under lock.
     lease = rental.lease
     if (not rental.t.pool or lease.get("imported") or not lease.get("restored")
             or not lease.get("batch") or not rental.t.device or rental.t.device != lease.get("assigned")
             or not valid_version(*version)):
         return False
+    # Both paths recheck the job and lease under lock. Keep the observed build
+    # separate from the original backup so a later dispatch can plan an upgrade.
+    if (not stale_restore and not rental.just_restored and lease.get("verified") is True
+            and rental.t.pool.get("bound") and lease_current(rental.t)):
+        rental.update(installed_code=version[1])
+    else:
+        rental.update()
     image, _ = MasterImage.objects.select_for_update().get_or_create(pk=1)
     active = _current(image.current)
     same_image = lease.get("template") == active["template"]
@@ -117,4 +124,6 @@ def check_prompt(phone, rental, im=None):
     phone.check_game()
     if suspend(rental, version):
         raise UpdateRequired(dispatch.UPDATE_REQUIRED)
-    raise UpdateRequired("這部手機的遊戲需要更新，請核對原機及現用母機版本。")
+    if rental.lease.get("installed_code") == version[1]:
+        raise UpdateRequired("Dragon Poker 要求更新，已保留原機。如有較新版備份，下次提交任務時會安排更新。")
+    raise UpdateRequired("Dragon Poker 要求更新，請聯絡管理員核對版本。")

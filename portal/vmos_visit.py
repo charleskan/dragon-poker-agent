@@ -14,8 +14,8 @@ from .game import read_rows, stamp
 from .menus import Labels
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_panels import BUTTONS, download_point, header_image, name_strip, seen
-from .vmos_route import V08Identity, fraction, identify
+from .vmos_panels import BUTTONS, download_point, name_strip, seen
+from .vmos_route import V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
 
@@ -343,20 +343,5 @@ class VmosVisit(CloudVisit):
         _, _, fresh = self.home_pair()
         self.remember(fresh)
 
-    def read(self):
-        if not self.images:
-            raise Unrecognized("沒有核對到 VMOS 首頁。")
-        raw = self.images
-        self.images = [header_image(raw[0])]
-        try:
-            result = super().read()
-        except Unrecognized:
-            result = {}
-        finally:
-            self.images = raw
-        value = fraction(raw[0])
-        if value:
-            result.update(stp=value[0], capacity=value[1])
-        if not result:
-            raise Unrecognized("VMOS 首頁資料未能辨認。")
-        return result
+    def read_home(self, image):
+        return readings(image)

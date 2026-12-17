@@ -438,33 +438,35 @@ class VMOS:
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
     def prepare_image(self, rental):
-        """Check a bound phone before changing a paid lease. Close the probe before any clone."""
+        """Return a verification target only for a restore, never for routine reuse."""
         from . import master, pool
-        from .master_provider import game_version
         from .vmos_update import installed_version
 
-        if not self.t.pool and not rental.just_restored:
-            return None
+        if not rental.just_restored:
+            if not self.t.pool or (rental.lease.get("verified") and not getattr(self.runner, "upgrade", False)):
+                return None
         image = master.active_image()
         if "version_code" not in image:
             return None  # Unversioned bootstrap and signed pre-OTA images.
         target = image["game_version"], image["version_code"]
-        if rental.lease.get("verified") and not rental.just_restored:
+        if rental.just_restored or not rental.lease.get("verified"):
+            return target
+
+        # Only a known older lease reaches this point. A manual Android update
+        # may have superseded the receipt. Close ADB before any restore.
+        with handset(rental) as phone:
             try:
-                installed = game_version(rental.client, rental.client.pad)
-            except (InventoryError, KeyError, ValueError, TypeError):
-                raise pool.RecoveryRequired("未能核對原機遊戲版本，已保留原機。") from None
-            if installed[1] < target[1]:
-                # Provider inventory can lag after a manual update. Confirm on Android too.
-                with handset(rental) as phone:
-                    try:
-                        actual = installed_version(phone)
-                    except Unrecognized:
-                        actual = None
-                if installed != actual:
-                    raise pool.RecoveryRequired("原機與 VMOS 遊戲版本紀錄不符，沒有還原。")
-                if pool.refresh_after_probe(rental, actual[1]):
-                    rental.prepare()
+                actual = installed_version(phone)
+            except Unrecognized:
+                actual = None
+        if actual is None:
+            raise pool.RecoveryRequired("未能核對原機遊戲版本，已保留原機。")
+        if actual[1] >= target[1]:
+            rental.update(installed_code=actual[1])
+            return None
+        if not pool.refresh_after_probe(rental, actual[1]):
+            return None
+        rental.prepare()
         return target
 
     def run(self, args, stop):
@@ -583,7 +585,7 @@ class VMOS:
                 runner.update("Jev 1.16 正在核對初始草原，今次只跑一輪。", phase="navigate")
                 return vmos_jev.run(phone, args, stop)
             if args.quest_entry.key == "grass":
-                args.calibrated.prepare(phone, runner.update, stop)
+                args.calibrated.prepare(phone, runner.update, stop, snapshot=getattr(args, "snapshot", None))
                 args.launch = False
             return asyncio.run(run_live(phone, args, stop))
         finally:

@@ -27,7 +27,7 @@ from .views import compact
 from .vmos import DayOffer, InventoryError, device_key
 from .vmos_delivery import Delivery
 from .vmos_panels import BOXES, fraction, grass_rewards, header_image, name_strip, patterns, seen
-from .vmos_route import V08Identity, V08Route, readings
+from .vmos_route import V08Identity, V08Route, V08Snapshot, readings
 from .vmos_visit import VmosVisit
 from .vmos_runtime import Client, Rental, VMOS, daily, expiry
 
@@ -162,10 +162,31 @@ class Contracts(TestCase):
         self.assertFalse(hud[190:410].any())
         self.assertFalse(hud[832:].any())
         self.assertTrue((im[832:] == 119).all())
+        im[789:802, 499:517] = 241
+        im[808:821, 510:514] = 225
+        aligned = header_image(im)
+        self.assertTrue((aligned[774:787, 499:517] == 241).all())
+        self.assertTrue((aligned[793:806, 510:514] == 225).all())
         with patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
                 patch("portal.vmos_route.fraction", side_effect=[(50, 100), None]):
             self.assertEqual(readings(im), {"stp": 50, "capacity": 100})
             self.assertEqual(readings(im), {})
+
+    def test_verified_home_snapshot_reads_each_value_once_and_keeps_missing_fields(self):
+        image = np.zeros((1200, 540, 3), np.uint8)
+        snap = V08Snapshot(Mock(), verified=True)
+        snap("dungeon", image)
+        prior = record({}, {"level": 302, "stones": 12}, "device", "2020-01-01")
+        with patch("portal.vmos_route.seen", return_value=True), \
+                patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
+                patch("portal.vmos_route.read_stats", return_value={"stones": 0}), \
+                patch("portal.vmos_route.fraction", return_value=(855, 855)) as stp:
+            profile = snap.merge(prior)
+        stp.assert_called_once()
+        self.assertEqual(profile["level"], prior["level"])
+        self.assertEqual(profile["stones"]["value"], 0)
+        self.assertEqual(profile["stp"]["value"], 855)
+        self.assertNotIn("bag", profile)
 
     def test_stp_left_gauge_requires_three_consistent_reads_and_stable_pixels(self):
         im = np.zeros((1200, 540, 3), np.uint8)
@@ -434,27 +455,22 @@ class ConsoleTests(TestCase):
         self.assertNotIn(self.t.device, str(self.client.get(url(self.t)).json()))
 
     def test_vmos_home_card_counts_survive_sync_and_console_refresh(self):
+        from .test_vmos_hud import home
         self.assertEqual(self.reserve(True).status_code, 200)
         job, rental = self.start()
         rental.prepare()
         visit = VmosVisit(rental.runner.new_identity, Mock())
-        image = np.zeros((1200, 540, 3), np.uint8)
-        image[79:98, 38:130] = 218  # V08 home HUD before header alignment.
-        visit.images, visit.deck, visit.sp = [image], [], None
-        with patch("portal.game.recognize", return_value=[]), patch("portal.game.stamina", return_value=None), \
-                patch("portal.vmos_visit.fraction", return_value=(50, 100)), patch("portal.game.read_rows") as ocr:
-            for raw in ("", "68", "68/?"):
-                ocr.return_value = [raw, "", ""]
-                self.assertEqual(visit.read(), {"stp": 50, "capacity": 100})
-            ocr.return_value = ["68/85", "", ""]
+        visit.images, visit.deck, visit.sp = [home("8", "68/85", "0")], [], None
+        with patch("portal.game.recognize", side_effect=Unrecognized("timeout")), \
+                patch("portal.vmos_route.fraction", return_value=(50, 100)):
             readings = visit.read()
-            self.assertTrue((ocr.call_args.args[0][0] == 218).all())
         at = timezone.now().isoformat()
         profile = record(self.t.profile, readings, "device", at)
         jobs.persist(job, rental.runner, "end", {"result": "success"}, {"state": "leased"}, profile)
         detail = self.client.get(url(self.t)).json()
         refreshed = self.client.get("/api/console", {"game": str(self.t.pk)}).json()["detail"]
         for data in (detail, refreshed):
+            self.assertEqual((data["level"], data["stones"]), (8, 0))
             self.assertEqual(data["profile"]["bag"], dict(value=68, source="device", at=at))
             self.assertEqual(data["profile"]["bagLimit"], dict(value=85, source="device", at=at))
             self.assertEqual(data["capacity"], 100)

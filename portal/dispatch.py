@@ -390,6 +390,7 @@ def _launch(job):
         runner.actor_id = job.actor_id
         runner.execution = job.execution
         runner.same_slot = opts.get("sameSlot")
+        runner.upgrade = opts.get("upgrade") is True
         runner.run_after_link = opts.get("afterLink") is True
         runner.vmos_transfer = opts.get("vmosTransfer") is True
         runner.vmos_download = opts.get("vmosDownload") is True
