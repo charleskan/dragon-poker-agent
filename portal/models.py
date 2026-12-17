@@ -45,6 +45,11 @@ class Tenant(models.Model):
     created = models.DateTimeField(auto_now_add=True)
 
     @property
+    def display_character(self):
+        """Aliases label new personal accounts, never supply an expected in-game name."""
+        return self.character or self.alias or ""
+
+    @property
     def folder(self):
         return settings.STATE / "tenants" / self.pk.hex
 
@@ -66,6 +71,16 @@ class Tenant(models.Model):
     @property
     def pool(self):
         return self.handover.get("pool", {}) if self.provider == "vmos" else {}
+
+    @property
+    def confirmed_personal_transfer(self):
+        """First binding without a registered name requires the owner's completed transfer."""
+        lease = self.handover.get("vmos", {})
+        return bool(self.owner_id and self.owner_id == self.pool.get("owner")
+                    and self.pool.get("automatic") and self.pool.get("saved")
+                    and not self.pool.get("bound") and not lease.get("imported")
+                    and lease.get("restored") and lease.get("transfer_sent")
+                    and lease.get("transfer_confirmed"))
 
     @property
     def vmos_setup(self):
@@ -251,4 +266,5 @@ class PoolCredential(models.Model):
     """Opaque to Web. Neither transfer values nor the lookup tag enter console projections."""
     tenant = models.OneToOneField(Tenant, primary_key=True, on_delete=models.CASCADE)
     account_tag = models.CharField(max_length=64, unique=True)
+    lookup_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
     sealed = models.BinaryField()

@@ -13,6 +13,7 @@ from state import check_state, STATE
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "drapo-prod-12345"
+RELEASE = {"openrouter_version": 1, "lookup_version": 7}
 
 
 def example():
@@ -20,7 +21,7 @@ def example():
         web = address == WEB
         component = "web" if web else "worker"
         env = [dict(name="DRAPO_COMPONENT", value=component), dict(name="DRAPO_ORIGIN", value=ORIGIN)]
-        secrets = {"DATABASE_URL": "drapo-database-url"}
+        secrets = {"DATABASE_URL": "drapo-database-url", "DRAPO_TRANSFER_LOOKUP_KEY": "drapo-transfer-lookup-key"}
         if web:
             env.append(dict(name="DRAPO_JOB", value="drapo-worker"))
             secrets.update(DJANGO_SECRET_KEY="drapo-django-secret", DRAPO_INITIAL_ADMIN="drapo-initial-admin")
@@ -29,7 +30,8 @@ def example():
             secrets.update(CLOUSD_API_KEY="drapo-clousd-api-key", VMOS_CREDENTIALS="drapo-vmos-credentials",
                            OPENROUTER_API_KEY="drapo-openrouter-key")
         for key, name in secrets.items():
-            env.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=name, version="1")])]))
+            version = "7" if key == "DRAPO_TRANSFER_LOOKUP_KEY" else "1"
+            env.append(dict(name=key, value_source=[dict(secret_key_ref=[dict(secret=name, version=version)])]))
         limits = {"cpu": "1", "memory": "1Gi"} if web else {"cpu": "2", "memory": "4Gi"}
         t = dict(service_account=f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com",
                  containers=[dict(image=REPO+"sha256:"+"a"*64, env=env,
@@ -49,6 +51,30 @@ def example():
 
 
 class AutoApply(unittest.TestCase):
+    def test_both_components_require_the_same_pinned_lookup_secret(self):
+        for version in (None, 0, True, 1, "7"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                review(example(), "one", NUMBER, dict(RELEASE, lookup_version=version))
+        plan = example()
+        web, job = [r["change"]["after"]["template"][0] for r in plan["resource_changes"]]
+        for template in (web, job["template"][0]):
+            env = template["containers"][0]["env"]
+            key = next(r for r in env if r["name"] == "DRAPO_TRANSFER_LOOKUP_KEY")
+            ref = key["value_source"][0]["secret_key_ref"][0]
+            for field, bad in (("version", "8"), ("version", "latest"), ("secret", "drapo-vmos-credentials")):
+                good, ref[field] = ref[field], bad
+                with self.assertRaises(ValueError):
+                    review(plan, "one", NUMBER, RELEASE)
+                ref[field] = good
+            key["value"] = "plaintext"
+            with self.assertRaises(ValueError):
+                review(plan, "one", NUMBER, RELEASE)
+            del key["value"]
+            env.remove(key)
+            with self.assertRaises(ValueError):
+                review(plan, "one", NUMBER, RELEASE)
+            env.append(key)
+
     def test_openrouter_requires_worker_only_pinned_version(self):
         plan = example()
         web, job = [r["change"]["after"]["template"][0] for r in plan["resource_changes"]]
@@ -56,29 +82,29 @@ class AutoApply(unittest.TestCase):
         api_key = worker.pop()
         self.assertEqual(api_key["name"], "OPENROUTER_API_KEY")
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, 1)
+            review(plan, "one", NUMBER, RELEASE)
         worker.append(api_key)
         for version in (None, 0, True, 2):
             with self.assertRaises(ValueError):
-                review(plan, "one", NUMBER, version)
+                review(plan, "one", NUMBER, dict(RELEASE, openrouter_version=version))
         api_key["value"] = "plaintext"
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, 1)
+            review(plan, "one", NUMBER, RELEASE)
         del api_key["value"]
         web["containers"][0]["env"].append(api_key)
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, 1)
+            review(plan, "one", NUMBER, RELEASE)
 
     def test_code_binds_actual_changes_and_commit(self):
         plan = example()
-        fingerprint = review(plan, "one", NUMBER, 1)[0]
+        fingerprint = review(plan, "one", NUMBER, RELEASE)[0]
         plan["timestamp"] = "ignored"
-        self.assertEqual(fingerprint, review(plan, "one", NUMBER, 1)[0])
-        self.assertNotEqual(fingerprint, review(plan, "two", NUMBER, 1)[0])
+        self.assertEqual(fingerprint, review(plan, "one", NUMBER, RELEASE)[0])
+        self.assertNotEqual(fingerprint, review(plan, "two", NUMBER, RELEASE)[0])
         with self.assertRaises(ValueError):
-            review(plan, "one", "456", 1)
+            review(plan, "one", "456", RELEASE)
         plan["resource_changes"][0]["change"]["after"]["labels"] = {"revision": "changed"}
-        self.assertNotEqual(fingerprint, review(plan, "one", NUMBER, 1)[0])
+        self.assertNotEqual(fingerprint, review(plan, "one", NUMBER, RELEASE)[0])
 
     def test_reject_replacement_foreign_resources_and_public_data(self):
         for field, value in [("actions", ["delete", "create"]), ("actions", ["delete"]),
@@ -88,11 +114,11 @@ class AutoApply(unittest.TestCase):
             change = plan["resource_changes"][0]["change"]
             (change if field == "actions" else change["after"])[field] = value
             with self.assertRaises(ValueError):
-                review(plan, "one", NUMBER, 1)
+                review(plan, "one", NUMBER, RELEASE)
         plan = example()
         plan["resource_changes"][0]["address"] = "google_project_iam_binding.admin"
         with self.assertRaises(ValueError):
-            review(plan, "one", NUMBER, 1)
+            review(plan, "one", NUMBER, RELEASE)
 
     def test_reject_expanded_cost_and_runtime_settings(self):
         for path, key, value in [
@@ -107,7 +133,7 @@ class AutoApply(unittest.TestCase):
                 for link in path[1:]:
                     target = target[link]
                 target[key] = value
-                review(plan, "one", NUMBER, 1)
+                review(plan, "one", NUMBER, RELEASE)
 
     def test_state_lookup(self):
         def responses(*pages):
@@ -136,7 +162,7 @@ class AutoApply(unittest.TestCase):
                 shutil.copy(ROOT / filename, d)
             (d / "runtime").mkdir()
             (d / "state.py").write_text('import os; print(os.environ["TEST_STATE"])')
-            (d / "release.py").write_text('print(\'{"openrouter_version":1}\')')
+            (d / "release.py").write_text('print(\'{"openrouter_version":1,"lookup_version":7}\')')
             tf = d / "terraform"
             tf.write_text("""#!/bin/bash
 if [[ -f backend.tf ]]; then target=gcs; else target=local; fi
@@ -162,7 +188,7 @@ echo "$TEST_MAIN"
             self.assertEqual(run("plan"), (0, ["init local", "validate local", "plan local", "show local"]))
             def outputs():
                 return dict(line.split("=", 1) for line in (d / "output").read_text().splitlines())
-            self.assertEqual(outputs(), {"fingerprint": review(example(), sha, NUMBER, 1)[0], "changed": "true"})
+            self.assertEqual(outputs(), {"fingerprint": review(example(), sha, NUMBER, RELEASE)[0], "changed": "true"})
             self.assertNotIn(outputs()["fingerprint"], (d / "summary").read_text())
             self.assertNotEqual(run("apply")[0], 0)
             env["EXPECTED_PLAN"] = "0"*64
@@ -240,6 +266,13 @@ esac
                           "roles/artifactregistry.writer", "secretmanager.versions.get"):
                 self.assertIn(check, actions)
             self.assertNotIn("drapo-plan.yml", actions)
+            lookup_grants = [line for line in actions.splitlines()
+                             if "secrets add-iam-policy-binding drapo-transfer-lookup-key " in line]
+            self.assertEqual(len(lookup_grants), 2)
+            for component in ("web", "worker"):
+                self.assertTrue(any("roles/secretmanager.secretAccessor" in line and
+                                    f"serviceAccount:drapo-{component}@{PROJECT}.iam.gserviceaccount.com" in line
+                                    for line in lookup_grants))
             # Existing installations change only these fields. Keep the
             # one-time command and fresh provisioning on the same trust policy.
             docs = (ROOT / "README.md").read_text()

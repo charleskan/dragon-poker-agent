@@ -48,10 +48,10 @@ def tools():
         """List enabled game characters with their game_id, level and available stamina."""
         close_old_connections()
         try:
-            return [{"game_id": str(t.pk), "character": t.character,
+            return [{"game_id": str(t.pk), "character": t.display_character,
                      "level": value(t.profile, "level"), "stamina": value(t.profile, "stp"),
                      "capacity": value(t.profile, "capacity")}
-                    for t in visible(_admin(request)).filter(enabled=True).only("id", "character", "profile")]
+                    for t in visible(_admin(request)).filter(enabled=True).only("id", "character", "alias", "profile")]
         finally:
             close_old_connections()
 

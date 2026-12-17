@@ -13,6 +13,7 @@ assert not Path("private").exists()
 assert "CLOUSD_API_KEY" not in os.environ
 assert "VMOS_CREDENTIALS" not in os.environ
 assert "OPENROUTER_API_KEY" not in os.environ
+assert len(bytes.fromhex(os.environ["DRAPO_TRANSFER_LOOKUP_KEY"])) == 32
 host = urlsplit(os.environ["DRAPO_ORIGIN"]).netloc
 headers = {"Host": host, "X-Forwarded-Proto": "https", "Origin": "http://localhost:8732"}
 

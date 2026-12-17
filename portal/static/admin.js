@@ -346,7 +346,7 @@ function tenants(){
   return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?button('pool','裝置池','phone')+button('new-account','新增遊戲帳號','plus','primary'):button('play-settings','Google Play','key')+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary')))}
     <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard">
     <div class="section-head"><h2>${e(g.name)}</h2>${g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
-    <div class="who">${gameBadge(g)}<div><b>${e(g.character)}</b><small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
+    <div class="who">${gameBadge(g)}<div>${accountSubtitle(g)}<small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
     <div class="tenantstats"><div>${gem('stp')}<span>STP</span><b>${number(g.stp)} / ${number(g.capacity)}</b></div><div>${gem('stones')}<span>龍石</span><b>${number(g.stones)}</b></div></div>
     ${equipmentSummary(g)}${grantStatus(g)}
     ${g.busy?`<button type="button" class="tenant-task" data-act="view-task" data-id="${e(g.id)}">
@@ -613,7 +613,7 @@ async function adminAction(b){
     case 'edit-game': return gameForm(store.games.find(t=>t.id===d.id))
     case 'link-phone': return bind(store.games.find(t=>t.id===d.id))
     case 'check-old':
-      await navigate('overview',d.id)
+      await navigate('farm',d.id)
       if(current()?.id===d.id&&current().checkOldPhone)return launch('refresh')
       return
     case 'provider':return provider(store.games.find(t=>t.id===d.id),d.provider)

@@ -84,9 +84,21 @@ class Owner(unittest.TestCase):
         self.assertEqual(stored[owner.KEYS[0]], SAVED)
         self.assertEqual(stored[owner.KEYS[1]], "fake-phone-key")
         self.assertEqual(stored["drapo-openrouter-key"], "fake-router-key")
+        self.assertRegex(stored["drapo-transfer-lookup-key"], r"^[0-9a-f]{64}$")
         self.assertGreaterEqual(len(stored[owner.KEYS[2]]), 64)
         for secret in [*stored.values(), "fake-neon-key", "unprintable"]:
             self.assertNotIn(secret, self.output.getvalue())
+
+    def test_lookup_upgrade_generates_only_the_missing_key(self):
+        with (patch.object(owner, "missing_versions", side_effect=[[owner.LOOKUP], [], [], []]),
+              patch.object(owner, "save") as save, patch.object(owner, "prompt") as prompt,
+              patch.object(owner.secrets, "token_hex", return_value="ab"*32) as generate):
+            owner.provision()
+            owner.provision()
+        generate.assert_called_once_with(32)
+        save.assert_called_once_with("drapo-transfer-lookup-key", "ab"*32)
+        prompt.assert_not_called()
+        self.neon.assert_not_called()
 
     def test_openrouter_upgrade_requires_owner_input_only(self):
         with patch.object(owner, "missing_versions", side_effect=[[owner.OPENROUTER], []]), \
@@ -127,24 +139,28 @@ class Owner(unittest.TestCase):
             self.assertIn("drapo-openrouter-key", namespace["KEYS"])
             self.assertIn("worker:openrouter-key", namespace["BOOTSTRAP"])
             self.assertNotIn("web:openrouter-key", namespace["BOOTSTRAP"])
+            self.assertIn("drapo-transfer-lookup-key", namespace["KEYS"])
+            for component in ("web", "worker"):
+                self.assertIn(f"{component}:transfer-lookup-key", namespace["BOOTSTRAP"])
 
 
 class Release(unittest.TestCase):
-    def test_openrouter_version_is_required_and_enabled(self):
+    def test_openrouter_and_lookup_versions_are_required_and_enabled(self):
         def fake_version(url, token):
             self.assertNotIn(":access", url)
             self.assertTrue(url.endswith("/versions/latest"))
             name = url.split("/secrets/")[1].split("/")[0]
             metadata = dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/12", state="ENABLED")
-            if name == "drapo-openrouter-key":
+            if name == secret:
                 metadata.update(change)
             return metadata
 
         with patch.object(release, "digest", return_value="sha256:" + "c"*64):
-            for change in ({"state": "DISABLED"}, {"name": f"projects/{release.NUMBER}/secrets/wrong/versions/12"},
-                           {"name": f"projects/{release.NUMBER}/secrets/drapo-openrouter-key/versions/latest"}):
-                with self.subTest(change=change), self.assertRaises(ValueError):
-                    release.release("sha", "ephemeral", fake_version)
+            for secret in ("drapo-openrouter-key", "drapo-transfer-lookup-key"):
+                for change in ({"state": "DISABLED"}, {"name": f"projects/{release.NUMBER}/secrets/wrong/versions/12"},
+                               {"name": f"projects/{release.NUMBER}/secrets/{secret}/versions/latest"}):
+                    with self.subTest(secret=secret, change=change), self.assertRaises(ValueError):
+                        release.release("sha", "ephemeral", fake_version)
 
     def test_metadata_only(self):
         sha = "a"*40
@@ -160,7 +176,7 @@ class Release(unittest.TestCase):
             return dict(name=f"projects/{release.NUMBER}/secrets/{name}/versions/23", state="ENABLED")
         data = release.release(sha, "ephemeral", fetch)
         self.assertEqual(data, dict(digest=digest, db_version=23, django_version=23, admin_version=23,
-                                    clousd_version=23, vmos_version=23, openrouter_version=23))
+                                    clousd_version=23, vmos_version=23, openrouter_version=23, lookup_version=23))
         def disabled(url, token):
             return {**fetch(url, token), "state": "DISABLED"}
         with self.assertRaises(ValueError):

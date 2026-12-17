@@ -1,12 +1,15 @@
 """Owned game accounts and a read-only view of rental activity."""
 import secrets
+import time
 from uuid import UUID
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
+from django.views.decorators.debug import sensitive_variables
 from django.utils import timezone
 
-from . import dispatch, pool
+from . import dispatch, lookup, pool
 from .accounts import audit, tenant_for, text
 from .http import api, Problem
 from .models import Job, PoolCredential, PoolSlot, Tenant
@@ -29,7 +32,7 @@ def overview(request):
                 slots=[dict(id=str(s.pk), days=s.days,
                             state="expired" if s.expires and s.expires <= now and s.state == "idle" else s.state,
                             until=s.expires.isoformat() if s.expires else None,
-                            role=s.tenant.character if s.tenant_id else "") for s in slots.order_by("-updated")[:100]])
+                            role=s.tenant.display_character if s.tenant_id else "") for s in slots.order_by("-updated")[:100]])
 
 
 def new_pool(user):
@@ -39,29 +42,53 @@ def new_pool(user):
 
 @api("POST")
 @transaction.atomic
+@sensitive_variables()
 def create(request):
     cloud()
     d = request.data
-    if set(d) != {"alias", "character", "nonce"}:
-        raise Problem("請填寫別名和遊戲角色名稱。")
-    alias, character = text(d["alias"]), text(d["character"], 32)
+    if set(d) != {"alias", "nonce", "lookup", "confirmed"} or d["confirmed"] is not True:
+        raise Problem("請填寫別名及引繼資料，並確認授權。")
+    alias = text(d["alias"])
     try:
         nonce = UUID(str(d["nonce"]))
+        tag = lookup.for_digest(d["lookup"])
     except ValueError:
-        raise Problem("請重新開啟表單。") from None
+        raise Problem("請核對引繼資料，或重新開啟表單。") from None
+    except ImproperlyConfigured:
+        raise Problem("暫時未能核對引繼資料，請稍後再試。", 503) from None
+
     dispatch.lock()
-    # Alias is private to its owner. The internal legacy name remains globally unique.
+    if PoolCredential.objects.filter(lookup_tag__isnull=True).exists():
+        raise Problem("正在更新引繼資料索引，請稍後再試。", 503)
     key = f"u{request.user.pk}-{nonce.hex}"
     t = Tenant.objects.filter(name=key, owner=request.user).first()
+    now = int(time.time())
     if t:
-        if not t.pool or (t.alias, t.character) != (alias, character):
+        reserved = t.pool.get("pendingLookup") == tag and t.pool.get("lookupUntil", 0) > now
+        if (not t.enabled or not t.pool or t.pool.get("removing") or t.alias != alias or
+                not (reserved or PoolCredential.objects.filter(tenant=t, lookup_tag=tag).exists())):
             raise Problem("這次新增已處理。", 409)
         return dict(id=str(t.pk))
+
+    # Cover the gap between creation and the worker's encrypted save. Abandoned
+    # forms cannot reserve a code indefinitely. The worker verifies it again.
+    duplicate = (PoolCredential.objects.filter(lookup_tag=tag)
+                 .values_list("tenant_id", "tenant__owner_id").first())
+    if not duplicate:
+        duplicate = lookup.reservations(tag).values_list("pk", "owner_id").first()
+    if duplicate:
+        other, owner = duplicate
+        if owner == request.user.pk:
+            return dict(duplicateAccount=str(other))
+        raise Problem("未能使用這組引繼資料，請核對或聯絡管理員。", 409)
+    if Job.objects.filter(active=True, options__pendingLookup=tag).exists():
+        raise Problem("未能使用這組引繼資料，請核對或聯絡管理員。", 409)
     if Tenant.objects.filter(owner=request.user, alias__iexact=alias).exists():
         raise Problem("你已使用這個別名，請換一個。", 409)
-    t = Tenant.objects.create(name=key, alias=alias, character=character, owner=request.user,
+    reservation = dict(new_pool(request.user), pendingLookup=tag, lookupUntil=now + 600)
+    t = Tenant.objects.create(name=key, alias=alias, character="", owner=request.user,
                               provider="vmos", label="VMOS · V08", enrollee=request.user,
-                              handover={"pool": new_pool(request.user)})
+                              handover={"pool": reservation})
     audit(request.user, "新增個人遊戲帳號", t)
     return dict(id=str(t.pk))
 
@@ -77,6 +104,29 @@ def manage(request, tid):
     if type(data.get("revision")) is not int or data["revision"] != t.revision:
         raise Problem("角色已更新，請重新整理。", 409)
     busy = t.jobs.select_for_update().filter(active=True).first()
+    if action == "remove" and set(data) == {"revision", "action"}:
+        if not pool.operator(t, request.user):
+            raise Problem("只有持有人可以處理。", 403)
+        if not t.owner_id or t.original:
+            raise Problem("這是舊有指派角色，請使用撤銷。", 409)
+        if busy:
+            if busy.execution and busy.action != "preview":
+                if not t.pool.get("removing"):
+                    dispatch.stop(busy.pk, "stop")
+                    # Keep the current lease revision so an in-flight order response
+                    # can still be recorded. Never allow a new operation on this grant.
+                    t.pool.update(paused=True, removing=True)
+                    t.save(update_fields=["handover"])
+                    audit(request.user, "停止工作並等候移除遊戲帳號", t)
+                return {"ok": True, "removing": True}
+            # Neither a queued job nor a preview can be controlling the handset.
+            busy.stop, busy.active, busy.result, busy.options = "stop", False, "stopped", {}
+            busy.detail.update(phase="stopped", message="已取消工作並移除遊戲帳號。")
+            busy.save()
+        pool.remove(t)
+        return {"ok": True}
+    if t.pool.get("removing"):
+        raise Problem("遊戲帳號正在移除，不能再修改。", 409)
     if busy and action != "pause":
         raise Problem("請先停止現有工作，待停止後再編輯。", 409)
     if action == "automate" and set(data) == {"revision", "action", "confirmed"}:
@@ -107,23 +157,12 @@ def manage(request, tid):
         t.save(update_fields=["alias", "revision"])
         audit(request.user, "更新遊戲帳號別名", t)
         return {"ok": True}
-    if set(data) != {"revision", "action"} or action not in ("pause", "resume", "revoke", "remove"):
+    if set(data) != {"revision", "action"} or action not in ("pause", "resume", "revoke"):
         raise Problem("請重新確認操作。")
-    if action in ("remove", "revoke"):
-        if action == "remove" and not t.owner_id:
-            raise Problem("這是舊有指派角色，請使用撤銷。", 409)
+    if action == "revoke":
+        pool.clear_pending_lookup(t, save=False)
         PoolCredential.objects.filter(tenant=t).delete()
         pool.release(t)
-        if action == "remove":
-            # Retain a tombstone for job and audit foreign keys, without a playable identity.
-            t.enabled, t.signature, t.enrollee, t.alias = False, None, None, None
-            t.character, t.label, t.handover = "已移除", "", {"removed": True}
-            t.profile, t.preferences, t.activities = {}, {}, {}
-            t.transitions.all().delete()
-            t.revision += 1
-            t.save()
-            audit(request.user, "移除遊戲帳號並刪除引繼資料", t)
-            return {"ok": True}
         if t.owner_id or not t.handover.get("previous"):
             t.pool.update(saved=False, bound=False, paused=False, grant=secrets.token_hex(16))
             t.enrollee = request.user

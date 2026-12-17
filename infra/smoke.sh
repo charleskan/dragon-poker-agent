@@ -34,6 +34,7 @@ for _ in {1..45}; do
 done
 docker exec "$network-db" pg_isready -h 127.0.0.1 -U drapo_test -d drapo
 common=(--network "$network" --platform linux/amd64 -e DATABASE_URL="$database" -e DRAPO_ORIGIN="$origin"
+        -e DRAPO_TRANSFER_LOOKUP_KEY="$(openssl rand -hex 32)"
         -v "$tmp/cert.pem:/etc/ssl/certs/ca-certificates.crt:ro")
 function web_check() {
   docker run -d --name "$network-web$1" "${common[@]}" -e DRAPO_COMPONENT=web \

@@ -32,7 +32,9 @@ DENIED = re.compile(
 )
 CONFIRM = re.compile(r"(?:本当に)?機種変更を(?:行って|実行して|して)よろしいですか[?。]?")
 COMPLETE = re.compile(
-    r"(?:ユーザー情報の?変更|機種変更|引き?継ぎ)(?:が|は)?完了(?:致しました|しました)?[。!]?"
+    # OCR can split a negative or pending sentence immediately after 完了.
+    # Match the joined message up to punctuation or the end of the dialog.
+    r"(?:ユーザー情報の?変更|機種変更|引き?継ぎ)(?:が|は)?完了(?:致しました|いたしました|しました)?(?=[。!！]|$)"
 )
 SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
 IME = {
@@ -282,8 +284,12 @@ def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
         if ("最終確認" in body or "以前の端末" in body) and "変更" in body:
             return Page("confirm", submit(480))
         return BLOCKED
-    if COMPLETE.search(body) and not edits and not bars:
-        return Page("complete", submit(410))
+    if not edits and not bars and COMPLETE.search("".join(s for s in center if s.upper() != "OK")):
+        if (keyboard or re.search(r"最終確認|よろしいですか|キャンセル", body)
+                or any(SUBMIT.fullmatch(s) and s.upper() != "OK" for s, _, _ in buttons)):
+            return BLOCKED
+        target = submit(410)
+        return Page("complete", target) if target else UNKNOWN
     if edits or bars or re.search(r"passkey|password|パスキー|パスワード|ユーザー認証", body, re.I):
         if not CONTEXT.search(body):
             return BLOCKED

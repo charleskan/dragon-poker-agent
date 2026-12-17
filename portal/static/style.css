@@ -809,10 +809,34 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 .pool-controls>span{flex:1 1 230px}
 .pool-controls .actions{display:flex;gap:8px;flex-wrap:wrap}
 .accounts .tenantcard .actions{margin-top:auto}
-@media(min-width:761px) and (max-width:1040px){
-  .tabs:has([data-tab=accounts]) .navitem{padding-inline:8px;gap:5px}
-  .tabs:has([data-tab=accounts]) .navitem .icon{display:none}
+
+/* Cloud navigation keeps account selection in the masthead and play controls with the selected game. */
+.bar:has(.home[data-tab=accounts]){display:flex;gap:clamp(12px,3vw,40px)}
+.home[data-tab=accounts],.home[data-tab=accounts]+.tabs{flex:none}
+.home[data-tab=accounts]~.tools{margin-left:auto;min-width:0}
+.account-tools{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px}
+.account-tools>.btn{justify-self:start;min-height:42px;white-space:nowrap}
+.account-tabs{display:flex;gap:3px;padding:4px;background:white;border:2px solid var(--ink);border-radius:14px}
+.account-tabs .navitem{min-height:40px;padding-inline:18px;border-radius:9px;white-space:nowrap}
+@media(max-width:800px){
+  .bar:has(.home[data-tab=accounts]){gap:8px}
+  .home[data-tab=accounts]+.tabs{position:static;gap:2px;padding:0;border:0}
+  .home[data-tab=accounts]+.tabs .navitem{flex:none;flex-direction:row;gap:5px;min-height:42px;padding:0 8px;font-size:14px}
+  #top:has(.home[data-tab=accounts])+.page{padding-bottom:calc(28px + env(safe-area-inset-bottom))}
+  body:has(.home[data-tab=accounts]) #toast{bottom:calc(20px + env(safe-area-inset-bottom))}
 }
-@media(max-width:400px){
-  .tabs:has([data-tab=accounts]) .navitem{padding-inline:2px}
+@media(max-width:540px){
+  .account-tools{display:flex}
+  .account-tools>.btn{font-size:13px;padding-inline:0 4px}
+  .account-tabs{flex:1;gap:2px;padding:3px}
+  .account-tabs .navitem{flex:1;gap:4px;padding-inline:4px;font-size:13px}
+  .account-tabs .icon{width:16px;height:16px}
+  .account-tabs .pulse{width:7px;height:7px}
+}
+@media(max-width:420px){
+  .home[data-tab=accounts]~.tools .profile b{display:none}
+  .bar:has(#connection:not([hidden])) .home[data-tab=accounts] .brand b{display:none}
+}
+@media(max-width:375px){
+  .home[data-tab=accounts]+.tabs .navitem:not(:only-child) .icon{display:none}
 }

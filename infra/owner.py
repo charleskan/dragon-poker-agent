@@ -19,7 +19,8 @@ ROLE = "drapo_owner"
 NEON = "https://console.neon.tech/api/v2"
 GENERATED_KEYS = {"drapo-django-secret": 64, "drapo-initial-admin": 32}
 OPENROUTER = "drapo-openrouter-key"
-KEYS = ("drapo-database-url", "drapo-clousd-api-key", *GENERATED_KEYS, OPENROUTER)
+LOOKUP = "drapo-transfer-lookup-key"
+KEYS = ("drapo-database-url", "drapo-clousd-api-key", *GENERATED_KEYS, OPENROUTER, LOOKUP)
 # Replaced only by the local, single-file Cloud Shell packager.
 BOOTSTRAP = None
 
@@ -186,6 +187,9 @@ def provision():
         if not re.fullmatch(r"[!-~]+", api_key):
             raise SetupError("請核對 OpenRouter API Key。")
         save(OPENROUTER, api_key)
+    if LOOKUP in missing:
+        # Existing lookup hashes must keep the same key across releases.
+        save(LOOKUP, secrets.token_hex(32))
     for key, size in GENERATED_KEYS.items():
         if key in missing:
             save(key, secrets.token_urlsafe(size))

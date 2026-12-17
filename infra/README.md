@@ -22,17 +22,18 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 ```
 
 6. 首次部署前，請按 [VMOS 設定](VMOS.md) 建立 Worker 的 VMOS 專用密鑰版本。Cloud Shell 腳本會建立密鑰容器及存取權。
-7. 由舊版升級時，請在部署前按[設定 OpenRouter](#設定-openrouter)補齊 Worker 密鑰。
+7. 由舊版升級時，部署前請重跑新版設定腳本，補齊引繼碼查重密鑰及 [OpenRouter 密鑰](#設定-openrouter)。已有引繼資料的專案，部署後須[補建引繼碼索引](#補建引繼碼索引)一次。
 
 設定可重跑。若 Neon 已有同名專案，請先核對是自己上次建立的專用資料庫，再輸入它的 Neon project ID。重名、區域不符、清單不完整或密鑰最新版本停用時會停止。已啟用的版本會保留。腳本使用 Cloud Shell 內置的 Python 和 gcloud，Terraform 只在 GitHub Actions 執行。
 
 ### 密鑰由誰保管
 
-[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存六個必要密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
+[Secret Manager](https://console.cloud.google.com/security/secret-manager?project=drapo-prod-12345) 保存七個必要密鑰。[Cloud Run 啟動時](https://docs.cloud.google.com/run/docs/configuring/services/secrets) 按版本注入，Terraform state 和 GitHub 只持有名稱及版本號。
 
 | 密鑰 | 來源與用途 | 可讀取的執行身分 |
 | --- | --- | --- |
 | `drapo-database-url` | Neon 產生的直接連線網址，包含主機、資料庫、帳戶和密碼。使用 TLS 驗證伺服器及 channel binding | Web、Worker |
+| `drapo-transfer-lookup-key` | 腳本隨機產生 32 位元組，注入 `DRAPO_TRANSFER_LOOKUP_KEY`，供 HMAC 檢查重複引繼碼 | Web、Worker |
 | `drapo-clousd-api-key` | Cloud Shell 隱藏輸入，供手機管理和畫面連線使用 | Worker |
 | `drapo-vmos-credentials` | [VMOS 操作員設定](VMOS.md)，使用本機受保護的憑證檔、備份 ID 及授權的日租機指紋 | Worker |
 | `drapo-django-secret` | 腳本隨機產生，用於網頁簽署 | Web |
@@ -40,6 +41,16 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 | `drapo-openrouter-key` | OpenRouter API key，注入 `OPENROUTER_API_KEY`，供 Jev 判讀遊戲畫面 | Worker |
 
 資料庫從空白開始，沒有搬移 Mac 上的帳號、私人圖像或歷史資料。輪換密鑰時，請先在供應商及 Secret Manager 完成更新，再執行部署流程。重新部署不會重設已有的管理員密碼。
+
+### 補建引繼碼索引
+
+Web 和 Worker 須沿用同一把查重密鑰。已有引繼資料的專案在新版部署及資料庫遷移完成後，執行以下 Worker 指令一次。腳本只為尚欠索引的記錄補建索引，不會連接 VMOS。更換查重密鑰須另行重建已有索引。
+
+```sh
+gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-northeast1 --args=backfill-lookups --wait
+```
+
+在 Worker 記錄確認 `Lookup backfill OK updated=<筆數> remaining=0`。已補建的記錄會略過。
 
 ### 設定 OpenRouter
 
@@ -57,7 +68,7 @@ projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/provi
 2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
 3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
 4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
-5. 建立租戶並填寫遊戲角色名稱。可先檢查記憶，或在「租戶管理」預留專用手機。選 [VMOS](VMOS.md) 時核對原機或明確確認一次日租。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
+5. 使用 [VMOS](VMOS.md) 時，在「我的遊戲帳號」按「新增遊戲帳號」，一次填寫顯示別名、引繼碼和引繼密碼，勾選同意後加密保存，再按「同步」完成首次綁定。下次登入可在該帳號卡片按「前往刷關」。詳見[玩家操作步驟](../CONSOLE.md#玩家)。舊有具名租戶沿用原有角色名稱核對流程。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
 
 ### 手動重跑和預覽
 

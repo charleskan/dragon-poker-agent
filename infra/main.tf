@@ -9,6 +9,7 @@ variable "release" {
     vmos_version       = number
     admin_version      = number
     openrouter_version = number
+    lookup_version     = number
   })
 }
 

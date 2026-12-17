@@ -12,6 +12,7 @@ NUMBER = "481892049079"
 PACKAGE = "locations/asia-northeast1/repositories/drapo/packages/app"
 SECRET_NAMES = {"db_version": "drapo-database-url", "clousd_version": "drapo-clousd-api-key",
                 "vmos_version": "drapo-vmos-credentials", "openrouter_version": "drapo-openrouter-key",
+                "lookup_version": "drapo-transfer-lookup-key",
                 "django_version": "drapo-django-secret", "admin_version": "drapo-initial-admin"}
 
 

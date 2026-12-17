@@ -16,7 +16,7 @@ ORIGIN = f"https://drapo-web-{NUMBER}.{REGION}.run.app"
 REPO = f"{REGION}-docker.pkg.dev/{PROJECT}/drapo/app@"
 
 
-def runtime(item, openrouter_version):
+def runtime(item, pins):
     address = item["address"]
     data = item["change"]["after"]
     web = address == WEB
@@ -27,7 +27,7 @@ def runtime(item, openrouter_version):
         raise ValueError("專案或服務名稱不符。")
     template, = data["template"]
     expected = {"DRAPO_COMPONENT": component, "DRAPO_ORIGIN": ORIGIN}
-    secrets = {"DATABASE_URL": "drapo-database-url"}
+    secrets = {"DATABASE_URL": "drapo-database-url", "DRAPO_TRANSFER_LOOKUP_KEY": "drapo-transfer-lookup-key"}
     if web:
         scale, = template["scaling"]
         if (data.get("invoker_iam_disabled") is not False or scale.get("min_instance_count") != 0
@@ -45,8 +45,6 @@ def runtime(item, openrouter_version):
         secrets["CLOUSD_API_KEY"] = "drapo-clousd-api-key"
         secrets["VMOS_CREDENTIALS"] = "drapo-vmos-credentials"
         secrets["OPENROUTER_API_KEY"] = "drapo-openrouter-key"
-        if type(openrouter_version) is not int or openrouter_version < 1:
-            raise ValueError("OpenRouter 密鑰版本不符。")
     if template.get("service_account") != f"drapo-{component}@{PROJECT}.iam.gserviceaccount.com":
         raise ValueError("執行身份不符。")
     container, = template["containers"]
@@ -68,14 +66,18 @@ def runtime(item, openrouter_version):
         source, = env[key]["value_source"]
         ref, = source["secret_key_ref"]
         if (env[key].get("value") or ref["secret"] != name or not re.fullmatch("[1-9][0-9]*", ref["version"])
-                or key == "OPENROUTER_API_KEY" and ref["version"] != str(openrouter_version)):
+                or key in pins and ref["version"] != str(pins[key])):
             raise ValueError("密鑰參照不符。")
     return image
 
 
-def review(plan, sha, number, openrouter_version):
+def review(plan, sha, number, release):
     if number != NUMBER or plan.get("errored") or not plan.get("complete", True):
         raise ValueError("專案號碼不符或計劃未完成。")
+    pins = {"OPENROUTER_API_KEY": release.get("openrouter_version"),
+            "DRAPO_TRANSFER_LOOKUP_KEY": release.get("lookup_version")}
+    if any(type(version) is not int or version < 1 for version in pins.values()):
+        raise ValueError("密鑰版本不符。")
     changes = []
     lines = []
     images = set()
@@ -84,7 +86,7 @@ def review(plan, sha, number, openrouter_version):
         actions = item["change"]["actions"]
         if address not in ALLOWED or actions not in (["no-op"], ["create"], ["update"]):
             raise ValueError("計劃包括未授權資源、刪除或取代。")
-        images.add(runtime(item, openrouter_version))
+        images.add(runtime(item, pins))
         changes.append(item)
         if actions != ["no-op"]:
             verb = "新增" if actions == ["create"] else "更新"
@@ -100,8 +102,8 @@ def main():
     mode, = sys.argv[1:]
     if mode not in ("plan", "verify", "apply"):
         sys.exit("未知計劃步驟。")
-    version = json.loads(os.environ["TF_VAR_release"])["openrouter_version"]
-    fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"], version)
+    release = json.loads(os.environ["TF_VAR_release"])
+    fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"], release)
     if mode == "plan":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print(f"fingerprint={fingerprint}", file=out)

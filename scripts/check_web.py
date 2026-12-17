@@ -73,11 +73,14 @@ def player_worker(cloud):
                     who.new_identity = type(tag)(cv.imencode(".png", cv.flip(tag.label, 1))[1].tobytes())
                 else:
                     received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
-            assert received == ["test-transfer-only", "offline-input-only"]
+            expected = "offline-input-changed" if t.pool and t.signature else "offline-input-only"
+            code = "test-transfer-personal" if t.pool else "test-transfer-only"
+            assert received == [code, expected]
             rental.update(transfer_sent=True)
             visit = SimpleNamespace(rental=rental, runner=who, update=update, pause=pause,
                                     args=SimpleNamespace(vmos_until=time.monotonic()+25))
             if t.pool:
+                rental.update(transfer_confirmed=True)
                 rental.update(verified=True)
                 who.pool_closed = True
             else:
@@ -88,10 +91,18 @@ def player_worker(cloud):
         elif job.action == "run":
             if t.pool:
                 assert not job.options["vmosTransfer"]
-                who.pool_closed = True
             update("VMOS 隔離測試", phase="battle", done=1, sent=3, verified=3,
                    events=[{"text": "已完成一輪", "t": 1}, {"text": "Clousd US$99"}])
             wait_until_stopped()
+            if t.pool:
+                # Keep the simulated handset busy until Chromium has observed the pending removal.
+                if rows.filter(stop="stop", tenant__handover__pool__removing=True).exists():
+                    until = time.monotonic() + 15
+                    while not (settings.STATE / "removal-observed").exists():
+                        if time.monotonic() > until:
+                            raise AssertionError("Pending account removal was not shown")
+                        time.sleep(.05)
+                who.pool_closed = True
             result = "stopped"
         elif job.action in ("sync", "events"):
             update(phase="inventory")
@@ -176,11 +187,23 @@ def run(tmp, mode):
             future.result(timeout=40)
         process.check_returncode()
         if settings.CLOUD:
-            assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"] * 2
+            from portal.models import PoolCredential, PoolSlot
+            assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"] * 2 + [
+                "clonePadBackup"]  # Rebinding after the password edit reuses the lease.
+            slot = PoolSlot.objects.get()
+            assert slot.state == "idle" and not slot.tenant_id and not slot.job_id
+            removed = Job.objects.get(pk=(settings.STATE / "removal-observed").read_text(),
+                                      action="run", tenant__handover__removed=True)
+            assert removed.stop == "stop" and removed.result == "stopped"
+            assert not PoolCredential.objects.filter(tenant=removed.tenant).exists()
             assert not Job.objects.filter(active=True).exists()
-            assert not Job.objects.filter(action="link").exclude(options={}).exists()
-            for secret in (b"test-transfer-only", b"offline-input-only"):
-                assert secret not in Path(settings.DATABASES["default"]["NAME"]).read_bytes()
+            assert not Job.objects.filter(action__in=("link", "credentials")).exclude(options={}).exists()
+            database = Path(settings.DATABASES["default"]["NAME"]).read_bytes()
+            for secret in (b"test-transfer-only", b"test-transfer-personal", b"offline-input-only",
+                           b"offline-duplicate-password",
+                           b"offline-input-changed", b"test-transfer-main", b"offline-input-main",
+                           b"test-transfer-admin-", b"offline-input-admin-"):
+                assert secret not in database
         else:
             assert not cloud.submissions and not futures
 
@@ -207,7 +230,8 @@ def main():
             if key.startswith(("CLOUSD_", "VMOS_", "DRAPO_", "GOOGLE_")) or key == "DATABASE_URL":
                 del os.environ[key]
         os.environ.update(DRAPO_WEB_STATE=tmp, DRAPO_ORIGIN=f"http://127.0.0.1:{port}",
-                          DRAPO_TESTING="1", DJANGO_SETTINGS_MODULE="portal.settings")
+                          DRAPO_TESTING="1", DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32,
+                          DJANGO_SETTINGS_MODULE="portal.settings")
         run(tmp, mode)
 
 

@@ -13,7 +13,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from drapo.registration import Unrecognized
-from . import dispatch, jobs, pool_secret
+from . import dispatch, jobs, lookup, pool_secret
 from .models import Job, PoolCredential, PoolSlot, Tenant
 from .test_vmos_cloud import Offline, pad
 from .tests import fixtures, launch_data, send, synthetic_identity, url
@@ -28,18 +28,21 @@ class PoolTest(TestCase):
         fixtures(self)
         self.cloud = Offline()
         self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="synthetic",
+                                    DRAPO_TRANSFER_LOOKUP_KEY="ab" * 32,
                                     VMOS_CREDENTIALS=json.dumps({"secret": "synthetic" * 5})))
         self.enterContext(patch("portal.dispatch.invoke"))
         self.t = self.account("Rowan", "主號")
         self.other = self.account("Reed", "小號")
 
-    def account(self, character, alias):
-        data = dict(alias=alias, character=character, nonce=str(uuid4()))
-        response = send(self.client, "/api/my-games", data)
+    @staticmethod
+    def account_data(code, alias):
+        return dict(alias=alias, nonce=str(uuid4()), lookup=lookup.digest(code), confirmed=True)
+
+    def account(self, code, alias):
+        response = send(self.client, "/api/my-games", self.account_data(code, alias))
         self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json(), send(self.client, "/api/my-games", data).json())
         t = Tenant.objects.get(pk=response.json()["id"])
-        self.save(t, character, "synthetic-pass")
+        self.save(t, code, "synthetic-pass")
         return t
 
     def save(self, t, key, password, expected="success"):
@@ -79,6 +82,7 @@ class PoolTest(TestCase):
         t = rental.t
         if job.options["vmosTransfer"]:
             rental.update(transfer_sent=True)
+            rental.update(transfer_confirmed=True)
             rental.update(download_sent=True)
             rental.update(verified=True)
         detail = dict(job.detail, result="success", done=count if job.action == "run" else 0,
@@ -95,6 +99,258 @@ class PoolTest(TestCase):
         self.assertEqual(job.result, "success", job.detail)
         t.refresh_from_db()
         return t.device
+
+    def test_personal_account_idempotent_retry_and_pending_duplicate(self):
+        data = self.account_data("Aspen", "Solo")
+        before = Tenant.objects.count()
+        jobs_before = Job.objects.count()
+        first = send(self.client, "/api/my-games", data)
+        self.assertEqual(first.status_code, 200, first.content)
+        retry = send(self.client, "/api/my-games", data)
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertEqual(retry.json(), first.json())
+        for conflict in (dict(data, alias="New"), dict(data, lookup=lookup.digest("Pine")),
+                         self.account_data("Pine", "solo")):
+            self.assertEqual(send(self.client, "/api/my-games", conflict).status_code, 409)
+        for alias in ("Solo", "分身"):
+            duplicate = send(self.client, "/api/my-games", dict(data, alias=alias, nonce=str(uuid4())))
+            self.assertEqual(duplicate.status_code, 200, duplicate.content)
+            self.assertEqual(duplicate.json(), {"duplicateAccount": first.json()["id"]})
+        self.assertEqual(Tenant.objects.count(), before + 1)
+        self.assertEqual(Job.objects.count(), jobs_before)
+        t = Tenant.objects.get(pk=first.json()["id"])
+        self.assertEqual((t.owner, t.alias, t.character), (self.u, "Solo", ""))
+        self.assertFalse(t.pool["saved"] or t.pool["bound"] or t.jobs.exists())
+        self.assertNotIn(data["lookup"], str(t.handover))
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+        cards = self.client.get("/api/games").json()["games"]
+        card, = [item for item in cards if item["id"] == str(t.pk)]
+        self.assertEqual((card["name"], card["character"]), ("Solo", "Solo"))
+        self.assertNotIn(data["lookup"], str(card))
+        self.assertNotIn(lookup.for_digest(data["lookup"]), str(card))
+        self.save(t, "Aspen", "synthetic-pass")
+        retry = send(self.client, "/api/my-games", data)
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertEqual(retry.json(), first.json())
+        self.assertEqual(Tenant.objects.count(), before + 1)
+        self.assertEqual(Job.objects.count(), jobs_before + 1)
+
+    def test_pending_account_reservation_is_private_and_expires(self):
+        from django.contrib.auth.models import User
+        first = send(self.client, "/api/my-games", self.account_data("Aspen", "Solo"))
+        self.assertEqual(first.status_code, 200, first.content)
+        t = Tenant.objects.get(pk=first.json()["id"])
+        before = Tenant.objects.count(), Job.objects.count()
+        self.client.force_login(User.objects.create_user("friend"))
+        data = self.account_data("Aspen", "New")
+        denied = send(self.client, "/api/my-games", data)
+        self.assertEqual(denied.status_code, 409, denied.content)
+        self.assertEqual(set(denied.json()), {"error"})
+        self.assertNotIn(str(t.pk), denied.json()["error"])
+        self.assertNotIn(t.alias, denied.json()["error"])
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+        t.pool["lookupUntil"] = 1
+        t.save(update_fields=["handover"])
+        retry = send(self.client, "/api/my-games", data)
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertNotEqual(retry.json()["id"], str(t.pk))
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), (before[0] + 1, before[1]))
+
+    def test_pending_precheck_blocks_credential_edit_on_another_account(self):
+        first = send(self.client, "/api/my-games", self.account_data("Aspen", "Solo"))
+        self.assertEqual(first.status_code, 200, first.content)
+        pending = Tenant.objects.get(pk=first.json()["id"])
+        original = PoolCredential.objects.get(tenant=self.t)
+        self.save(self.t, "Aspen", "edit-password", "incomplete")
+        self.assertEqual(PoolCredential.objects.get(tenant=self.t).sealed, original.sealed)
+        self.assertEqual(pool_secret.read(self.t), ["Rowan", "synthetic-pass"])
+        self.assertFalse(PoolCredential.objects.filter(tenant=pending).exists())
+        self.save(pending, "Aspen", "pending-password")
+        self.assertEqual(pool_secret.read(pending), ["Aspen", "pending-password"])
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_active_legacy_link_blocks_precheck_without_exposing_account(self):
+        data = self.account_data("Aspen", "Solo")
+        job = Job.objects.create(tenant=self.t, actor=self.u, action="link", result="running", execution="worker")
+        pool_secret.seal(self.t, ["Aspen", "link-password"], job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.options["pendingLookup"], lookup.for_digest(data["lookup"]))
+        before = Tenant.objects.count(), Job.objects.count()
+        denied = send(self.client, "/api/my-games", data)
+        self.assertEqual(denied.status_code, 409, denied.content)
+        self.assertEqual(set(denied.json()), {"error"})
+        for private in (str(job.pk), str(self.t.pk), self.t.alias, self.u.username, "Aspen",
+                        data["lookup"], job.options["pendingLookup"]):
+            self.assertNotIn(private, denied.json()["error"])
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+        job.active, job.result = False, "stopped"
+        job.save(update_fields=["active", "result"])
+        retry = send(self.client, "/api/my-games", data)
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertNotEqual(retry.json()["id"], str(self.t.pk))
+
+    def test_duplicate_precheck_before_creation_only_identifies_own_account(self):
+        before = Tenant.objects.count(), Job.objects.count()
+        data = self.account_data("Rowan", "分身")
+        duplicate = send(self.client, "/api/my-games", data)
+        self.assertEqual(duplicate.status_code, 200, duplicate.content)
+        self.assertEqual(duplicate.json(), {"duplicateAccount": str(self.t.pk)})
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_user("friend"))
+        denied = send(self.client, "/api/my-games", data)
+        self.assertEqual(denied.status_code, 409, denied.content)
+        self.assertEqual(set(denied.json()), {"error"})
+        for private in (str(self.t.pk), self.t.alias, self.u.username, "Rowan",
+                        data["lookup"], lookup.for_digest(data["lookup"])):
+            self.assertNotIn(private, denied.json()["error"])
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_personal_account_rejects_invalid_fields_and_explicit_character(self):
+        data = self.account_data("Aspen", "Solo")
+        before = Tenant.objects.count()
+        missing = [{k: v for k, v in data.items() if k != field} for field in data]
+        for invalid in (*missing, dict(data, nonce="bad"),
+                        dict(data, alias="  "), dict(data, alias="x" * 49), dict(data, alias=1),
+                        dict(data, confirmed=False), dict(data, confirmed=1), dict(data, code="Aspen"),
+                        dict(data, lookup="a" * 63), dict(data, lookup="a" * 65), dict(data, lookup="g" * 64),
+                        dict(data, lookup="A" * 64), dict(data, lookup=None), dict(data, lookup=[]),
+                        dict(data, character=""), dict(data, character="Claimed")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(send(self.client, "/api/my-games", invalid).status_code, 400)
+        self.assertEqual(Tenant.objects.count(), before)
+
+    def test_precheck_unavailable_without_lookup_key_or_complete_index(self):
+        before = Tenant.objects.count(), Job.objects.count()
+        data = self.account_data("Aspen", "Solo")
+        with patch.dict(os.environ, DRAPO_TRANSFER_LOOKUP_KEY=""):
+            unavailable = send(self.client, "/api/my-games", data)
+        self.assertEqual(unavailable.status_code, 503, unavailable.content)
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+        PoolCredential.objects.filter(tenant=self.other).update(lookup_tag=None)
+        unindexed = send(self.client, "/api/my-games", data)
+        self.assertEqual(unindexed.status_code, 503, unindexed.content)
+        self.assertEqual((Tenant.objects.count(), Job.objects.count()), before)
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_rename_changes_display_only_and_rejects_duplicate_alias(self):
+        self.link(self.t)
+        signature = self.t.signature
+        rename = dict(action="rename", revision=self.t.revision, alias=self.other.alias)
+        self.assertEqual(send(self.client, url(self.t, "pool"), rename).status_code, 409)
+        renamed = send(self.client, url(self.t, "pool"), dict(rename, alias="日常號"))
+        self.assertEqual(renamed.status_code, 200, renamed.content)
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.alias, self.t.character), ("日常號", ""))
+        self.assertEqual(self.t.signature, signature)
+        self.assertEqual(pool_secret.read(self.t), ["Rowan", "synthetic-pass"])
+        card = self.client.get(url(self.t)).json()
+        self.assertEqual((card["name"], card["character"]), ("日常號", "日常號"))
+        self.assertTrue(card["linked"])
+
+    def test_new_alias_rejects_mismatched_transfer_code_even_if_unused(self):
+        for code, alias, mismatch in (("Aspen", "分身", "Rowan"), ("Pine", "副號", "Birch")):
+            with self.subTest(mismatch=mismatch):
+                response = send(self.client, "/api/my-games", self.account_data(code, alias))
+                self.assertEqual(response.status_code, 200, response.content)
+                t = Tenant.objects.get(pk=response.json()["id"])
+                self.save(t, mismatch, "different-password", "incomplete")
+                self.assertFalse(t.pool["saved"])
+                self.assertFalse(PoolCredential.objects.filter(tenant=t).exists())
+        self.assertEqual(pool_secret.read(self.t), ["Rowan", "synthetic-pass"])
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def duplicate_save_details(self):
+        prior = PoolCredential.objects.get(tenant=self.t)
+        t = self.account("Aspen", "新別名")
+        self.save(t, "Rowan", "another-password", "incomplete")
+        job = t.jobs.get(result="incomplete")
+        history = self.client.get(url(t)).json()["history"][0]
+        self.assertEqual(history["result"], "incomplete")
+        self.assertEqual(history["message"], job.detail["message"])
+        self.assertTrue(history["message"])
+        self.assertNotIn("duplicateTenant", history)
+        self.assertNotIn("duplicateAccount", job.detail)
+        admin_detail = self.admin.get(url(t)).json()
+        admin_history = admin_detail["history"][0]
+        self.assertNotIn("duplicateTenant", admin_history)
+        self.assertNotIn("duplicateAccount", admin_history)
+        self.assertNotIn(str(self.t.pk), str(admin_detail))
+        for private in ("Rowan", "synthetic-pass", "another-password", prior.account_tag,
+                        self.u.username, self.t.name, self.t.alias, self.other.alias, t.alias):
+            self.assertNotIn(private, str(job.detail))
+            self.assertNotIn(private, str(history))
+            self.assertNotIn(private, str(admin_history))
+        self.assertTrue(t.pool["saved"])
+        self.assertEqual(pool_secret.read(t), ["Aspen", "synthetic-pass"])
+        self.t.refresh_from_db()
+        self.assertEqual(PoolCredential.objects.get(tenant=self.t).sealed, prior.sealed)
+        self.assertEqual(pool_secret.read(self.t), ["Rowan", "synthetic-pass"])
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+        return job.detail, history
+
+    def test_duplicate_code_points_owner_to_edit_the_existing_alias(self):
+        detail, history = self.duplicate_save_details()
+        self.assertEqual(detail["duplicateTenant"], str(self.t.pk))
+        self.assertEqual(history["duplicateAccount"], str(self.t.pk))
+        self.assertNotIn(str(self.t.pk), history["message"])
+        for hint in ("另一個遊戲帳號", "編輯"):
+            self.assertIn(hint, history["message"])
+
+    def test_duplicate_code_does_not_identify_another_owner_or_alias(self):
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_user("friend"))
+        detail, history = self.duplicate_save_details()
+        self.assertNotIn("duplicateTenant", detail)
+        self.assertNotIn("duplicateAccount", history)
+        self.assertNotIn(str(self.t.pk), str(detail))
+        self.assertNotIn(str(self.t.pk), str(history))
+        for hint in ("另一個遊戲帳號", "編輯", "其他用戶", "其他玩家", "持有人"):
+            self.assertNotIn(hint, history["message"])
+
+    def test_same_account_can_update_password_without_changing_transfer_code(self):
+        prior = PoolCredential.objects.get(tenant=self.t)
+        self.save(self.t, "Rowan", "updated-password")
+        current = PoolCredential.objects.get(tenant=self.t)
+        self.assertEqual(current.account_tag, prior.account_tag)
+        self.assertNotEqual(current.sealed, prior.sealed)
+        self.assertEqual(pool_secret.read(self.t), ["Rowan", "updated-password"])
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_distinct_transfer_codes_cannot_bind_the_same_identity(self):
+        self.link(self.t)
+        self.launch(self.other)
+        job, rental = self.claim()
+        rental.prepare()
+        rental.runner.new_identity = synthetic_identity()
+        self.complete(job, rental)
+        self.assertEqual(job.result, "incomplete", job.detail)
+        self.assertFalse(rental.t.pool["bound"])
+        self.assertTrue(rental.t.pool["paused"])
+        self.assertIsNone(rental.t.signature)
+
+    def test_alias_only_first_link_requires_confirmed_transfer_before_verification(self):
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        self.assertEqual((job.action, rental.t.character, rental.t.signature), ("link", "", None))
+        rental.update(transfer_sent=True)
+        with self.assertRaises(InventoryError):
+            rental.update(verified=True)
+        self.t.refresh_from_db()
+        self.assertFalse(self.t.handover["vmos"].get("verified"))
+        rental.update(transfer_confirmed=True)
+        rental.update(verified=True)
+        self.assertTrue(rental.lease["verified"])
 
     def test_play_update_only_once_after_confirmed_transfer(self):
         self.launch(self.t)
@@ -535,6 +791,299 @@ class PoolTest(TestCase):
         self.assertEqual(self.link(self.other), device)
         self.assertEqual(len(self.cloud.submissions), 3)
 
+    def remove_account(self, *, pending=False):
+        self.t.refresh_from_db()
+        body = dict(action="remove", revision=self.t.revision)
+        response = send(self.client, url(self.t, "pool"), body)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()["ok"])
+        self.assertEqual(response.json().get("removing", False), pending)
+        if pending:
+            self.t.refresh_from_db()
+            self.assertTrue(self.t.pool["paused"])
+            self.assertTrue(self.t.pool["removing"])
+            self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
+
+    def assert_removed(self, job):
+        self.t.refresh_from_db()
+        job.refresh_from_db()
+        self.assertFalse(job.active)
+        self.assertFalse(job.options)
+        self.assertFalse(self.t.jobs.filter(active=True).exists())
+        self.assertFalse(self.t.enabled)
+        self.assertEqual(self.t.handover, {"removed": True})
+        self.assertIsNone(self.t.device)
+        self.assertIsNone(self.t.alias)
+        self.assertIsNone(self.t.signature)
+        self.assertIsNone(self.t.enrollee_id)
+        self.assertFalse(self.t.profile or self.t.preferences or self.t.activities or self.t.phone_state)
+        self.assertFalse(self.t.transitions.exists())
+        self.assertFalse(PoolCredential.objects.filter(tenant=self.t).exists())
+        self.assertFalse(PoolSlot.objects.filter(tenant=self.t).exists())
+        self.assertEqual(self.client.get(url(self.t)).status_code, 404)
+        self.assertEqual(self.admin.get(url(self.t)).status_code, 404)
+
+    def unfinished_account(self):
+        response = send(self.client, "/api/my-games", self.account_data("Unfinished", "待保存"))
+        self.assertEqual(response.status_code, 200, response.content)
+        t = Tenant.objects.get(pk=response.json()["id"])
+        self.assertIn("pendingLookup", t.pool)
+        return t
+
+    def assert_reservation_cleared(self, t):
+        t.refresh_from_db()
+        self.assertNotIn("pendingLookup", t.pool)
+        self.assertNotIn("lookupUntil", t.pool)
+        self.assertFalse(t.jobs.filter(active=True).exists())
+        # The abandoned code is immediately reusable, even before correcting this account.
+        other = send(self.client, "/api/my-games", self.account_data("Unfinished", "重新新增"))
+        self.assertIn("id", other.json())
+        self.assertNotEqual(other.json()["id"], str(t.pk))
+        self.save(t, "Corrected", "synthetic-pass")
+        self.assertEqual(pool_secret.read(t)[0], "Corrected")
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_queued_save_stop_releases_precheck_reservation(self):
+        t = self.unfinished_account()
+        task = self.launch(t, "credentials")
+        self.assertTrue(dispatch.stop(task.pk, "stop"))
+        self.assert_reservation_cleared(t)
+
+    def test_revoke_releases_precheck_without_ever_launching_a_save(self):
+        t = self.unfinished_account()
+        response = send(self.client, url(t, "pool"), dict(action="revoke", revision=t.revision))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assert_reservation_cleared(t)
+
+    def test_pause_cannot_restore_cancelled_save_reservation(self):
+        t = self.unfinished_account()
+        self.launch(t, "credentials")
+        response = send(self.client, url(t, "pool"), dict(action="pause", revision=t.revision))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assert_reservation_cleared(t)
+
+    def test_orphaned_save_releases_precheck_reservation(self):
+        t = self.unfinished_account()
+        task = self.launch(t, "credentials")
+        with transaction.atomic():
+            dispatch.lock()
+            dispatch._claim("worker", 0)
+        dispatch.fail_pool(task.pk, "worker")
+        self.assert_reservation_cleared(t)
+
+    def test_rejected_save_claim_releases_precheck_reservation(self):
+        t = self.unfinished_account()
+        self.launch(t, "credentials")
+        t.revision += 1
+        t.save(update_fields=["revision"])
+        with transaction.atomic():
+            dispatch.lock()
+            self.assertFalse(dispatch._claim("worker", 0))
+        self.assert_reservation_cleared(t)
+
+    def test_remove_waiting_account_cancels_before_dispatch_or_purchase(self):
+        job = self.launch(self.t, "run", 3)
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 1))
+        job.refresh_from_db()
+        self.assertEqual(job.detail["phase"], "waiting")
+        self.remove_account()
+        self.assert_removed(job)
+        self.assertEqual((job.stop, job.result, job.detail["phase"]), ("stop", "stopped", "stopped"))
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 1, offer=self.cloud.offer()))
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_remove_during_preview_cancels_without_waiting_for_a_worker(self):
+        job = Job.objects.create(tenant=self.t, actor=self.u, action="preview",
+                                 result="running", execution="worker", options={"revision": self.t.revision})
+        self.remove_account()
+        self.assert_removed(job)
+        self.assertEqual((job.stop, job.result, job.detail["phase"]), ("stop", "stopped", "stopped"))
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_remove_during_credential_save_revokes_challenge_and_disallows_late_write(self):
+        self.launch(self.t, "credentials")
+        with transaction.atomic():
+            job, = dispatch._claim("worker", 0)
+        job.options["transfer"] = {"token": "synthetic-offer"}
+        job.save(update_fields=["options"])
+        self.remove_account(pending=True)
+        stopping = Job.objects.get(pk=job.pk)
+        self.assertEqual(stopping.stop, "stop")
+        self.assertNotIn("transfer", stopping.options)
+        with patch.object(Delivery, "receive", return_value=["Late", "ignored-password"]), \
+                patch("django.db.connections.close_all"):
+            pool_secret.save_credentials(job, self.cloud.stop)
+        self.assert_removed(job)
+        self.assertEqual(job.result, "stopped")
+        self.assertFalse(PoolSlot.objects.exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_remove_finishes_if_credential_worker_exits_before_cleanup(self):
+        self.launch(self.t, "credentials")
+        with transaction.atomic():
+            job, = dispatch._claim("worker", 0)
+        self.remove_account(pending=True)
+        Job.objects.filter(pk=job.pk).update(active=False, result="incomplete", options={})
+        with transaction.atomic():
+            dispatch._interrupted(dispatch.lock())
+        self.assert_removed(job)
+        self.assertEqual(job.result, "stopped")
+
+    def test_heartbeat_recovers_removal_only_after_job_and_dispatcher_exit(self):
+        self.launch(self.t, "credentials")
+        with transaction.atomic():
+            row = dispatch.lock()
+            job, = dispatch._claim("worker", 0)
+            row.execution = ""
+            row.save(update_fields=["execution"])
+        self.remove_account(pending=True)
+        dispatch.check_heartbeat()
+        self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
+
+        row.execution = "worker"
+        row.save(update_fields=["execution"])
+        Job.objects.filter(pk=job.pk).update(active=False, result="incomplete", options={})
+        dispatch.check_heartbeat()
+        self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
+
+        row.execution = ""
+        row.save(update_fields=["execution"])
+        dispatch.check_heartbeat()
+        self.assert_removed(job)
+        self.assertEqual(job.result, "stopped")
+        self.assertTrue(PoolCredential.objects.filter(tenant=self.other).exists())
+        self.assertFalse(self.cloud.submissions)
+
+    def test_remove_running_account_waits_for_close_then_restores_for_next_account(self):
+        device = self.link(self.t)
+        self.t.transitions.create(scope="test", cue="home", action="tap", successor="menu", vector=b"sample")
+        self.launch(self.t, "run", 3)
+        job, rental = self.claim()
+        rental.prepare()
+        self.remove_account(pending=True)
+        self.remove_account(pending=True)
+        self.assertTrue(self.t.signature)
+        stopping = Job.objects.get(pk=job.pk)
+        self.assertTrue(stopping.active)
+        self.assertEqual(stopping.stop, "stop")
+        self.assertEqual(PoolSlot.objects.get(job=job, tenant=self.t).state, "busy")
+        self.launch(self.other)
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 1))
+        # A late successful checkpoint at the lease boundary must not schedule another run.
+        rental.runner.pool_drain = True
+        self.complete(job, rental, 1)
+        self.assert_removed(job)
+        self.assertEqual(job.result, "stopped")
+        slot = PoolSlot.objects.get()
+        self.assertEqual((slot.state, slot.job_id, slot.tenant_id), ("idle", None, None))
+        nxt, second = self.claim()
+        self.assertEqual(nxt.tenant_id, self.other.pk)
+        self.assertFalse(nxt.options["rentVmos"])
+        second.prepare()
+        self.assertTrue(second.just_restored)
+        self.assertEqual(second.t.device, device)
+        self.assertEqual(second.receive(time.monotonic()+1, None, None), ["Reed", "synthetic-pass"])
+        self.complete(nxt, second)
+        self.assertEqual(nxt.result, "success")
+        self.assertEqual([name for name, _ in self.cloud.submissions],
+                         ["createMoneyOrder", "clonePadBackup", "clonePadBackup"])
+
+    def test_remove_during_unverified_link_quarantines_without_starting_run(self):
+        self.launch(self.t, "run", 3)
+        job, rental = self.claim()
+        self.assertTrue(job.options["afterLink"])
+        rental.prepare()
+        rental.update(transfer_sent=True)
+        self.remove_account(pending=True)
+        detail = dict(job.detail, result="stopped", done=0, phase="off")
+        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, rental.t.profile)
+        self.assert_removed(job)
+        self.assertFalse(self.t.jobs.filter(action="run").exists())
+        slot = PoolSlot.objects.get()
+        self.assertEqual((slot.state, slot.job_id, slot.tenant_id), ("quarantined", None, None))
+        self.launch(self.other)
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 1))
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_remove_forgets_prior_recovery_grant_without_releasing_quarantine(self):
+        slot = self.failed_binding()
+        self.assertIn("retryFor", slot.receipt)
+        self.remove_account()
+        slot.refresh_from_db()
+        self.assertNotIn("retryFor", slot.receipt)
+        self.assertEqual(slot.state, "quarantined")
+        self.assertFalse(PoolCredential.objects.filter(tenant=self.t).exists())
+
+    def test_remove_verified_account_with_uncertain_close_keeps_device_quarantined(self):
+        self.link(self.t)
+        self.launch(self.t, "run")
+        job, rental = self.claim()
+        rental.prepare()
+        self.remove_account(pending=True)
+        rental.runner.pool_closed = False
+        self.complete(job, rental)
+        self.assert_removed(job)
+        self.assertEqual(PoolSlot.objects.get().state, "quarantined")
+        self.launch(self.other)
+        with transaction.atomic():
+            self.assertFalse(dispatch._claim("worker", 1))
+
+    def test_remove_interrupted_run_ignores_late_worker_success(self):
+        self.link(self.t)
+        self.launch(self.t, "run", 3)
+        job, rental = self.claim()
+        rental.prepare()
+        self.remove_account(pending=True)
+        dispatch.fail_pool(job.pk, "worker")
+        self.assert_removed(Job.objects.get(pk=job.pk))
+        self.complete(job, rental, 1)
+        self.assert_removed(job)
+        self.assertEqual(PoolSlot.objects.get().state, "quarantined")
+        self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_remove_after_order_submission_records_late_device_without_restoring(self):
+        from .provision import SetupError
+        self.launch(self.t)
+        job, rental = self.claim()
+        order = rental.buy()
+        self.remove_account(pending=True)
+        rental.locate(order)
+        with self.assertRaises(SetupError):
+            rental.update(clone_sent=True)
+        dispatch.fail_pool(job.pk, "worker")
+        self.assert_removed(job)
+        slot = PoolSlot.objects.get()
+        self.assertTrue(slot.device)
+        self.assertEqual(slot.state, "quarantined")
+        self.assertEqual([name for name, _ in self.cloud.submissions], ["createMoneyOrder"])
+
+    def test_only_owner_with_current_revision_can_remove_active_account(self):
+        from django.contrib.auth.models import User
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.prepare()
+        self.t.refresh_from_db()
+        stranger = type(self.client)()
+        stranger.force_login(User.objects.create_user("stranger"))
+        data = dict(action="remove", revision=self.t.revision)
+        endpoint = url(self.t, "pool")
+        self.assertEqual(send(stranger, endpoint, data).status_code, 404)
+        self.assertEqual(send(self.admin, endpoint, data).status_code, 403)
+        self.assertEqual(send(self.client, endpoint, dict(data, revision=self.t.revision-1)).status_code, 409)
+        job.refresh_from_db()
+        self.assertTrue(job.active)
+        self.assertFalse(job.stop)
+        self.complete(job, rental)
+        self.assertEqual(job.result, "success")
+        self.assertEqual(pool_secret.read(rental.t), ["Rowan", "synthetic-pass"])
+
     def test_legacy_last_binder_only_can_opt_in_without_recycling_original(self):
         from .imports import occupied
         old = self.grant.tenant
@@ -557,11 +1106,13 @@ class PoolTest(TestCase):
         self.assertEqual(old.device, "prior-device")
 
     def test_reset_revokes_without_reassigning_owned_game(self):
+        pending = send(self.client, "/api/my-games", self.account_data("Birch", "待保存")).json()["id"]
         self.launch(self.t)
         answer = send(self.admin, "/api/admin/users", dict(id=self.u.pk, role="user",
                       active=True, reset=True, tenants=[]))
         self.assertEqual(answer.status_code, 200)
         self.assertFalse(PoolCredential.objects.filter(tenant__owner=self.u).exists())
+        self.assertNotIn("pendingLookup", Tenant.objects.get(pk=pending).pool)
         self.t.refresh_from_db()
         self.assertTrue(self.t.pool["paused"])
         self.assertFalse(self.t.pool["saved"])

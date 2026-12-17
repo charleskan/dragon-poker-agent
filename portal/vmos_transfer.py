@@ -189,10 +189,11 @@ class Transfer:
             visit.rental.update()
             visit.tap(frame, page.target)
             frame, page = self.stable({"complete"}, 65)
+        if page.kind != "complete" or not page.target:
+            raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
+        visit.rental.update()
+        visit.tap(frame, page.target)
         if visit.runner.tenant.pool:
             visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
-        else:
-            visit.rental.update()
-        visit.tap(frame, page.target)
         visit.runner.current.pop("transferStep", None)
         visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")

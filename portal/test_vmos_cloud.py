@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 import cv2 as cv
 import numpy as np
 from django.db import transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from drapo.registration import Unrecognized
@@ -260,6 +260,87 @@ class Contracts(TestCase):
         image[43:63, 18:126] = cv.cvtColor(expected.label, cv.COLOR_GRAY2BGR)
         self.assertTrue(V08Identity(expected.raw).owns(image))
         self.assertFalse(V08Identity(expected.raw).owns(np.roll(image, 9, axis=0)))
+
+
+class PersonalVmosBindingTests(SimpleTestCase):
+    def setUp(self):
+        lease = dict(restored=True, transfer_sent=True, transfer_confirmed=True)
+        pool = dict(automatic=True, saved=True, owner=1, bound=False)
+        tenant = Tenant(owner_id=1, provider="vmos", alias="test2", character="", signature=None,
+                        handover={"pool": pool, "vmos": lease})
+        runner = SimpleNamespace(tenant=tenant, stop=Event(), update=Mock(),
+                                 vmos_transfer=True, vmos_download=True)
+        visit = self.visit = VmosVisit(None, runner.update, enrol=Event(), character=tenant.character)
+        visit.runner = runner
+        visit.rental = Rental(tenant, runner, Offline())
+        visit.rental.update = Mock()
+        visit.args = SimpleNamespace(vmos_until=time.monotonic() + 120)
+        visit.pause = Mock()
+        visit.manual = Mock()
+        visit.confirm_tag = Mock()
+        self.transfer = self.enterContext(patch("portal.vmos_visit.Transfer"))
+        self.ocr = self.enterContext(patch("portal.vmos_visit.read_rows"))
+        self.enterContext(patch("portal.vmos_visit.seen", side_effect=lambda im, key: key == "home"))
+
+        image = np.zeros((1200, 540, 3), np.uint8)
+        name_strip(image)[:] = cv.cvtColor(synthetic_identity().label, cv.COLOR_GRAY2BGR)
+        # Resume check, advance, then two independent pairs of home observations.
+        self.frames = [SimpleNamespace(image=image.copy()) for _ in range(6)]
+        visit.capture = Mock(side_effect=self.frames)
+
+    def tearDown(self):
+        self.ocr.assert_not_called()
+        self.visit.manual.assert_not_called()
+        self.visit.confirm_tag.assert_not_called()
+
+    def test_first_transfer_reads_updated_lease_and_binds_without_name_input(self):
+        tenant = self.visit.rental.t
+        tenant.handover["vmos"] = {"restored": True}
+
+        def confirmed():
+            # Rental.update replaces the entire handover after the game acknowledges the transfer.
+            tenant.handover = dict(tenant.handover, vmos=dict(restored=True, transfer_sent=True,
+                                                             transfer_confirmed=True))
+
+        self.transfer.return_value.run.side_effect = confirmed
+        self.visit.bind()
+        self.transfer.assert_called_once_with(self.visit)
+        self.transfer.return_value.run.assert_called_once()
+        self.assertEqual(self.visit.identity.raw, synthetic_identity().raw)
+        self.assertTrue(self.visit.rental.update.call_args.kwargs["verified"])
+
+    def test_another_owner_cannot_bind_the_visible_tag(self):
+        self.visit.rental.t.owner_id = 2
+        self.assert_bind_rejected()
+
+    def test_resume_confirmed_transfer_binds_visible_tag_without_using_alias(self):
+        self.visit.bind()
+        self.transfer.assert_not_called()
+        self.assertIsInstance(self.visit.identity, V08Identity)
+        self.assertEqual(self.visit.identity.raw, synthetic_identity().raw)
+        self.assertIs(self.visit.images[0], self.frames[-1].image)
+        self.assertTrue(self.visit.rental.update.call_args.kwargs["verified"])
+
+    def assert_bind_rejected(self):
+        with self.assertRaises(Unrecognized):
+            self.visit.bind()
+        self.transfer.assert_not_called()
+        self.assertFalse(self.visit.images)
+        self.assertFalse(any(c.kwargs.get("verified") for c in self.visit.rental.update.call_args_list))
+
+    def test_submitted_transfer_without_confirmation_cannot_bind(self):
+        del self.visit.rental.lease["transfer_confirmed"]
+        self.assert_bind_rejected()
+        self.assertIsNone(self.visit.identity)
+
+    def test_first_home_pair_rejects_a_changed_tag(self):
+        self.frames[3].image = np.roll(self.frames[3].image, 9, axis=0)
+        self.assert_bind_rejected()
+
+    def test_last_home_pair_must_still_match_the_first_tag(self):
+        for frame in self.frames[-2:]:
+            frame.image = np.roll(frame.image, 9, axis=1)
+        self.assert_bind_rejected()
 
 
 @override_settings(CLOUD=True, LOCAL=False)

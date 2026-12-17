@@ -29,7 +29,7 @@ def role_pending(request, tid):
     if not settings.CLOUD or t.provider != "vmos" or t.enrollee_id != request.user.pk:
         raise Problem("只有指定持有人可以核對角色名牌。", 403)
     lease = t.handover.get("vmos", {})
-    if t.signature or not t.reserved or "grant" in lease and not lease.get("transfer_sent"):
+    if not t.character or t.signature or not t.reserved or "grant" in lease and not lease.get("transfer_sent"):
         raise Problem(CLOSED, 409)
     job = Job.objects.select_for_update(of=("self",)).select_related("actor").filter(
         tenant=t, active=True, action="link", actor=request.user, stop="", result="running").first()

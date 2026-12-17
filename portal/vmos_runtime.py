@@ -208,6 +208,8 @@ class Rental:
                             and t.device and t.device == slot.device)
                 if changes.get("verified"):
                     require(lease.get("restored") and lease.get("transfer_sent"))
+                    if not t.character and not t.signature:
+                        require(job.action == "link" and t.confirmed_personal_transfer)
             elif job.action != "link" or not t.vmos_setup or lease.get("imported"):
                 raise SetupError(ACCESS)
             if changes.get("submitted") and (job.options.get("rentVmos") is not True or

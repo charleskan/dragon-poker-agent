@@ -18,7 +18,7 @@ const actions={credentials:'保存引繼資料',preview:'試跑',run:'刷關',sy
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
 const phases={saved:'已保存',queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
   results:'結算中',returned:'回到選單',preview:'檢查路線',role:'核對角色名牌',transfer:'遊戲引繼',discover:'掃描活動'}
-const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,tab:'farm',choice:null,filter:'normal',invite:'',logFilter:'all'}
+const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,tab:null,choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
 let pending=null,elapsedTimer,modalBusy=false,reconnectTimer,reconnectCount=0,changingAccount=false
 const isAdmin=()=>store.u?.role==='admin'
@@ -102,7 +102,7 @@ function reset(){
   $('#toast').textContent=''
   launching=loadingAdmin=null
   disconnected=false
-  Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:'farm',logFilter:'all'})
+  Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:null,logFilter:'all'})
   root.replaceChildren()
 }
 async function api(url,body){
@@ -174,8 +174,11 @@ function setDetail(g,opts={}){
   if(!g.strategies.some(s=>s.id===store.choice.sp&&s.enabled))store.choice.sp=prefs.sp
   store.filter=chosen()?.event?'event':'normal'
 }
+const accountPage=tab=>['farm','deck','history','overview'].includes(tab)
 function safeTab(tab){
-  return !Object.hasOwn(groups,tab)||isSystem(tab)&&!isAdmin()?'farm':tab
+  if(!Object.hasOwn(groups,tab)||isSystem(tab)&&!isAdmin())return store.cloud?'accounts':'farm'
+  if(store.cloud&&tab==='overview')return 'farm'
+  return tab
 }
 function splash(error){
   root.innerHTML=`<div class="splash">${logo()}<p>${e(cleanText(error.message,'暫時無法連接。'))}</p>${button('retry','重新連接','refresh')}</div>`
@@ -195,6 +198,8 @@ async function enter(tid=current()?.id,tab=store.tab,opts={}){
   if(key!==sessionId)return
   clearTransfer()
   dismiss()
+  // Never show another game's launch form after losing access to the selected account.
+  if(store.cloud&&accountPage(tab)&&(!info.detail||tid&&tid!==info.detail.id))tab='accounts'
   Object.assign(store,{games:info.games,mcpEndpoint:info.mcpEndpoint||'',billing:info.billing,admin:null,tab:safeTab(tab)})
   setDetail(info.detail,opts)
   render()
@@ -210,7 +215,7 @@ async function managementTab(){
 async function navigate(tab,tid=current()?.id){
   if(!store.u)return
   const g=current(),switched=tid&&g?.id!==tid
-  const next=safeTab(tab)
+  const next=store.cloud&&!tid&&accountPage(tab)?'accounts':safeTab(tab)
   dismiss()
   if(!switched&&next===store.tab)return
   clearTransfer()
@@ -226,7 +231,7 @@ async function navigate(tab,tid=current()?.id){
       setDetail(detail)
     }catch(err){
       if(seq===serial){
-        if(err.status===404||err.status===403)return enter()
+        if(err.status===404||err.status===403)return enter(null,store.cloud?'accounts':store.tab)
         splash(err)
       }
       return
@@ -253,7 +258,7 @@ async function start(){
     // The visitor can type while the anonymous session is being created.
     // A returning browser keeps the splash until the session is verified.
     if(!token&&(store.invite||document.body.hasAttribute('data-guest')))authScreen()
-    await enter(undefined,'farm',{firstForm:root.querySelector('.loginform')})
+    await enter(undefined,null,{firstForm:root.querySelector('.loginform')})
   }catch(err){if(err.name!=='AbortError')splash(err)}
 }
 
@@ -337,6 +342,7 @@ async function applySnapshot(data,source){
   const g=current()
   const {games,selected,progress:info}=data
   const cardsChanged=!same(games,store.games)
+  if(cardsChanged&&store.games.some(t=>t.removing&&!games.some(card=>card.id===t.id)))showToast('已移除遊戲帳號。')
   store.games=games
   if(!g){
     if(modal.querySelector('[data-form="new-account"]')&&modalBusy)return
@@ -349,6 +355,7 @@ async function applySnapshot(data,source){
     clearTransfer()
     dismiss()
     setDetail(null)
+    if(store.cloud&&accountPage(store.tab))store.tab='accounts'
     render()
     if(games.length)return navigate(store.tab,games[0].id)
     return connect()
@@ -356,7 +363,7 @@ async function applySnapshot(data,source){
   const before=g.active,j=info.active
   const switched=j?.job!==before?.job||j?.action!==before?.action
   const access=['canOperate','canLink','canTransfer'].some(k=>!!g[k]!==!!info[k])
-  const edited=card.character!==g.character
+  const edited=card.character!==g.character||!!card.removing!==!!g.removing
   // An SSE frame can predate a successful launch and arrive with the previous
   // job still marked as the latest. It cannot represent this job finishing.
   if(before&&!j&&!access&&!edited&&info.last===(g.history[0]?.job||null)&&info.revision<=g.revision)return
@@ -368,11 +375,11 @@ async function applySnapshot(data,source){
   if(!j&&(before||info.last!==(g.history[0]?.job||null)||access||info.revision!==g.revision||edited)||
      j&&(info.canOperate!==g.canOperate||edited)){
     const lost=g.canOperate&&!info.canOperate
-    if(lost){g.canOperate=g.canLink=false;render()}
+    if(lost||card.removing){g.canOperate=g.canLink=false;g.removing=!!card.removing;render()}
     let fresh
     try{fresh=await api(path(g.id))}
     catch(err){
-      if(err.status===404||err.status===403)return enter()
+      if(err.status===404||err.status===403)return enter(null,store.cloud?'accounts':store.tab)
       throw err
     }
     if(stream!==source||current()!==g)return
@@ -380,7 +387,7 @@ async function applySnapshot(data,source){
     setDetail(fresh,{keep:!lost&&!!before})
     render()
     const done=fresh.history.find(item=>item.job===before?.job)
-    if(done)showToast(cleanText(done.message,logTitle(done)+' · '+(results[done.result]||'已結束')),done.result==='error')
+    if(done)showToast(cleanText(done.message,logTitle(done)+' · '+(results[done.result]||'已結束')),done.result==='error'||done.result==='incomplete')
     return
   }
   const changed=!same(j,before)
@@ -413,17 +420,87 @@ document.addEventListener('visibilitychange',()=>{
 // Neither plaintext, the temporary key nor ciphertext enter browser storage.
 function canTransfer(g,job){
   const permitted=g?.active?.action==='credentials'?g.poolOwner:g?.canTransfer&&g.canLink&&g.active?.action==='link'&&!g.pooled
-  return store.cloud&&permitted&&g.active?.job===job&&!g.active.stopping&&
+  return store.cloud&&permitted&&!g.removing&&g.active?.job===job&&!g.active.stopping&&
     g.active.phase==='transfer'&&g.active.transferStep==='input'
 }
 function transferBusy(job){return !!pending&&pending.job===job}
 function clearTransfer(){
   wipe(root)
   if(pending){
-    clearTimeout(pending.timer)
-    pending.key=null
-    pending.envelope?.fill(0)
+    disposeTransfer(pending)
     pending=null
+  }
+}
+function disposeTransfer(item){
+  clearTimeout(item.timer)
+  item.key=null
+  item.envelope?.fill(0)
+  delete item.lookup
+}
+async function sealTransfer(form,creating=false){
+  if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
+  const fields=[...form.querySelectorAll('[data-private]')]
+  if(fields.length!==2||fields.some(f=>!/^[!-~]{1,96}$/.test(f.value))){
+    throw new Error('請核對引繼資料，限 1 至 96 個半形英數或符號，不可含空白。')
+  }
+  const encoder=new TextEncoder()
+  const data=encoder.encode(JSON.stringify(fields.map(f=>f.value)))
+  const code=creating?encoder.encode(fields[0].value):null
+  wipe(form)
+  // RSA-OAEP with a 3072-bit key and SHA-256 accepts at most 318 bytes.
+  if(data.byteLength>318){
+    data.fill(0)
+    code?.fill(0)
+    throw new Error('引繼資料過長，請核對遊戲提供的內容。')
+  }
+  const item={inflight:false,params:{name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))}}
+  try{
+    const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+    const envelope=await crypto.subtle.encrypt(item.params,key,data)
+    item.key=key
+    item.envelope=new Uint8Array(envelope)
+    if(code){
+      // Only a slow, domain-specific digest reaches the console. The worker
+      // independently recomputes it from the one-time encrypted submission.
+      const source=await crypto.subtle.importKey('raw',code,'PBKDF2',false,['deriveBits'])
+      const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:encoder.encode('drapo-transfer-lookup-v1'),
+        iterations:210000,hash:'SHA-256'},source,256)
+      const bytes=new Uint8Array(bits)
+      item.lookup=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
+      bytes.fill(0)
+    }
+    return item
+  }catch{
+    disposeTransfer(item)
+    throw new Error('無法在瀏覽器加密，請重新輸入。')
+  }finally{data.fill(0);code?.fill(0)}
+}
+async function createAccount(form,{alias,nonce}){
+  if(!store.cloud||!form.reportValidity()||!form.querySelector('.tick input')?.checked)return
+  if(pending||launching)throw new Error('請等候目前的提交完成。')
+  form.querySelector('[data-credential-warning]')?.remove()
+  const sessionKey=sessionId
+  const item=await sealTransfer(form,true)
+  try{
+    if(!form.isConnected||sessionKey!==sessionId)return
+    const created=await api('/api/my-games',{alias,nonce,lookup:item.lookup,confirmed:true})
+    delete item.lookup
+    if(!form.isConnected||sessionKey!==sessionId)return
+    if(created.duplicateAccount){
+      const other=store.games.find(t=>t.id===created.duplicateAccount)
+      form.querySelector('.errorbox').insertAdjacentHTML('beforebegin',duplicateWarning(other))
+      form.querySelector('[data-credential-warning]').scrollIntoView({block:'nearest'})
+      return
+    }
+    await enter(created.id,'farm')
+    const g=current()
+    if(sessionKey!==sessionId||!created.id||g?.id!==created.id)return
+    if(!g.personal||!g.poolOwner||g.removing||g.saved||g.active||pending||launching){
+      throw new Error('帳號狀態已更新，請核對保存結果。')
+    }
+    await startTransfer(item,g,'',true)
+  }finally{
+    if(pending!==item)disposeTransfer(item)
   }
 }
 async function prepareTransfer(form){
@@ -432,29 +509,16 @@ async function prepareTransfer(form){
   const save=!!g?.pooled
   if(g?.id!==tid||!store.cloud||(save?!g.poolOwner:!g.canLink||!g.canTransfer)||(job?!canTransfer(g,job):g.active))return
   if(save&&Number(form.dataset.rev)!==g.revision)throw new Error('帳號已更新，請重新開啟表單。')
-  if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
-  const fields=[...form.querySelectorAll('[data-private]')]
-  if(fields.length!==2||fields.some(f=>!/^[!-~]{1,96}$/.test(f.value))){
-    throw new Error('請核對引繼資料，限 1 至 96 個半形英數或符號，不可含空白。')
+  const item=await sealTransfer(form)
+  if(pending||g!==current()||!form.isConnected||g.removing||
+     (job?!canTransfer(g,job):g.active)||save&&Number(form.dataset.rev)!==g.revision){
+    disposeTransfer(item)
+    return
   }
-  const data=new TextEncoder().encode(JSON.stringify(fields.map(f=>f.value)))
-  wipe(form)
-  // RSA-OAEP with a 3072-bit key and SHA-256 accepts at most 318 bytes.
-  if(data.byteLength>318){
-    data.fill(0)
-    throw new Error('引繼資料過長，請核對遊戲提供的內容。')
-  }
-  const item=pending={tid,job,inflight:false,params:{name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))}}
-  try{
-    const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
-    const envelope=await crypto.subtle.encrypt(item.params,key,data)
-    if(pending!==item||g!==current())return
-    item.key=key
-    item.envelope=new Uint8Array(envelope)
-  }catch{
-    clearTransfer()
-    throw new Error('無法在瀏覽器加密，請重新輸入。')
-  }finally{data.fill(0)}
+  return startTransfer(item,g,job,save)
+}
+async function startTransfer(item,g,job,save){
+  pending=Object.assign(item,{tid:g.id,job})
   item.timer=setTimeout(()=>{
     if(pending!==item)return
     clearTransfer()
@@ -523,7 +587,7 @@ async function checkRole(g,job){
 }
 async function launch(action,revision=current().revision,form=null,item=null){
   const g=current()
-  if(!g||(action==='credentials'?!g.poolOwner:!g.canOperate)||g.active||launching||action==='link'&&!g.canLink)return
+  if(!g||g.removing||(action==='credentials'?!g.poolOwner:!g.canOperate)||g.active||launching||action==='link'&&!g.canLink)return
   const play=['run','preview'].includes(action)
   const nonce=form?.get('nonce')||crypto.randomUUID()
   const body={...(play?store.choice:{}),action,revision,nonce,confirmed:['credentials','run','sync','link','events'].includes(action)}
@@ -616,6 +680,9 @@ async function changeAccount(op,data){
     if(store.u)connect()
   }
 }
+function canRemoveAccount(g,id){
+  return store.cloud&&id&&g?.id===id&&g.poolOwner&&g.personal&&!g.removing
+}
 async function submitForm(form){
   const {form:op,tid,rev}=form.dataset
   if(op==='transfer')return prepareTransfer(form)
@@ -653,15 +720,25 @@ async function submitForm(form){
     await api(path(tid,'pool'),{revision,action:'automate',confirmed:true})
     return enter(tid,'farm')
   }
-  if(op==='new-account'){
-    const created=await api('/api/my-games',d)
-    await enter(created.id,'farm')
+  if(op==='new-account')return createAccount(form,d)
+  if(op==='remove-account'){
+    if(!form.isConnected||!canRemoveAccount(current(),tid))return
+    // The removal can invalidate the selected game before its POST returns.
+    disconnect()
+    try{
+      const result=await api(path(tid,'pool'),{revision,action:'remove'})
+      if(!result.ok)throw new Error('未能確認移除結果，請重新整理帳號列表。')
+      clearTransfer()
+      await enter(null,'accounts')
+      if(store.u)showToast(result.removing&&store.games.some(t=>t.id===tid)?'已要求停止任務，完成後會自動移除帳號。':'已移除遊戲帳號。')
+    }finally{
+      if(!stream)connect()
+    }
     return
   }
-  if(op==='rename-account'||op==='remove-account'){
-    const remove=op==='remove-account'
-    await api(path(tid,'pool'),remove?{revision,action:'remove'}:{revision,action:'rename',alias:d.alias})
-    return enter(remove?null:tid,'accounts')
+  if(op==='rename-account'){
+    await api(path(tid,'pool'),{revision,action:'rename',alias:d.alias})
+    return enter(tid,'accounts')
   }
   if(op==='pool-revoke'){
     await api(path(tid,'pool'),{action:'revoke',revision})
@@ -758,10 +835,10 @@ async function handle(b){
     case 'tab':return navigate(d.tab)
     case 'to-farm':return navigate('farm')
     case 'switch':return tenantSwitcher()
-    case 'view-game':return navigate('overview',d.id)
+    case 'view-game':return navigate(store.cloud?'farm':'overview',d.id)
     case 'view-deck':return navigate('deck',d.id)
     case 'view-task':return navigate('farm',d.id)
-    case 'select-game':return navigate(isSystem()?'farm':store.tab,d.id)
+    case 'select-game':return navigate(isSystem()||store.tab==='accounts'?'farm':store.tab,d.id)
     case 'account':return account()
     case 'new-account':return newAccount()
     case 'automate':
@@ -794,7 +871,15 @@ async function handle(b){
       return
     case 'rename-account':return popup('修改別名',label('帳號別名',`<input name="alias" value="${e(g.name)}" maxlength="48" required autofocus>`),'儲存','rename-account')
     case 'change-credentials':return popup('更新引繼資料 · '+g.character,credentialFields(g),'加密保存','transfer')
-    case 'remove-account':return popup('移除「'+g.name+'」？',hint('將從 Drapo 移除此帳號及已保存的引繼資料。遊戲角色仍然存在，請先確認你能自行登入。','warn'),'確認移除','remove-account')
+    case 'remove-account':{
+      if(!canRemoveAccount(store.games.find(t=>t.id===d.id),d.id))return
+      if(d.id!==g?.id)await navigate('accounts',d.id)
+      const target=current()
+      if(!canRemoveAccount(target,d.id))return
+      const stop=target.active?'系統會先停止目前的任務，待操作結束後釋放佔用的資源。':''
+      return popup('移除「'+target.name+'」？',`<p>${stop}Drapo 會解除綁定，移除此帳號並刪除已保存的引繼資料和刷關設定。</p>
+        ${hint('Dragon Poker 內的遊戲角色會保留。請先確認你能自行登入。','warn')}`,'確認移除','remove-account')
+    }
     case 'password':return changePassword()
     case 'reveal':return reveal(b)
     case 'logout':{

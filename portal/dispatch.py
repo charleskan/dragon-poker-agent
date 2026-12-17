@@ -43,6 +43,7 @@ def _interrupted(row):
     Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
     jobs.update(active=False, result="error", options={}, updated=timezone.now(),
                 detail={"message": "雲端工作中斷，沒有重送。請核對原機的電源及連線狀態。"})
+    pool.finalize_removals()
     row.execution = ""
     if row.inventory_pending:
         row.inventory = None
@@ -61,9 +62,16 @@ def check_heartbeat():
             row = lock()
             if row.execution and row.updated < timezone.now() - timedelta(minutes=3):
                 _interrupted(row)
+    # A previous worker can retire after closing its job but before removing the
+    # account. Recheck the dispatcher and exclude active tenants under its lock.
+    idle_at = Dispatch.objects.filter(pk=1, execution="").values_list("updated", flat=True).first()
+    if idle_at and Tenant.objects.filter(handover__pool__removing=True).exists():
+        with transaction.atomic():
+            if not lock().execution:
+                pool.finalize_removals()
     # A Cloud Run execution has a finite lifetime. A later console request
     # reawakens only queued work with no execution, never a submitted order.
-    if (Dispatch.objects.filter(pk=1, execution="", updated__lt=timezone.now()-timedelta(seconds=45)).exists()
+    if (idle_at and idle_at < timezone.now()-timedelta(seconds=45)
             and Job.objects.filter(active=True, result="pending", execution="", options__has_key="pool").exists()):
         wake()
 
@@ -183,11 +191,14 @@ def stop(job_id, how):
     if how not in ("finish", "stop"):
         return False
     with transaction.atomic():
+        lock()
         job = rows.select_for_update().first()
         if not job or how == "finish" and (job.action != "run" or job.stop):
             return False
         job.stop = how
         if job.options.get("pool") and job.execution == "":
+            if job.action == "credentials":
+                pool.clear_pending_lookup(Tenant.objects.select_for_update().get(pk=job.tenant_id))
             job.active, job.result, job.options = False, "stopped", {}
             job.detail.update(message="已取消排隊。", phase="stopped")
             job.save()
@@ -235,6 +246,8 @@ def _claim(execution, capacity, exclude=(), *, offer=None, saves=2):
         if not (saves if saving else capacity):
             continue
         if not _can_start(job):
+            if saving:
+                pool.clear_pending_lookup(Tenant.objects.select_for_update().get(pk=job.tenant_id))
             job.active = False
             job.result = "stopped"
             job.options = {}
@@ -372,6 +385,9 @@ def serve(execution, shutdown, *, pause=1):
                     row.save(update_fields=["vmos_pending"])
                 vmos = row.vmos_pending
                 if not waiting and not pending and not inventory and not active and not vmos:
+                    # A save worker can exit between closing its job and deleting
+                    # the account. Drain those intents before retiring the dispatcher.
+                    pool.finalize_removals()
                     row.execution = ""
                     row.save(update_fields=["execution"])
                     return

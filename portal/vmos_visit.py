@@ -248,7 +248,13 @@ class VmosVisit(CloudVisit):
         if menu_tag and not all(menu_tag.owns(f.image) for f in (first, second)):
             raise Unrecognized("返回首頁後角色已改變，沒有綁定。")
         if self.identity is None:
-            self.check_first_name(tag, first, second)
+            # An alias labels the account only. Trust the HUD after the game
+            # confirmed this owner's transfer, then pin it across both pairs.
+            tenant = self.rental.t
+            if tenant.character:
+                self.check_first_name(tag, first, second)
+            elif not tenant.confirmed_personal_transfer or tenant.signature:
+                raise Unrecognized("未能核對引繼完成紀錄，沒有綁定角色。")
         self.identity = tag
         self.rental.update()
         _, _, fresh = self.home_pair()

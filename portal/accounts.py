@@ -280,6 +280,7 @@ def save_user(request):
                     keep.append(m.pk)
                     del targets[key]
         if settings.CLOUD:
+            from . import pool
             from .models import PoolCredential, PoolSlot
             # End durable access on grant removal or reset. A new membership
             # never inherits a previously stored transfer secret.
@@ -288,6 +289,7 @@ def save_user(request):
             if not replace_all:
                 roles = roles.filter(pk__in=revoked.values("tenant_id"))
             for role in roles.select_for_update():
+                pool.clear_pending_lookup(role, save=False)
                 role.pool["paused"] = True
                 role.pool["grant"] = secrets.token_hex(16)
                 role.pool["saved"] = False

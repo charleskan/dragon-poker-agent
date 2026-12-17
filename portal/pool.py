@@ -34,7 +34,8 @@ def operator(t, user):
 
 def granted(t, job, *, closing=False):
     if not (t.pool and job.options.get("pool") == t.pool["grant"]
-            and job.tenant_id == t.pk and operator(t, job.actor)):
+            and job.tenant_id == t.pk and operator(t, job.actor)
+            and (closing or not t.pool.get("removing"))):
         return False
     if job.action == "credentials":
         return job.options.get("revision") == t.revision
@@ -57,13 +58,74 @@ def release(t):
     detach(t)
 
 
+def remove(t, *, closed_job=None):
+    """Finalize an owner's deletion under Dispatch and Tenant locks.
+
+    Only a verified idle slot, or the exact job returning from a confirmed
+    ADB close, may supply a shared handset for the next clean restore.
+    """
+    if not t.owner_id or t.owner_id != t.pool.get("owner") or t.original:
+        raise Problem("只有持有人可以移除個人遊戲帳號。", 403)
+    slot = PoolSlot.objects.select_for_update().filter(tenant=t).first()
+    if slot:
+        lease = t.handover.get("vmos", {})
+        closed = (slot.state == "idle" and not slot.job_id or
+                  closed_job and slot.state == "busy" and slot.job_id == closed_job.pk)
+        reusable = (closed and not slot.owner_id and slot.device and slot.device == t.device
+                    and lease.get("verified") and not lease.get("imported")
+                    and lease.get("assigned") == slot.device and lease.get("order") == "dp" + slot.pk.hex)
+        slot.state = "idle" if reusable else "quarantined"
+        slot.tenant = slot.job = None
+        slot.receipt = lease
+        slot.save()
+    # Discard any earlier recovery grant without releasing its quarantined phone.
+    for old in PoolSlot.objects.select_for_update().filter(receipt__retryFor__tenant=str(t.pk)):
+        old.receipt.pop("retryFor")
+        old.save(update_fields=["receipt"])
+    PoolCredential.objects.filter(tenant=t).delete()
+    t.transitions.all().delete()
+    t.enabled, t.signature, t.enrollee, t.alias, t.device = False, None, None, None, None
+    t.character, t.label, t.handover = "已移除", "", {"removed": True}
+    t.profile, t.preferences, t.activities, t.phone_state = {}, {}, {}, {}
+    t.revision += 1
+    t.save()
+    audit(t.owner, "移除遊戲帳號並刪除引繼資料", t)
+
+
+def finalize_removals(tenant_id=None):
+    """Finish deferred removals after non-handset workers exit, under dispatch.lock()."""
+    pending = Tenant.objects.select_for_update().filter(handover__pool__removing=True)
+    if tenant_id is not None:
+        pending = pending.filter(pk=tenant_id)
+    for t in pending.exclude(pk__in=Job.objects.filter(active=True).values("tenant_id")):
+        # A save may see the revoked challenge before the dispatcher's stop event.
+        job = t.jobs.select_for_update().first()
+        if job and job.action == "credentials" and job.stop == "stop":
+            job.result, job.options = "stopped", {}
+            job.detail.update(phase="stopped", message="已停止保存並移除遊戲帳號。")
+            job.save(update_fields=["result", "options", "detail", "updated"])
+        remove(t)
+
+
 def active_slot(t, job, *, closing=False):
     return granted(t, job, closing=closing) and PoolSlot.objects.filter(
         pk=job.options.get("slot"), state="busy", job=job, tenant=t, device=t.device,
         owner_id=scope(t)).exists()
 
 
+def clear_pending_lookup(t, *, save=True):
+    """Drop a first-save reservation on a locked tenant, leaving any saved code intact."""
+    if "pendingLookup" in t.pool or "lookupUntil" in t.pool:
+        t.pool.pop("pendingLookup", None)
+        t.pool.pop("lookupUntil", None)
+        if save:
+            t.save(update_fields=["handover"])
+
+
 def update(t):
+    # A pause may have cancelled the queued save on another Tenant instance.
+    if t.pool.get("paused"):
+        clear_pending_lookup(t, save=False)
     t.revision += 1
     t.save(update_fields=["provider", "handover", "revision", "device", "label", "phone_state", "enrollee"])
 
@@ -217,6 +279,16 @@ def allocate(job, offer=None):
 
 
 def interrupted(job, message=LOST):
+    t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
+    if t.pool.get("removing"):
+        # An interrupted VMOS worker never confirmed that ADB closed.
+        remove(t)
+        job.result, job.active, job.options = "stopped", False, {}
+        job.detail.update(phase="stopped", message="工作已中止，遊戲帳號已移除。")
+        job.save(update_fields=["result", "active", "options", "detail", "updated"])
+        return
+    if job.action == "credentials":
+        clear_pending_lookup(t)
     quarantine(job)
     job.result, job.active, job.options = "error", False, {}
     job.detail.update(phase="paused", message=message)
@@ -229,11 +301,17 @@ def finish(job, t, runner, detail, device):
     slot = PoolSlot.objects.select_for_update().get(job=job, tenant=t, state="busy")
     linked = job.action == "link"
     success = detail["result"] == "success"
-    manual_stop = not linked and job.stop == "stop" and t.pool.get("paused")
+    removing = t.pool.get("removing")
+    manual_stop = (not linked or removing) and job.stop == "stop" and t.pool.get("paused")
     verified = (device.get("state") == "leased" and getattr(runner, "pool_closed", False)
                 and lease.get("verified") and t.device == slot.device and slot.device
                 and (t.revision == runner.tenant.revision or manual_stop)
                 and active_slot(t, job, closing=manual_stop))
+    if removing:
+        safe = verified and not getattr(runner, "pool_conflict", False) and detail["result"] != "error"
+        remove(t, closed_job=job if safe else None)
+        detail.update(result="stopped", phase="stopped", message="已停止工作並移除遊戲帳號。")
+        return False
     if manual_stop:
         detail.update(result="stopped", phase="paused", message="已暫停管理，不會自動續跑。")
     if (not slot.device and not lease.get("submitted") and not job.stop
@@ -255,6 +333,7 @@ def finish(job, t, runner, detail, device):
         saved = t.pool.get("saved") and PoolCredential.objects.filter(tenant=t).exists()
         secret = getattr(runner, "pool_secret", None)
         if (not tag or not lease.get("transfer_sent")
+                or not t.character and not t.signature and not (saved and t.confirmed_personal_transfer)
                 or not saved and (not secret or job.options.get("pendingTag") != secret[0]
                                   or PoolCredential.objects.filter(account_tag=secret[0]).exists())
                 or t.signature and not Identity(t.signature).matches(tag.label)
@@ -263,7 +342,7 @@ def finish(job, t, runner, detail, device):
             verified = False
         else:
             if not saved:
-                PoolCredential.objects.create(tenant=t, account_tag=secret[0], sealed=secret[1])
+                PoolCredential.objects.create(tenant=t, account_tag=secret[0], sealed=secret[1], lookup_tag=secret[2])
             t.signature, t.enrollee = tag.raw, None
             t.pool["bound"] = True
             prior = t.handover.pop("previous", None)

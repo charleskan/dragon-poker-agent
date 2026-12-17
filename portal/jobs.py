@@ -301,7 +301,7 @@ class Runner(Panel):
         if name in PACKS:
             return f"已確認下載 {name[5:]} MB 遊戲資源，等待首頁"
         if name in ("special", "dungeon"):
-            return self.tenant.character + (" · 特別活動" if name == "special" else " · 普通地下城")
+            return self.tenant.display_character + (" · 特別活動" if name == "special" else " · 普通地下城")
         return super().page_name(name)
 
     def power_update(self, kind):
@@ -820,6 +820,8 @@ def launch(request, tid):
             if settings.CLOUD:
                 dispatch.lock()
             t = tenant_for(request, tid, operate=True)
+            if t.pool.get("removing"):
+                raise Problem("遊戲帳號正在移除，不能再啟動工作。", 409)
             if settings.CLOUD and t.provider not in ("clousd", "vmos"):
                 raise Problem("雲端只支援 Clousd 及 VMOS 手機。")
             if t.provider == "vmos" and not settings.CLOUD:

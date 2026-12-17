@@ -95,7 +95,8 @@ def _can_operate(t, user):
 
 
 def _binding(t, user, current_job=None):
-    can = _can_operate(t, user)
+    removing = bool(t.pool.get("removing"))
+    can = not removing and _can_operate(t, user)
     if settings.CLOUD and t.provider == "vmos":
         from .vmos_access import can_link
         can_link_now = can and can_link(user, t, current_job=current_job)
@@ -111,7 +112,9 @@ def _binding(t, user, current_job=None):
         result.update(personal=bool(t.owner_id), saved=bool(t.pool.get("saved")),
                       selfService=bool(t.pool.get("automatic")))
         if owner:
-            result["poolConsent"] = t.pool["grant"]
+            result["removing"] = removing
+            if not removing:
+                result["poolConsent"] = t.pool["grant"]
         result.update(pooled=True, paused=t.pool["paused"], poolOwner=owner,
                       canOperate=can and owner and not t.pool["paused"])
     if t.provider == "vmos":
@@ -132,7 +135,7 @@ def compact(t, user, current_job=None):
     stats = {k: getattr(t, "_stat_" + k) if summary else value(t.profile, k) for k in STATS}
     result = dict(
         id=str(t.pk), name=t.alias or (t.name if user.is_superuser or not settings.CLOUD else t.character),
-        character=t.character, enabled=t.enabled,
+        character=t.display_character, enabled=t.enabled,
         linked=bool(t.signature and (t.pool.get("bound") or t.device and t.label) and not t.reserved),
         reserved=t.reserved, moving=bool(t.handover.get("previous")),
         revision=t.revision, limit=t.limit,
@@ -243,6 +246,16 @@ def _detail(t, user):
         catalogue=catalogue(quests), activities=t.activities,
         active=job_info(active, admin), history=history,
     )
+    # Offer a shortcut only to the saver, while they still own both accounts.
+    # Job history shared with viewers never includes the internal duplicate reference.
+    if settings.CLOUD and not active and result.get("poolOwner") and t.owner_id == user.pk and recent:
+        last = recent[0]
+        target = last.detail.get("duplicateTenant")
+        if (last.action == "credentials" and last.actor_id == user.pk and last.result == "incomplete"
+                and target and Tenant.objects.filter(pk=target, enabled=True, owner=user, provider="vmos",
+                                                      handover__pool__owner=user.pk,
+                                                      handover__pool__saved=True).exists()):
+            history[0]["duplicateAccount"] = target
     if settings.CLOUD and t.pool.get("paused") and not active and result.get("poolOwner"):
         from .pool import retry_slot
         result["recoverable"] = bool(retry_slot(t, user))

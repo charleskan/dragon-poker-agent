@@ -175,7 +175,7 @@ fi
   stop 'drapo 倉庫必須啟用 immutable tags，未更改現有標籤。'
 cloud artifacts repositories add-iam-policy-binding drapo --location="$region" \
   --member="serviceAccount:$(email publish)" --role=roles/artifactregistry.writer >/dev/null
-for key in database-url django-secret clousd-api-key vmos-credentials initial-admin openrouter-key; do
+for key in database-url django-secret clousd-api-key vmos-credentials initial-admin openrouter-key transfer-lookup-key; do
   cloud secrets describe "drapo-$key" >/dev/null 2>&1 ||
     cloud secrets create "drapo-$key" --replication-policy=automatic
 done
@@ -188,6 +188,7 @@ done
 
 # Runtime identities read only the secrets attached to their own component.
 for pair in web:django-secret web:database-url web:initial-admin \
+            web:transfer-lookup-key worker:transfer-lookup-key \
             worker:database-url worker:clousd-api-key worker:vmos-credentials worker:openrouter-key; do
   identity=${pair%%:*}
   key="drapo-${pair#*:}"
