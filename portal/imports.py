@@ -28,7 +28,8 @@ from .views import check_version, preferences
 
 
 def occupied():
-    used = set()
+    from .models import PoolSlot
+    used = set(PoolSlot.objects.exclude(device=None).values_list("device", flat=True))
     for name, move in Tenant.objects.values_list("device", "handover"):
         if name:
             used.add(name)
@@ -143,6 +144,8 @@ def reserve(request, tid):
         raise Problem("只有未綁定的新租戶可以選擇自動建立 Clousd 手機。")
 
     def valid(t):
+        if t.pool:
+            return False
         if release:
             return not replace and t.can_release
         if switch:

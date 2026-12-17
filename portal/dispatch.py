@@ -13,6 +13,7 @@ from time import monotonic, sleep
 from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
+from . import pool
 from .accounts import allowed
 from .http import Problem
 from .models import Dispatch, Job, Tenant
@@ -23,8 +24,21 @@ def lock():
     return Dispatch.objects.select_for_update().get_or_create(pk=1)[0]
 
 
+@transaction.atomic
+def fail_pool(pk, execution):
+    lock()
+    job = Job.objects.filter(pk=pk, active=True, execution=execution).first()
+    if job:
+        pool.interrupted(job)
+
+
 def _interrupted(row):
     jobs = Job.objects.filter(active=True)
+    for job in jobs.filter(options__has_key="pool").exclude(execution=""):
+        pool.interrupted(job)
+    # Unclaimed work has caused no remote actions. An interrupted
+    # execution with ambiguous inputs must never be automatically replayed.
+    jobs = jobs.exclude(options__has_key="pool")
     live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
     Tenant.objects.filter(pk__in=live.values("tenant_id")).update(phone_state={"state": "unknown"})
     jobs.update(active=False, result="error", options={}, updated=timezone.now(),
@@ -137,7 +151,9 @@ def read_vmos(execution):
 
     try:
         try:
-            result = Client.worker().catalogue()
+            client = Client.worker()
+            result = client.catalogue()
+            result["plans"] = client.pool_plans(result.get("offer"))
         except Exception:
             result = None
         Dispatch.objects.filter(pk=1, execution=execution, vmos_pending=True).update(
@@ -160,15 +176,18 @@ def read_inventory():
 
 def stop(job_id, how):
     rows = Job.objects.filter(pk=job_id, active=True)
-    if how == "finish":
-        return bool(rows.filter(action="run", stop="").update(stop=how, updated=timezone.now()))
-    if how != "stop":
+    if how not in ("finish", "stop"):
         return False
     with transaction.atomic():
-        job = rows.select_for_update().only("action", "options").first()
-        if not job:
+        job = rows.select_for_update().first()
+        if not job or how == "finish" and (job.action != "run" or job.stop):
             return False
         job.stop = how
+        if job.options.get("pool") and job.execution == "":
+            job.active, job.result, job.options = False, "stopped", {}
+            job.detail.update(message="已取消排隊。", phase="stopped")
+            job.save()
+            return True
         # Revoke open challenges in this transaction, even if the worker is lost.
         if job.action == "link":
             job.options.pop("transfer", None)
@@ -182,6 +201,8 @@ def _can_start(job):
     if (job.stop or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
             or t.revision != job.options.get("revision")):
         return False
+    if t.pool:
+        return pool.granted(t, job)
     if t.provider == "vmos":
         lease = t.handover.get("vmos")
         if not lease or job.options.get("rentVmos", False) is not (job.action == "link" and t.vmos_setup == "new"):
@@ -197,18 +218,37 @@ def _can_start(job):
     return allowed(job.actor, t)
 
 
-def _claim(execution, capacity):
+def _claim(execution, capacity, exclude=()):
     claimed = []
     if not capacity:
         return claimed
     for job in (Job.objects.select_for_update(of=("self",)).select_related("tenant", "actor")
-                .filter(execution="", active=True, result="pending").order_by("created")):
+                .filter(execution="", active=True, result="pending").exclude(pk__in=exclude).order_by("created")):
         if not _can_start(job):
             job.active = False
             job.result = "stopped"
             job.options = {}
             job.detail["message"] = "已取消或授權已變更，未啟動手機。"
         else:
+            if job.tenant.pool:
+                # Queued events can expire while all slots are busy. Reject
+                # before evicting another role or consuming rental authority.
+                try:
+                    if job.action == "run":
+                        from .jobs import validate_choice
+                        validate_choice(job.tenant, job.detail, live=True)
+                except Problem as problem:
+                    job.active, job.options, job.result = False, {}, "incomplete"
+                    job.detail["message"] = problem.message
+                    job.save()
+                    continue
+                try:
+                    with transaction.atomic():
+                        if not pool.allocate(job):
+                            continue
+                except Problem:
+                    pool.interrupted(job)
+                    continue
             job.execution = execution
             job.result = "running"
             claimed.append(job)
@@ -242,6 +282,9 @@ def _launch(job):
         return runner, thread
     except Exception as error:
         reason = error.message if isinstance(error, Problem) else "未能載入雲端工作，沒有開機。"
+        if opts.get("pool"):
+            fail_pool(job.pk, job.execution)
+            return None
         Job.objects.filter(pk=job.pk, active=True).update(
             active=False, result="error", options={}, detail={**job.detail, "message": reason}, updated=timezone.now())
         return None
@@ -280,6 +323,8 @@ def serve(execution, shutdown, *, pause=1):
                 if not thread.is_alive():
                     del active[pk]
                     # A runner may fail outside normal error handling. Never reclaim its work.
+                    if Job.objects.filter(pk=pk, active=True, execution=execution, options__has_key="pool").exists():
+                        fail_pool(pk, execution)
                     Job.objects.filter(pk=pk, active=True, execution=execution).update(
                         active=False, result="error", options={}, updated=timezone.now(),
                         detail={"message": "工作意外結束，請核對手機電源狀態。"})
@@ -287,7 +332,7 @@ def serve(execution, shutdown, *, pause=1):
                 row = lock()
                 if row.execution != execution:
                     return
-                pending = _claim(execution, max(0, 4-len(active)))
+                pending = _claim(execution, max(0, 4-len(active)), tuple(active))
                 inventory = row.inventory_pending
                 vmos = row.vmos_pending
                 if not pending and not inventory and not active and not vmos:

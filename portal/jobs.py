@@ -353,6 +353,11 @@ class Runner(Panel):
         setup.run(until)
 
     def report(self, **data):
+        if self.tenant.pool and data.get("stopped") in {
+            "login_unavailable", "session_conflict", "home_unverified", "no_recognized_action",
+            "clear_unverified", "unknown_screen", "recovery_unverified",
+        }:
+            self.pool_conflict = True
         if data.get("stopped") == "recovery_unverified":
             self.reason = "未能確認 Agent 操作的結果，已停止，不會重送。"
             self.update(self.reason, tone="warn")
@@ -389,7 +394,8 @@ class Runner(Panel):
         if t.provider == "vmos":
             from .vmos_route import V08Identity
             identity = V08Identity(t.signature) if t.signature else None
-        creating = self.action == "link" and (t.cloud_setup or t.vmos_setup) in ("new", "locate")
+        creating = bool(t.pool) or self.action == "link" and (t.cloud_setup or t.vmos_setup) in ("new", "locate")
+        self.leg_count = count
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -461,6 +467,8 @@ class Runner(Panel):
                         self.set_device("unknown", self.device.get("balance"))
                     return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
                 except Unrecognized as err:
+                    if t.pool and not self.stop.is_set():
+                        self.pool_conflict = True
                     if self.current["phase"] != "off":
                         raise
                     if self.stop.is_set():
@@ -510,6 +518,13 @@ class Runner(Panel):
                     note += "。活動清單未能更新。"
                 return "success", note
             self.profile = snapshot.merge(self.profile)
+            if t.pool and self.action == "run":
+                if self.stop.is_set() or self.finish.is_set():
+                    return "stopped", "已依要求停止"
+                if getattr(self, "pool_drain", False) and completed == args.runs:
+                    return "success", "已完成本機最後一輪，正在安排續跑。"
+                if completed != count and not self.reason:
+                    self.pool_conflict = True
             if completed == count:
                 return "success", "已完成 " + str(completed) + " 輪"
             if self.stop.is_set() or self.finish.is_set():
@@ -517,7 +532,47 @@ class Runner(Panel):
             return "incomplete", self.reason or "已達本次操作或時間上限"
 
 
+def persist_pool(job, runner, kind, detail, device, profile):
+    from . import dispatch, pool
+    # job.detail is the checkpoint at the start of this leg. Never credit a
+    # victory until the stream reports a verified return to the menu.
+    final = kind == "end"
+    before = job.detail
+    data = dict(detail, started=before["started"], count=before["count"])
+    for key in ("done", "sent", "verified", "victories"):
+        data[key] = before.get(key, 0) + detail.get(key, 0)
+    data["events"] = (before.get("events", []) + detail.get("events", []))[-70:]
+    with transaction.atomic():
+        if final:
+            dispatch.lock()
+        t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
+        current = Job.objects.select_for_update().filter(pk=job.pk, active=True, execution=job.execution).first()
+        if not current:
+            return
+        if data["done"] < current.detail.get("done", 0) or data["done"] > data["count"]:
+            raise RuntimeError("Invalid checkpoint")
+        current.detail = data
+        if final:
+            if data["result"] == "success" and job.action == "run" and data["done"] == data["count"]:
+                data["message"] = f'已完成 {data["done"]} 輪'
+            if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
+                t.profile = profile
+            if runner.activities is not None and data["result"] == "success":
+                t.activities = runner.activities
+            t.preferences = checked_preferences(runner, t.profile, runner.activities)
+            again = pool.finish(current, t, runner, data, device)
+            current.active = again
+            current.result = "pending" if again else data["result"]
+            if not again:
+                current.options = {}
+            current.save()
+        else:
+            current.save(update_fields=["detail", "updated"])
+
+
 def persist(job, runner, kind, detail, device, profile):
+    if job.options.get("pool"):
+        return persist_pool(job, runner, kind, detail, device, profile)
     final = kind == "end"
     with transaction.atomic():
         # Handoff commands lock the tenant before the job. Use that same order.
@@ -616,7 +671,7 @@ def execute(job, runner, choice):
             runner.work(
                 "preview" if job.action == "preview" else "run",
                 choice["id"],
-                choice["count"],
+                choice["count"] - (job.detail.get("done", 0) if job.options.get("pool") else 0),
                 choice["sp"],
             )
         except Exception:
@@ -639,6 +694,10 @@ def execute(job, runner, choice):
         runner.stop.set()
         if worker.ident:
             worker.join()
+        if job.options.get("pool"):
+            from .dispatch import fail_pool
+            fail_pool(job.pk, job.execution)
+            return
         Job.objects.filter(pk=job.pk, active=True).update(
             active=False,
             result="error",
@@ -698,6 +757,7 @@ def launch(request, tid):
         "agentLimit",
         "createCloud",
         "rentVmos",
+        "poolConsent",
         "vmosTransfer",
         "vmosDownload",
     }:
@@ -764,6 +824,18 @@ def launch(request, tid):
                 raise Problem("這個帳號已有工作正在執行。", 409)
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
+            pooled = bool(t.pool) and action != "preview"
+            if "poolConsent" in data and not (pooled and action == "link"):
+                raise Problem("此角色未安排自動引繼。")
+            if pooled:
+                from .pool import operator
+                if (not operator(t, request.user) or action == "refresh" or t.pool.get("paused")
+                        or (action == "link") == t.pool["bound"]):
+                    raise Problem("只可由指定持有人啟動未暫停的角色。", 403)
+                if action == "link" and data.get("poolConsent") != t.pool["grant"]:
+                    raise Problem("請同意加密保存及自動引繼，或請管理員改用單次引繼。")
+                if {"rentVmos", "vmosTransfer", "vmosDownload"}.intersection(data):
+                    raise Problem("無法指定租機或引繼選項。")
             if action == "link":
                 if member and t.provider != "vmos":
                     raise Problem("請聯絡管理員為此角色安排引繼。", 403)
@@ -773,10 +845,10 @@ def launch(request, tid):
                 # A cancelled Clousd setup can lose its power acknowledgement.
                 # Permit a read, never another boot, before offering VMOS.
                 pass
-            elif action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
+            elif not pooled and action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
                 raise Problem("這個租戶未綁定裝置。", 409)
             vm_link = action == "link" and t.provider == "vmos"
-            if t.provider == "vmos" and action != "preview" and not lease_current(t):
+            if not pooled and t.provider == "vmos" and action != "preview" and not lease_current(t):
                 raise Problem("此角色的使用期限已結束，請聯絡管理員。" if member else
                               "此 VMOS 租期已結束或未能核對，沒有續租或建立其他裝置。", 409)
             if vm_link and t.vmos_setup == "uncertain":
@@ -784,7 +856,7 @@ def launch(request, tid):
                               "還原結果未明，請核對 VMOSCloud 原批次。沒有重送。", 409)
             if vm_link and not can_link(request.user, t):
                 raise Problem("這次引繼的授權已失效，請聯絡管理員。", 403)
-            sponsored = member and vm_link
+            sponsored = member and vm_link and not pooled
             rent = vm_link and t.vmos_setup == "new"
             if sponsored:
                 lease = t.handover["vmos"]
@@ -807,7 +879,7 @@ def launch(request, tid):
                 if data.get("confirmed", member) is not True:
                     raise Problem("請確認本次操作。")
                 if (
-                    Job.objects.filter(active=True, action__in=("run", "sync", "link", "events")).count()
+                    not pooled and Job.objects.filter(active=True, action__in=("run", "sync", "link", "events")).exclude(options__has_key="pool").count()
                     >= 4
                 ):
                     raise Problem("已有四部手機運作中，請稍後再試。", 409)
@@ -818,10 +890,12 @@ def launch(request, tid):
             )
             if not settings.CLOUD:
                 runner = Runner(t, action, allow_resource, allow_restart, allow_codex)
-            if action == "link" and not creating and not rent:
+            if action == "link" and not pooled and not creating and not rent:
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
+            if pooled:
+                first.update(phase="queued", message="已加入工作佇列。")
             job = Job.objects.create(
                 tenant=t,
                 actor=request.user,
@@ -829,6 +903,7 @@ def launch(request, tid):
                 request_key=key,
                 result="pending" if settings.CLOUD else "running",
                 options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
+                             **({"pool": t.pool["grant"]} if pooled else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},
@@ -851,7 +926,9 @@ def launch(request, tid):
             )
             if creating:
                 note = "已確認使用共用餘額建立一部專屬 Clousd 手機"
-            if vm_link:
+            if pooled and action == "link":
+                note = "持有人同意加密保存引繼資料及日後自動引繼"
+            elif vm_link:
                 note = "VMOS · 已確認日租 US$1，不續租" if rent else "VMOS · 沿用原機"
                 if sponsored:
                     note = "管理員授權的單次引繼 · " + note

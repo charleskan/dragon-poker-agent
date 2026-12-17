@@ -12,7 +12,7 @@ class Tenant(models.Model):
     name = models.CharField(max_length=48, unique=True)
     character = models.CharField(max_length=32)
     enabled = models.BooleanField(default=True)
-    # Empty until explicitly linked by the owner. A device cannot be shared.
+    # Current assignment only. A device cannot serve two roles concurrently.
     device = models.CharField(max_length=100, null=True, unique=True)
     label = models.CharField(max_length=128, blank=True)
     original = models.BooleanField(default=False)
@@ -61,7 +61,15 @@ class Tenant(models.Model):
         return "locate" if self.handover.get("submitted") else "new"
 
     @property
+    def pool(self):
+        return self.handover.get("pool", {}) if self.provider == "vmos" else {}
+
+    @property
     def vmos_setup(self):
+        if self.pool:
+            if self.pool.get("bound"):
+                return ""
+            return "assigned" if self.handover.get("vmos", {}).get("restored") else "pool"
         if self.provider != "vmos" or not (self.handover.get("vmos") and
                                            (not self.signature or self.handover.get("previous"))):
             return ""
@@ -101,7 +109,7 @@ class Tenant(models.Model):
 
     @property
     def can_release(self):
-        if not self.reserved:
+        if self.pool or not self.reserved:
             return False
         if not self.handover.get("started") or self.vmos_setup == "existing":
             return True
@@ -213,3 +221,31 @@ class VisualTransition(models.Model):
             )
         ]
         indexes = [models.Index(fields=["tenant", "-verified"])]
+
+
+class PoolSlot(models.Model):
+    """One approved order, then exactly one immutable VMOS rental. Never an imported phone."""
+    id = models.UUIDField(primary_key=True, editable=False)
+    sponsor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    # Null is an explicitly approved shared pool. Private slots never cross owners.
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT,
+                              related_name="private_slots")
+    approved_until = models.DateTimeField()
+    days = models.PositiveSmallIntegerField()
+    sku = models.PositiveIntegerField()
+    price = models.PositiveIntegerField()
+    template = models.CharField(max_length=64)
+    state = models.CharField(max_length=16, default="approved")
+    device = models.CharField(max_length=100, unique=True, null=True)
+    expires = models.DateTimeField(null=True)
+    tenant = models.OneToOneField(Tenant, null=True, on_delete=models.PROTECT)
+    job = models.OneToOneField(Job, null=True, on_delete=models.PROTECT)
+    receipt = models.JSONField(default=dict)
+    updated = models.DateTimeField(auto_now=True)
+
+
+class PoolCredential(models.Model):
+    """Opaque to Web. Neither transfer values nor the lookup tag enter console projections."""
+    tenant = models.OneToOneField(Tenant, primary_key=True, on_delete=models.CASCADE)
+    account_tag = models.CharField(max_length=64, unique=True)
+    sealed = models.BinaryField()

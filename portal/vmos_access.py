@@ -55,6 +55,10 @@ def lease_ended(tenant):
 
 def can_link(user, tenant, *, current_job=None):
     """The enrollee may only resume the exact reservation for which authority still exists."""
+    if tenant.pool:
+        from .pool import operator
+        return bool(not tenant.pool["bound"] and not tenant.pool["paused"]
+                    and user and tenant.enrollee_id == user.pk and operator(tenant, user))
     if (not user or not user.is_active or not tenant.enabled or user.pk != tenant.enrollee_id
             or not tenant.vmos_setup or not lease_current(tenant)):
         return False
@@ -95,6 +99,9 @@ def authorized(job, tenant):
     """Bind worker authorization to the tenant, enrollee, job and assigned order."""
     if (tenant.provider != "vmos" or job.tenant_id != tenant.pk or not job.actor or not job.actor.is_active):
         return False
+    if tenant.pool:
+        from .pool import active_slot
+        return active_slot(tenant, job)
     if job.action != "link":
         return (job.action == "preview" or lease_current(tenant)) and allowed(job.actor, tenant)
     if not can_link(job.actor, tenant):

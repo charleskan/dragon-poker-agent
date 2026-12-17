@@ -11,6 +11,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 
 def player_worker(cloud):
@@ -32,8 +33,7 @@ def player_worker(cloud):
         rows = Job.objects.filter(pk=job.pk, active=True)
 
         def update(message="", **changes):
-            job.detail.update(changes, message=message)
-            rows.update(detail=job.detail)
+            rows.update(detail=dict(job.detail, **changes, message=message))
 
         def pause(delay):
             time.sleep(min(.09, delay))
@@ -55,13 +55,21 @@ def player_worker(cloud):
         if job.action == "link":
             rental = Rental(t, who, cloud)
             rental.prepare()
-            with patch.object(settings, "COMPONENT", "worker"):
+            with patch.object(settings, "COMPONENT", "worker"), patch.dict(
+                    os.environ, VMOS_CREDENTIALS='{"secret":"isolated-browser-only-credentials"}'):
                 received = Delivery(t, job.pk, job.execution).receive(time.monotonic()+30, pause, next_step)
+                if t.pool:
+                    from portal.pool_secret import seal
+                    who.pool_secret = seal(t, received, job.pk)
             assert received == ["test-transfer-only", "offline-input-only"]
             rental.update(transfer_sent=True)
             visit = SimpleNamespace(rental=rental, runner=who, update=update, pause=pause,
                                     args=SimpleNamespace(vmos_until=time.monotonic()+25))
-            VmosVisit.confirm_tag(visit, who.new_identity)
+            if t.pool:
+                rental.update(verified=True)
+                who.pool_closed = True
+            else:
+                VmosVisit.confirm_tag(visit, who.new_identity)
             profile = record({}, {"stp": 126, "capacity": 147, "level": 138,
                                   "stones": 374, "gold": 1284579}, "device")
             result = "success"
@@ -109,7 +117,8 @@ def run(tmp, mode):
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         stack.enter_context(patch.object(dispatch, "invoke",
                                          side_effect=lambda: futures.append(pool.submit(player_worker, cloud))))
-        stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=cloud.catalogue))
+        stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=lambda: dict(
+            cloud.catalogue(), plans=[dict(cloud.offer(), days=1)])))
         # Simulate a visible, unresolved provider response across several snapshots.
         post = cloud.post
 
@@ -117,7 +126,7 @@ def run(tmp, mode):
             # A slow browser may spend >10s on login and invitations. The
             # simulated device must be created at order time, like the real one.
             if name == "createMoneyOrder":
-                cloud.created = pad("new")
+                cloud.created = pad("new-" + uuid4().hex)
             if name == "clonePadBackup":
                 time.sleep(.7)
             return post(name, **data)
@@ -143,7 +152,7 @@ def run(tmp, mode):
             future.result(timeout=40)
         process.check_returncode()
         if settings.CLOUD:
-            assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"]
+            assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"] * 2
             assert not Job.objects.filter(active=True).exists()
             assert not Job.objects.filter(action="link").exclude(options={}).exists()
             for secret in (b"test-transfer-only", b"offline-input-only"):

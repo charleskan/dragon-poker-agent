@@ -66,6 +66,11 @@ class Offline(Client):
     def day_offer(self):
         return DayOffer(13, self.price, 540, True)
 
+    def quote(self, days):
+        if days != 30:
+            raise AssertionError("Unexpected lease")
+        return DayOffer(14, 499, 540, True)
+
     def lookup(self, order):
         self.recovery += 1
         if self.lost_order:

@@ -101,6 +101,7 @@ async function mcpToken(action){
 const powers={leased:'日租中',connecting:'連線中',stopped:'已關機',busy:'使用中',running:'運作中',starting:'開機中',unknown:'待核對',ready:'自管裝置就緒',attached:'已連接 ADB'}
 function phoneStatus(t){
   const state=t.phone?.state||'unknown'
+  if(t.pooled)return badge(t.paused?'管理暫停':t.poolShared?'共用池':'專用池',t.paused?'amber':'mint')
   if(t.provider==='vmos'){
     const stateLabel=Date.parse(t.leaseUntil)<=Date.now()?'已到期':t.reserved?({new:'待確認日租',locate:'待核對訂單',restoring:'還原中',uncertain:'請核對還原',existing:'待接回原機'})[t.vmosSetup]||'待核對角色':powers[state]||'待核對'
     return badge('VMOS · '+stateLabel,t.linked&&state==='leased'&&stateLabel!=='已到期'?'mint':'amber')
@@ -357,7 +358,7 @@ function costCalculator(){
   compute()
 }
 function tenants(){
-  return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?'':button('play-settings','Google Play','key'))+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
+  return `${header('租戶管理','每位角色有獨立的設定和紀錄。',(store.cloud?button('pool','裝置池','phone'):button('play-settings','Google Play','key'))+button('cost','成本試算','settings')+button('new-game','新增租戶','plus','primary'))}
     <div class="tenant-grid">${store.games.map(g=>`<section class="panel tenantcard">
     <div class="section-head"><h2>${e(g.name)}</h2>${g.enabled?(g.busy?workBadge(g.work):phoneStatus(g)):badge('已停用','amber')}</div>
     <div class="who">${gameBadge(g)}<div><b>${e(g.character)}</b><small>Lv. ${number(g.level)} · 上限 ${g.limit} 輪</small></div></div>
@@ -370,7 +371,8 @@ function tenants(){
     <div class="actions">${button('view-game','查看帳號','arrow','',pick('id',g.id))}
       ${button('edit-game','設定','settings','quiet',pick('id',g.id)+' '+dis(g.busy))}
       ${!g.linked&&!g.reserved&&g.enabled?button('link-phone','安排引繼','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
-      ${g.linked&&g.enabled?button('link-phone','換機','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
+      ${g.linked&&!g.pooled&&g.enabled?button('link-phone','換機','link','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
+      ${store.cloud&&!g.pooled&&!g.reserved&&g.enabled&&(!g.linked||g.provider==='vmos')?button('pool-enrol','加入裝置池','phone','quiet',pick('id',g.id)+' '+dis(g.busy)):''}
       ${switchVmos(g)}
       ${g.checkOldPhone?button('check-old','核對 Clousd 電源','refresh','',pick('id',g.id)+' '+dis(g.busy)):''}
       ${g.canRelease&&g.enabled?button('release','取消預留','close','quiet',pick('id',g.id)+' '+dis(g.busy)):''}</div>
@@ -559,6 +561,15 @@ async function provider(t,source){
 
 async function submitAdmin(op,fd,d,tid,revision){
   if(!isAdmin()||op==='estimate')return
+  if(op==='pool-enrol'){
+    await api(path(d.target,'pool'),{revision:Number(d.revision),action:'enrol',owner:Number(d.owner),shared:fd.has('shared'),confirmed:true})
+    return enter(d.target,Number(d.owner)===store.u.id?'farm':'tenants')
+  }
+  if(op==='pool-capacity'){
+    const [days,sku,price]=d.plan.split(',').map(Number),shared=d.owner==='shared'
+    await api('/api/admin/pool/capacity',{days,sku,price,id:d.id,shared,owner:shared?null:Number(d.owner),confirmed:true})
+    return poolPanel()
+  }
   if(op==='game'){
     const payload={name:d.name,character:d.character,enabled:fd.has('enabled'),limit:Number(d.limit)}
     if(d.id){payload.id=d.id;payload.revision=Number(d.revision)}
@@ -617,6 +628,11 @@ async function submitAdmin(op,fd,d,tid,revision){
 async function adminAction(b){
   const d=b.dataset,g=current()
   switch(d.act){
+    case 'pool':return poolPanel()
+    case 'pool-enrol':return enrolPool(store.games.find(t=>t.id===d.id))
+    case 'pool-cancel':
+      await api('/api/admin/pool/capacity',{id:d.id,action:'cancel'})
+      return poolPanel()
     case 'mcp':return mcp()
     case 'issue-token':return mcpToken('issue')
     case 'revoke-token':return mcpToken('revoke')
@@ -702,4 +718,35 @@ function adminChange(el){
     $('#grants').hidden=el.value==='admin'
     $('#global-note').hidden=el.value!=='admin'
   }
+}
+
+function poolOwners(t){
+  return store.admin.users.filter(u=>u.active&&(u.id===store.u.id||u.role==='user'&&(!t||u.tenants.some(m=>m.id===t.id&&m.operate))))
+    .map(u=>`<option value="${u.id}">${e(u.username)}</option>`).join('')
+}
+function enrolPool(t){
+  popup('安排自動引繼 · '+t.character,`<input type="hidden" name="target" value="${t.id}">
+    <input type="hidden" name="revision" value="${t.revision}">
+    ${label('引繼持有人',`<select name="owner" required><option value="">選擇持有人</option>${poolOwners(t)}</select>`)}
+    <label class="tick"><input type="checkbox" name="shared">允許使用跨玩家共用池。我已驗證角色可取回、還原後資料隔離及共用登入授權。</label>
+    ${hint('預設僅在同一持有人的角色之間回收。持有人仍需在刷關頁確認加密保存引繼資料。請先在裝置池授權匹配的容量。')}
+    ${t.linked?hint('原有裝置保持不變。新綁定只接受已登記的角色名牌。','warn'):''}`,'安排引繼','pool-enrol')
+}
+async function poolPanel(){
+  popup('V08 裝置池','<p role="status">正在核對容量及最新報價…</p>')
+  const first=$('#dialog-form')
+  const summary=await api('/api/admin/pool')
+  if(!isAdmin()||first!==$('#dialog-form'))return
+  const states={approved:'待使用',busy:'執行中',idle:'可回收',retired:'已退役',cancelled:'已取消',quarantined:'隔離待核對',expired:'已到期'}
+  const rows=summary.slots.map(s=>`<div class="cloud-plan"><span><b>${e(s.id.slice(0,6))} · ${e(s.owner||'共用池')} · ${e(states[s.state]||'待核對')}</b>
+      <small>${e(s.role||'未分配')} · ${s.days} 日 · ${date(s.until,true)}</small></span>
+      ${s.state==='approved'?button('pool-cancel','取消授權','close','quiet',pick('id',s.id)):''}</div>`).join('')
+  const plans=summary.plans.filter(p=>p.available)
+  const options=plans.map(p=>`<option value="${p.days},${p.sku},${p.price}">${p.days} 日 · US$${(p.price/100).toFixed(2)}</option>`).join('')
+  popup('V08 裝置池',`<p>等候中的任務 · ${summary.waiting}</p>${rows||hint('未有授權。原有專屬裝置不會自動加入。')}
+    ${options?`<input name="id" type="hidden" value="${crypto.randomUUID()}">
+      ${label('單次租機額度',`<select name="plan" required>${options}</select>`)}
+      ${label('使用範圍',`<select name="owner" required><option value="">選擇持有人專用池或共用池</option>${poolOwners()}<option value="shared">已驗收的跨玩家共用池</option></select>`)}
+      <label class="tick"><input required type="checkbox">已核對使用範圍、還原及角色恢復能力。授權 24 小時內有任務且無可用位置時，按所選價格租用一部香港 V08。可立即扣款，不續租。</label>`:hint('未取得可用報價，不會下單。','warn')}`,
+    options?'授權一次租機':'','pool-capacity')
 }

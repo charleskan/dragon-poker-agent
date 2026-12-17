@@ -98,6 +98,13 @@ def _binding(t, user, current_job=None):
         can_link_now = bool(can and t.reserved and t.enrollee_id == user.pk
                             and (user.is_superuser or not settings.CLOUD))
     result = {"canOperate": can, "canLink": can_link_now}
+    if t.pool:
+        from .pool import operator
+        owner = operator(t, user)
+        if owner and can_link_now:
+            result["poolConsent"] = t.pool["grant"]
+        result.update(pooled=True, paused=t.pool["paused"], poolOwner=owner,
+                      poolShared=t.pool["shared"], canOperate=can and owner and not t.pool["paused"])
     if t.provider == "vmos":
         lease = t.handover.get("vmos", {})
         result["canTransfer"] = bool(can_link_now and not lease.get("imported") and not lease.get("transfer_sent"))
@@ -117,7 +124,7 @@ def compact(t, user, current_job=None):
     result = dict(
         id=str(t.pk), name=t.name if user.is_superuser or not settings.CLOUD else t.character,
         character=t.character, enabled=t.enabled,
-        linked=bool(t.signature and t.device and t.label and not t.reserved),
+        linked=bool(t.signature and (t.pool.get("bound") or t.device and t.label) and not t.reserved),
         reserved=t.reserved, moving=bool(t.handover.get("previous")),
         revision=t.revision, limit=t.limit,
         **_binding(t, user, current_job),

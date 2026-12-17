@@ -86,9 +86,13 @@ async function mcp(owner){
   console.log('Administrator MCP tools, token issuance and revocation passed.')
 }
 const infra=/VMOS|Clousd|雲手機|餘額|費用|扣費|收費|租用|日租|供應商|遠端裝置|Google Play|US\$|Worker/i
-async function clean(p){
+async function clean(p,consent=false){
   assert.doesNotMatch(await read(p,'body'),infra)
-  assert.equal(await p.locator('input[type=checkbox]').count(),0)
+  assert.equal(await p.locator('input[type=checkbox]').count(),consent?1:0)
+  if(consent){
+    assert.match(await read(p,'[data-form=transfer] .tick'),/加密保存/)
+    assert.ok(!await p.isChecked('[data-form=transfer] .tick input:required'))
+  }
   assert.equal(await p.locator('a[target=_blank]').count(),0)
 }
 async function slowStart(page,pwd,art){
@@ -244,6 +248,36 @@ async function cloud(owner,p,viewer,id,logs){
   await p.fill('[name=password]',op)
   await submit(p)
   await p.waitForSelector('.farm-grid')
+  await tab(owner,'tenants')
+  await click(owner,'pool')
+  await owner.waitForSelector('[data-form=pool-capacity]')
+  await owner.selectOption('#dialog-form select[name=owner]',runner)
+  await owner.check('#dialog-form .tick input')
+  await submit(owner)
+  await owner.waitForSelector('[data-act=pool-cancel]')
+  await click(owner,'dismiss')
+  await owner.click('[data-act=pool-enrol][data-id="'+id+'"]')
+  await owner.selectOption('#dialog-form select[name=owner]',runner)
+  await submit(owner)
+  await closed(owner)
+  await p.waitForSelector('[data-form=transfer] .tick input')
+  await clean(p,true)
+  await layout(p)
+  assert.equal(await viewer.locator('[data-form=transfer]').count(),0)
+  for(const [i,v] of privateValues.entries())await fields.nth(i).fill(v)
+  await p.check('[data-form=transfer] .tick input')
+  await submit(p)
+  await p.waitForSelector('.farm-grid')
+  await click(p,'pool-pause')
+  await p.waitForSelector('[data-act=pool-resume]')
+  await click(p,'pool-resume')
+  await p.waitForSelector('[data-act=pool-pause]')
+  await layout(p)
+  await clean(p)
+  assert.equal(sent.filter(([url])=>url.endsWith('/transfer/submit')).length,2)
+  for(const v of privateValues)assert.ok(!JSON.stringify(sent).includes(v))
+  assert.equal((await call(viewer,'/api/admin/pool'))[0],403)
+  console.log('Isolated pool approval, encrypted consent, pause and resume passed.')
   await tab(owner,'users')
   await owner.click('[data-act=edit-user][data-id="'+runner+'"]')
   await owner.selectOption('[name="grant-'+id+'"]','')

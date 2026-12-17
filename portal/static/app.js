@@ -16,7 +16,7 @@ const groups={farm:['刷關','run'],overview:['角色','user'],deck:['卡組','c
 const sources={device:'遊戲同步',record:'遊戲紀錄',import:'截圖辨認',manual:'手動紀錄'}
 const actions={preview:'試跑',run:'刷關',sync:'同步遊戲',refresh:'狀態更新',link:'角色綁定',events:'掃描活動'}
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
-const phases={check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
+const phases={queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
   results:'結算中',returned:'回到選單',preview:'檢查路線',role:'核對角色名牌',transfer:'遊戲引繼',discover:'掃描活動'}
 const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,tab:'farm',choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
@@ -523,7 +523,10 @@ async function launch(action,revision=current().revision,form=null,item=null){
   const play=['run','preview'].includes(action)
   const nonce=form?.get('nonce')||crypto.randomUUID()
   const body={...(play?store.choice:{}),action,revision,nonce,confirmed:['run','sync','link','events'].includes(action)}
-  if(isAdmin())Object.assign(body,operatorLaunch(g,action,form))
+  if(g.pooled&&action==='link'){
+    if(!item||!g.poolConsent)throw new Error('請重新確認自動引繼授權。')
+    body.poolConsent=g.poolConsent
+  }else if(isAdmin())Object.assign(body,operatorLaunch(g,action,form))
   const request=launching={g}
   const inDialog=modal.querySelector('form')
   try{
@@ -634,6 +637,10 @@ async function submitForm(form){
     render()
     showToast('已儲存登入密碼。')
     return
+  }
+  if(op==='pool-revoke'){
+    await api(path(tid,'pool'),{action:'revoke',revision})
+    return enter(tid,'farm')
   }
   if(op==='role'){
     if(current()?.id!==tid||!current().canLink||current().active?.job!==d.job)return
@@ -762,6 +769,11 @@ async function handle(b){
       render()
       return $('[data-act="log-filter"][aria-pressed="true"]')?.focus({preventScroll:true})
     case 'log':return logDetail(g.history.find(j=>j.job===d.job))
+    case 'pool-revoke':
+      return popup('撤銷自動引繼',hint('刪除已保存的引繼資料並停止使用現有位置。遊戲角色不會被刪除，請先確認你能在其他地方登入。','warn'),'撤銷並刪除','pool-revoke')
+    case 'pool-pause':case 'pool-resume':
+      await api(path(g.id,'pool'),{action:act==='pool-pause'?'pause':'resume',revision:g.revision})
+      return enter(g.id,'farm',{keep:true})
     case 'role-check':return checkRole(g,d.job)
     case 'link':return isAdmin()?confirmLink(g):launch(act)
     case 'run':case 'preview':case 'events':case 'sync':return launch(act)

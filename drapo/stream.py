@@ -391,6 +391,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            # A pooled account can still be open on the owner's phone. Never
+            # press a title/reconnect action to compete with a manual login.
+            if getattr(args, "pool_guard", False) and page and page[0] in (
+                    "start", "startup_retry", "startup_timeout"):
+                event(device=phone.name,stopped="session_conflict")
+                break
             if learning and window.items:
                 if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
                     learning.observed(window.items[-1].cue)
@@ -399,6 +405,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         outcome_task.cancel()
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
+                        if getattr(args, "pool_guard", False) and learning.outcome_label=="session_conflict":
+                            event(device=phone.name,stopped="session_conflict")
+                            break
                     outcome_task=None
                 if not board and not page and marker<.58 and learning.ready(window,time.monotonic(),runs):
                     if runs.in_battle and not victory:

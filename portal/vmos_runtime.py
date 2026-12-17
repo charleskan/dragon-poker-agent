@@ -32,7 +32,7 @@ def fingerprint(value):
     return hashlib.sha256(str(value).encode()).hexdigest()
 
 
-def daily(row):
+def daily(row, days=1):
     now = time.time() * 1000
     return (row.get("countryCode") == "HK" and row.get("androidVersion") == "13"
             and row.get("configId") == 4 and row.get("configName") == "V08"
@@ -40,15 +40,15 @@ def daily(row):
             and row.get("shareStatus") == "not_sharing" and row.get("authorizeStatus") == "unauthorized"
             and type(row.get("createTime")) is int and type(row.get("signExpirationTime")) is int
             and row["createTime"] <= now < row["signExpirationTime"]
-            and abs(row["signExpirationTime"] - row["createTime"] - 86400000) < 2000)
+            and days in (1, 30) and abs(row["signExpirationTime"] - row["createTime"] - 86400000 * days) < 2000)
 
 
 def expiry(row):
     return datetime.fromtimestamp(row["signExpirationTime"] / 1000, timezone.utc).isoformat()
 
 
-def unique(rows, child):
-    require(child.get("padCode") and child.get("equipmentId") and daily(child))
+def unique(rows, child, days=1):
+    require(child.get("padCode") and child.get("equipmentId") and daily(child, days))
     require(sum(r["padCode"] == child["padCode"] for r in rows) == 1)
     require(sum(str(r["equipmentId"]) == str(child["equipmentId"]) for r in rows) == 1)
     return child
@@ -75,11 +75,11 @@ class Client(Inventory):
         require(re.fullmatch("dp[0-9a-f]{32}", order))
         return self._request("getOrderByCustomOrderNo", "GET", "customOrderNo=" + order)
 
-    def offer(self):
+    def offer(self, days=1):
         require(self.verify_backup(MASTER) == self.backup)
-        day = self.day_offer()
-        require(day.sku == SKU and day.price_cents == PRICE)
-        return {"price": PRICE, "balance": day.balance_cents, "stock": day.in_stock,
+        day = self.day_offer() if days == 1 else self.quote(days)
+        require(day.price_cents > 0 and (days == 30 or day.sku == SKU and day.price_cents == PRICE))
+        return {"price": day.price_cents, "sku": day.sku, "balance": day.balance_cents, "stock": day.in_stock,
                 "available": day.in_stock and not day.shortfall_cents, "template": fingerprint(self.backup)}
 
     def catalogue(self):
@@ -98,12 +98,26 @@ class Client(Inventory):
             offer = None
         return dict(devices=devices, offer=offer)
 
+    def pool_plans(self, offer):
+        plans = []
+        if offer:
+            plans.append(dict(offer, days=1, sku=SKU))
+            try:
+                month = self.quote(30)
+                if month.price_cents > 0:
+                    plans.append(dict(days=30, sku=month.sku, price=month.price_cents,
+                                      template=offer["template"], available=month.in_stock and not month.shortfall_cents))
+            except (InventoryError, KeyError, TypeError, ValueError):
+                pass
+        return plans
+
     def resolve(self, key, lease):
         require(key and (key in self.imports if lease.get("imported") else
                          lease.get("order") and lease.get("assigned") == key))
         rows = self.post("userPadList")
-        item, = [r for r in rows if daily(r) and device_key(r) == key]
-        unique(rows, item)
+        self.days = lease.get("days", 1)
+        item, = [r for r in rows if daily(r, self.days) and device_key(r) == key]
+        unique(rows, item, self.days)
         require(expiry(item) == lease["expires"])
         self.pad = item["padCode"]
         self.key = key
@@ -119,7 +133,7 @@ class Client(Inventory):
             if info.get("padStatus") == 10 and info.get("online") == 1:
                 rows = self.post("userPadList")
                 item, = [r for r in rows if r["padCode"] == self.pad]
-                require(device_key(unique(rows, item)) == self.key and item["status"] == 1)
+                require(device_key(unique(rows, item, getattr(self, "days", 1))) == self.key and item["status"] == 1)
                 return
             self.stop.wait(5)
         raise SetupError("VMOS 子機仍未上線，請稍後接續原機。")
@@ -183,14 +197,34 @@ class Rental:
                 if changes.get(marker) and (lease.get(marker) or not lease.get("restored")
                                             or job.options.get(permission) is not True):
                     raise SetupError(ACCESS)
-            if job.action != "link" or not t.vmos_setup or lease.get("imported"):
+            if t.pool:
+                from .models import PoolSlot
+                from django.utils import timezone as clock
+                slot = PoolSlot.objects.select_for_update().get(pk=job.options["slot"], state="busy",
+                                                               tenant=t, job=job, device=t.device)
+                require(lease["order"] == "dp" + slot.pk.hex and lease["template"] == slot.template
+                        and lease["days"] == slot.days and lease["sku"] == slot.sku
+                        and lease["price"] == slot.price and not lease.get("imported"))
+                if changes.get("submitted"):
+                    require(not lease.get("submitted") and not slot.device and slot.approved_until > clock.now()
+                            and slot.sponsor.is_superuser and slot.sponsor.is_active)
+                if changes.get("clone_sent"):
+                    require(not lease.get("clone_sent") and not lease.get("restored")
+                            and t.device and t.device == slot.device)
+                if changes.get("verified"):
+                    require(lease.get("restored") and lease.get("transfer_sent"))
+            elif job.action != "link" or not t.vmos_setup or lease.get("imported"):
                 raise SetupError(ACCESS)
             if changes.get("submitted") and (job.options.get("rentVmos") is not True or
-                                              t.vmos_setup != "new" or t.device):
+                                              (not t.pool and t.vmos_setup != "new") or t.device):
                 raise SetupError(ACCESS)
             if device:
                 if t.device or device in occupied():
                     raise SetupError(ACCESS)
+                if t.pool:
+                    slot.device = device
+                    slot.expires = datetime.fromisoformat(changes["expires"])
+                    slot.save()
                 t.device = device
                 t.revision += 1
             t.handover["started"] = True
@@ -200,20 +234,34 @@ class Rental:
                 audit(job.actor, event, t)
             self.t.device, self.t.revision, self.t.handover = t.device, t.revision, t.handover
 
+    def check(self):
+        self.update()
+        require(self.t.pool.get("bound") and self.lease.get("restored")
+                and not self.lease.get("transfer_sent") and not self.lease.get("verified"))
+
+    def receive(self, until, pause, ready):
+        from .pool_secret import read
+        self.check()
+        require(time.monotonic() < until)
+        return read(self.t)
+
     def buy(self):
         client = self.client
-        offer = client.offer()
-        if not offer["available"] or offer["template"] != self.lease["template"]:
+        days = self.lease.get("days", 1)
+        sku, price = self.lease.get("sku", SKU), self.lease.get("price", PRICE)
+        offer = client.offer(days)
+        if (not offer["available"] or offer["template"] != self.lease["template"]
+                or offer["price"] != price or offer["sku"] != sku):
             raise SetupError("VMOS 備份、庫存或餘額已改變，沒有下單。")
         order = self.lease["order"]
         require(re.fullmatch("dp[0-9a-f]{32}", order))
         rows = client.post("userPadList")
         prior = {k: [fingerprint(r[k]) for r in rows] for k in ("padCode", "equipmentId")}
         self.update(submitted=True, prior=prior, requested=int(time.time()),
-                    event="確認租用一部香港 VMOS V08 · US$1 · 24 小時 · 不續租")
+                    event=f"確認租用一部香港 VMOS V08 · US${price/100:g} · {days} 日 · 不續租")
         self.runner.update("已核對報價及備份，正在租用一部香港 V08。", phase="rent")
         try:
-            return client.post("createMoneyOrder", customOrderNo=order, goodId=SKU, goodNum=1,
+            return client.post("createMoneyOrder", customOrderNo=order, goodId=sku, goodNum=1,
                                androidVersionName="Android13", countryCode="HK", autoRenew=False)
         except InventoryError:
             return None
@@ -232,7 +280,7 @@ class Rental:
             raise SetupError(UNSURE)
         order, = result["orders"]
         equipment, = result["equipmentList"]
-        require(order["payPrice"] == PRICE and order["goodNum"] == 1 and order["orderStatus"] == 1)
+        require(order["payPrice"] == self.lease.get("price", PRICE) and order["goodNum"] == 1 and order["orderStatus"] == 1)
         require(all(x.get("customOrderNo", self.lease["order"]) == self.lease["order"]
                     for x in (result, order)))
         prior = self.lease["prior"]
@@ -243,14 +291,14 @@ class Rental:
             matches = [r for r in rows if str(r["equipmentId"]) == str(eid)]
             if matches:
                 child, = matches
-                unique(rows, child)
+                unique(rows, child, self.lease.get("days", 1))
                 require(fingerprint(child["padCode"]) not in prior["padCode"]
                         and child["createTime"] / 1000 >= self.lease["requested"] - 10
                         and (not equipment.get("padCode") or equipment["padCode"] == child["padCode"]))
                 key = device_key(child)
                 require(key not in self.client.imports)
                 self.update(record=True, device=key, assigned=key, expires=expiry(child),
-                            event="已核對並綁定 VMOS 日租子機")
+                            event="已核對並綁定 VMOS 子機")
                 return
             if self.stop.wait(5):
                 break
@@ -293,13 +341,13 @@ class Rental:
         if self.t.vmos_setup == "uncertain":
             raise SetupError(RESTORE)
         if not self.t.device:
-            require(self.t.vmos_setup in ("new", "locate") and self.runner.action == "link")
-            result = self.buy() if self.t.vmos_setup == "new" else None
+            require(self.t.pool or self.t.vmos_setup in ("new", "locate") and self.runner.action == "link")
+            result = self.buy() if not self.lease.get("submitted") else None
             self.locate(result)
         self.update()
         self.client.resolve(self.t.device, self.lease)
         if not self.lease.get("imported") and not self.lease.get("restored"):
-            require(self.t.vmos_setup and self.runner.action == "link")
+            require(self.t.pool or self.t.vmos_setup and self.runner.action == "link")
             self.restore()
         self.update()
 
@@ -324,14 +372,22 @@ class VMOS:
         runner = self.runner
         try:
             c = Client.worker()
+            if self.t.pool:
+                from . import pool_secret
+                # A missing key or unreadable grant must not trigger a charge
+                # or an overwrite of a working phone.
+                if self.t.pool["bound"]:
+                    pool_secret.read(self.t).clear()
+                else:
+                    pool_secret.keys(self.t)
             rental = Rental(self.t, runner, c)
             rental.prepare()
             remaining = int(c.expires - time.time()) - 90
             if remaining < 120:
-                raise SetupError("VMOS 日租即將到期，沒有開啟 ADB 或續租。")
+                raise SetupError("VMOS 租期即將結束，沒有開啟 ADB 或續租。")
             inspect = getattr(args, "inspect_account", None)
             if not inspect:
-                if remaining < args.seconds:
+                if remaining < args.seconds and not self.t.pool:
                     raise SetupError("租期未能涵蓋所選輪數，請減少輪數。沒有續租。")
                 warm_policy(args.team)
                 warm_policy("cpu")
@@ -345,7 +401,8 @@ class VMOS:
                 except Unrecognized as exc:
                     result = exc
             runner.set_device("leased")
-            runner.update("已關閉 VMOS ADB，日租機保留至到期，不會續租。", phase="off")
+            runner.pool_closed = True
+            runner.update("已關閉 VMOS ADB，不會續租。", phase="off")
             if isinstance(result, Unrecognized):
                 raise result
             return result
@@ -369,6 +426,30 @@ class VMOS:
             phone.act(dict(op="open_app", package=PACKAGE))
             if stop.wait(7):
                 return 0
+        if self.t.pool and runner.action != "link":
+            from .vmos_visit import VmosVisit
+            from drapo.stream import SessionGuard
+            if not rental.lease.get("verified"):
+                require(runner.vmos_transfer and rental.just_restored and args.identity)
+                visit = VmosVisit(args.identity, runner.update, character=self.t.character)
+                visit.runner, visit.rental = runner, rental
+                visit.phone, visit.args, visit.cancel = phone, args, stop
+                visit.guard = SessionGuard(stop, min(1800, args.vmos_until-time.monotonic()))
+                visit.sequence = None
+                visit.bind()
+                require(rental.lease.get("verified"))
+            rental.update()
+            if not inspect:
+                # Bound a leg by the remaining lease. The normal stream limit
+                # ends only after an acknowledged results -> menu transition.
+                budget = int(args.vmos_until - time.monotonic()) - 200
+                per_round = 480 if args.quest_entry.event else 360
+                if budget < per_round:
+                    raise SetupError("租期不足以安全完成一輪，沒有出發。")
+                args.runs = min(args.runs, budget // per_round)
+                runner.pool_drain = args.runs < runner.leg_count
+                args.seconds = 150 + args.runs * per_round
+                args.pool_guard = True
         if inspect:
             inspect.rental = rental
         elif args.quest_entry.key == "grass":

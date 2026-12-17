@@ -193,7 +193,7 @@ class VmosVisit(CloudVisit):
     def bind(self):
         self.pause(2)
         lease = self.rental.lease
-        delegated = "grant" in lease
+        delegated = "grant" in lease or bool(self.rental.t.pool)
         resume = bool(lease.get("imported") or lease.get("transfer_sent"))
         automatic = self.runner.vmos_transfer
         menu_tag = None
@@ -230,6 +230,8 @@ class VmosVisit(CloudVisit):
         self.identity = tag
         self.rental.update()
         _, _, fresh = self.home_pair()
+        if self.runner.tenant.pool:
+            self.rental.update(verified=True, event="已核對還原後的角色名牌")
         self.remember(fresh)
 
     def remember(self, frame):

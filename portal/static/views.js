@@ -213,7 +213,7 @@ function countPrompt(g,q,cost){
 function runActions(q){
   const c=store.choice,g=current()
   const selected=q&&!q.unlock&&!ended(q)
-  if(!g.canOperate)return hint('這個角色只供檢視。')
+  if(!g.canOperate)return hint(g.paused?'已暫停管理，恢復後可提交新任務。':'這個角色只供檢視。')
   return `<div class="launch-actions">
     ${button('run','開始刷關','play','pop launch',dis(!selected||!g.linked||g.active))}
     ${button('preview','試跑','eye','test-run',dis(!q||q.unlock||g.active)+' title="先檢查關卡路線，不消耗體力"')}
@@ -264,8 +264,8 @@ function syncStatus(g){
 }
 function farm(){
   const g=current()
-  if(g.active)return `<div id="live">${livePanel(g.active)}</div>`
-  return `<h1 class="sr-only">刷關</h1>${syncStatus(g)}
+  if(g.active)return `${poolControls(g)}<div id="live">${livePanel(g.active)}</div>`
+  return `<h1 class="sr-only">刷關</h1>${poolControls(g)}${syncStatus(g)}
     <div class="farm-grid">
       <div class="stage-column">
         <section class="panel routes" id="stages">${questPanel()}</section>
@@ -340,12 +340,19 @@ function deck(){
   </div>`
 }
 
+function poolControls(g){
+  if(!g.pooled||(!g.poolOwner&&!isAdmin()))return ''
+  const control=g.paused?(g.poolOwner&&!g.active?button('pool-resume','恢復管理','play','quiet'):''):button('pool-pause','暫停管理','stop','quiet')
+  return `<div class="banner pool-controls"><span>${g.paused?'管理已暫停，請先核對角色及最後一輪結果。':g.poolShared?'共用池 · 換人前會重新初始化':'持有人專用池 · 優先沿用角色'}</span>
+    <div class="actions">${control}${!g.active?button('pool-revoke','撤銷自動引繼','close','text-btn'):''}</div></div>`
+}
 function transferForm(g,job=''){
   const input='type="password" required maxlength="96" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" data-private'
   return `<form data-form="transfer" data-tid="${e(g.id)}" data-job="${e(job)}" autocomplete="off">
     <p>在遊戲選單「メニュー → ヘルプ → 機種変更 → パスキー発行」取得引繼碼。</p>
     ${label('引繼碼 · PassKey',`<input ${input} placeholder="輸入遊戲引繼碼" aria-label="引繼碼">`)}
     ${label('引繼密碼',`<input ${input} placeholder="輸入發行引繼碼時設定的密碼" aria-label="引繼密碼">`)}
+    ${g.pooled?`<label class="tick"><input type="checkbox" required>我同意加密保存此角色的引繼資料，並授權在${g.poolShared?'跨玩家共用池':'持有人專用池'}內自動引繼、下載及換機續跑。可隨時暫停或撤銷。</label>`:''}
     <small class="assurance">${ico('lock',15)}瀏覽器加密傳送。引繼後，原本的遊戲登入可能失效。</small>
     <div class="errorbox" role="alert" hidden></div>
     ${btnSubmit('引繼並綁定角色','arrow','pop')}
@@ -355,7 +362,9 @@ function onboarding(g){
   const last=g.history.find(j=>j.action==='link')
   const account=store.games.length>1?`<div class="subhero">${identity(g)}</div>`:''
   let panel=''
-  if(isAdmin())panel=adminBinding(g)
+  if(g.pooled&&g.canLink)panel=transferForm(g)
+  else if(g.pooled)panel=hint(g.paused?'已暫停管理。':'等候指定持有人確認。')
+  else if(isAdmin())panel=adminBinding(g)
   else if(g.canLink){
     if(g.canTransfer)panel=transferForm(g)
     else panel=`<p>繼續確認「${e(g.character)}」的遊戲資料，無需再次輸入引繼碼。</p>${button('link','繼續綁定','arrow','pop wide')}`
@@ -363,7 +372,7 @@ function onboarding(g){
     const note=g.enabled?'請聯絡管理員開放角色綁定。準備好後，便可在這裡輸入引繼碼。':'角色已停用。'
     panel=`<p>${e(note)}</p>${button('reload','重新整理','refresh')}`
   }
-  return `${account}<section class="join">
+  return `${account}${poolControls(g)}<section class="join">
     ${poster('角色綁定','DRAGON POKER  /  LINK')}
     <div class="bind-body"><small class="kicker">${ico('link',16)}${g.moving?'轉移角色':'首次綁定'}</small>
       <h1>${e(g.character)}</h1>

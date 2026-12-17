@@ -110,11 +110,16 @@ class Inventory:
 
     def day_offer(self):
         """One Hong Kong Android 13 V08 for 24h, priced for this account."""
+        return self.quote(1)
+
+    def quote(self, days):
+        require(type(days) is int and days in (1, 30))
         models = self._query("getCloudGoodList")["configs"]
         model = _one((m for m in models if m["configName"] == "V08"), "V08")
+        require(model.get("configId", 4) == 4)
         region = _one((r for r in model["countryList"] if r["armCountryCode"] == "HK"), "HK region")
-        plan = _one((s for s in model["goodTimes"] if s["goodTime"] == 1440
-                     and s["equipmentNumber"] == 1 and s["chargeType"] == 1), "daily SKU")
+        plan = _one((s for s in model["goodTimes"] if s["goodTime"] == days * 1440
+                     and s["equipmentNumber"] == 1 and s["chargeType"] == 1), "V08 SKU")
         if type(plan["id"]) is not int or plan["id"] <= 0 or type(region["sellOutFlag"]) is not bool:
             raise InventoryError("Invalid SKU or stock")
         return DayOffer(plan["id"], _cents(plan["goodPrice"]),

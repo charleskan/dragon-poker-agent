@@ -275,6 +275,23 @@ def save_user(request):
                 if targets.get(key) is m.operate:
                     keep.append(m.pk)
                     del targets[key]
+        if settings.CLOUD:
+            from .models import PoolCredential, PoolSlot
+            # End durable access on grant removal or reset. A new membership
+            # never inherits a previously stored transfer secret.
+            revoked = existing.exclude(pk__in=keep)
+            roles = Tenant.objects.filter(handover__pool__owner=u.pk)
+            if not replace_all:
+                roles = roles.filter(pk__in=revoked.values("tenant_id"))
+            for role in roles.select_for_update():
+                role.pool["paused"] = True
+                role.pool["grant"] = secrets.token_hex(16)
+                role.revision += 1
+                role.save(update_fields=["handover", "revision"])
+                PoolCredential.objects.filter(tenant=role).delete()
+                remove.extend(role.jobs.filter(active=True).values_list("pk", flat=True))
+            if replace_all:
+                PoolSlot.objects.filter(sponsor=u, state="approved").update(state="cancelled")
         existing.exclude(pk__in=keep).delete()
         Membership.objects.bulk_create(
             [Membership(user=u, tenant_id=k, operate=v) for k, v in targets.items()]

@@ -121,7 +121,11 @@ class CloudRoute:
         # Run as a background task. A hand bypasses this entirely.
         im = normalize(frame.image)
         try:
-            return Labels(im, recognize(im)).outcome()
+            rows = recognize(im)
+            text = "".join(r.get("text", "") for r in rows if r.get("confidence", 0) >= .5)
+            if any(term in text for term in ("別の端末", "他の端末", "ほかの端末", "他のデバイス", "重複ログイン")):
+                return "session_conflict"
+            return Labels(im, rows).outcome()
         except Unrecognized:
             return None
 
