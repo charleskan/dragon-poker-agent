@@ -295,6 +295,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     identity = getattr(args, 'identity', None)
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
+    live_frame = (getattr(args, 'live_frame', None)
+                  if learning and args.execute and identity is not None else None)
+    preview_verified = False
     first_miss = outcome_sample = None
     consulted = False
     event=getattr(args,'report',default_event)
@@ -377,6 +380,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 past_drops+=latest.dropped
                 latest=renewed
                 number=last_frame=0
+                preview_verified = False
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     learning.reset()
@@ -793,6 +797,21 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
                 seq=await guarded_input(phone,info['action'],frame)
+                # Reuse only the final confirmed frame after the input acknowledgement.
+                # A hand has no home nameplate. Require this stream's owned departure.
+                if live_frame is not None and runs.steps and not stop.is_set():
+                    try:
+                        if page and page[0] == runs.confirm:
+                            preview_verified = runs.home_verified and identity.owns(frame.image)
+                        elif (preview_verified and runs.home_verified and runs.in_battle
+                              and runs.started == runs.finished + 1 and not runs.returning):
+                            if board and not victory and len(board.enabled) == 4:
+                                live_frame(frame.image, last_frame, 'battle')
+                            elif page and page[0] == 'results' and victory and identity.owns(frame.image):
+                                live_frame(frame.image, last_frame, 'results')
+                    except Exception:
+                        # Preview failure must not interrupt or replay an acknowledged gesture.
+                        live_frame = None
                 if learning and page:
                     learning.acknowledge(page)
                 window.reset(time.monotonic())

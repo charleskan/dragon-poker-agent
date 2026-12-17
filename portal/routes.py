@@ -1,5 +1,5 @@
 """Single route registry shared by FastAPI and the isolated Django test adapter."""
-from . import accounts, imports, jobs, master_api, play_account, views, vmos_delivery, mcp_access, pool_api, screen_api
+from . import accounts, imports, jobs, live_preview, master_api, play_account, views, vmos_delivery, mcp_access, pool_api, screen_api
 
 GAME = "/api/games/{tid}"
 OPERATIONS = [
@@ -26,6 +26,7 @@ OPERATIONS = [
     ("/api/games", views.games),
     (GAME, views.detail),
     (GAME + "/progress", views.progress),
+    (GAME + "/live-screen", live_preview.live_screen),
     (GAME + "/recoveries", views.recoveries),
     (GAME + "/settings", views.save_choices),
     (GAME + "/manual", views.manual),

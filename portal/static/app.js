@@ -122,13 +122,14 @@ function reset(){
   Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:null,logFilter:'all',updateRequired:false})
   root.replaceChildren()
 }
-async function api(url,body,privateSave=false){
+async function api(url,body,{privateSave=false,signal}={}){
   const sessionKey=sessionId
   const opts={method:body===undefined?'GET':'POST',cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}}
+  if(signal)opts.signal=signal
+  if(signal||privateSave)opts.redirect='error'
   if(privateSave){
     if(!window.isSecureContext)throw new Error('請以 HTTPS 開啟 Drapo。')
     opts.keepalive=true
-    opts.redirect='error'
   }
   if(body!==undefined){
     opts.headers['X-CSRFToken']=store.csrf
@@ -140,7 +141,7 @@ async function api(url,body,privateSave=false){
     throw new Error('無法連接 Drapo。請檢查網絡，再重新整理查看進度。')
   }
   const d=await r.json().catch(()=>({}))
-  if(sessionKey!==sessionId)throw new DOMException('','AbortError')
+  if(sessionKey!==sessionId||signal?.aborted)throw new DOMException('','AbortError')
   if(!r.ok){
     if(r.status===401&&store.u){
       revoke()
@@ -301,6 +302,7 @@ function paintConnection(){
   }
 }
 function disconnect(){
+  closeLiveScreen()
   clearTimeout(reconnectTimer)
   if(stream)stream.close()
   stream=null
@@ -398,11 +400,17 @@ async function applySnapshot(data,source){
   const before=g.active,j=info.active
   const switched=j?.job!==before?.job||j?.action!==before?.action
   const access=['canOperate','canLink','canTransfer'].some(k=>!!g[k]!==!!info[k])
+  const watchChanged=!!g.canWatch!==!!info.canWatch||info.revision!==g.revision
   const waitingForEdit=modal.querySelector('[data-form=wait-edit]')
   const edited=card.character!==g.character||!!card.removing!==!!g.removing
   // An SSE frame can predate a successful launch and arrive with the previous
   // job still marked as the latest. It cannot represent this job finishing.
   if(before&&!j&&!access&&!edited&&info.last===(g.history[0]?.job||null)&&info.revision<=g.revision)return
+  // Do not leave the old frame or its control visible while detail reloads.
+  if(switched||edited||info.revision!==g.revision||!canViewScreen(info)){
+    closeLiveScreen()
+    $('#live .screen-panel')?.replaceChildren()
+  }
   if(access||edited||switched||j?.stopping||j?.phase==='role'){
     clearTransfer()
     if(access&&!(waitingForEdit&&info.poolOwner)||edited||(switched||j?.stopping)&&modal.querySelector('[data-form="role"]'))dismiss()
@@ -433,12 +441,12 @@ async function applySnapshot(data,source){
   if(j){
     // A lease may change during preparation. Keep the pending form bound to this
     // job, and defer bulky inventory data until the task has completed.
-    Object.assign(g,card,info)
+    Object.assign(g,card,info,{canWatch:info.canWatch===true})
     if(switched){
       if(modal.open)dismiss()
       setDetail(g,{keep:true})
       render()
-    }else if(access||changed)patchLive(access?null:before,j)
+    }else if(access||changed||watchChanged)patchLive(access?null:before,j)
     if(canTransfer(g,j.job)&&pending&&!pending.inflight)deliver(pending).catch(message)
   }
   if(listOpen)tenantSwitcher()
@@ -452,6 +460,92 @@ document.addEventListener('visibilitychange',()=>{
   else connect()
 })
 
+// A preview belongs to one mounted panel and one job. Requests never overlap.
+let liveScreen=null,nextScreenRead=0
+const screenWait='等候戰鬥或結算畫面…',screenExpired='畫面已過期，等候更新…'
+function canViewScreen(g){
+  const j=g?.active
+  return store.cloud&&g?.canWatch===true&&g.canOperate&&!g.removing&&
+    j?.action==='run'&&j.result==='running'&&!j.stopping
+}
+function clearScreenFrame(view,message=screenWait){
+  clearTimeout(view.expiry)
+  view.after=null
+  view.img.hidden=true
+  view.img.removeAttribute('src')
+  view.status.textContent=message
+}
+function pauseLiveScreen(view){
+  clearTimeout(view.timer)
+  view.timer=null
+  view.request?.abort()
+  view.request=null
+  clearScreenFrame(view)
+}
+function closeLiveScreen(){
+  const view=liveScreen
+  if(!view)return
+  liveScreen=null
+  pauseLiveScreen(view)
+  view.box.hidden=true
+  view.button.setAttribute('aria-expanded','false')
+}
+function toggleLiveScreen(button){
+  if(liveScreen)return closeLiveScreen()
+  const g=current(),box=$('#live-screen')
+  if(!canViewScreen(g)||!box||!button.isConnected||document.hidden)return
+  liveScreen={g,job:g.active.job,box,button,after:null,img:box.querySelector('img'),status:box.querySelector('[data-screen-status]')}
+  box.hidden=false
+  button.setAttribute('aria-expanded','true')
+  clearScreenFrame(liveScreen)
+  button.parentElement.scrollIntoView({block:'nearest'})
+  scheduleLiveScreen()
+}
+function scheduleLiveScreen(){
+  const view=liveScreen
+  if(!view)return
+  const g=current()
+  if(!view.box.isConnected||document.hidden||store.tab!=='farm'||g!==view.g||!canViewScreen(g)||
+      g.active.job!==view.job)return closeLiveScreen()
+  if(!['battle','results'].includes(g.active.phase))return pauseLiveScreen(view)
+  if(!view.request&&!view.timer)view.timer=setTimeout(()=>readLiveScreen(view),Math.ceil(nextScreenRead-performance.now()))
+}
+async function readLiveScreen(view){
+  if(view!==liveScreen)return
+  view.timer=null
+  const request=view.request=new AbortController()
+  const started=performance.now(),deadline=setTimeout(()=>request.abort(),10000)
+  nextScreenRead=started+2500
+  try{
+    const {capturedAt,ageMs,jpeg}=await api(path(view.g.id,'live-screen'),
+      {job:view.job,after:view.after},{signal:request.signal})
+    if(view!==liveScreen||view.request!==request)return
+    if(!capturedAt)return clearScreenFrame(view)
+    // Deduct the full round trip and use the server's age, independent of the player's clock.
+    const remaining=10000-ageMs-(performance.now()-started)
+    if(!Number.isSafeInteger(ageMs)||ageMs<0||remaining<=0)return clearScreenFrame(view,screenExpired)
+    if(capturedAt===view.after)return
+    const stamp=new Date(capturedAt)
+    if(isNaN(stamp)||typeof jpeg!=='string'||!/^\/9j\/[A-Za-z0-9+/=]+$/.test(jpeg))return clearScreenFrame(view)
+    clearTimeout(view.expiry)
+    view.expiry=setTimeout(()=>clearScreenFrame(view,screenExpired),remaining)
+    view.after=capturedAt
+    view.img.src='data:image/jpeg;base64,'+jpeg
+    view.img.hidden=false
+    view.status.textContent=`擷取於 ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}:${pad(stamp.getSeconds())} · 最快每 2.5 秒更新`
+  }catch{
+    if(view===liveScreen&&view.request===request){
+      closeLiveScreen()
+      showToast('暫時無法查看即時畫面，請稍後再試。',true)
+    }
+  }finally{
+    clearTimeout(deadline)
+    if(view===liveScreen&&view.request===request){
+      view.request=null
+      scheduleLiveScreen()
+    }
+  }
+}
 
 // Private inputs have no names and are never part of a native form submission.
 function transferFields(form){
@@ -479,7 +573,7 @@ async function saveCredentials(form,create=false){
     let posted
     try{
       const [code,password]=transferFields(form)
-      posted=api(url,{...body,code:code.value,password:password.value,confirmed:true},true)
+      posted=api(url,{...body,code:code.value,password:password.value,confirmed:true},{privateSave:true})
     }finally{wipe(form)}
     const result=await posted
     if(!form.isConnected)return
@@ -656,6 +750,7 @@ async function launch(action,revision=current().revision,form=null,item=null){
 async function cancelTask(how){
   const g=current()
   if(!g?.active)return
+  closeLiveScreen()
   clearTransfer()
   const job=g.active.job
   const data=await api(path(g.id,'cancel'),{job,action:how})
@@ -974,6 +1069,7 @@ async function handle(b){
     case 'role-check':return checkRole(g,d.job)
     case 'link':return isAdmin()?confirmLink(g):launch(act)
     case 'run':case 'preview':case 'events':case 'sync':return launch(act)
+    case 'live-screen':return toggleLiveScreen(b)
     case 'stop':case 'finish':return cancelTask(act)
     case 'local-run':case 'local-sync':case 'local-events':
       if(!store.cloud&&isAdmin())return localOptions(act.slice(6))

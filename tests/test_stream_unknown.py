@@ -3,13 +3,14 @@ import asyncio
 from threading import Event
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.semantic import Journey, Router
-from drapo.stream import process
+from drapo.stream import VideoLost, process
+from drapo.vision import Board
 from portal import vmos_unknown
 
 
@@ -42,7 +43,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.steps = ("dungeon", "stage", "depart")
         self.journey = Journey(2, steps=self.steps)
         self.route = SimpleNamespace(
-            steps=self.steps, match=Mock(return_value=None), candidate=None,
+            steps=self.steps, match=Mock(return_value=None), candidate=None, reset=Mock(),
             ready=lambda window, now, runs: window.facts()["motion"] == "steady",
             probe=Mock(), read_outcome=Mock(return_value=None), outcome_label=None,
             outcome=Mock(return_value=None), observed=Mock(), acknowledge=Mock(), open_for=lambda _: True,
@@ -50,20 +51,87 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.args = SimpleNamespace(
             execute=True, launch=False, runs=2, idle=40, seconds=15, limit=10, team="mixed",
             screen_log=self.log, identity=self.identity, visual_route=self.route, calibrated=self.route,
-            router=Router(), report=lambda **event: self.events.append(event), pool_guard=True,
+            router=Router(), report=lambda **event: self.events.append(event), pool_guard=True, live_frame=Mock(),
         )
 
-    async def play(self):
+    async def play(self, reader=None, reopen=None):
         def decode(video, width, height, seq):
             return Frame(video, PACKAGE, width, height, seq)
 
-        reader = SimpleNamespace(detail={"marker": 0}, read=lambda _: None)
+        reader = reader or SimpleNamespace(detail={"marker": 0}, read=lambda _: None)
         clock = SimpleNamespace(monotonic=lambda: self.live.now)
         with (patch("drapo.stream.as_frame", side_effect=decode), patch("drapo.stream.time", clock),
               patch("drapo.vision.Reader", return_value=reader),
               patch("drapo.semantic.Journey", return_value=self.journey)):
             initial = decode(self.live.image, 1080, 2400, 81)
-            return await process(self.phone, self.live, initial, self.args, Event())
+            return await process(self.phone, self.live, initial, self.args, Event(), reopen=reopen)
+
+    async def preview_round(self, *, reconnect=False, bad_ack=False):
+        # Start immediately after the verified difficulty selection.
+        self.journey.commit(("stage", {}))
+        self.journey.limit = 1
+        pages = ["depart", "hand", "results", "dungeon"]
+        self.route.match.side_effect = lambda _: (pages[0], dict(op="tap", x=10, y=15))
+        self.route.outcome.side_effect = lambda _: "clear" if pages[0] == "results" else None
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        reader = Mock(detail={})
+
+        def read(_):
+            reader.detail["marker"] = .92 if pages[0] == "hand" else 0
+            return hand if pages[0] == "hand" else None
+
+        def act(action, *, frame):
+            name = pages.pop(0)
+            return {"seq": frame.seq + int(not (bad_ack and name == "hand"))}
+
+        reader.read.side_effect = read
+        self.phone.act.side_effect = act
+        if reconnect:
+            get = self.live.get
+
+            async def dropped(*args, **kwargs):
+                if pages[0] == "hand":
+                    self.live.get = get
+                    raise VideoLost()
+                return await get(*args, **kwargs)
+
+            self.live.get = dropped
+        self.assertEqual(await self.play(reader, AsyncMock(return_value=self.live)), 1)
+        self.assertEqual(self.phone.act.call_count, 3)
+        self.phone.observe.assert_not_called()
+
+    async def test_preview_reuses_only_the_two_acknowledged_combat_frames(self):
+        sent = []
+        self.args.live_frame.side_effect = lambda image, at, phase: sent.append(
+            (image is self.live.image, at == self.live.now, phase, self.phone.act.call_count))
+        await self.preview_round()
+        self.assertEqual(sent, [(True, True, "battle", 2), (True, True, "results", 3)])
+
+    async def test_no_preview_for_unverified_departure(self):
+        self.identity.owns.return_value = False
+        await self.preview_round()
+        self.args.live_frame.assert_not_called()
+
+    async def test_preview_ends_on_stream_loss(self):
+        await self.preview_round(reconnect=True)
+        self.route.reset.assert_called_once()
+        self.args.live_frame.assert_not_called()
+
+    async def test_results_must_match_role(self):
+        self.identity.owns.side_effect = [True, False]
+        await self.preview_round()
+        self.args.live_frame.assert_called_once()
+        self.assertEqual(self.args.live_frame.call_args.args[2], "battle")
+
+    async def test_no_preview_on_lost_swipe_ack(self):
+        with self.assertRaisesRegex(RuntimeError, "sequence"):
+            await self.preview_round(bad_ack=True)
+        self.args.live_frame.assert_not_called()
+
+    async def test_preview_error_does_not_interrupt_or_repeat_actions(self):
+        self.args.live_frame.side_effect = RuntimeError("preview unavailable")
+        await self.preview_round()
+        self.args.live_frame.assert_called_once()
 
     async def test_one_passive_wait_only_after_local_misses_discards_buffered_frames(self):
         observed = []
@@ -109,6 +177,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(consult.call_args.kwargs["phase"], "battle")
         self.assertIn("unknown_screen", [event.get("stopped") for event in self.events])
         self.phone.act.assert_not_called()
+        self.args.live_frame.assert_not_called()
 
     async def test_local_clear_takes_priority_and_unrecognized_rewards_are_results(self):
         self.journey.in_battle = True

@@ -23,7 +23,7 @@ class JevIntegration(TestCase):
         steps = ("dungeon everyone unknown_notice scroll area stage depart wait play unknown between play "
                  "clear unknown results teammates returned").split()
         pending = iter(steps)
-        events, commands = [], []
+        events, commands, previews = [], [], []
         pixels = np.full((1600, 720, 3), 50, np.uint8)
         pixels[::4] = 120
         pixels[55:85, 25:168] = 170
@@ -106,10 +106,21 @@ class JevIntegration(TestCase):
         stop.wait = Mock(return_value=False)
         identity = Mock(owns=lambda image: image[65, 80, 0] == 170)
         log = Mock()
+        started = monotonic()
+
+        def live_frame(image, captured, phase):
+            previews.append((phase, len(commands), captured, image[65, 80].max(), image[1000, 100].max()))
+
         with (patch("requests.adapters.HTTPAdapter.send", side_effect=send) as http,
               patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline-secondary")):
             done = run_round(phone, client, identity=identity, stop=stop, finish=Event(),
-                             deadline=monotonic() + 360, report=lambda **data: events.append(data), screen_log=log)
+                             deadline=started + 360, report=lambda **data: events.append(data), screen_log=log,
+                             live_frame=live_frame)
+        self.assertEqual([p[:2] for p in previews], [("battle", 8), ("battle", 9), ("results", 10)])
+        for _, _, captured, name, game in previews:
+            self.assertTrue(started <= captured <= monotonic())
+            self.assertEqual(name, 0)
+            self.assertGreater(game, 0)
         self.assertEqual([c.args[0] for c in log.unknown.call_args_list], ["areas", "battle", "results"])
         self.assertTrue(all(c.kwargs["image"][65, 80].max() == 0 for c in log.unknown.call_args_list))
         self.assertEqual([c.kwargs["outcome"] for c in log.decision.call_args_list],

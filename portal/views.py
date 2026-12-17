@@ -120,6 +120,8 @@ def _binding(t, user, current_job=None):
         result.update(pooled=True, paused=t.pool["paused"], poolOwner=owner,
                       canOperate=can and owner and not t.pool["paused"])
     if t.provider == "vmos":
+        from .live_preview import can_watch
+        result["canWatch"] = bool(can and can_watch(t, user, current_job))
         lease = t.handover.get("vmos", {})
         result["canTransfer"] = bool(can_link_now and not lease.get("imported") and not lease.get("transfer_sent"))
         if user.is_superuser:

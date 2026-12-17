@@ -127,6 +127,7 @@ function pageContent(){
     ${banner}${({farm,overview,deck,history:historyPage})[store.tab]()}`
 }
 function render(){
+  closeLiveScreen()
   if(!store.u)return
   const g=current()
   document.title=(g&&!isSystem()&&store.tab!=='accounts'?g.character+' · ':'')+groups[store.tab][0]+' · Drapo'
@@ -569,6 +570,18 @@ function elapsedLabel(j){
   const t=Math.floor((Date.now()-Date.parse(j.started))/1000)
   return duration(Math.max(0,t))
 }
+function liveScreenPanel(){
+  return `<button type="button" data-act="live-screen" aria-expanded="false" aria-controls="live-screen">
+    ${ico('eye',23)}<span>即時畫面</span><b>${ico('more',17)}</b>
+    </button>
+    <figure id="live-screen" hidden>
+      <figcaption data-screen-status></figcaption>
+      <div class="screen-window">
+        <img alt="刷關即時畫面" draggable="false" hidden>
+        <span>${ico('shield',34)}登入及引繼時會隱藏畫面</span>
+      </div>
+    </figure>`
+}
 function livePanel(j){
   const g=current(),run=j.action==='run'
   return `<div class="live-grid">
@@ -588,10 +601,13 @@ function livePanel(j){
           ${run?button('finish','本輪後停止','flag','',dis(j.stopping)):''}${button('stop','立即停止','stop','danger',dis(j.stopping==='stop'))}</div>`:''}
       </div>
     </section>
-    <section class="panel progress-log">${cardHead('即時進度',badge(g.character,'blue'))}
-      <div id="log-body">${eventStream(j,7)}</div>
-      ${isAdmin()?`<div id="diagnostics">${routeInfo(j)}</div>`:''}
-    </section>
+    <div class="stack">
+      <div class="panel screen-panel">${canViewScreen(g)?liveScreenPanel():''}</div>
+      <section class="panel progress-log">${cardHead('即時進度',badge(g.character,'blue'))}
+        <div id="log-body">${eventStream(j,7)}</div>
+        ${isAdmin()?`<div id="diagnostics">${routeInfo(j)}</div>`:''}
+      </section>
+    </div>
   </div>`
 }
 function patchLive(before,j){
@@ -608,6 +624,10 @@ function patchLive(before,j){
     if(btn)btn.disabled=act==='stop'?j.stopping==='stop':!!j.stopping
   }
   const g=current()
+  const panel=$('#live .screen-panel')
+  if(!canViewScreen(g))panel.replaceChildren()
+  else if(!panel.firstElementChild)panel.innerHTML=liveScreenPanel()
+  scheduleLiveScreen()
   if(!before||['phase','transferStep','playStep','installNeeded','stopping','alreadySent','checkDownload'].some(k=>before[k]!==j[k])){
     $('#live-input').innerHTML=liveInput(g,j)
   }

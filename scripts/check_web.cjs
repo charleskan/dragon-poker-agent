@@ -445,6 +445,74 @@ async function simulateGameUpdate(p,updateRequired){
     await layout(p)
   }
 }
+async function liveScreen(p,admin,viewer,id,logs){
+  const game='/api/games/'+id,url=game+'/live-screen'
+  const toggle=button(p,'live-screen'),panel=p.locator('#live-screen'),image=panel.locator('img')
+  await toggle.waitFor()
+  assert.match(await toggle.innerText(),/即時畫面/)
+  assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+  assert.ok(await panel.isHidden())
+  assert.ok(!logs.includes(url))
+  const {active,canWatch}=(await call(p,game))[1]
+  assert.equal(canWatch,true)
+  const payload={job:active.job,after:null}
+  const poll=()=>p.waitForResponse(r=>r.url()===base+url)
+  const pending=poll()
+  await toggle.click()
+  const first=await pending
+  assert.equal(first.status(),200)
+  assert.ok(first.request().headers()['x-csrftoken'])
+  assert.deepEqual(first.request().postDataJSON(),payload)
+  assert.deepEqual(await first.json(),{ageMs:null,capturedAt:null,jpeg:null})
+  assert.equal(await toggle.getAttribute('aria-expanded'),'true')
+  assert.ok(await panel.isVisible())
+  assert.ok(await image.isHidden())
+  const frame=await poll()
+  assert.match(frame.headers()['cache-control'],/no-store/)
+  const {capturedAt,ageMs,jpeg}=await frame.json()
+  assert.ok(Number.isFinite(Date.parse(capturedAt))&&ageMs>=0&&ageMs<10000)
+  assert.match(jpeg,/^\/9j\//)
+  const next=poll()
+  await image.waitFor()
+  assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight]}),[360,560])
+  assert.match(await read(p,'[data-screen-status]'),/擷取.*\d{1,2}:\d{2}:\d{2}/)
+  assert.ok(await button(p,'stop').isEnabled())
+  for(const other of [admin,viewer]){
+    const [status,error]=await call(other,url,payload)
+    assert.equal(status,403)
+    assert.ok(!('jpeg' in error))
+  }
+  for(const endpoint of [game,'/api/console?game='+id]){
+    const data=(await call(p,endpoint))[1]
+    assert.ok(!JSON.stringify(data).includes(jpeg))
+  }
+  assert.ok(!await p.evaluate(v=>JSON.stringify([localStorage,sessionStorage]).includes(v),jpeg))
+  const unchanged=await next
+  assert.deepEqual(unchanged.request().postDataJSON(),{job:active.job,after:capturedAt})
+  const same=await unchanged.json()
+  assert.equal(same.capturedAt,capturedAt)
+  assert.equal(same.jpeg,null)
+  assert.ok(await image.isVisible())
+  await preview(p,'personal-screen')
+  const viewport=p.viewportSize()
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+  assert.ok(await panel.isHidden())
+  assert.equal(await panel.locator('img[src]').count(),0)
+  await p.setViewportSize({width:390,height:844})
+  await toggle.click()
+  await image.waitFor()
+  assert.ok(await image.evaluate(img=>{
+    const {width,top,bottom}=img.getBoundingClientRect()
+    return top>=0&&bottom<=innerHeight+1&&Math.abs(width-img.parentElement.clientWidth)<=1
+  }))
+  await preview(p,'personal-screen-mobile',false)
+  await tab(p,'accounts')
+  assert.equal(await panel.count(),0)
+  await p.setViewportSize(viewport)
+  console.log('On-demand live screen, role isolation, conditional refresh, capture time and clearing on close or navigation passed.')
+  return active.job
+}
 async function cloud(owner,p,viewer,id,logs,inviteURL){
   const path='/api/games/'+id
   const privateValues=['test-transfer-only','offline-input-only']
@@ -498,6 +566,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('#live')
   await clean(p)
   await p.waitForSelector('[data-act=role-check]')
+  assert.equal(await p.locator('[data-act=live-screen],#live-screen').count(),0)
   await click(p,'role-check')
   await p.waitForSelector('.vm-tag')
   assert.equal(sent.filter(([url])=>url.endsWith('/transfer/submit')).length,1)
@@ -549,6 +618,10 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await click(p,'run')
   await p.waitForFunction(()=>document.querySelector('#done')?.textContent==='1')
   await clean(p)
+  await viewer.waitForSelector('#live')
+  assert.equal(await viewer.locator('[data-act=live-screen],#live-screen').count(),0)
+  const {active}=(await call(viewer,path))[1]
+  assert.equal((await call(viewer,path+'/live-screen',{job:active.job,after:null}))[0],403)
   const face=await p.locator('.live-poster .mascot').evaluate(async img=>{await img.decode();return img.currentSrc})
   assert.match(face,/\/assets\/hero-playing\.webp\?v=[0-9a-f]{16}$/)
   await preview(p,'player-run')
@@ -620,6 +693,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('#live')
   await p.waitForSelector('.farm-grid')
   assert.ok((await call(p,'/api/games/'+owned.id))[1].linked)
+  assert.equal(await p.locator('[data-act=live-screen],#live-screen').count(),0)
   await cardSlots(p,'123 / 456')
   await preview(p,'personal-farm')
   await simulateGameUpdate(p,true)
@@ -688,7 +762,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('#live')
   const runs=sent.filter(([url,data])=>url.endsWith('/launch')&&JSON.parse(data).action==='run')
   assert.deepEqual(runs.map(([url])=>url),[base+path+'/launch',base+'/api/games/'+owned.id+'/launch'])
-  await tab(p,'accounts')
+  const watched=await liveScreen(p,owner,viewer,owned.id,logs)
   await openFarm(p,id)
   await p.waitForSelector('.farm-grid')
   assert.equal(await p.locator('#live').count(),0)
@@ -696,6 +770,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await tab(p,'accounts')
   await openFarm(p,owned.id)
   await p.waitForSelector('#live')
+  assert.equal(await button(p,'live-screen').getAttribute('aria-expanded'),'false')
   assert.equal(await read(p,'.identity b'),'Alt 2')
   console.log('Cloud login shows accounts, each card opens its own preferences and launches only that game.')
   await click(p,'edit-account')
@@ -706,6 +781,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await edit.locator('.tick input').check()
   const url='/api/games/'+owned.id
   const {revision}=(await call(p,url))[1]
+  assert.equal((await call(p,url+'/live-screen',{job:watched,after:null}))[0],403)
   const editStart=sent.length
   const result=await directSave(p,edit,url+'/pool',{action:'save',revision,code:personalValues[0],password:'offline-input-changed'})
   assert.deepEqual(result,{id:owned.id,saved:true})

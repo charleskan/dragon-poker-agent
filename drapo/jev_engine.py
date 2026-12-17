@@ -101,7 +101,7 @@ def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
     return sent
 
 
-def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None):
+def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None, live_frame=None):
     """Start after login and local binding. Return only confirmed completions."""
     phase = "home"
     plays = inputs = scrolls = misses = notice_checks = 0
@@ -235,5 +235,12 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
             if choice == "results":
                 report(victory=1)
             report(page=choice, sent=True)
+        if live_frame is not None and choice in ("play", "results") and not stop.is_set():
+            # Reuse the masked proposal only after the fresh-frame veto and input acknowledgement.
+            # Do not observe again here: every ADB capture advances the phone sequence.
+            try:
+                live_frame(image, frame.captured, "battle" if choice == "play" else "results")
+            except Exception:
+                pass  # A preview failure must not interrupt an acknowledged turn.
         stop.wait(.4 if phase == "battle" else 1.2)
     raise Unrecognized("已達 Jev 本輪操作或等候上限，未確認返回選單。")

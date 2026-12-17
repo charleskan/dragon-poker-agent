@@ -14,13 +14,26 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+def portrait(width=540, height=1200):
+    """A synthetic portrait JPEG with no phone or player data."""
+    import cv2 as cv
+    import numpy as np
+
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    frame[height // 4:3 * height // 4, width // 6:5 * width // 6] = (54, 167, 234)
+    ok, encoded = cv.imencode(".jpg", frame)
+    assert ok
+    return encoded.tobytes()
+
+
 def player_worker(cloud):
     """Use real dispatch, state transitions, delivery keys and player authorization."""
     from django.conf import settings
     from django.db import connections, transaction
-    from portal import dispatch, jobs
+    from django.utils import timezone
+    from portal import dispatch, jobs, live_preview
     from portal.game import record
-    from portal.models import Dispatch, Job
+    from portal.models import Dispatch, Job, LivePreview
     from portal.tests import synthetic_identity
     from portal.vmos_delivery import Delivery
     from portal.vmos_runtime import Rental
@@ -32,6 +45,7 @@ def player_worker(cloud):
         with transaction.atomic(), patch.object(settings, "COMPONENT", "worker"), patch.dict(
                 os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=credentials,
                 OPENROUTER_API_KEY="offline-browser-test"):
+            Dispatch.objects.filter(pk=1).update(execution="offline", updated=timezone.now())
             job, = dispatch._claim("offline", 1, offer=cloud.offer())
         t = job.tenant
         rows = Job.objects.filter(pk=job.pk, active=True)
@@ -46,9 +60,15 @@ def player_worker(cloud):
             update(phase="transfer", transferStep="input")
 
         def wait_until_stopped():
-            for _ in range(240):
+            demand = LivePreview.objects.filter(job=job, captured_at__isnull=True)
+            scope = live_preview.scope_for(t, job.pk, job.execution, job.actor_id)
+            for _ in range(300):
                 if rows.exclude(stop="").exists():
                     return
+                # Use the real worker-side scope, expiry and access checks.
+                if demand.exists():
+                    with patch.object(settings, "COMPONENT", "worker"):
+                        assert live_preview.publish(job.pk, scope, timezone.now(), portrait(360, 560))
                 time.sleep(.1)
             raise AssertionError("User stop not received")
 
@@ -109,6 +129,7 @@ def player_worker(cloud):
         jobs.persist(job, who, "end", dict(job.detail, result=result, phase="results",
                                            done=int(job.action == "run"), message="已綁定角色。" if job.action == "link" else "已停止。"),
                      {"state": "leased"}, profile)
+        LivePreview.objects.filter(job=job).delete()
         Dispatch.objects.update(execution="")
     finally:
         connections.close_all()
@@ -116,8 +137,6 @@ def player_worker(cloud):
 
 def seed_incidents(tenant, actor):
     """Two completed jobs, one page boundary and one synthetic portrait JPEG."""
-    import cv2 as cv
-    import numpy as np
     from django.utils import timezone
     from portal.models import Job, ScreenIncident
 
@@ -128,13 +147,9 @@ def seed_incidents(tenant, actor):
         ScreenIncident(job=earlier, phase="home", attempts=1, decisions=[wait]) for _ in range(20)
     ])
     latest = Job.objects.create(tenant=tenant, actor=actor, action="sync", active=False, result="success")
-    frame = np.zeros((1200, 540, 3), dtype=np.uint8)
-    frame[300:900, 90:450] = (54, 167, 234)
-    ok, encoded = cv.imencode(".jpg", frame)
-    assert ok
     notice = dict(wait, action="notice", outcome="executed", confidence=.94, elapsed_ms=472, reason="")
     ScreenIncident.objects.create(job=latest, phase="login", attempts=2,
-                                  decisions=[wait, notice], screenshot=encoded.tobytes())
+                                  decisions=[wait, notice], screenshot=portrait())
 
 
 def run(tmp, mode):

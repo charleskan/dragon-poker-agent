@@ -567,11 +567,26 @@ class VMOS:
                 args.pool_guard = True
         if inspect:
             inspect.rental = rental
-        elif getattr(args, "jev_enabled", False):
-            from . import vmos_jev
-            runner.update("Jev 1.16 正在核對初始草原，今次只跑一輪。", phase="navigate")
-            return vmos_jev.run(phone, args, stop)
-        elif args.quest_entry.key == "grass":
-            args.calibrated.prepare(phone, runner.update, stop)
-            args.launch = False
-        return asyncio.run((inspect or run_live)(phone, args, stop))
+            return asyncio.run(inspect(phone, args, stop))
+
+        # Only bind a feed after assignment, restore and any required transfer.
+        # A later leg can reuse the job and execution on a different device.
+        feed = None
+        if runner.action == "run" and getattr(runner, "actor_id", None) and args.identity:
+            from .live_feed import Feed
+            from .live_preview import scope_for
+            scope = scope_for(self.t, runner.job_id, runner.execution, runner.actor_id)
+            runner.live_feed = args.live_frame = feed = Feed(runner.job_id, scope)
+        try:
+            if getattr(args, "jev_enabled", False):
+                from . import vmos_jev
+                runner.update("Jev 1.16 正在核對初始草原，今次只跑一輪。", phase="navigate")
+                return vmos_jev.run(phone, args, stop)
+            if args.quest_entry.key == "grass":
+                args.calibrated.prepare(phone, runner.update, stop)
+                args.launch = False
+            return asyncio.run(run_live(phone, args, stop))
+        finally:
+            if feed is not None:
+                runner.live_feed = args.live_frame = None
+                feed.close()
