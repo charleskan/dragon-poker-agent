@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可協助[恢復陌生選單](VMOS.md#未知選單)，以及辨認指定的公開登入提示。兩者都不能直接操作手機，共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
+所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可透過工具呼叫[接手陌生選單](VMOS.md#未知選單)及處理公開登入提示。手機操作由 Worker 執行。兩個模型共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -126,11 +126,11 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 選單如何學習
 
-引繼後的公開登入畫面和遊戲選單共用 [MenuSession](../portal/menu_session.py)。[Jev](../portal/jev_menu.py) 先按當前目標判讀。重讀後仍然不明時，Worker 嘗試從已核實的個人經驗重新定位可用按鈕。若無法定位，再請 Gemini 判讀。每次都要核對目前畫面和操作權限。
+引繼後的公開登入畫面和遊戲選單共用 [MenuSession](../portal/menu_session.py)。Worker 先按已核實的個人經驗重新定位按鈕。未命中時交給 [Jev](../portal/jev_menu.py)，重新觀察後仍無法辨認便交給 Gemini 逐步操作。每輪都按新畫面和當前授權判斷。
 
 只有手機確認執行、隨後又核實到達頁面的操作才會寫入[選單記憶](../portal/visual_memory.py)。Worker 在工作結束時寫入原有資料庫，下一次工作按遊戲版本讀取。兩個模型都能參考相同的提示。
 
-- **角色記憶**按帳號、角色、目標及適用的關卡篩選。Worker 在本機比較遮罩畫面分區的梯度方向直方圖（HOG）。有多個目的頁時不採用，有一致結果時按過往成功率及核實時間選擇。關閉公告、返回、回首頁、進入分類及活動入口都可由本機重新定位。每個帳號最多保留 128 筆，記憶表不保存原圖、座標或模型原文。
+- **角色記憶**按帳號、角色、目標及適用的關卡篩選。Gemini 呼叫點擊工具時可以順手指出穩定的標題。Worker 將這個位置對應到畫面內唯一的 OCR 標籤，排除數字後只保存標籤雜湊。下次即使背景、下載容量或按鈕位置改變，也能按相同標題尋找控件。沒有可用標題的經驗，沿用遮罩畫面分區的梯度方向直方圖（HOG）作本機比對。有多個目的頁時不採用，有一致結果時按過往成功率及核實時間選擇。關閉公告、已授權的免費資料下載、返回、回首頁、進入分類及活動入口都可由本機重新定位。每個帳號最多保留 128 筆，記憶表不保存原圖、座標或模型原文。
 - **通用記憶**只彙整同版本已啟用 VMOS 帳號核實的公開頁面、動作及目的頁標籤。沒有相符的個人經驗時，才按上次操作取用無衝突的標籤。個人畫面特徵和登入經驗不跨帳號。[關卡 STP 紀錄](VMOS.md#掃描活動)也按版本分開。
 
 同一畫面和動作出現不同的已核實結果，舊經驗會記一次失誤。連續兩次不符便停用，逾時或辨認失敗不計。超過 30 天未核實或活動已過期的經驗不再取用。Worker 啟動時刪除連續兩次核實錯誤、活動已到期或滿 90 天未核實的經驗。

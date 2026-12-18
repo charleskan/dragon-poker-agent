@@ -170,7 +170,7 @@ class InventoryTest(SimpleTestCase):
         notice = screen(banner=78)
         notice[595:605, 260:280] = 225
         frames = list(visit.phone.frames)
-        visit.phone = Phone(*frames[:2], notice, notice, notice, *frames[2:])
+        visit.phone = Phone(*frames[:2], notice, notice, notice, frames[2], *frames[2:])
         read = self.read.side_effect
         self.read.side_effect = lambda image, **kw: (
             decision("unknown") if image[615, 266, 0] == 78 else read(image, **kw))
@@ -178,9 +178,9 @@ class InventoryTest(SimpleTestCase):
                 dict(text="閉じる", x=245, y=585, w=50, h=30, confidence=.98)]
         close = RecoveryDecision("notice", .99, .99, decision("notice", (270, 600)).box, expected="cards")
         with patch("portal.vmos_unknown.recognize", return_value=rows), \
-                patch("drapo.vision_agent.recover", return_value=close) as recover:
+                patch("drapo.vision_agent.recover", side_effect=[close, decision("resume")]) as recover:
             visit.inventory()
-        recover.assert_called_once()
+        self.assertEqual(recover.call_count, 2)
         self.assertEqual(visit.phone.actions[1][1], dict(op="tap", x=540, y=1200))
         self.assertEqual(visit.seen_slots, set(range(13)))
         self.assertNotIn(call("home", "cards", "cards"), visit.memory.record.call_args_list)

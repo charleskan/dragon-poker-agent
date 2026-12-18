@@ -17,10 +17,18 @@ from drapo.openrouter_agent import API, OpenRouterAgent
 from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
 
 
-def sample(**overrides):
-    data = dict(choice="notice", reason="public_notice", confidence=.97, probability=.91,
-                valid=.96, box_confidence=.98, box_2d=[611, 310, 690, 551])
-    return dict(data, **overrides)
+def tool(name="notice", **args):
+    return dict(type="function", function=dict(name=name, arguments=json.dumps(args)))
+
+
+def answer(*calls):
+    payload = envelope(None)
+    payload["choices"][0].update(finish_reason="tool_calls", message=dict(role="assistant", tool_calls=calls))
+    return payload
+
+
+TAP = tool(box_2d=[611, 310, 690, 551])
+WAIT = tool("wait")
 
 
 def envelope(content):
@@ -40,7 +48,7 @@ class VisionAgentTests(TestCase):
         self.frame = np.full((1200, 540, 3), 190, np.uint8)
 
     def result(self, value, actions=("notice",)):
-        self.response._content = json.dumps(envelope(json.dumps(value))).encode()
+        self.response._content = json.dumps(answer(value)).encode()
         return decide(self.frame, actions)
 
     def history(self):
@@ -48,25 +56,24 @@ class VisionAgentTests(TestCase):
             (12., 60), (12.5, 120), (13.25, 180))]
 
     def recover(self, value, *, timeout=30, actions=("notice", "category")):
-        self.response._content = json.dumps(envelope(json.dumps(value))).encode()
+        self.response._content = json.dumps(answer(value)).encode()
         return recover(self.history(), actions, goal="Find an activity.", options={"observe": ("menu", None)},
                        phase="event_list", last_action="special", hint="notice -> event_list", timeout=timeout)
 
     def test_login_shares_history_schema_but_only_offers_its_authorized_controls(self):
         def request(actions, value, *, frames=None, timeout=30):
-            self.response._content = json.dumps(envelope(json.dumps(value))).encode()
+            self.response._content = json.dumps(answer(value)).encode()
             return recover(self.history() if frames is None else frames, actions, goal="Reach the lobby",
                            options={}, phase="login", last_action=None, hint="notice -> home", timeout=timeout)
 
-        wait = sample(choice="wait", reason="loading", valid=0, box_confidence=0,
-                      box_2d=[0]*4, expected="none")
+        wait = WAIT
         self.assertEqual(request({"notice"}, wait).choice, "wait")
         body = json.loads(self.send.call_args.args[0].body)
         context = json.loads(body["messages"][1]["content"][0]["text"])
         self.assertEqual(context["verified_hint"], "notice -> home")
-        self.assertEqual(set(context["controls"]), {"notice"})
+        self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"notice", "wait", "stop"})
         self.assertEqual(context["phase"], "login")
-        download = sample(choice="download", reason="game_data", expected="menu")
+        download = tool("download", box_2d=[611, 310, 690, 551])
         self.assertEqual(request({"notice", "download"}, download).choice, "download")
         with self.assertRaises(VisionError):
             request({"notice"}, download)
@@ -82,18 +89,21 @@ class VisionAgentTests(TestCase):
         self.send.assert_not_called()
 
     def test_recovery_uses_masked_ordered_frames_and_its_own_deadline(self):
-        result = self.recover(sample(expected="event_list"), timeout=44)
-        self.assertEqual((result.choice, result.expected, result.box.left), ("notice", "event_list", .31))
+        result = self.recover(tool(box_2d=[611, 310, 690, 551], landmark=[200, 480]), timeout=44)
+        self.assertEqual((result.choice, result.landmark, result.box.left), ("notice", (.2, .48), .31))
         request, = self.send.call_args.args
         self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 30)
         body = json.loads(request.body)
-        props = body["response_format"]["json_schema"]["schema"]["properties"]
-        self.assertEqual(set(props["choice"]["enum"]), {"wait", "stop", "unknown", "notice", "category"})
-        self.assertIn("category", props["expected"]["enum"])
+        self.assertNotIn("response_format", body)
+        self.assertEqual(body["tool_choice"], "required")
+        schema = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        self.assertEqual(set(schema), {"wait", "stop", "resume", "notice", "category"})
+        self.assertEqual(schema["notice"]["required"], ["box_2d"])
+        self.assertEqual(set(schema["notice"]["properties"]), {"box_2d", "landmark"})
+        self.assertEqual(schema["wait"]["properties"], {})
         self.assertIn("latest foreground", body["messages"][0]["content"])
         text, *parts = body["messages"][1]["content"]
         context = json.loads(text["text"])
-        self.assertEqual(set(context.pop("controls")), {"notice", "category"})
         self.assertEqual(context, dict(
             goal="Find an activity.", phase="event_list", task_options=["observe"], last_action="special",
             verified_hint="notice -> event_list", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
@@ -103,32 +113,35 @@ class VisionAgentTests(TestCase):
             image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
             self.assertEqual(image[500, 200, 0], n)
             self.assertFalse(image[:30].any() or image[45:60, 10:120].any() or image[-16:].any())
-        self.assertEqual(self.recover(sample(expected="category"), timeout=1.3).expected, "category")
+        self.assertEqual(self.recover(tool("resume"), timeout=1.3).choice, "resume")
         self.assertAlmostEqual(sum(self.send.call_args.kwargs["timeout"]), 1.3)
 
-    def test_recovery_only_allows_expected_typed_menu_proposals(self):
-        for obj in (sample(expected="depart"), sample(expected="none"), sample(),
-                    sample(choice="confirm", expected="home"), sample(choice="category", expected="home")):
-            with self.subTest(obj=obj), self.assertRaises(VisionError):
-                self.recover(obj)
-        self.assertEqual(self.recover(sample(reason="risk", expected="home")).choice, "stop")
-        passive = sample(choice="unknown", reason="unrecognized", valid=0, box_2d=[0]*4,
-                         box_confidence=0, expected="none")
-        result = self.recover(passive)
-        self.assertEqual((result.choice, result.expected, result.box), ("unknown", "", None))
+    def test_response_must_be_one_permitted_tool_and_learning_is_optional(self):
+        for reply, reason in ((envelope("private"), "tool_count"), (answer(TAP, TAP), "tool_count"),
+                              (answer(tool("confirm")), "tool_forbidden"), (answer(tool("notice")), "tool_args"),
+                              (answer(tool("wait", click=True)), "tool_args")):
+            self.response._content = json.dumps(reply).encode()
+            with self.subTest(reply=reply), self.assertRaises(VisionError) as caught:
+                recover(self.history(), ["notice"], phase="login", goal="lobby", options={},
+                        last_action=None, hint="", timeout=10)
+            self.assertEqual(caught.exception.reason, reason)
+            self.assertTrue(caught.exception.called)
+            self.assertNotIn("private", str(caught.exception))
+        result = self.recover(tool(box_2d=[610, 200, 650, 400], landmark=[-5, 0]))
+        self.assertEqual((result.choice, result.landmark), ("notice", None))
         self.send.reset_mock()
         for arg in (dict(timeout=0), dict(actions={"transfer"})):
             with self.assertRaises(VisionError) as caught:
-                self.recover(passive, **arg)
+                self.recover(WAIT, **arg)
             self.assertFalse(caught.exception.called)
         self.send.assert_not_called()
 
     def test_recovery_discards_late_results_without_changing_passive_timeout(self):
         with patch("drapo.openrouter_agent.monotonic", side_effect=[10., 15.]), self.assertRaises(VisionError) as caught:
-            self.recover(sample(expected="menu"), timeout=5)
+            self.recover(TAP, timeout=5)
         self.assertEqual(caught.exception.reason, "timeout")
         self.send.assert_called_once()
-        self.result(sample())
+        self.result(TAP)
         self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 8)
 
     def test_facade_uses_shared_worker_configuration_without_request(self):
@@ -159,7 +172,7 @@ class VisionAgentTests(TestCase):
         self.send.assert_not_called()
 
     def test_facade_forwards_only_allowlisted_phase_context(self):
-        self.response._content = json.dumps(envelope(json.dumps(sample()))).encode()
+        self.response._content = json.dumps(answer(TAP)).encode()
         for phase, expected in (("areas", "areas"), ("battle", "battle"), ("private input", "unknown")):
             decide(self.frame, {"notice"}, phase=phase)
             req, = self.send.call_args.args
@@ -211,7 +224,7 @@ class VisionAgentTests(TestCase):
         with_tool = envelope('{"page":"home"}')
         with_tool["choices"][0]["message"]["tool_calls"] = [{"name": "tap"}]
         for payload in (envelope('{"page":"private"}'), envelope('{"page":"home","tap":true}'),
-                        envelope('{"page":"unknown","page":"home"}'), envelope(json.dumps(sample())), with_tool):
+                        envelope('{"page":"unknown","page":"home"}'), envelope(json.dumps({"choice": "notice"})), with_tool):
             self.response._content = json.dumps(payload).encode()
             with self.assertRaises(VisionError) as caught:
                 get_agent().classify([self.frame[:20]], pages)
@@ -220,12 +233,12 @@ class VisionAgentTests(TestCase):
             self.assertNotIn("private", str(caught.exception))
             self.assertIsNone(caught.exception.__context__)
 
-    def test_one_redacted_observation_no_tools_or_failover(self):
-        decision = self.result(sample())
+    def test_one_redacted_observation_no_self_scores_or_failover(self):
+        decision = self.result(TAP)
         self.assertIsInstance(decision, Decision)
         self.assertEqual((decision.choice, decision.valid, decision.probability, decision.confidence),
-                         ("notice", .96, .91, .97))
-        self.assertEqual(decision.box, Box(.31, .611, .551, .69, .98))
+                         ("notice", None, None, None))
+        self.assertEqual(decision.box, Box(.31, .611, .551, .69, None))
         self.assertEqual((decision.input_tokens, decision.cost), (412, .001))
         self.send.assert_called_once()
         req, = self.send.call_args.args
@@ -237,18 +250,14 @@ class VisionAgentTests(TestCase):
         body = json.loads(req.body)
         self.assertEqual(body["model"], "google/gemini-4-neon")
         self.assertEqual(body["max_tokens"], 2048)
-        self.assertNotIn("tools", body)
+        self.assertEqual(body["tool_choice"], "required")
         self.assertNotIn("models", body)
         self.assertFalse(body["provider"]["allow_fallbacks"])
         self.assertTrue(body["provider"]["require_parameters"])
         self.assertEqual(body["provider"]["data_collection"], "deny")
         self.assertEqual(body["reasoning"], {"effort": "low", "exclude": True})
-        schema = body["response_format"]["json_schema"]
-        self.assertTrue(schema["strict"])
-        props = schema["schema"]["properties"]
-        self.assertEqual(set(props["choice"]["enum"]), {"notice", "wait", "stop"})
-        self.assertFalse(schema["schema"]["additionalProperties"])
-        self.assertEqual(set(schema["schema"]["required"]), props.keys())
+        self.assertNotIn("response_format", body)
+        self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"notice", "wait", "stop"})
         system, query = body["messages"]
         self.assertEqual([system["role"], query["role"]], ["system", "user"])
         _, part = query["content"]
@@ -262,32 +271,21 @@ class VisionAgentTests(TestCase):
         self.assertTrue((self.frame == 190).all())
 
     def test_only_offered_actions_and_no_implicit_confidence(self):
-        for action, reason in (("download", "game_data"), ("transfer", "title_link")):
-            result = self.result(sample(choice=action, reason=reason, probability=0, valid=0,
-                                        confidence=0, box_confidence=0), {action})
+        for action in ("download", "transfer"):
+            call = tool(action, box_2d=[610, 200, 650, 400])
+            result = self.result(call, {action})
             self.assertEqual(result.choice, action)
-            self.assertEqual((result.valid, result.probability, result.confidence, result.box.confidence), (0,)*4)
+            self.assertIsNone(result.box.confidence)
             with self.assertRaises(VisionError):
-                self.result(sample(choice=action, reason=reason))
+                self.result(call)
 
-    def test_risk_overrides_an_apparently_confident_action(self):
-        for obj in (sample(reason="risk"), sample(choice="stop"),
-                    sample(choice="wait", reason="risk")):
-            result = self.result(obj)
-            self.assertEqual((result.choice, result.box, result.valid), ("stop", None, 0))
-        wait = self.result(sample(choice="wait", reason="loading", valid=0, box_confidence=0, box_2d=[0]*4))
-        self.assertEqual((wait.choice, wait.box), ("wait", None))
-
-    def test_passive_only_schema_rejects_unoffered_gestures(self):
-        wait = sample(choice="wait", reason="loading", valid=0, box_confidence=0, box_2d=[0]*4)
-        self.assertEqual(self.result(wait, set()).choice, "wait")
+    def test_passive_only_tools_reject_unoffered_gestures(self):
+        self.assertEqual(self.result(WAIT, set()).choice, "wait")
         body = json.loads(self.send.call_args.args[0].body)
-        fields = body["response_format"]["json_schema"]["schema"]["properties"]
-        self.assertEqual(set(fields["choice"]["enum"]), {"wait", "stop"})
-        self.assertEqual(set(fields["reason"]["enum"]), {"loading", "risk"})
-        self.assertEqual(self.result(sample(choice="stop", reason="risk"), set()).choice, "stop")
+        self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"wait", "stop"})
+        self.assertEqual(self.result(tool("stop"), set()).choice, "stop")
         with self.assertRaises(VisionError):
-            self.result(sample(), set())
+            self.result(TAP, set())
 
     def test_worker_check_sends_only_synthetic_loading_with_no_gesture(self):
         with patch("drapo.vision_agent.decide") as probe, redirect_stdout(StringIO()) as output:
@@ -305,29 +303,29 @@ class VisionAgentTests(TestCase):
                 check()
             self.assertEqual(output.getvalue(), f"Vision agent check OK {MODEL} wait\n")
 
-    def test_bad_evidence_never_enables_a_tap(self):
-        for obj in (sample(choice="purchase"), sample(reason="loading"), sample(choice="wait", reason="loading"),
-                    sample(extra="private"), sample(valid=True), sample(confidence="1"), sample(probability=1.1),
-                    sample(box_confidence=float("nan")), sample(box_2d=[1, 2, 3]), sample(box_2d=[0, 0, 10, 1001]),
-                    sample(box_2d=[100, 20, 10, 30]), sample(box_2d=[0, 0, 40, False]), sample(box_2d=[1, 1, 2, 1]),
-                    *({k: v for k, v in sample().items() if k != key} for key in sample())):
+    def test_bad_coordinates_and_duplicate_arguments_never_enable_a_tap(self):
+        duplicated = tool()
+        duplicated["function"]["arguments"] = '{"box_2d":[0,0,20,30],"box_2d":[0,0,20,30]}'
+        for obj in (duplicated, tool(extra="private", box_2d=[0,0,20,30]), tool(box_2d=[1, 2, 3]),
+                    tool(box_2d=[0, 0, 10, 1001]), tool(box_2d=[100, 20, 10, 30]),
+                    tool(box_2d=[0, 0, 40, False]), tool(box_2d=[1, 1, 2, 1])):
             with self.subTest(obj=obj), self.assertRaises(VisionError) as caught:
                 self.result(obj)
             self.assertTrue(caught.exception.called)
-            self.assertEqual(caught.exception.reason, "invalid")
+            self.assertEqual(caught.exception.reason, "tool_args")
 
-    def test_untrusted_message_or_metadata_is_rejected(self):
-        for key, value in (("tool_calls", [{"name": "tap"}]), ("function_call", {"name": "tap"}),
-                           ("role", "user"), ("refusal", "private")):
-            response = envelope(json.dumps(sample()))
+    def test_untrusted_message_rejected_and_optional_usage_cannot_block_a_tool(self):
+        for key, value in (("function_call", {"name": "tap"}), ("role", "user"), ("refusal", "private")):
+            response = answer(TAP)
             response["choices"][0]["message"][key] = value
             self.response._content = json.dumps(response).encode()
             with self.assertRaises(VisionError):
                 decide(self.frame, {"notice"})
-        ok = envelope(json.dumps(sample()))
-        for response in (dict(ok, model="other"), dict(ok, usage={"cost": -1}), dict(ok, choices=ok["choices"]*2),
-                         dict(ok, choices=[dict(ok["choices"][0], finish_reason="length")]),
-                         envelope('{"reason":"risk",' + json.dumps(sample())[1:]), envelope("private")):
+        ok = answer(TAP)
+        self.response._content = json.dumps(dict(ok, usage={"cost": -1})).encode()
+        self.assertIsNone(decide(self.frame, {"notice"}).cost)
+        for response in (dict(ok, model="other"), dict(ok, choices=ok["choices"]*2),
+                         dict(ok, choices=[dict(ok["choices"][0], finish_reason="length")]), envelope("private")):
             self.response._content = json.dumps(response).encode()
             with self.assertRaises(VisionError) as caught:
                 decide(self.frame, {"notice"})
@@ -351,7 +349,7 @@ class VisionAgentTests(TestCase):
 
     def test_late_success_is_discarded_without_replay(self):
         with patch("drapo.openrouter_agent.monotonic", side_effect=[12., 20.]), self.assertRaises(VisionError) as caught:
-            self.result(sample())
+            self.result(TAP)
         self.assertEqual(caught.exception.reason, "timeout")
         self.assertTrue(caught.exception.called)
         self.send.assert_called_once()

@@ -1,4 +1,4 @@
-"""Passive observation and one locally verified recovery proposal for owned VMOS menus."""
+"""Passive observation and agent tools for owned VMOS menus."""
 import re
 from time import monotonic
 
@@ -89,16 +89,13 @@ def _actions(phase, options):
 def _check_proposal(result, actions):
     if result.choice == "stop":
         return "stopped", "risk"
-    if result.choice == "wait" and result.box is None:
-        return "waiting", "not_ready"
+    if result.choice in ("wait", "resume") and result.box is None:
+        return "waiting", "not_ready" if result.choice == "wait" else ""
     if result.choice == "unknown":
         return "rejected", "unknown"
     if (result.choice not in actions or not isinstance(result, RecoveryDecision)
-            or result.expected not in MENU_PAGES or not result.box):
+            or not result.box):
         return "rejected", "invalid"
-    if not (result.confidence >= .90 and result.probability >= .90
-            and result.valid >= .95 and result.box.confidence >= .90):
-        return "rejected", "low_confidence"
     try:
         _gesture(_VIEW, result.box, "scroll" if result.choice == "scroll" else "tap")
     except Unrecognized:
@@ -130,6 +127,8 @@ def recover(history, *, goal, options, last_action, hint, phase, screen_log, tim
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames)
     if phase == "login" and "download" not in actions and reason in ("model_timeout", "unavailable"):
         return WAIT
+    if outcome == "failed" and reason in ("invalid", "tool_count", "tool_args"):
+        return RecoveryDecision("rescan", 0, 0, None)
     return _UNKNOWN if outcome == "rejected" else result
 
 
@@ -160,10 +159,15 @@ def _targets(image, action):
     return _matching_rows(recognize(image), action)
 
 
-def learned_recovery(history, action, expected, *, phase="menu", options=None):
+def learned_recovery(history, action, expected, *, phase="menu", options=None, rows=None):
     """Reuse a verified transition, never its coordinates. Other actions need a new proposal."""
-    if (not history or expected not in MENU_PAGES or action not in _LABELS
-            or action not in _actions(phase, options or {})):
+    if not history or action not in _actions(phase, options or {}):
+        return None
+    if phase == "login":
+        from .vmos_fallback import login_target
+        box = login_target(action, history[-1].image, rows)
+        return RecoveryDecision(action, None, None, box, expected=expected) if box else None
+    if expected not in MENU_PAGES or action not in _LABELS:
         return None
     try:
         rows = _targets(history[-1].image, action)

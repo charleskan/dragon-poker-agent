@@ -1,5 +1,7 @@
 """VMOS login policy with synthetic frames and no device, provider or model calls."""
 from datetime import timedelta
+import json
+import os
 from threading import Event
 import time
 from types import SimpleNamespace
@@ -7,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
+from requests import Response
 from django.test import TestCase
 from django.utils import timezone
 
@@ -88,10 +91,9 @@ class VisitTests(TestCase):
                                                             outcome="executed", called=False)
 
     def test_unstable_button_must_match_a_second_frame(self):
-        self.screens("download", "download")
+        self.screens("download", "download", "home")
         self.known_download((359, 638), (360, 661))
-        with self.assertRaises(Unrecognized):
-            self.v.advance()
+        self.v.advance()
         self.assertFalse(self.inputs)
         self.assertNotIn("download_sent", self.lease)
 
@@ -180,7 +182,7 @@ class VisitTests(TestCase):
         self.v.runner.memory = Memory(Tenant.objects.get(pk=tenant.pk), {})
         jev.return_value = Decision("unknown", 0, 0, None)
         self.screens("unknown", "unknown", "home")
-        with (patch("portal.vmos_unknown.recognize", return_value=[]),
+        with (patch("portal.vmos_fallback.recognize", return_value=[]),
               patch("drapo.vision_agent.recover", return_value=Decision("wait", .99, 0, None)) as gemini):
             self.v.advance()
         for reader in (jev, gemini):
@@ -188,7 +190,7 @@ class VisitTests(TestCase):
         self.assertEqual(len(self.inputs), 1)
 
         self.screens("unknown", "unknown", "unknown", "home")
-        with (patch("portal.vmos_unknown.recognize", return_value=[
+        with (patch("portal.vmos_fallback.recognize", return_value=[
                 dict(text="閉じる", confidence=.99, x=98, y=718, w=74, h=28)]),
               patch("drapo.vision_agent.recover") as gemini):
             self.v.advance()
@@ -247,13 +249,78 @@ class VisitTests(TestCase):
               patch("drapo.vision_agent.recover", side_effect=responses) as model):
             self.v.advance()
         self.assertEqual(model.call_count, 2)
-        self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [6]])
+        self.assertEqual(model.call_args.kwargs["last_action"], "download")
+        self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [5]])
         self.assertEqual([call.args[1] for call in model.call_args_list], [{"notice", "download"}, {"notice"}])
-        self.assertEqual(self.inputs, [(seq, dict(op="tap", x=270, y=1464)) for seq in (3, 7)])
+        self.assertEqual(self.inputs, [(seq, dict(op="tap", x=270, y=1464)) for seq in (3, 6)])
         records = [call.kwargs for call in self.v.runner.screen_log.decision.call_args_list]
         self.assertEqual([(row["action"], row["outcome"], row["called"]) for row in records],
                          [("download", "proposed", True), ("download", "executed", False),
-                          ("notice", "proposed", True), ("notice", "executed", False)])
+                          ("notice", "proposed", True), ("notice", "executed", False),
+                          ("notice", "rejected", False)])
+        self.assertEqual(records[-1]["reason"], "no_progress")
+
+    @patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline")
+    def test_agent_teaches_verified_path_and_next_job_relocates_after_size_change(self):
+        tenant = Tenant.objects.create(name="role", provider="vmos", handover={"vmos": {"installed_code": 42}})
+        first = self.v.runner.memory = Memory(tenant, {})
+        self.v.rental.t.character = "Test hero"
+        self.v.check_first_name = Mock(side_effect=lambda *args: self.assertFalse(first.changes))
+        self.v.enrol = Event()
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+        self.decide.side_effect = decide
+        self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
+        self.screens("unknown", "unknown", "unknown", "unknown", "changed", "changed", *["home"] * 5)
+        jev = self.enterContext(patch("portal.vmos_fallback.read_menu", return_value=Decision("unknown", 0, 0, None)))
+        calls = []
+
+        def post(url, *, json, **kwargs):
+            calls.append(json)
+            name = "download" if len(calls) == 1 else "notice"
+            fn = dict(name=name, arguments='{"box_2d":[600,190,620,310],"landmark":[500,250]}')
+            msg = dict(role="assistant", tool_calls=[dict(type="function", function=fn)])
+            response = Response()
+            response.status_code = 200
+            response.json = lambda **kw: dict(model=json["model"], choices=[dict(message=msg, finish_reason="tool_calls")])
+            return response
+
+        def rows(image):
+            download = not self.lease.get("download_sent")
+            x, y = (98, 718) if not moved else (323, 623)
+            return [dict(text="ゲームデータのダウンロード" if download else "お知らせ", confidence=.98,
+                         x=105, y=285, w=330, h=35),
+                    dict(text="860MB" if moved else "928MB", confidence=.98, x=210, y=410, w=110, h=29),
+                    dict(text="キャンセル", confidence=.98, x=15, y=y, w=80, h=28),
+                    dict(text="OK" if download else "閉じる", confidence=.97, x=x, y=y, w=74, h=28)]
+
+        moved = False
+        self.enterContext(patch("portal.vmos_fallback.recognize", side_effect=rows))
+        self.enterContext(patch("requests.Session.post", side_effect=post))
+        self.v.bind()
+        self.v.check_first_name.assert_called_once()
+        self.assertEqual([tap["x"] for _, tap in self.inputs], [270, 270])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(json.loads(calls[1]["messages"][1]["content"][0]["text"])["last_action"], "download")
+        self.assertNotIn("download", {t["function"]["name"] for t in calls[1]["tools"]})
+        tenant.signature = self.v.identity.raw
+        tenant.save(update_fields=["signature"])
+        first.flush()
+        self.assertCountEqual(tenant.transitions.values_list("action", "successor"),
+                              [("download", "notice"), ("notice", "home")])
+        for row in tenant.transitions.all():
+            self.assertRegex(row.cue, r"^@[0-9a-f]{23}$")
+
+        moved = True
+        self.lease.pop("download_sent")
+        self.v.runner.vmos_download = True
+        fresh = self.v.runner.memory = Memory(tenant, {})
+        self.screens("changed", "changed", "unknown", "unknown", "home")
+        self.v.advance()
+        self.assertEqual([tap for _, tap in self.inputs[2:]], [dict(op="tap", x=720, y=1274)] * 2)
+        self.assertEqual(fresh.counts["memory"], 2)
+        jev.assert_called_once()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(fresh.changes)  # No role confirmation in this second run.
 
     def test_fallback_cannot_bypass_download_policy_or_infer_home(self):
         for kind in ("home", "transfer", "stop", "download"):

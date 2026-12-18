@@ -32,7 +32,7 @@ class MenuStep:
         if not self.task.done():
             return
         if self.decision is None:
-            self.decision = self.task.result()
+            self.decision = session.accept(self.task.result())
             if self.decision.choice in ("stop", "wait", "unknown"):
                 return self.decision.choice
             await asyncio.to_thread(verify)

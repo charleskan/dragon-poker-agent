@@ -53,21 +53,23 @@ def _classify(result, options, targets):
     key = result.choice
     if key == "stop":
         return "stopped", "risk"
-    if result.confidence < .80:
+    # Login taps are independently identified on two actual frames in vmos_fallback.
+    grounded = key in ("download", "notice") and key in targets
+    if not grounded and result.confidence < .80:
         return "rejected", "low_confidence"
-    if result.probability < .80:
+    if not grounded and result.probability < .80:
         return "rejected", "low_probability"
     if key == "wait":
         return "waiting", "not_ready"
     if key not in options:
         return "rejected", "unknown"
     critical = key in ("stage", "difficulty", "depart", "confirm")
-    if result.valid < (.95 if critical else .90):
+    if not grounded and result.valid < (.95 if critical else .90):
         return "rejected", "low_validity"
     if key in targets:
         if result.box is None:
             return "rejected", "missing_target"
-        if result.box.confidence < .80:
+        if not grounded and result.box.confidence < .80:
             return "rejected", "low_box_confidence"
         try:
             _gesture(_VIEW, result.box, "scroll" if key == "scroll" else "tap")

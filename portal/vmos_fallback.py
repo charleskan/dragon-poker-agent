@@ -50,9 +50,6 @@ def _validate(result, actions):
         if (not isinstance(b, Box) or not 0 <= b.left < b.right <= 1 or not 0 <= b.top < b.bottom <= 1
                 or not .025 <= b.right - b.left <= .6 or not .008 <= b.bottom - b.top <= .095):
             raise _Rejected("invalid")
-        if (not .9 <= result.confidence <= 1 or not .9 <= result.probability <= 1
-                or not .95 <= result.valid <= 1 or not .9 <= b.confidence <= 1):
-            raise _Rejected("low_confidence")
     return result
 
 
@@ -116,6 +113,21 @@ def _inspect(visit, frame, before):
     visit.check()
     _require(0 <= monotonic() - frame.captured <= 8, "stale")
     return actions, rows
+
+
+def login_target(action, image, rows):
+    """Locate a previously verified prompt on this screen. Never reuse a stored position."""
+    if action == "download" and (point := download_point(image)):
+        x, y = point
+        return Box((x-20)/540, (y-12)/1200, (x+20)/540, (y+12)/1200, None)
+    candidates = [row for row in rows if _TARGETS[action].fullmatch(clean(row["text"])) and row["confidence"] >= .65]
+    if len(candidates) != 1:
+        return None
+    row, = candidates
+    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+    if not (17 <= w <= 300 and 13 <= h <= 80):
+        return None
+    return Box(x/540, y/1200, (x+w)/540, (y+h)/1200, row["confidence"])
 
 
 def _ground(action, point, rows, image):
@@ -216,6 +228,13 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
         return Proposal(result.choice, fresh, point, source)
     except _Blocked as exc:
         # A slow capture or an OCR outage grants no input and cannot establish a risk.
+        if not before_transfer and exc.reason == "invalid_target" and source in ("jev", "local"):
+            # Re-locate from a fresh frame before any input when a proposed control misses.
+            session.review_source = "model"
+            if log is not None:
+                log.unknown(stage, image=None)
+                log.decision(model="local", action=result.choice, called=False, outcome="rejected", reason=exc.reason)
+            return Proposal("wait")
         waiting = not before_transfer and (
             exc.reason in ("stale", "menu_changed")
             or visit.rental.lease.get("download_sent") is True and exc.reason in ("ocr_unavailable", "keyboard_unavailable")

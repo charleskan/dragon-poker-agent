@@ -167,7 +167,7 @@ class ScreenLogTests(TestCase):
 
     @patch.dict("os.environ", DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline")
     @patch("requests.Session.post")
-    def test_special_replay_preserves_both_jev_rejections_before_gemini_timeout(self, post):
+    def test_special_replay_deduplicates_jev_and_preserves_gemini_timeout(self, post):
         from requests import Timeout
         from drapo.jev import MODEL as JEV
         from .menu_session import MenuSession, NavigationIncomplete
@@ -179,7 +179,7 @@ class ScreenLogTests(TestCase):
             "valid_special": dict(type="noul", noul=.55),
             "target_special": dict(type="box", confidence=.96, box=dict(left=.4, right=.6, top=.77, bottom=.81)),
         })
-        post.side_effect = [rejected, rejected, Timeout("private response")]
+        post.side_effect = [rejected, Timeout("private response")]
         session = MenuSession(clock=lambda: 5.)
         for seq, expected in ((1, "wait"), (2, "unknown")):
             result = session.read(self.public, goal="Open Special", phase="home",
@@ -189,11 +189,21 @@ class ScreenLogTests(TestCase):
         with self.assertRaises(NavigationIncomplete):
             session.review()
         row = self.job.screen_incidents.get()
-        self.assertEqual((row.attempts, post.call_count), (3, 3))
+        self.assertEqual((row.attempts, post.call_count), (2, 2))
         self.assertEqual([(d["model"], d["reason"], d["frame_ids"]) for d in row.decisions],
-                         [(JEV, "low_validity", [1]), (JEV, "low_validity", [2]), (MODEL, "model_timeout", [2])])
+                         [(JEV, "low_validity", [1]), (MODEL, "model_timeout", [2])])
         self.assertEqual(row.decisions[-1]["duplicates"], 1)
         self.assertNotIn("private", str(row.decisions))
+
+    def test_agent_tool_errors_and_handoff_are_distinct_without_raw_response(self):
+        self.log.unknown("login")
+        for reason in ("tool_count", "tool_args", "tool_forbidden"):
+            self.log.decision(model=MODEL, action="unknown", outcome="failed", reason=reason)
+        self.log.decision(model=MODEL, action="resume", outcome="waiting")
+        row = self.job.screen_incidents.get()
+        self.assertEqual([d["reason"] for d in row.decisions], ["tool_count", "tool_args", "tool_forbidden", ""])
+        self.assertEqual(row.decisions[-1]["action"], "resume")
+        self.assertTrue(all(d["confidence"] is None for d in row.decisions))
 
     def test_preincident_history_cannot_cross_reconnection_or_execution(self):
         for log in (self.log, ScreenLog(self.job.pk, "stale-worker")):

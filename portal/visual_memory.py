@@ -44,7 +44,7 @@ PAGES = {
 }
 _MENU_ACTIONS = _ACTIONS | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
 _DESTINATIONS = frozenset(("home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
-                           "areas", "stage", "menu", "category", "notice", "results", "teammates"))
+                           "areas", "stage", "menu", "category", "notice", "download", "results", "teammates"))
 
 
 def classify(crops):
@@ -166,7 +166,7 @@ class Memory:
             self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
                                          row.verified, row.expires_at)
 
-    def _context(self, goal, image):
+    def _context(self, goal, image, landmarks=()):
         # The existing unique key includes scope and cue. Give each build and
         # objective a private scope, and each distinct source screen its own cue.
         stage = stage_key(self.quest) if self.quest and goal != "login" else ""
@@ -178,31 +178,38 @@ class Memory:
         now = timezone.now()
         keys = []
         for key, saved in self.confirmed.items():
-            if key[0] != scope or (vector != saved and not similar(vector, saved)):
+            if key[0] != scope:
+                continue
+            if key[1].startswith("@"):
+                if key[1] not in landmarks:
+                    continue
+            elif vector != saved and not similar(vector, saved):
                 continue
             entry = self.history[key]
             if entry.verified > now - VisualTransition.FRESH_FOR and (not entry.expires_at or entry.expires_at > now):
                 keys.append(key)
         return scope, vector, keys
 
-    def recommend(self, goal, image):
-        """Return one action label and its verified result. The caller must locate the target again."""
+    def recommend(self, goal, image, landmarks=()):
+        """Return the action, observed destination and optional heading digest. Never a position."""
         if not self.version or not self.confirmed or not hints_enabled():
             return None
-        _, _, keys = self._context(goal, image)
+        _, _, keys = self._context(goal, image, landmarks)
         if len({key[3] for key in keys}) != 1:
             return None
         best = max(keys, key=lambda key: self.history[key].rank())
-        return best[2], best[3]
+        return best[2], best[3], best[1] if best[1].startswith("@") else None
 
     def hint_for(self, goal, image, last_action=None):
-        step = self.recommend(goal, image)
+        return self.hint(self.recommend(goal, image), last_action)
+
+    def hint(self, step, last_action):
         if not step:
             return self.game.hint(last_action) if self.game and last_action else ""
         self.counts["memory"] = self.counts.get("memory", 0) + 1
         return f"Similar verified menu: {step[0]} -> {step[1]}."
 
-    def learn(self, goal, image, action, successor, *, expires_at=None):
+    def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None):
         """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
@@ -210,10 +217,10 @@ class Memory:
             expires_at = self.quest.until
         if expires_at and expires_at <= timezone.now():
             return
-        scope, vector, keys = self._context(goal, image)
+        scope, vector, keys = self._context(goal, image, (landmark,))
         if not any(vector):
             return
-        cue = keys[0][1] if keys else sha256(vector).hexdigest()[:24]
+        cue = landmark or (keys[0][1] if keys else sha256(vector).hexdigest()[:24])
         key = (scope, cue, action, successor)
         # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
@@ -223,10 +230,10 @@ class Memory:
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
 
-    def contradict(self, goal, image, action, successor):
+    def contradict(self, goal, image, action, successor, *, landmark=None):
         """A stable, different destination disproved the expected successor."""
         if self.version:
-            _, _, keys = self._context(goal, image)
+            _, _, keys = self._context(goal, image, (landmark,))
             for key in keys:
                 if key[2:] == (action, successor):
                     self._contradict(key)
@@ -261,7 +268,7 @@ class Memory:
         if self.calls >= MAX_REQUESTS:
             raise Unrecognized("本次選單判讀已達上限，沒有再呼叫模型。")
         self.calls += 1
-        self.counts["vision"] = self.calls
+        self.counts["vision"] = self.counts.get("vision", 0) + 1
         result = classify(crops)
         if not expired:
             self.session.setdefault(scope, []).append((vector, result))

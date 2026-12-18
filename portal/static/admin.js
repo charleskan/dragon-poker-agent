@@ -109,13 +109,14 @@ function phoneStatus(t){
 function routeInfo(j){
   const r=j.route
   const jev=store.cloud&&j.routes?.jev!=null?`<span>Jev 選單 ${number(j.routes.jev)} 次</span>`:''
-  if(!r)return jev?`<div class="route-info">${jev}</div>`:''
+  const vision=store.cloud&&(r||j.routes?.memory!=null||j.routes?.vision!=null)?`<span>記憶命中 ${number(j.routes?.memory||0)} 次 · Gemini ${number(j.routes?.vision||0)} 次</span>`:''
+  if(!r)return jev||vision?`<div class="route-info">${jev}${vision}</div>`:''
   const names={login:'登入',lobby:'角色首頁',events:'活動與選關',inventory:'卡組與 SP',results:'結算',battle:'對局',loading:'載入中',recovery:'重新觀察'}
   const source=r.source==='local'?(r.handler==='battle'?'OpenCV · Poker Engine':store.cloud?'Worker 畫面核對':'本機畫面辨認'):r.source?.startsWith('systemone')?'System One（舊紀錄）':r.source==='disagreement'?'判斷不一致':'本機視覺規則'
   return `<div class="route-info"><b>${e(names[r.handler]||'待確認')}</b><span>${source}</span>${r.frames?`<span>連續 ${number(r.frames)} 幀 · ${number(r.span)} ms</span>`:''}
     ${j.routes?.recovery?`<span>重新觀察 ${number(j.routes.recovery)} 次</span>`:''}
     ${jev}
-    ${store.cloud?`<span>記憶命中 ${number(j.routes?.memory||0)} 次 · Gemini ${number(j.routes?.vision||0)} 次</span>`:''}
+    ${vision}
     ${j.routes?.codex?`<span>Codex ${number(j.routes.codex)} 次 · 操作回覆 ${number(j.routes.agentInputs||0)} 次</span>${isAdmin()?button('recoveries','查看決策','book','quiet',pick('job',j.job)):''}`:''}</div>`
 }
 function cloudLink(){
@@ -393,7 +394,7 @@ const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式'
   return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',event_list:'活動清單',collab:'活動詳情',
   category:'活動分類',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',
   difficulty:'選擇難度',return_home:'返回角色首頁',unknown:'未知階段'}
-const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷',
+const incidentAction={resume:'交回 Jev',wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷',
   home:'角色首頁',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',scroll:'捲動',special:'特別地下城',event_list:'活動清單',
   collab:'活動詳情',difficulty:'難度清單',category:'活動分類',entrance:'活動入口',back:'返回',dungeon:'普通地下城',
   everyone:'一起冒險',area:'地區',stage:'關卡',depart:'出發',confirm:'確認',results:'結算',teammates:'組隊畫面',
@@ -402,6 +403,7 @@ const incidentModels={'google/gemini-4-neon':'Gemini 4 Neon','typesafe/jev-1.16'
 const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗',
   acknowledged:'手機已回覆',verified:'結果已核實',learned:'已記下經驗'}
 const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
+  tool_count:'沒有單一完整工具呼叫',tool_args:'工具參數無效',tool_forbidden:'此階段未提供該工具',
   invalid:'回應無效',stale:'畫面已過期',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限',
   ocr_unavailable:'暫時無法辨認文字',keyboard:'鍵盤仍開啟',keyboard_unavailable:'未能讀取鍵盤狀態',
   not_ready:'畫面尚未就緒',model_timeout:'模型逾時',no_progress:'未有進展',late:'回覆已過期',missing_target:'未找到目標',

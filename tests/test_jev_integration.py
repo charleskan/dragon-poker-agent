@@ -51,19 +51,17 @@ class JevIntegration(TestCase):
                 self.assertEqual(request.headers["Authorization"], "Bearer offline-secondary")
                 phase, = log.unknown.call_args.args
                 self.assertIn(phase, ("areas", "battle", "results"))
-                fields = body["response_format"]["json_schema"]["schema"]["properties"]
+                tools = {t["function"]["name"] for t in body["tools"]}
                 allowed = {"notice", "wait", "stop"} if phase == "areas" else {"wait", "stop"}
-                self.assertEqual(set(fields["choice"]["enum"]), allowed)
+                self.assertEqual(tools, allowed)
                 url = body["messages"][1]["content"][1]["image_url"]["url"]
                 jpeg = base64.b64decode(url.split(",")[1])
                 screen = cv.imdecode(np.frombuffer(jpeg, np.uint8), cv.IMREAD_COLOR)
                 self.assertLess(screen[65, 80].max(), 5)
-                answer = dict(choice="wait", reason="loading", confidence=.99, probability=.99,
-                              valid=0, box_confidence=0, box_2d=[0, 0, 0, 0])
-                if phase == "areas":
-                    answer.update(choice="notice", reason="public_notice", valid=.99,
-                                  box_confidence=.99, box_2d=[300, 700, 350, 800])
-                result = dict(finish_reason="stop", message=dict(role="assistant", content=json.dumps(answer)))
+                name = "notice" if phase == "areas" else "wait"
+                args = dict(box_2d=[300, 700, 350, 800]) if name == "notice" else {}
+                tool = dict(type="function", function=dict(name=name, arguments=json.dumps(args)))
+                result = dict(finish_reason="tool_calls", message=dict(role="assistant", tool_calls=[tool]))
                 response = requests.Response()
                 response.status_code = 200
                 response._content = json.dumps(dict(model=vision_agent.MODEL, choices=[result])).encode()

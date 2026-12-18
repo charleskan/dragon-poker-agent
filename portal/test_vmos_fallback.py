@@ -123,10 +123,9 @@ class FallbackTests(TestCase):
         self.post.side_effect = recover
         response = send.return_value = Response()
         response.status_code = 200
-        content = dict(choice="notice", reason="public_notice", confidence=.99, probability=.98, expected="menu",
-                       valid=.99, box_confidence=.99, box_2d=[600, 190, 620, 310])
-        message = dict(role="assistant", content=json.dumps(content))
-        response._content = json.dumps(dict(model=MODEL, choices=[dict(message=message, finish_reason="stop")])).encode()
+        function = dict(name="notice", arguments=json.dumps(dict(box_2d=[600, 190, 620, 310])))
+        message = dict(role="assistant", tool_calls=[dict(type="function", function=function)])
+        response._content = json.dumps(dict(model=MODEL, choices=[dict(message=message, finish_reason="tool_calls")])).encode()
         self.ocr.return_value = labels("お知らせ", "閉じる", "PrivateMarker")
         deadline = monotonic() + 60
         prior = Frame(self.im.copy(), PACKAGE, 1080, 2400, 6, self.frame.captured - 1)
@@ -307,14 +306,27 @@ class FallbackTests(TestCase):
         self.assertFalse(self.log.decision.call_args.kwargs["called"])
         self.post.side_effect = None
         self.post.return_value = None
-        with self.assertRaises(Unrecognized):
-            self.login()
+        self.assertEqual(self.login().kind, "wait")
         self.assertTrue(self.log.decision.call_args.kwargs["called"])
         self.assertEqual(self.log.decision.call_args.kwargs["reason"], "invalid")
-        for params in (dict(left=.41, right=.50), dict(gate=.9), dict(left=.01, right=.98)):
+        for params in (dict(left=.41, right=.50), dict(left=.01, right=.98)):
             self.reply(**params)
             with self.assertRaises(Unrecognized):
                 self.login()
+        self.visit.capture.assert_not_called()
+
+    def test_model_scores_do_not_override_a_locally_verified_button(self):
+        self.reply(gate=0.)
+        self.assertEqual(self.login().point, (135, 732))
+
+    def test_one_malformed_call_reobserves_but_never_dispatches_or_loops(self):
+        self.post.side_effect = VisionError("tool_args", called=True)
+        self.assertEqual(self.login().kind, "wait")
+        self.visit.sequence = self.next.seq
+        with self.assertRaises(Unrecognized):
+            decide(self.visit, self.next, deadline=monotonic()+60)
+        self.assertEqual(self.post.call_count, 2)
+        self.primary.assert_called_once()
         self.visit.capture.assert_not_called()
 
     def test_changed_target_and_fresh_credentials_prevent_input(self):

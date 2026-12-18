@@ -11,8 +11,9 @@ MENU_PAGES = ("menu", "home", "category", "event_list", "collab", "difficulty", 
 
 @dataclass(frozen=True)
 class RecoveryDecision(Decision):
-    """A menu proposal still requires local grounding and a verified destination."""
-    expected: str = ""
+    """Only a previously learned transition has a known destination."""
+    expected: str = "menu"
+    landmark: tuple[float, float] | None = None
 
 
 class VisionError(JevError):
@@ -71,7 +72,7 @@ def check():
     cv.putText(frame, "Loading...", (155, 600), cv.FONT_HERSHEY_SIMPLEX, 1.4,
                (255, 255, 255), 3, cv.LINE_AA)
     result = decide(frame, set())
-    if result.choice not in ("wait", "stop") or result.box is not None or result.valid != 0:
+    if result.choice not in ("wait", "stop") or result.box is not None:
         raise VisionError("invalid", called=True)
     print("Vision agent check OK", MODEL, result.choice, flush=True)
 

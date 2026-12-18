@@ -35,7 +35,7 @@ class MenuMemoryTests(TestCase):
         fresh = Memory(self.t, {})
         with self.assertNumQueries(0):
             self.assertIn("category -> event_list", fresh.hint_for(self.goal, self.screen))
-            self.assertEqual(fresh.recommend(self.goal, self.screen), ("category", "event_list"))
+            self.assertEqual(fresh.recommend(self.goal, self.screen), ("category", "event_list", None))
             self.assertIn("notice -> menu", fresh.hint_for(self.goal, self.modal))
             self.assertFalse(fresh.hint_for("another activity", self.screen))
             moved = self.screen.copy()
@@ -90,9 +90,9 @@ class MenuMemoryTests(TestCase):
         self.memory.flush()
         fresh = Memory(self.t, {})
         fresh.learn(*probe, "home", "home")
-        self.assertEqual(fresh.recommend(*probe), ("home", "home"))
+        self.assertEqual(fresh.recommend(*probe), ("home", "home", None))
         fresh.contradict(*probe, "home", "home")
-        self.assertEqual(fresh.recommend(*probe), ("back", "home"))
+        self.assertEqual(fresh.recommend(*probe), ("back", "home", None))
         fresh.learn(*probe, "back", "cards")
         self.assertFalse(fresh.hint_for(*probe))
 
@@ -108,8 +108,8 @@ class MenuMemoryTests(TestCase):
             fresh = Memory(self.t, {})
             with self.assertNumQueries(0):
                 self.assertEqual(fresh.recommend(self.goal, self.screen),
-                                 None if count == 1 else ("category", "difficulty"))
-                self.assertEqual(fresh.recommend(self.goal, self.modal), ("category", "event_list"))
+                                 None if count == 1 else ("category", "difficulty", None))
+                self.assertEqual(fresh.recommend(self.goal, self.modal), ("category", "event_list", None))
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get(successor="difficulty").success_count, 2)
 
@@ -124,7 +124,7 @@ class MenuMemoryTests(TestCase):
                 memory.flush()
             self.assertEqual(memory.counts["verified"], 1)
             self.assertEqual(self.t.transitions.get().success_count, n)
-            self.assertEqual(memory.recommend(self.goal, sparse), ("notice", "menu"))
+            self.assertEqual(memory.recommend(self.goal, sparse), ("notice", "menu", None))
 
     def test_expiry_is_checked_inside_running_job_and_at_restart(self):
         until = timezone.now() + timedelta(seconds=5)

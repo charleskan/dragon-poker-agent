@@ -83,8 +83,7 @@ def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
     if result.choice == "stop":
         record("stop", "stopped", reason="risk", **metrics)
         raise Unrecognized("未能確認畫面安全，已停止。")
-    if not (can_close and result.choice == "notice" and result.confidence >= .90 and result.probability >= .90
-            and result.valid >= .95 and result.box is not None and result.box.confidence >= .90):
+    if not (can_close and result.choice == "notice" and result.box is not None):
         record("stop", "rejected", reason="invalid", **metrics)
         raise Unrecognized("未確認安全的操作，已停止。")
     record("notice", "proposed", **metrics)

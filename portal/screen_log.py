@@ -17,7 +17,7 @@ PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
                     "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
-ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan",
+ACTIONS = frozenset(("wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
                      "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
                      "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
                      "stage", "depart", "confirm", "results", "teammates", "returned", "observe",
@@ -25,6 +25,7 @@ ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown"
 OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed",
                       "acknowledged", "verified", "learned"))
 REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unavailable", "invalid",
+                     "tool_count", "tool_args", "tool_forbidden",
                      "stale", "duplicate", "cancelled", "no_action", "blocked", "unknown", "limit",
                      "menu_unverified", "menu_changed", "model_disagreement", "unconfirmed_input",
                      "incomplete_tiers", "no_recognized_action", "home_unverified", "stp_unverified",

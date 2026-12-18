@@ -295,6 +295,8 @@ async function noIncidentAccess(page,image){
   }
 }
 async function screenIncidents(owner,player,viewer,id){
+  const summary=await owner.evaluate(()=>routeInfo({routes:{jev:2,vision:1,memory:3}}))
+  for(const label of ['Jev 選單 2 次','Gemini 1 次','記憶命中 3 次'])assert.ok(summary.includes(label))
   const viewport=owner.viewportSize(),images=[]
   const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}
   owner.on('request',trace)

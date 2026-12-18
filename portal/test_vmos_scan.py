@@ -394,7 +394,7 @@ class RepeatScan(TestCase):
             image[720:768:2, 208:340] = 220
         box = Box(.4, .6, .6, .64, .99)
         proposals = [RecoveryDecision("notice", .99, 1, box, expected="category"),
-                     RecoveryDecision("category", .99, 1, box, expected="event_list")]
+                     RecoveryDecision("category", .99, 1, box), decision("resume")]
         recover = self.enterContext(patch("drapo.vision_agent.recover", side_effect=proposals))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
@@ -407,20 +407,22 @@ class RepeatScan(TestCase):
             v = VmosVisit(Mock(), Mock(), events_only=True)
             enabled = screen()
             enabled[940:980:3, 180:355] = 220
-            v.phone = Phone(screen(), enabled, enabled, notice, notice, notice, category, category, category,
-                            screen(), screen(), screen(), screen(), screen())
+            initial = number == 1
+            v.phone = Phone(screen(), enabled, enabled, *([notice] * (3 if initial else 2)), category, category,
+                            *[screen() for _ in range(6 if initial else 5)])
             v.sequence, v.guard = None, Event()
             v.pause, v.runner, v.rental, v.memory = Mock(), Mock(), Mock(), Memory(role, {})
             v.identity.owns.return_value = True
-            rows = [notice_rows, notice_rows, category_rows, category_rows, *[list(banner(NAME, y))]*2, [], []]
+            rows = [*[notice_rows] * (2 if initial else 1), category_rows,
+                    *[list(banner(NAME, y))] * (3 if initial else 2), [], []]
             jev = [decision("home"), decision("wait"), decision("special", (259, 963)),
-                   *[decision("unknown")] * 4, decision("collab", (259, y-75)), HOME, decision("home")]
+                   *[decision("unknown")] * int(initial), decision("collab", (259, y-75)), HOME, decision("home")]
             with (patch("portal.vmos_visit.read_menu", side_effect=jev),
                   patch("portal.vmos_scan.recognize", side_effect=rows),
                   patch("portal.vmos_visit.difficulty_rows", side_effect=[TIERS, TIERS if number == 1 else changed])):
                 self.assertEqual(v.session(), 1)
             self.assertTrue(v.scan_home)
-            self.assertEqual(recover.call_count, 2)  # Two initial requests, none after restarting.
+            self.assertEqual(recover.call_count, 3)  # Two tools and a handoff, none after restarting.
             self.assertEqual(len(v.phone.actions), 5)
             self.assertEqual(v.phone.actions[3][1], dict(op="tap", x=518, y=2*(y-75)))
             levels = [(q.difficulty, q.stp) for q in event_quests(v.activities)]

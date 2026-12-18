@@ -276,15 +276,14 @@ class PlayMenus(SimpleTestCase):
 
     async def test_unknown_observes_new_frames_before_one_bounded_recovery(self):
         self.jev.return_value = decision("unknown")
-        with patch("portal.vmos_unknown.recover", return_value=decision("wait")) as recover:
+        with patch("portal.vmos_unknown.recover", side_effect=[decision("wait"), decision("unknown")]) as recover:
             with self.assertRaises(NavigationIncomplete):
                 await self.run_stream()
-        history = [call.kwargs["history"][-1] for call in self.jev.call_args_list]
-        self.assertGreater(history[1].seq, history[0].seq)
-        self.assertGreater(history[2].at, history[1].at)
-        recover.assert_called_once()
-        latest, = recover.call_args.args[0]
-        self.assertIs(latest, history[1])
+        self.jev.assert_called_once()
+        first = self.jev.call_args.kwargs["history"][-1]
+        latest, = recover.call_args_list[0].args[0]
+        self.assertGreater(latest.seq, first.seq)
+        self.assertGreater(latest.at, first.at)
         self.assertEqual(latest.duplicates, 1)
         self.assertLess(recover.call_args.kwargs["timeout"], 25)
         self.phone.act.assert_not_called()
@@ -317,7 +316,7 @@ class PlayMenus(SimpleTestCase):
     async def test_notice_uses_a_fresh_frame_and_resumes_the_original_run(self):
         proposal = self.notice()
         self.runs = Journey(1, require_home=True, steps=self.route.quest.steps)
-        self.jev.side_effect = [decision("unknown"), decision("unknown"), decision("special", (260, 965))]
+        self.jev.side_effect = [decision("unknown"), decision("special", (260, 965))]
 
         def act(action, *, frame, before_input=None):
             before_input()
@@ -328,12 +327,12 @@ class PlayMenus(SimpleTestCase):
                 self.ocr.return_value = []
             return {"seq": frame.seq + 1}
 
-        with patch("drapo.vision_agent.recover", return_value=proposal) as provider:
+        with patch("drapo.vision_agent.recover", side_effect=[proposal, decision("resume")]) as provider:
             self.assertEqual(await self.run_stream(limit=2, act=act), 0)
         self.assertEqual([call.args[0] for call in self.phone.act.call_args_list],
                          [dict(op="tap", x=540, y=1424), dict(op="tap", x=520, y=1930)])
         fresh = self.phone.act.call_args_list[0].kwargs["frame"]
-        self.assertGreater(fresh.number, provider.call_args.args[0][-1].seq)
+        self.assertGreater(fresh.number, provider.call_args_list[0].args[0][-1].seq)
         self.assertEqual(provider.call_args.args[1], {"notice"})
         self.assertTrue(self.runs.home_verified)
         self.assertEqual(self.jev.call_args.kwargs["last_action"], "notice")
@@ -419,6 +418,8 @@ class PlayMenus(SimpleTestCase):
         original, changed = self.get, Event()
 
         def recover(*args, **kwargs):
+            if changed.is_set():
+                return decision("unknown")
             changed.set()
             return proposal
 

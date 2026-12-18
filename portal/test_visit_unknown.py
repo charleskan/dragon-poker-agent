@@ -40,7 +40,7 @@ class VisitUnknown(SimpleTestCase):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.read = self.enterContext(patch("portal.vmos_visit.read_menu"))
         self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
-        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=decision("wait")))
+        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=decision("resume")))
         self.v = visit(screen(banner=32), screen(banner=88), screen(banner=170), screen(banner=170))
 
     def test_first_unknown_reobserved_before_any_escalation(self):
@@ -78,6 +78,8 @@ class VisitUnknown(SimpleTestCase):
 
     def test_unresolved_step_never_retries_the_same_request(self):
         self.read.return_value = UNKNOWN
+        self.recover.return_value = decision("wait")
+        self.v.pause.side_effect = lambda delay: setattr(self.v.menu_session, "until", 0) if self.recover.called else None
         with self.assertRaises(NavigationIncomplete):
             self.v.login()
         self.recover.assert_called_once()
@@ -184,16 +186,17 @@ class VerifiedRecovery(TestCase):
                                        handover={"vmos": {"installed_code": 42}})
         with (patch("portal.menu_session.recognize", return_value=NOTICE),
               patch("portal.vmos_unknown.recognize", return_value=NOTICE) as local,
-              patch("drapo.vision_agent.recover", return_value=CLOSE) as remote,
-              patch("portal.vmos_visit.read_menu", side_effect=[UNKNOWN, UNKNOWN, HOME] * 2)):
+              patch("drapo.vision_agent.recover", side_effect=[CLOSE, decision("resume")]) as remote,
+              patch("portal.vmos_visit.read_menu", side_effect=[UNKNOWN, HOME, HOME])):
             for count in (1, 2):
                 memory = Memory(tenant, {})
-                v = visit(notice(), notice(), notice(), screen(), memory=memory)
+                images = [notice(), notice(), notice(), screen(), screen()] if count == 1 else [notice(), notice(), screen()]
+                v = visit(*images, memory=memory)
                 local.reset_mock()
                 v.login()
                 self.assertGreaterEqual(local.call_count, 2)
-                self.assertEqual(v.phone.actions, [(3, dict(op="tap", x=540, y=1200))])
-                self.assertEqual(remote.call_count, 1)
+                self.assertEqual(v.phone.actions, [(4-count, dict(op="tap", x=540, y=1200))])
+                self.assertEqual(remote.call_count, 2)
                 memory.flush()
                 row = tenant.transitions.get()
                 self.assertEqual((row.action, row.successor, row.success_count), ("notice", "home", count))

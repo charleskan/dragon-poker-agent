@@ -97,7 +97,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.recover.assert_not_called()
 
     def test_first_unknown_reobserves_without_calling_gemini(self):
-        self.screens(UNKNOWN, STAGE)
+        self.screens(UNKNOWN, STAGE)[1].image[400:600] = 200
         self.prepare()
         self.assertEqual(self.phone.observe.call_count, 2)
         self.recover.assert_not_called()
@@ -106,8 +106,9 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_single_bounded_wait_cannot_extend_on_a_persistent_unknown(self):
-        self.screens(UNKNOWN, UNKNOWN, UNKNOWN)
-        with self.assertRaises(NavigationIncomplete):
+        self.screens(UNKNOWN, None, None)
+        self.stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + (60 if self.recover.called else delay))
+        with self.assertRaises(Unrecognized):
             self.prepare()
         self.recover.assert_called_once()
         frames, _ = self.recover.call_args.args
@@ -117,6 +118,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_ordinary_quest_cannot_use_recovery_to_enter_an_event(self):
+        self.recover.return_value = menu("resume")
         frames = self.screens(UNKNOWN, UNKNOWN, STAGE)
         for n, f in enumerate(frames[:2]):
             f.image[:100] = 170
@@ -141,7 +143,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def notice(self):
-        frames = self.screens(UNKNOWN, UNKNOWN, None, STAGE)
+        frames = self.screens(UNKNOWN, None, None, None, STAGE)
         for f in frames[:3]:
             f.image[960:1030:3, 270:445] = 180
         self.enterContext(patch("portal.vmos_unknown.recognize", return_value=[
@@ -149,22 +151,24 @@ class V08PreNavigationTests(SimpleTestCase):
             dict(text="閉じる", x=216, y=720, w=108, h=48, confidence=.98)]))
         self.recover.return_value = RecoveryDecision("notice", .98, .96, Box(.4, .6, .6, .64, .98),
                                                      expected="stage")
+        self.recover.side_effect = [self.recover.return_value, menu("resume")]
         return frames
 
     def test_notice_recovery_uses_one_fresh_acknowledged_input_then_resumes_jev(self):
         frames = self.notice()
         self.prepare()
-        self.recover.assert_called_once()
+        self.assertEqual(self.recover.call_count, 2)
+        self.assertEqual(self.recover.call_args.kwargs["last_action"], "notice")
         self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
-        self.assertEqual(self.read.call_count, 3)
-        self.assertEqual(frames[3].seq, 5)
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(frames[4].seq, 6)
         self.route.memory.learn.assert_called_once()
         self.assertEqual(self.route.memory.learn.call_args.args[-2:], ("notice", "stage"))
 
     def test_repeated_verified_notice_needs_no_gemini_but_still_rechecks_the_close(self):
         frames = self.notice()
-        self.route.memory.hint_for.return_value = "notice -> stage"
-        self.route.memory.recommend.return_value = ("notice", "stage")
+        self.route.memory.hint.return_value = "notice -> stage"
+        self.route.memory.recommend.side_effect = [None, ("notice", "stage", None), None]
         self.prepare()
         self.recover.assert_not_called()
         self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
@@ -173,7 +177,7 @@ class V08PreNavigationTests(SimpleTestCase):
         frames = self.notice()
         frames[2].image.fill(0)
         self.prepare()
-        self.recover.assert_called_once()
+        self.assertEqual(self.recover.call_count, 2)
         self.phone.act.assert_not_called()
         self.route.memory.learn.assert_not_called()
 
@@ -181,6 +185,8 @@ class V08PreNavigationTests(SimpleTestCase):
         self.notice()
 
         def late_reply(*args, **kwargs):
+            if self.recover.call_count > 1:
+                return menu("resume")
             self.clock += MENU_MAX_AGE + 1
             return self.recover.return_value
 
@@ -198,7 +204,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.recover.assert_not_called()
         self.phone.act.assert_not_called()
 
-    def test_unavailable_models_end_owned_task_after_two_distinct_observations(self):
+    def test_same_screen_skips_repeat_jev_after_failure(self):
         self.screens(UNKNOWN, UNKNOWN)
         self.read.side_effect = read_menu
         self.recover.side_effect = VisionError("unavailable", called=True)
@@ -206,7 +212,7 @@ class V08PreNavigationTests(SimpleTestCase):
               patch("portal.jev_menu.JevClient.decide", side_effect=JevError()) as jev,
               self.assertRaises(NavigationIncomplete)):
             self.prepare()
-        self.assertEqual(jev.call_count, 2)
+        self.assertEqual(jev.call_count, 1)
         self.recover.assert_called_once()
         self.phone.act.assert_not_called()
         self.assertEqual(self.phone.observe.call_count, 2)

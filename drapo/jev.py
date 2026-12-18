@@ -35,19 +35,19 @@ class Box:
     top: float
     right: float
     bottom: float
-    confidence: float
+    confidence: float | None
 
 
 @dataclass(frozen=True)
 class Decision:
     choice: str
-    confidence: float
-    valid: float
+    confidence: float | None
+    valid: float | None
     box: Box | None
     elapsed_ms: int = 0
     input_tokens: int = 0
     cost: float | None = None
-    probability: float = 1.0
+    probability: float | None = 1.0
 
 
 def _image_url(image):

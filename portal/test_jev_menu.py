@@ -128,6 +128,15 @@ class MenuTests(TestCase):
                 row = self.log.decision.call_args.kwargs
                 self.assertEqual((row["reason"], row["action"], row["outcome"]), (reason, "cards", "rejected"))
 
+    def test_verified_login_buttons_can_be_grounded_despite_uncertain_box_score(self):
+        self.options = {"download": ("free data", "OK"), "notice": ("public announcement", "close")}
+        for choice in self.options:
+            with self.subTest(choice=choice):
+                result = self.read(choice, box_confidence=.02, valid=.35)
+                self.assertEqual((result.choice, point(result)), (choice, (216, 1020)))
+                self.assertEqual(self.log.decision.call_args.kwargs["outcome"], "proposed")
+                self.assertEqual(self.read(choice, bounds=(0, 0, 1, 1)).choice, "unknown")
+
     def test_late_response_cannot_authorize_a_button(self):
         with patch("portal.jev_menu.monotonic", side_effect=[1, 1.8]):
             self.assertEqual(self.read("cards", timeout=.5).choice, "unknown")

@@ -291,7 +291,7 @@ class VmosVisit(CloudVisit):
             if not page.source or kind == "download":
                 sent.add(kind)
             if page.source and session.frames:
-                session.expect(kind, "menu")
+                session.expect(kind)
             else:
                 session.reset()
             previous = None

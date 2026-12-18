@@ -86,7 +86,7 @@ class JevEngineTests(TestCase):
             self.assertEqual(log.unknown.call_args.args, ("everyone",))
             self.assertIs(log.unknown.call_args.kwargs["image"], args[1])
             log.decision.assert_not_called()
-            return answer("notice", elapsed_ms=178)
+            return answer("notice", elapsed_ms=178, confidence=None, probability=None, valid=None)
 
         with patch("portal.vmos_fallback.choose", side_effect=secondary) as choose:
             self.assertEqual(replay.run(log), 1)
@@ -100,7 +100,7 @@ class JevEngineTests(TestCase):
         self.assertEqual(replay.values("page")[:3], ["dungeon", "notice", "everyone"])
         proposed, executed = [c.kwargs for c in log.decision.call_args_list]
         self.assertEqual(proposed, dict(model="google/gemini-4-neon", action="notice", outcome="proposed",
-                                        called=True, reason="", confidence=.99, elapsed_ms=178))
+                                        called=True, reason="", confidence=None, elapsed_ms=178))
         self.assertEqual(executed["outcome"], "executed")
         self.assertFalse(executed["called"])
         self.assertEqual(log.method_calls[-1][0], "known")
@@ -183,8 +183,7 @@ class JevEngineTests(TestCase):
 
     def test_fallback_rejects_out_of_scope_actions_or_unverified_target(self):
         for result in (answer("download"), answer("transfer"), answer("depart"), answer("stop"),
-                       answer("notice", valid=.94), answer("notice", box=None),
-                       answer("notice", box=replace(BUTTON, confidence=.89))):
+                       answer("notice", box=None)):
             replay = Replay("unknown_notice")
             with self.subTest(result=result), patch("portal.vmos_fallback.choose", return_value=result):
                 with self.assertRaises(Unrecognized):

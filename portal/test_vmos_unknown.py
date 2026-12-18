@@ -163,9 +163,8 @@ class MenuRecovery(SimpleTestCase):
         self.assertEqual(self.ask().choice, "stop")
         self.agent.assert_not_called()
 
-    def test_mismatched_goal_low_confidence_late_or_timeout_withhold_operations(self):
-        for action, confidence, reason in (("depart", .99, "invalid"), ("entrance", .99, "invalid"),
-                                           ("notice", .89, "low_confidence")):
+    def test_mismatched_goal_late_or_timeout_withhold_operations(self):
+        for action, confidence, reason in (("depart", .99, "invalid"), ("entrance", .99, "invalid")):
             self.agent.return_value = RecoveryDecision(action, confidence, 1, self.close.box, expected="event_list")
             self.assertEqual(self.ask().choice, "unknown")
             self.assertEqual(self.log.decision.call_args.kwargs["reason"], reason)
