@@ -18,6 +18,7 @@ from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_events import banner_rows
+from .vmos_fallback import LoginSession
 from .vmos_tiers import detail_rows, difficulty_rows, without_prices
 from .vmos_panels import BUTTONS, download_point, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
@@ -159,32 +160,40 @@ class VmosVisit(CloudVisit):
         self.update("已收到持有人確認，正在核對遊戲畫面。", phase="login")
         self.sequence = None
 
-    def login_state(self, frame, unknown, deadline, *, before_transfer=False):
-        """Local cues take priority. Only stable, field-free unknowns can reach the model."""
+    def login_state(self, frame, unknown, deadline, *, before_transfer=False, session=None):
+        """Only the pre-transfer title needs to settle before model inspection."""
         im = frame.image
-        if not before_transfer and seen(im, "home"):
-            return frame, Page("home")
         if rectangles(im):
             raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
         if not before_transfer:
+            if seen(im, "home"):
+                return frame, Page("home")
+            lease = self.rental.lease
+            public = (lease.get("transfer_confirmed") and lease.get("restored") and not lease.get("imported")
+                      and (self.runner.vmos_download or lease.get("download_sent")))
             matches = [kind for kind in BUTTONS if seen(im, kind)]
             if len(matches) > 1:
                 return frame, Page("wait")
             if matches:
                 kind, = matches
-                point = download_point(im) if kind == "download" else BUTTONS[kind]
-                return frame, Page(kind, point) if point else Page("wait")
-            if transfer_title(im):
+                # A title, a reward acknowledgement or a manual import stays local.
+                if (not public or kind not in ("download", "notice")
+                        or kind == "download" and lease.get("download_sent")):
+                    point = download_point(im) if kind == "download" else BUTTONS[kind]
+                    return frame, Page(kind, point) if point else Page("wait")
+            elif transfer_title(im):
                 return frame, Page("title", BUTTONS["title"])
-        if unknown is None or not _still(unknown.image, im, None):
+        elif unknown is None or not _still(unknown.image, im, None):
             return frame, UNKNOWN
 
         check_prompt(self.phone, self.rental, im)
+        if not before_transfer and not public:
+            return frame, Page("wait")
         from .vmos_fallback import decide
         self.check()
         if time.monotonic() >= deadline:
             raise Unrecognized("已達登入畫面核對時限。")
-        proposal = decide(self, frame, before_transfer=before_transfer)
+        proposal = decide(self, frame, before_transfer=before_transfer, session=session, deadline=deadline)
         allowed = ("transfer",) if before_transfer else ("notice", "download")
         try:
             self.check()
@@ -197,14 +206,15 @@ class VmosVisit(CloudVisit):
                 raise Unrecognized("未能核對登入畫面，沒有操作。")
         except Unrecognized:
             if proposal.kind in ("transfer", "notice", "download"):
-                self._outcome(proposal.kind, "rejected")
+                self._outcome(proposal.kind, "rejected", proposal.source)
             raise
-        return proposal.frame, Page(proposal.kind, proposal.point, source="model")
+        return proposal.frame, Page(proposal.kind, proposal.point, source=proposal.source)
 
-    def _outcome(self, kind, outcome):
+    def _outcome(self, kind, outcome, source):
         if log := getattr(self.runner, "screen_log", None):
-            from drapo.vision_agent import MODEL
-            log.decision(model=MODEL, action=kind, outcome=outcome, called=False)
+            from drapo import jev, vision_agent
+            log.decision(model=jev.MODEL if source == "jev" else vision_agent.MODEL,
+                         action=kind, outcome=outcome, called=False)
 
     def _authorize_prompt(self, kind, sent):
         if kind in sent:
@@ -242,42 +252,43 @@ class VmosVisit(CloudVisit):
                 log.failure(phase, "stale", elapsed_ms=exc.elapsed_ms)
             raise
         finally:
-            if page.source == "model":
-                self._outcome("transfer" if transfer_check else page.kind, outcome)
+            if page.source in ("model", "jev"):
+                self._outcome("transfer" if transfer_check else page.kind, outcome, page.source)
 
     def advance(self, first=None):
         """Use the same one-shot policy for recognized prompts and model proposals."""
         sent = set()
         end = min(self.args.vmos_until, time.monotonic() + 1200)
-        previous = unknown = None
+        session = LoginSession()
+        previous = None
+        lease = self.rental.lease
+        resuming_download = lease.get("download_sent") and not lease.get("verified") and not self.identity
         unknown_since = time.monotonic()
         while time.monotonic() < end:
-            deadline = min(end, unknown_since + (420 if "download" in sent else 55))
+            deadline = min(end, unknown_since + (420 if resuming_download or "download" in sent else 55))
             frame, first = first if first is not None else self.capture(), None
             if self.enrol is None and self.identity and self.identity.owns(frame.image):
                 return frame
-            frame, page = self.login_state(frame, unknown, deadline)
-            unknown = None
-            if page.kind in ("unknown", "wait"):
+            frame, page = self.login_state(frame, None, deadline, session=session)
+            if page.kind == "wait":
                 if time.monotonic() >= deadline:
                     raise Unrecognized("未能核對下一個畫面，請直接在 VMOSCloud 查看原機。")
-                if page.kind == "unknown":
-                    unknown = frame
                 previous = None
                 self.pause(3)
                 continue
             kind = page.kind
-            if page.source != "model" and (log := getattr(self.runner, "screen_log", None)):
+            if not page.source and (log := getattr(self.runner, "screen_log", None)):
                 log.known()
             if kind == "home":
                 return frame
             # A model target already passed the post-response fresh-frame check.
-            if page.source != "model" and not (previous and page.matches(previous)):
+            if not page.source and not (previous and page.matches(previous)):
                 previous = page
                 self.pause(.6)
                 continue
             self.login_tap(frame, page, sent=sent)
             sent.add(kind)
+            session.reset()
             previous = None
             unknown_since = time.monotonic()
         raise Unrecognized("VMOS 遊戲載入已達等候上限。")

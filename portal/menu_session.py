@@ -42,6 +42,20 @@ class Observation:
     duplicates: int = 0
 
 
+class FrameWindow(deque):
+    """Distinct, already masked observations for one uninterrupted step."""
+
+    def __init__(self):
+        super().__init__(maxlen=1 if os.getenv("DRAPO_MENU_FRAMES") == "off" else 5)
+
+    def observe(self, safe, seq, at):
+        record = Observation(safe, seq, at, at)
+        if self and same_menu(self[-1].image, safe):
+            prior = self.pop()
+            record = Observation(safe, seq, at, prior.first_at, prior.duplicates + 1)
+        self.append(record)
+
+
 def _masked(image, rows=None):
     if (rectangles(image) or seen(image, "title") or seen(image, "download")
             or protected_game(recognize(image) if rows is None else rows)):
@@ -61,7 +75,7 @@ class MenuSession:
 
     def __init__(self, clock=None):
         self.clock = clock or (lambda: time.monotonic())
-        self.frames = deque(maxlen=1 if os.getenv("DRAPO_MENU_FRAMES") == "off" else 5)
+        self.frames = FrameWindow()
         self.log = None
         self.progress()
 
@@ -114,11 +128,7 @@ class MenuSession:
             self._local("stop", "rejected", reason)
             self.reset()
             raise
-        record = Observation(safe, seq, at, at)
-        if self.frames and same_menu(self.frames[-1].image, safe):
-            prior = self.frames.pop()
-            record = Observation(safe, seq, at, prior.first_at, prior.duplicates + 1)
-        self.frames.append(record)
+        self.frames.observe(safe, seq, at)
         self.goal, self.options, self.phase = goal, options, phase
         self.memory, self.last_action = memory, last_action
         self.key = f"{phase}:{goal}"

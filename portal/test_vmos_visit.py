@@ -51,25 +51,65 @@ class VisitTests(SimpleTestCase):
             self.v.check()
             image = np.full((1200, 540, 3), levels[next(frames)], np.uint8)
             image[720:746, 100:170:3] = 230
+            image[625:650, 345:375:3] = 230
             self.v.sequence += 1
             return SimpleNamespace(image=image, package=PACKAGE, seq=self.v.sequence, captured=time.monotonic())
 
         self.v.capture = Mock(side_effect=capture)
 
-    def test_local_download_uses_current_location_not_size_then_deduplicates(self):
+    def known_download(self, *targets):
+        self.decide.side_effect = decide
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+        self.enterContext(patch("portal.vmos_fallback.recognize", return_value=[]))
+        self.enterContext(patch("portal.vmos_fallback.download_point", side_effect=targets))
+        self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
+        return self.enterContext(patch("portal.vmos_fallback.read_menu",
+                                       return_value=Decision("download", .99, .99, Box(.6, .51, .73, .554, .99))))
+
+    def test_jev_download_uses_current_location_not_size_then_deduplicates(self):
         self.screens("download", "download", "download", "download")
+        reader = self.known_download((359, 638), (359, 638))
         with self.assertRaisesRegex(Unrecognized, "沒有重送"):
             self.v.advance()
         self.assertEqual(self.inputs, [(2, dict(op="tap", x=718, y=1276))])
         self.assertTrue(self.lease["download_sent"])
         self.assertNotIn("MB", self.lease["event"])
-        self.decide.assert_not_called()
+        reader.assert_called_once()
+        self.v.runner.screen_log.decision.assert_called_with(model="typesafe/jev-1.16", action="download",
+                                                            outcome="executed", called=False)
 
     def test_unstable_button_must_match_a_second_frame(self):
-        self.screens("download", "download", "download", "home")
-        self.target.side_effect = [(351, 649), (360, 661), (360, 661)]
+        self.screens("download", "download")
+        self.known_download((359, 638), (360, 661))
+        with self.assertRaises(Unrecognized):
+            self.v.advance()
+        self.assertFalse(self.inputs)
+        self.assertNotIn("download_sent", self.lease)
+
+    def test_known_download_template_cannot_override_model_wait(self):
+        self.screens("download", "download", "home")
+        reader = self.known_download()
+        reader.return_value = Decision("wait", .99, 0, None)
         self.v.advance()
-        self.assertEqual(self.inputs, [(3, dict(op="tap", x=720, y=1322))])
+        self.assertEqual(reader.call_count, 2)
+        self.assertFalse(self.inputs)
+
+    def test_background_loading_text_cannot_hide_a_verified_download_dialog(self):
+        self.screens("download", "download", "home")
+        reader = self.known_download((359, 638), (359, 638))
+        with (patch("portal.vmos_fallback.recognize", return_value=[dict(text="Now Loading")]),
+              patch("portal.vmos_fallback.seen", side_effect=lambda im, key: key == "download")):
+            self.v.advance()
+        reader.assert_called_once()
+        self.assertEqual(self.inputs, [(2, dict(op="tap", x=718, y=1276))])
+
+    def test_manual_import_waits_for_home_locally(self):
+        self.lease["imported"] = True
+        self.screens("unknown", "changed", "home")
+        with patch("portal.vmos_update.mandatory_update", return_value=False):
+            self.v.advance()
+        self.decide.assert_not_called()
+        self.assertFalse(self.inputs)
 
     def test_local_download_needs_authority_restore_and_pooled_transfer_confirmation(self):
         for flags in (dict(download_sent=True), dict(transfer_confirmed=False),
@@ -86,16 +126,15 @@ class VisitTests(SimpleTestCase):
         self.screens("unknown", "changed", "changed", "home")
         self.decide.return_value = Proposal("wait")
         self.v.advance()
-        self.decide.assert_called_once()
-        self.assertEqual(self.decide.call_args.args[1].seq, 3)
+        self.assertEqual([c.args[1].seq for c in self.decide.call_args_list], [1, 2, 3])
         self.assertFalse(self.inputs)
 
     def test_fallback_download_uses_fresh_target_and_blocks_local_replay(self):
-        self.screens("unknown", "unknown", "unknown", "download", "download")
+        self.screens("unknown", "unknown", "download", "download")
         self.decide.side_effect = lambda v, f, **kw: Proposal("download", v.capture(), (371, 665))
         with self.assertRaisesRegex(Unrecognized, "沒有重送"):
             self.v.advance()
-        self.assertEqual(self.inputs, [(3, dict(op="tap", x=742, y=1330))])
+        self.assertEqual(self.inputs, [(2, dict(op="tap", x=742, y=1330))])
         self.assertTrue(self.lease["download_sent"])
         log = self.v.runner.screen_log
         log.decision.assert_called_once_with(model="google/gemini-4-neon", action="download",
@@ -118,9 +157,12 @@ class VisitTests(SimpleTestCase):
         responses = [Decision(kind, .99, .99, Box(.19, .60, .31, .62, .99), probability=.98)
                      for kind in ("download", "notice")]
         with (patch("portal.vmos_fallback.recognize", side_effect=labels),
-              patch("drapo.vision_agent.decide", side_effect=responses) as model):
+              patch("portal.vmos_fallback.read_menu", return_value=Decision("unknown", 0, 0, None)),
+              patch("drapo.vision_agent.decide_login", side_effect=responses) as model):
             self.v.advance()
         self.assertEqual(model.call_count, 2)
+        self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [6]])
+        self.assertEqual([call.args[1] for call in model.call_args_list], [{"notice", "download"}, {"notice"}])
         self.assertEqual(self.inputs, [(seq, dict(op="tap", x=270, y=1464)) for seq in (3, 7)])
         records = [call.kwargs for call in self.v.runner.screen_log.decision.call_args_list]
         self.assertEqual([(row["action"], row["outcome"], row["called"]) for row in records],
@@ -141,7 +183,7 @@ class VisitTests(SimpleTestCase):
                                                             outcome="rejected", called=False)
 
     def test_daily_login_dismisses_notice_only_then_requires_identity(self):
-        self.screens("unknown", "unknown", "unknown", "home")
+        self.screens("unknown", "unknown", "home")
         self.v.runner.vmos_download = False
         self.lease["download_sent"] = True
         self.v.identity = Mock()
@@ -149,7 +191,7 @@ class VisitTests(SimpleTestCase):
         self.decide.side_effect = lambda v, f, **kw: Proposal("notice", v.capture(), (413, 424))
         with self.assertRaisesRegex(Unrecognized, "角色畫面與原有登記不符"):
             self.v.login()
-        self.assertEqual(self.inputs, [(3, dict(op="tap", x=826, y=848))])
+        self.assertEqual(self.inputs, [(2, dict(op="tap", x=826, y=848))])
         self.assertFalse(self.v.images)
 
     def test_cancelled_stale_and_rejected_model_responses_cannot_tap(self):

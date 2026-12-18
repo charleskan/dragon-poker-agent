@@ -35,6 +35,10 @@ class VisionAgent(Protocol):
         """Return one proposal from a masked screen. Empty actions permit only wait or stop."""
         ...
 
+    def decide_login(self, history, actions, *, timeout) -> Decision:
+        """Inspect public post-transfer screens for loading, notices or a game-data download."""
+        ...
+
     def recover(self, history, actions, *, goal, options, last_action, hint, phase, timeout) -> RecoveryDecision:
         """Propose one reversible menu action using an ordered history of masked frames."""
         ...
@@ -56,6 +60,10 @@ def configured() -> bool:
 
 def decide(image, actions, *, phase="unknown") -> Decision:
     return get_agent().decide(image, actions, phase=phase)
+
+
+def decide_login(history, actions, *, timeout) -> Decision:
+    return get_agent().decide_login(history, actions, timeout=timeout)
 
 
 def recover(history, actions, **context) -> RecoveryDecision:

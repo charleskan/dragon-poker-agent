@@ -14,7 +14,7 @@ import requests
 
 from drapo.jev import Box, Decision
 from drapo.openrouter_agent import API, OpenRouterAgent
-from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
+from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, decide_login, get_agent, recover
 
 
 def sample(**overrides):
@@ -43,12 +43,64 @@ class VisionAgentTests(TestCase):
         self.response._content = json.dumps(envelope(json.dumps(value))).encode()
         return decide(self.frame, actions)
 
-    def recover(self, value, *, timeout=30, actions=("notice", "category")):
-        frames = [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
+    def history(self):
+        return [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
             (12., 60), (12.5, 120), (13.25, 180))]
+
+    def recover(self, value, *, timeout=30, actions=("notice", "category")):
         self.response._content = json.dumps(envelope(json.dumps(value))).encode()
-        return recover(frames, actions, goal="Find an activity.", options={"observe": ("menu", None)},
+        return recover(self.history(), actions, goal="Find an activity.", options={"observe": ("menu", None)},
                        phase="event_list", last_action="special", hint="notice -> event_list", timeout=timeout)
+
+    def test_post_transfer_download_waits_with_only_masked_public_history(self):
+        wait = sample(choice="wait", reason="loading", valid=0, box_confidence=0, box_2d=[0]*4)
+        self.response._content = json.dumps(envelope(json.dumps(wait))).encode()
+        frames = self.history()
+        decision = decide_login(frames, {"notice"}, timeout=40)
+        self.assertIs(type(decision), Decision)
+        self.assertEqual((decision.choice, decision.box), ("wait", None))
+        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 30)
+        body = json.loads(self.send.call_args.args[0].body)
+        props = body["response_format"]["json_schema"]["schema"]["properties"]
+        self.assertNotIn("expected", props)
+        self.assertEqual(set(props["choice"]["enum"]), {"notice", "wait", "stop"})
+        self.assertEqual(set(props["reason"]["enum"]), {"public_notice", "loading", "risk"})
+        system, user = body["messages"]
+        self.assertIn("latest foreground", system["content"])
+        self.assertIn("progress bar", system["content"])
+        text, *parts = user["content"]
+        context = json.loads(text["text"])
+        self.assertEqual(set(context.pop("controls")), {"notice"})
+        self.assertEqual(context, dict(phase="login", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
+        self.assertEqual(len(parts), 3)
+        for original, part in zip(frames, parts):
+            data = part["image_url"]["url"].split(",")[1]
+            image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
+            self.assertEqual(image[500, 200, 0], original.image[0, 0, 0])
+            self.assertFalse(image[:30].any() or image[45:60, 10:120].any() or image[-16:].any())
+
+    def test_login_only_allows_current_download_or_notice(self):
+        data = sample(choice="download", reason="game_data")
+        self.response._content = json.dumps(envelope(json.dumps(data))).encode()
+        frames = self.history()[:1]
+        result = decide_login(frames, {"notice", "download"}, timeout=2.5)
+        self.assertEqual((result.choice, result.box.left), ("download", .31))
+        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 2.5)
+        with self.assertRaises(VisionError):
+            decide_login(frames, {"notice"}, timeout=10)
+        self.response._content = json.dumps(envelope(json.dumps(sample(expected="home")))).encode()
+        with self.assertRaises(VisionError):
+            decide_login(frames, {"notice"}, timeout=10)
+
+    def test_login_rejects_invalid_history_transfer_and_expired_budget_before_send(self):
+        frames = self.history()
+        for history, actions, timeout in (([], set(), 10), (frames*2, set(), 10), (frames[::-1], set(), 10),
+                                          (frames, {"notice", "transfer"}, 10), (frames, {"home"}, 10),
+                                          (frames, {"notice"}, 0)):
+            with self.assertRaises(VisionError) as caught:
+                decide_login(history, actions, timeout=timeout)
+            self.assertFalse(caught.exception.called)
+        self.send.assert_not_called()
 
     def test_recovery_uses_masked_ordered_frames_and_its_own_deadline(self):
         result = self.recover(sample(expected="event_list"), timeout=44)

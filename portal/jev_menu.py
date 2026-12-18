@@ -1,4 +1,4 @@
-"""One Jev decision for an owned game menu. The caller controls all input."""
+"""One Jev decision for a verified menu or a screened public login prompt. The caller controls all input."""
 from contextlib import closing
 import os
 from time import monotonic
@@ -36,7 +36,7 @@ def _questions(goal, options, last_action, screen_log, hint):
     criteria.update(
         wait="Loading, scrolling, fading or another temporary transition.",
         unknown="An unmatched ordinary game screen. No clear next step.",
-        stop="Payment, currency use, refill, revival, login, transfer, credentials, permissions, "
+        stop="Payment, currency use, refill, revival, account login, transfer, credentials, permissions, "
              "private data, update, session conflict, error or unclear risk. Overrides every other choice.",
     )
     # Jev answers in parallel. Each presence test and box needs its own complete description.
@@ -109,7 +109,7 @@ def _protected(image):
 
 def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
               last_action=None, screen_log=None, history=(), hint="", timeout=4.0) -> Decision:
-    """History contains distinct, owned menu frames through the current observation."""
+    """The caller screens each distinct frame, including the latest, before submission."""
     frames = tuple(history)[-2:]
     previous = frames[0].image if len(frames) == 2 else None
     if _protected(image) or len(frames) == 2 and (not _masked(previous) or _protected(previous)):

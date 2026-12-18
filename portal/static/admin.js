@@ -403,6 +403,7 @@ const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停
   acknowledged:'手機已回覆',verified:'結果已核實',learned:'已記下經驗'}
 const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
   invalid:'回應無效',stale:'畫面已過期',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限',
+  ocr_unavailable:'暫時無法辨認文字',keyboard:'鍵盤仍開啟',keyboard_unavailable:'未能讀取鍵盤狀態',
   not_ready:'畫面尚未就緒',model_timeout:'模型逾時',no_progress:'未有進展',late:'回覆已過期',missing_target:'未找到目標',
   invalid_target:'目標位置無效',low_probability:'選項機率不足',low_validity:'未能確認目標可用',low_box_confidence:'定位信心不足',
   ambiguous:'目標不明確',mismatch:'結果不符',memory_hit:'找到相符經驗',memory_miss:'未找到相符經驗',memory_conflict:'經驗有衝突',

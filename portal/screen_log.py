@@ -31,7 +31,8 @@ REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unav
                      "stp_unavailable", "cost_changed", "clear_unverified", "quest_closed", "defeat",
                      "session_conflict", "login_unavailable", "unknown_screen", "recovery_unverified",
                      "stream_error", "setup_error", "worker_error", "profile_unverified",
-                     "not_ready", "model_timeout", "no_progress", "late", "missing_target",
+                     "ocr_unavailable", "keyboard", "keyboard_unavailable", "not_ready", "model_timeout",
+                     "no_progress", "late", "missing_target",
                      "invalid_target", "low_probability", "low_validity", "low_box_confidence",
                      "ambiguous", "mismatch", "memory_hit", "memory_miss", "memory_conflict"))
 
