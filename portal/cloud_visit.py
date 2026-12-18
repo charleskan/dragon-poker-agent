@@ -11,7 +11,7 @@ from drapo.stream import SessionGuard, require_foreground
 from .cloud_vision import current, event_key, inspect, scene
 from .game import active_tab, deck_data, deck_offset, header, sp_data, stamp
 from .identity import Identity, NAME, tag
-from .menus import Labels, UnsafeMenu
+from .menus import Labels, UnsafeMenu, protected_game
 from .sync import Visit
 
 
@@ -162,28 +162,20 @@ class CloudVisit(Visit):
                 image = self._menu_preview(frame, labels)
         log.failure(stage, reason, image=image)
 
-    def _menu_preview(self, frame, labels):
+    def _menu_preview(self, frame, labels=None):
         # Reuse the local label inspection. A visible public menu, no keyboard,
         # and no transfer/account prompts are prerequisites for a diagnostic.
-        import re
         from drapo.device import PACKAGE
-        from .transfer_screen import CONTEXT, DENIED, UNSAFE
+        from .vmos_unknown import game_visible
         from .vmos_visit import _event_footer
         try:
-            if (frame.package != PACKAGE or not self.identity.owns(frame.image)
-                    or not labels.clear or not _event_footer(frame.image)):
+            if (frame.package != PACKAGE or frame.seq != self.sequence or not self.identity.owns(frame.image)
+                    or not _event_footer(frame.image)):
                 return None
-            text = "".join(r["text"] for r in labels.rows)
-            if any(pattern.search(text) for pattern in (UNSAFE, CONTEXT, DENIED)):
+            rows = labels.rows if labels is not None else recognize(frame.image)
+            if protected_game(rows):
                 return None
-            self.phone.check_game()
-            shown = re.findall(rb"\bmInputShown=(\S+)", self.phone.cmd("shell", "dumpsys", "input_method"))
-            if not shown or any(v != b"false" for v in shown):
-                return None
-            safe = frame.image.copy()
-            safe[:115] = 0
-            safe[-115:] = 0
-            return safe
+            return frame.image if game_visible(self.phone) else None
         except Exception:
             return None
 
@@ -202,10 +194,10 @@ class CloudVisit(Visit):
             frame, labels = self.screen()
             if (phase == "events" or log is not None) and (not self.identity or not self.identity.owns(frame.image)):
                 raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
+            if phase == "events":
+                self.note_menu_frame(frame, labels, self.scan_stage)
             try:
                 result = read(frame, labels)
-                if phase == "events":
-                    self.note_menu_frame(frame, labels, self.scan_stage)
             except UnsafeMenu:
                 raise
             except Unrecognized:

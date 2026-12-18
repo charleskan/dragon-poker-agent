@@ -53,7 +53,7 @@ class FallbackTests(TestCase):
         self.post.assert_called_once()
         image, actions = self.post.call_args.args
         self.assertEqual(actions, {"notice", "download"})
-        self.log.unknown.assert_called_once_with("login", image=image)
+        self.log.unknown.assert_called_once_with("login", image=None)
         self.log.decision.assert_called_once_with(model=MODEL, action="notice", outcome="proposed", reason="",
                                                   confidence=.99, elapsed_ms=81, called=True)
         self.assertEqual(image.shape, (1200, 540, 3))
@@ -68,7 +68,7 @@ class FallbackTests(TestCase):
         self.reply("transfer")
         proposal = decide(self.visit, self.frame, before_transfer=True)
         self.assertEqual(proposal.kind, "transfer")
-        self.assertEqual(self.log.unknown.call_args.args, ("transfer",))
+        self.log.unknown.assert_called_once_with("transfer", image=None)
         self.assertIs(proposal.frame, self.next)
         self.visit.tap.assert_not_called()
 
@@ -113,7 +113,7 @@ class FallbackTests(TestCase):
         self.reply(winner="wait")
         self.assertEqual(decide(self.visit, self.frame).kind, "wait")
         self.assertEqual(self.post.call_args.args[1], {"notice", "download"})
-        self.assertEqual(self.log.unknown.call_args.kwargs["image"].shape, (1200, 540, 3))
+        self.log.unknown.assert_called_once_with("login", image=None)
         self.reply("notice")
         with self.assertRaises(Unrecognized):
             decide(self.visit, self.frame)
@@ -126,7 +126,7 @@ class FallbackTests(TestCase):
         self.reply(winner="wait")
         self.assertEqual(decide(self.visit, self.frame).kind, "wait")
         self.post.assert_called_once()
-        self.assertIsNotNone(self.log.unknown.call_args.kwargs["image"])
+        self.log.unknown.assert_called_once_with("login", image=None)
         self.reply("notice")
         with self.assertRaises(Unrecognized):
             decide(self.visit, self.frame)

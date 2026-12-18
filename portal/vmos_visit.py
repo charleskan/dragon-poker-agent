@@ -21,7 +21,7 @@ from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_events import banner_rows
 from .vmos_tiers import detail_rows, difficulty_rows
 from .vmos_panels import BUTTONS, download_point, feature, name_strip, same, seen
-from .vmos_route import V08Identity, identify, readings
+from .vmos_route import NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
 
@@ -145,9 +145,6 @@ def _event_labels(image, rows, cue):
         if cue == "difficulty":
             raise Unrecognized("未能核對活動難度頁。")
         return VmosLabels(image, rows)
-    # Tesseract often renders circular HUD and footer icons as a stray @.
-    # Preserve addresses, account prompts and all other protected text checks.
-    rows = [dict(row, text=re.sub(r"(?<![\w.+-])@(?![\w.-]{2})", "", row["text"])) for row in rows]
     labels = VmosLabels(image, rows)
     if cue == "difficulty":
         # A red cost can look like another valid number in a full-page read.
@@ -430,6 +427,8 @@ class VmosVisit(CloudVisit):
         if not all(tag.owns(f.image) for f in (frame, follow)):
             raise UnsafeMenu("選單或角色已改變。")
         if read(follow.image) != page:
+            if self.enrol is None:
+                self._unresolved_menu(follow, "menu_changed")
             raise Unrecognized("選單或角色已改變。")
         self.rental.update()
         self.tap(follow, HOME)
@@ -499,12 +498,40 @@ class VmosVisit(CloudVisit):
         if first:
             self.update("已核對 VMOS 專屬角色首頁。", phase="login")
 
+    def _unresolved_menu(self, frame, reason):
+        """Before any input, a verified game menu can end just this job."""
+        image = self._menu_preview(frame)
+        if log := getattr(getattr(self, "runner", None), "screen_log", None):
+            log.failure("return_home", reason, image=image)
+        if image is not None:
+            raise NavigationIncomplete("未能核對先前的活動選單，沒有操作。")
+        raise Unrecognized("未能核對先前的遊戲畫面，沒有操作。")
+
+    def _resume_event(self, first):
+        # A prior event page is gameplay. Advice can request one fresh local read.
+        from .vmos_unknown import consult
+        self.pause(.4)
+        follow = self.capture()
+        log = getattr(getattr(self, "runner", None), "screen_log", None)
+        decision = consult(self.phone, follow, self.identity, log, phase="return_home",
+                           previous=first.image, elapsed_ms=round(1000 * (follow.captured - first.captured)))
+        if decision == "unknown":
+            self._unresolved_menu(follow, "menu_unverified")
+        if decision != "wait":
+            raise UnsafeMenu("未能核對先前的活動選單，沒有操作。")
+        fresh = self.capture()
+        if not seen(fresh.image, "home") and not self.return_from_menu(fresh):
+            self._unresolved_menu(fresh, "menu_unverified")
+
     def login(self):
         self.pause(2)
         first = self.capture()
         if not seen(first.image, "home"):
             if not self.return_from_menu(first):
-                self.advance()
+                if self.identity and _event_footer(first.image):
+                    self._resume_event(first)
+                else:
+                    self.advance()
             first = None
         _, _, fresh = self.home_pair(first)
         self.remember(fresh)
@@ -548,18 +575,17 @@ class VmosVisit(CloudVisit):
         self.pause(.35)
         follow, labels = self.screen()
         verify_page(follow)
+        self.note_menu_frame(follow, labels, stage)
         current = labels.event(jp, until, jp + until)
         if current != menu or datetime.fromisoformat(until) <= datetime.now(timezone.utc):
             # No entry tap has been attempted. Only a separately verified Home
             # action is safe when the same event's control has moved or vanished.
             if ((current and current.cue == stage) or
                     (stage == "collab" and labels.event_page(stage, jp))):
-                self.note_menu_frame(follow, labels, stage)
                 self._scan_failure("menu_changed")
                 self.return_from_event(follow, labels, stage, jp)
                 self.scan_home = True
             raise Unrecognized("選單已變更，沒有繼續操作。")
-        self.note_menu_frame(follow, labels, stage)
         self.note(follow, stage, (menu.action, *menu.target))
         self.stable()
         self.tap(follow, current.target)
@@ -575,10 +601,8 @@ class VmosVisit(CloudVisit):
             if not _event_footer(f.image):
                 return False
             page = page or _event_labels(f.image, recognize(f.image), cue)
-            if not page.event_page(cue, context):
-                return False
             self.note_menu_frame(f, page, cue)
-            return True
+            return page.event_page(cue, context)
 
         if not verified(frame, labels):
             raise Unrecognized("未能核對活動選單或首頁按鈕。")

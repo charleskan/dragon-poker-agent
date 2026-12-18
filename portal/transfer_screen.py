@@ -301,7 +301,7 @@ def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
         return BLOCKED
     if image is not None:
         try:
-            menu = Labels(image, rows)
+            menu = Labels(image, rows, transfer=True)
             if menu.home():
                 return Page("home")
             login = menu.login()

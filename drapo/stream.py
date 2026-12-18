@@ -304,18 +304,18 @@ def _failure_image(frame, cue, identity, verified_battle):
         return None
     if safe is None or isinstance(safe, str):
         return None
-    # Keep only the board or central menu. Exclude heads-up notifications,
-    # the player's HUD and the bottom input area on menus.
-    safe[:312] = 0
-    safe[1152 if cue in ('hand', 'results') else 680:] = 0
-    return safe
+    # Admin diagnostics need the complete failed frame. The model and live
+    # preview keep their own masked copies.
+    return view.copy()
 
 
-def _record_failure(log, reason, phase, frame, cue, identity, verified_battle):
+def _record_failure(phone, log, reason, phase, frame, cue, identity, verified_battle):
     image = None
     if frame is not None:
         try:
-            image = _failure_image(frame, cue, identity, verified_battle)
+            from portal.vmos_unknown import game_visible
+            if game_visible(phone):
+                image = _failure_image(frame, cue, identity, verified_battle)
         except Exception:
             pass  # An incomplete review permits only the reason.
     log.failure(phase, reason, image=image)
@@ -350,7 +350,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                   if learning and args.execute and identity is not None else None)
     live_frame = (getattr(args, 'live_frame', None)
                   if learning and args.execute and identity is not None else None)
-    preview_verified = False
+    owned_departure = False
     first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
@@ -439,7 +439,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 past_drops+=latest.dropped
                 latest=renewed
                 number=last_frame=0
-                preview_verified = False
+                owned_departure = False
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     learning.reset()
@@ -871,12 +871,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     args.snapshot(page[0],frame.image)
                 seq=await guarded_input(phone,info['action'],frame)
                 # Reuse only the final confirmed frame after the input acknowledgement.
-                # A hand has no home nameplate. Require this stream's owned departure.
-                if live_frame is not None and runs.steps and not stop.is_set():
+                # A hand has no nameplate. Verify departure for diagnostics even
+                # when the live preview is disabled.
+                if (screen_log is not None or live_frame is not None) and runs.steps and not stop.is_set():
                     try:
                         if page and page[0] == runs.confirm:
-                            preview_verified = runs.home_verified and identity.owns(frame.image)
-                        elif (preview_verified and runs.home_verified and runs.in_battle
+                            owned_departure = runs.home_verified and identity.owns(frame.image)
+                        elif (live_frame is not None and owned_departure and runs.home_verified and runs.in_battle
                               and runs.started == runs.finished + 1 and not runs.returning):
                             if board and not victory and len(board.enabled) == 4:
                                 live_frame(frame.image, last_frame, 'battle')
@@ -884,7 +885,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 live_frame(frame.image, last_frame, 'results')
                     except Exception:
                         # Preview failure must not interrupt or replay an acknowledged gesture.
-                        preview_verified = False
+                        owned_departure = False
                         live_frame = None
                 if learning and page:
                     learning.acknowledge(page)
@@ -931,9 +932,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         current = None
                     cue = sample.cue if current else None
                     phase = _failure_phase(runs, reason, cue, victory)
-                    verified_battle = (preview_verified and runs.in_battle and not victory
+                    verified_battle = (owned_departure and runs.in_battle and not victory
                                        and runs.started == runs.finished + 1 and not runs.returning)
-                    await asyncio.to_thread(_record_failure, screen_log, reason, phase, current, cue, identity,
+                    await asyncio.to_thread(_record_failure, phone, screen_log, reason, phase, current, cue, identity,
                                             verified_battle)
             except Exception:
                 pass  # Diagnostics cannot replace the stop reason or the original exception.

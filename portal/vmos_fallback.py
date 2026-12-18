@@ -116,7 +116,7 @@ def _ground(action, point, rows):
 
 
 def decide(visit, frame, *, before_transfer=False):
-    """Never send input, replay a proposal or log OCR text, secrets or unmasked frames."""
+    """Login and transfer diagnostics contain only decisions, never screenshots."""
     from drapo.jev_engine import model_image
     from drapo.vision_agent import MODEL
 
@@ -136,7 +136,7 @@ def decide(visit, frame, *, before_transfer=False):
         safe = model_image(frame.image)
         safe[-24:] = 0
         if log is not None:
-            log.unknown(stage, image=safe)
+            log.unknown(stage, image=None)
         reason = "cancelled"
         visit.check()
         _require(0 <= monotonic() - frame.captured <= 8)

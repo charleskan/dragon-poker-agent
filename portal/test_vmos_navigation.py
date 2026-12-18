@@ -14,6 +14,7 @@ from .cloud_visit import CloudVisit
 from .menus import Menu, UnsafeMenu
 from .test_event_scan import banner
 from .vmos_panels import feature
+from .vmos_route import NavigationIncomplete
 from .vmos_visit import VmosVisit, event_menu
 
 
@@ -129,7 +130,8 @@ class V08Navigation(SimpleTestCase):
             self.assertFalse(visit.activities["keys"])
             self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
             visit.memory.inspect.assert_not_called()
-            visit._menu_preview.assert_not_called()
+            visit._menu_preview.assert_called_once()
+            self.assertEqual(visit._menu_preview.call_args.args[0].seq, 5)
 
     def test_stale_banner_or_detail_without_a_verified_banner_cannot_move(self):
         self.ocr.side_effect = [list(banner("魔法祭")), [row("魔法祭", y=145), row("ダンジョンへ", 155, 490, 230)]]
@@ -305,6 +307,56 @@ class V08Navigation(SimpleTestCase):
             event_menu(screen())
         self.ocr.side_effect = Unrecognized("timeout")
         self.assertIsNone(event_menu(screen()))
+
+    def test_interrupted_menu_noise_on_both_frames_does_not_prevent_return(self):
+        self.ocr.side_effect = [[row("チャレンジダンジョン"), dict(row(noise), confidence=.01)]
+                                for noise in ("p@", "@abc")]
+        visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
+        visit.login()
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
+
+    def test_interrupted_page_change_keeps_only_the_current_game_frame(self):
+        self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
+        visit = self.visit(screen(), screen(banner=184))
+        visit.runner = Mock()
+        visit.phone.cmd = Mock(return_value=b"mInputShown=false")
+        with patch("portal.cloud_visit.recognize", return_value=[row("@abc")]), self.assertRaises(NavigationIncomplete):
+            visit.login()
+        failure = visit.runner.screen_log.failure
+        failure.assert_called_once()
+        self.assertEqual(failure.call_args.args, ("return_home", "menu_changed"))
+        self.assertEqual(failure.call_args.kwargs["image"][600, 0, 0], 184)
+        self.assertFalse(visit.phone.actions)
+
+    def test_unknown_event_before_home_uses_only_passive_advice_and_one_fresh_read(self):
+        self.ocr.return_value = [row("???")]
+        visit = self.visit(screen(), screen(banner=100), screen(banner=140))
+        visit.runner = Mock()
+        visit.phone.cmd = Mock(return_value=b"mInputShown=false")
+        with (patch("portal.vmos_unknown.recognize", return_value=[row("p@")]),
+              patch("portal.cloud_visit.recognize", return_value=[row("@abc")]),
+              patch("portal.vmos_unknown.observe_menu", return_value="stable") as observe,
+              patch("portal.vmos_fallback.decide") as login,
+              self.assertRaises(NavigationIncomplete)):
+            visit.login()
+        login.assert_not_called()
+        observe.assert_called_once()
+        self.assertFalse(observe.call_args.args[1][:71, :137].any())
+        self.assertEqual(visit.runner.screen_log.unknown.call_args.kwargs["image"][600, 0, 0], 100)
+        self.assertEqual(visit.runner.screen_log.failure.call_args.kwargs["image"][600, 0, 0], 140)
+        self.assertFalse(visit.phone.actions)
+
+    def test_payment_in_interrupted_event_history_cannot_release_the_device_or_send_an_image(self):
+        self.ocr.return_value = [row("???")]
+        visit = self.visit(screen(), screen(banner=100))
+        visit.runner = Mock()
+        visit.phone.cmd = Mock(return_value=b"mInputShown=false")
+        with (patch("portal.vmos_unknown.recognize", return_value=[row("竜石を1個消費しますか")]),
+              patch("portal.vmos_unknown.observe_menu") as observe, self.assertRaises(UnsafeMenu)):
+            visit.login()
+        visit.runner.screen_log.unknown.assert_called_once_with("return_home", image=None)
+        observe.assert_not_called()
+        self.assertFalse(visit.phone.actions)
 
     def test_recovery_requires_two_matching_pages_before_returning_home(self):
         visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))

@@ -95,7 +95,11 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertFalse(actions)
         self.assertFalse(image[:71, :137].any())
         self.assertTrue(image[310:350].any())
-        self.log.unknown.assert_called_once_with("menu", image=image)
+        self.log.unknown.assert_called_once()
+        self.assertEqual(self.log.unknown.call_args.args, ("menu",))
+        saved = self.log.unknown.call_args.kwargs["image"]
+        self.assertTrue(saved[:71, :137].all())
+        self.assertFalse(np.shares_memory(saved, image))
         self.phone.act.assert_not_called()
 
     def test_stop_or_unexpected_advice_cannot_authorize_input(self):

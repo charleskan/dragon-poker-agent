@@ -1,4 +1,4 @@
-"""Unknown VMOS screens. Only pre-masked public frames may enter this module."""
+"""Admin diagnostics for VMOS. Callers check gameplay ownership and content before passing pixels."""
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -11,9 +11,9 @@ from .models import Job, ScreenIncident, Tenant
 IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
-PHASES = frozenset(("transfer", "login", "download", "home", "everyone", "areas", "stage",
-                    "confirm", "battle", "results", "return", "menu", "sync", "events", "unknown",
-                    "event_list", "collab", "difficulty", "return_home"))
+IMAGE_PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
+                          "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home"))
+PHASES = IMAGE_PHASES | {"transfer", "login", "download", "unknown"}
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
 ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan"))
 OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed"))
@@ -64,7 +64,7 @@ def purge_expired():
         screenshot__isnull=False, created__lte=timezone.now() - IMAGE_TTL).update(screenshot=None)
 
 
-def _public_preview(image):
+def _game_preview(image):
     if image is None:
         return None, None
     # These dependencies are only required by the worker. The web projection
@@ -76,10 +76,6 @@ def _public_preview(image):
             or image.shape not in ((1200, 540, 3), (1600, 720, 3), (2400, 1080, 3))):
         return None, None
     preview = cv.resize(image, (540, 1200), interpolation=cv.INTER_AREA)
-    # Hide the system bars and character strip even on an already masked frame.
-    preview[:35] = 0
-    preview[:71, :137] = 0
-    preview[-24:] = 0
     return preview, cv.resize(preview, (27, 60), interpolation=cv.INTER_AREA)
 
 
@@ -134,7 +130,7 @@ class ScreenLog:
         # A withheld observation has no pixels to compare. Consecutive withheld
         # frames in the same phase still count as one episode.
         normalized = normalize_phase(phase)
-        preview, signature = _public_preview(image if type(phase) is str and normalized == phase else None)
+        preview, signature = _game_preview(image if normalized in IMAGE_PHASES else None)
         if self._incident and self._phase == normalized and _similar(self._signature, signature):
             return
         data = _jpeg(preview)
@@ -154,8 +150,7 @@ class ScreenLog:
         try:
             # Withheld observations must not inherit pixels from a previous
             # failure in the same phase. unknown() merges matching frames.
-            if phase not in {"menu", "everyone", "areas", "stage", "confirm", "battle", "results",
-                             "return", "event_list", "collab", "difficulty", "return_home", "sync"}:
+            if reason in ("protected", "session_conflict", "login_unavailable"):
                 image = None
             self.unknown(phase, image)
             self.decision(model="local", action="stop", outcome="failed", reason=reason, called=False)

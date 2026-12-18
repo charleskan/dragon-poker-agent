@@ -49,15 +49,15 @@ class ScreenLogTests(TestCase):
         visit.note_menu_frame(Frame(self.public, PACKAGE, 1080, 2400, 5), labels, visit.scan_stage)
         return visit
 
-    def test_partial_scan_saves_the_current_masked_menu_for_its_job(self):
+    def test_partial_scan_saves_the_current_full_menu_for_its_job(self):
         visit = self.event_visit()
         with patch("portal.vmos_visit._event_footer", return_value=True):
             visit._scan_failure("menu_changed")
         row = self.job.screen_incidents.get()
         self.assertEqual((row.phase, row.attempts, row.decisions[0]["reason"]), ("event_list", 0, "menu_changed"))
         image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
-        self.assertLess(image[:110].max(), 8)
-        self.assertLess(image[-110:].max(), 8)
+        self.assertGreater(image[:110].min(), 170)
+        self.assertGreater(image[-110:].min(), 170)
         self.assertGreater(image[560:620].std(), 20)
         self.assertEqual(self.public[0, 0].tolist(), [180, 180, 180])
         visit.phone.act.assert_not_called()
@@ -83,22 +83,41 @@ class ScreenLogTests(TestCase):
                 self.assertIsNotNone(previous.screenshot)
                 self.assertEqual(previous.decisions, [])
 
-    def test_local_failure_withholds_login_and_diagnostic_errors_do_not_escape(self):
-        self.log.failure("login", "protected", self.public)
+    def test_only_gameplay_phases_accept_images(self):
+        for phase in ("login", "transfer", "download", "unknown", "payment", "invalid"):
+            with self.subTest(phase=phase):
+                self.log.known()
+                self.log.unknown(phase, self.public)
+                self.assertIsNone(self.job.screen_incidents.first().screenshot)
+                self.log.failure(phase, "menu_unverified", self.public)
+                row = self.job.screen_incidents.first()
+                self.assertIsNone(row.screenshot)
+                self.assertEqual(row.decisions[0]["reason"], "menu_unverified")
+
+    def test_local_protection_withholds_pixels_even_in_game_and_diagnostic_errors_do_not_escape(self):
+        self.log.failure("home", "protected", self.public)
         self.assertIsNone(self.job.screen_incidents.get().screenshot)
         with patch.object(self.log, "unknown", side_effect=RuntimeError("sensitive")):
             self.log.failure("battle", "stream_error")
         self.assertEqual(self.job.screen_incidents.count(), 1)
         self.assertTrue(self.log.failed)
 
+    def test_model_stop_keeps_the_locally_checked_frame_for_review(self):
+        self.log.unknown("menu", self.public)
+        self.log.decision(model=MODEL, action="stop", outcome="stopped", reason="risk")
+        row = self.job.screen_incidents.get()
+        self.assertIsNotNone(row.screenshot)
+        self.assertEqual(row.decisions[0]["reason"], "risk")
+
     def test_first_frame_survives_similar_observations_and_execution_confirmation(self):
-        self.log.unknown("login", self.public)
+        self.log.unknown("home", self.public)
         initial = self.job.screen_incidents.get()
+        self.assertIsNotNone(initial.screenshot)
         self.assertEqual((initial.attempts, initial.decisions), (0, []))
         self.log.decision(model=MODEL, action="notice", outcome="proposed", confidence=.975, elapsed_ms=205)
         variant = self.public.copy()
         variant[300:320, 200:260] = 20
-        self.log.unknown("login", variant)
+        self.log.unknown("home", variant)
         self.log.decision(model=MODEL, action="notice", outcome="executed", called=False)
         row = self.job.screen_incidents.get()
         self.assertEqual((row.pk, row.screenshot), (initial.pk, initial.screenshot))
@@ -122,28 +141,28 @@ class ScreenLogTests(TestCase):
                          ["battle", "battle", "results", "results"])
         self.assertEqual(self.job.screen_incidents.aggregate(n=Sum("attempts"))["n"], 0)
 
-    def test_valid_viewports_yield_readable_masked_jpeg_without_modifying_source(self):
+    def test_valid_viewports_yield_readable_full_jpeg_without_modifying_source(self):
         for size in ((540, 1200), (720, 1600), (1080, 2400)):
             with self.subTest(size=size):
                 original = cv.resize(self.public, size)
                 self.log.known()
-                self.log.unknown("transfer", original)
+                self.log.unknown("battle", original)
                 data = self.job.screen_incidents.first().screenshot
                 self.assertLessEqual(len(data), MAX_IMAGE_BYTES)
                 self.assertEqual(bytes(data[:3]), b"\xff\xd8\xff")
                 restored = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
                 self.assertEqual(restored.shape, (1200, 540, 3))
                 self.assertEqual(original[0, 0].tolist(), [180, 180, 180])
-                self.assertLess(restored[:30].max(), 8)
-                self.assertLess(restored[:64, :124].max(), 8)
-                self.assertLess(restored[-16:].max(), 8)
+                self.assertGreater(restored[:30].min(), 170)
+                self.assertGreater(restored[:64, :124].min(), 170)
+                self.assertGreater(restored[-16:].min(), 170)
                 self.assertGreater(restored[560:620].std(), 20)
 
     def test_withheld_or_invalid_image_never_copies_pixels_or_private_text(self):
-        self.log.unknown("login")
-        self.log.unknown("login", np.zeros((1200, 540, 4), np.uint8))
-        self.log.unknown("login", self.public.astype(float))
-        self.log.unknown("login", b"private")
+        self.log.unknown("menu")
+        self.log.unknown("menu", np.zeros((1200, 540, 4), np.uint8))
+        self.log.unknown("menu", self.public.astype(float))
+        self.log.unknown("menu", b"private")
         self.log.decision(model="private", action={"private": True}, outcome=["private"],
                           confidence=float("nan"), elapsed_ms=-1, reason="private", called=False)
         row = self.job.screen_incidents.get()
@@ -160,21 +179,21 @@ class ScreenLogTests(TestCase):
 
     def test_execution_and_tenant_checks_fence_late_workers(self):
         for execution in ("", None, "other"):
-            ScreenLog(self.job.pk, execution).unknown("login", self.public)
+            ScreenLog(self.job.pk, execution).unknown("home", self.public)
         with override_settings(CLOUD=False):
-            self.log.unknown("login", self.public)
+            self.log.unknown("home", self.public)
         for changes in (dict(provider="clousd"), dict(enabled=False), dict(handover={"removing": True})):
             Tenant.objects.filter(pk=self.t.pk).update(**changes)
-            self.log.unknown("login", self.public)
+            self.log.unknown("home", self.public)
             self.t.save()
         self.assertFalse(ScreenIncident.objects.exists())
-        self.log.unknown("login", self.public)
+        self.log.unknown("home", self.public)
         Job.objects.filter(pk=self.job.pk).update(execution="next")
         self.log.decision(model=MODEL, action="stop", outcome="stopped")
-        self.log.unknown("download", self.public)
+        self.log.unknown("battle", self.public)
         self.assertFalse(self.job.screen_incidents.get().decisions)
         Job.objects.filter(pk=self.job.pk).update(execution="cloud", active=False)
-        self.log.unknown("transfer", self.public)
+        self.log.unknown("menu", self.public)
         self.assertEqual(self.job.screen_incidents.count(), 1)
 
     @patch("portal.screen_log.MAX_IMAGES", 2)

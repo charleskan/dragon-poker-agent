@@ -791,6 +791,14 @@ class PoolTest(TestCase):
                 self.assertEqual(self.t.activities, verified)
                 self.assertFalse(self.t.pool["paused"])
 
+    def test_unrecognized_screen_is_not_reported_as_a_protected_prompt(self):
+        self.link(self.t)
+        job = self.fail_navigation("events", Unrecognized("未能核對畫面。"))
+        incident = job.screen_incidents.get()
+        self.assertEqual(incident.decisions[0]["reason"], "unknown_screen")
+        self.assertIsNone(incident.screenshot)
+        self.assertTrue(self.t.pool["paused"])
+
     def test_unconfirmed_event_input_pauses_management_even_on_a_verified_phone(self):
         from .menus import UnsafeMenu
         self.link(self.t)

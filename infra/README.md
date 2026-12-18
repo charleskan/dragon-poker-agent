@@ -100,7 +100,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 升級後，原有短期權杖須到「個人帳號 → MCP 連線」重新產生，並更新用戶端。每位管理員只有一枚有效權杖，不自動到期，登出不影響使用。手動撤銷、重發、帳號停用、失去管理權限或更改密碼都會令舊權杖失效。詳見[連線與撤銷權杖](../CONSOLE.md#連線與撤銷權杖)。
 
-只有管理員可使用 [MCP 唯讀工具](../portal/mcp_server.py)。用「紀錄 ID」作為工作 UUID，也可從 `get_progress(game_id)` 取得最近一筆 `job_id`。以 `get_job_log(job_id)` 查看該工作及截圖可用狀態。只有已遮罩且未過期的圖片才可經 `get_job_screenshot(job_id, incident_id)` 讀取，最長 7 天。無法安全截圖時只保留事件分類。詳見[紀錄 ID 查詢步驟](../CONSOLE.md#用紀錄-id-診斷工作)。
+只有管理員可使用 [MCP 唯讀工具](../portal/mcp_server.py)。用「紀錄 ID」作為工作 UUID，也可從 `get_progress(game_id)` 取得最近一筆 `job_id`。以 `get_job_log(job_id)` 查看該工作及截圖可用狀態。`get_job_screenshot(job_id, incident_id)` 可讀取未過期的完整遊戲截圖，可能顯示角色名稱和狀態列。每項工作最多保留最近 32 張，最長可查看 7 天。詳見[紀錄 ID 查詢步驟](../CONSOLE.md#用紀錄-id-診斷工作)。
 
 ## 選單如何學習
 

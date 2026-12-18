@@ -16,7 +16,7 @@ from .tests import FAST, STRONG, fixtures, send
 
 
 ORIGIN = "https://testserver"
-JPEG = b"\xff\xd8\xffmasked-frame\xff\xd9"
+JPEG = b"\xff\xd8\xffgame-frame\xff\xd9"
 IMAGE_DATA = b64encode(JPEG).decode("ascii")
 
 
@@ -146,6 +146,12 @@ class MCPDiagnostics(TransactionTestCase):
         for image in (None, b"PRIVATE", b"\xff\xd8\xff" + bytes(MAX_IMAGE_BYTES) + b"\xff\xd9"):
             row.update(created=now, screenshot=image)
             self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+
+    def test_historical_login_image_withheld_from_log_and_direct_lookup(self):
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(phase="login")
+        log = self.read("get_job_log", job_id=self.job_id)
+        self.assertFalse(log["incidents"][0]["has_image"])
+        self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
 
     def test_bounded_history_keeps_available_images(self):
         ScreenIncident.objects.bulk_create([ScreenIncident(job=self.job, phase="sync", decisions=[{}] * 18)

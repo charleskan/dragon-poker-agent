@@ -16,6 +16,14 @@ def dialog(*lines, buttons=(OK,), keyboard=False):
 
 
 class TransferCompletion(TestCase):
+    def test_only_the_transfer_reader_recognizes_the_title_control_and_rejects_addresses(self):
+        title = ("機種変更はこちら", 410, 1100)
+        rows = [dict(text=title[0], x=310, y=1090, w=200, h=20, confidence=.9)]
+        image = Mock()
+        self.assertEqual(classify([title], (), [title], False, image=image, rows=rows), Page("title", title[1:]))
+        rows.append(dict(rows[0], text="a@example.org", confidence=.1))
+        self.assertEqual(classify([title], (), [title], False, image=image, rows=rows).kind, "blocked")
+
     def test_affirmative_sentence_or_transfer_heading(self):
         for lines in (("機種変更完了",), ("機種変更", "完了"), ("ユーザー情報の変更が完了致しました。",),
                       ("引き継ぎが完了", "しました!"), ("引継ぎは完了いたしました。", "タイトルに戻ります。")):

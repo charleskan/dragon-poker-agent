@@ -11,10 +11,33 @@ import cv2 as cv
 from drapo.discovery import candidate, entry_point, listing
 from drapo.registration import Unrecognized, clean, title
 
+# Strict checks for the dedicated login/transfer flow only.
 UNSAFE = re.compile(
     r"購入|課金|お支払|チャージ|ガチャを|有償.*使|竜石.*(?:使|消費|回復)|コンティニュー|"
     r"パスワード|アカウント|引き継|引継|データ移行|認証|メール|ログインID|@|"
     r"google|apple.?id|password|sign.?in|buy.now|purchase|payment|checkout|https?://", re.I)
+# During gameplay, a player name, mail icon, shop shortcut or currency
+# balance is not a dialog. Keep explicit credential and spending prompts
+# even if OCR scores them poorly. Short labels need normal menu confidence.
+_GAME_PROMPT = re.compile(
+    r"パス(?:ワード|キー)|機種変更|引き?継|データ(?:移行|連携)|ログイン(?:ID|する|して|画面)|ログアウト|ログイン中|ユーザー?ID|"
+    r"メールアドレス|認証コード|アカウント(?:選択|削除|設定)|他の端末|別の端末|他のデバイス|同時ログイン|"
+    r"竜石を?購入|購入(?:する|します|確認|手続)|支払|決済|ガチャを|有償(?:竜石)?を?使|"
+    r"竜石(?:を|で)?(?:[0-9]+個?を?)?(?:使|消費|回復)|コンティニュー|"
+    r"pass(?:word|key|code)|sign.?in|loginid|buy.?now|purchase|payment|checkout", re.I)
+_GAME_CONTROL = re.compile(
+    r"購入|課金|チャージ|ログイン|アカウント|認証|"
+    r"リセット|削除|消去|退会|初期化|login|account|delete", re.I)
+
+
+def protected_game(rows):
+    """Veto account and payment UI without treating arbitrary OCR as a credential."""
+    labels = [clean(row["text"]) for row in rows]
+    return bool(_GAME_PROMPT.search("".join(labels)) or any(
+        row.get("confidence", 1) >= .5 and _GAME_CONTROL.fullmatch(label)
+        for row, label in zip(rows, labels)))
+
+
 HOME = (0, 902, 540, 78)
 NAV = (0, 1081, 300, 65)
 MENU = (10, 739, 188, 71)
@@ -62,10 +85,11 @@ class Menu:
 
 
 class Labels:
-    def __init__(self, image, rows):
+    def __init__(self, image, rows, *, transfer=False):
         self.image = image
         self.rows = rows
-        if any(UNSAFE.search(clean(r["text"])) for r in rows):
+        blocked = any(UNSAFE.search(clean(r["text"])) for r in rows) if transfer else protected_game(rows)
+        if blocked:
             raise UnsafeMenu("畫面可能涉及帳戶或付款，已停止辨認。")
         self.clear = [r for r in rows if r["confidence"] >= .5]
         self.ambiguous = False

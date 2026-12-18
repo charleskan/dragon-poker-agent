@@ -489,8 +489,11 @@ class Runner(Panel):
                         self.set_device("unknown", self.device.get("balance"))
                     return ("stopped" if self.stop.is_set() else "incomplete"), str(err)
                 except Unrecognized as err:
+                    from .menus import UnsafeMenu
                     from .vmos_route import NavigationIncomplete
-                    self._failure("menu_unverified" if isinstance(err, NavigationIncomplete) else "protected")
+                    # A failed local read alone does not establish an account or payment prompt.
+                    self._failure("menu_unverified" if isinstance(err, NavigationIncomplete) else
+                                  "protected" if isinstance(err, UnsafeMenu) else "unknown_screen")
                     safe_menu = (isinstance(err, NavigationIncomplete)
                                  and self.current["phase"] == "off" and getattr(self, "pool_closed", False))
                     if t.pool and not self.stop.is_set() and not safe_menu:

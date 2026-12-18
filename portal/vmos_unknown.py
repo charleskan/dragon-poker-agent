@@ -7,10 +7,18 @@ from drapo.jev import JevError
 from drapo.jev_engine import model_image
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.vision_agent import MODEL
-from .menus import normalize, UNSAFE
-from .transfer_screen import rectangles, CONTEXT, DENIED, UNSAFE as ACCOUNT
-from .vmos_fallback import choose, _RISK, _LOADING
+from .menus import normalize, protected_game
+from .transfer_screen import rectangles
+from .vmos_fallback import choose, _LOADING
 from .vmos_observer import observe_menu
+from .vmos_panels import seen
+
+
+def game_visible(phone):
+    """Check foreground and keyboard without requesting another screenshot."""
+    phone.check_game()
+    shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
+    return bool(shown) and all(value == b"false" for value in shown)
 
 
 def _public(image, identity):
@@ -20,12 +28,13 @@ def _public(image, identity):
 
 def _public_content(image):
     """Check a normalized frame only after the caller has established ownership."""
-    if rectangles(image):
+    if rectangles(image) or seen(image, "title") or seen(image, "download"):
         return None
     # Inspect only on device. No label text is a prompt, trace or screenshot caption.
-    text = "".join(clean(row["text"]) for row in recognize(image))
-    if any(pattern.search(text) for pattern in (UNSAFE, ACCOUNT, CONTEXT, DENIED, _RISK)):
+    rows = recognize(image)
+    if protected_game(rows):
         return None
+    text = "".join(clean(row["text"]) for row in rows)
     if _LOADING.search(text) or image.std() < 3:
         return "loading"
     safe = model_image(image)
@@ -39,16 +48,14 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
         return "stop"
     safe = prior = None
     try:
-        if frame.package == PACKAGE and identity:
+        if (frame.package == PACKAGE and identity and phase not in ("login", "transfer", "download")
+                and game_visible(phone)):
+            safe = _public(frame.image, identity)
+            if safe is not None and previous is not None:
+                prior = _public(previous, identity)
+                if prior is None:
+                    safe = None
             phone.check_game()
-            shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
-            if shown and all(value == b"false" for value in shown):
-                safe = _public(frame.image, identity)
-                if safe is not None and previous is not None:
-                    prior = _public(previous, identity)
-                    if prior is None:
-                        safe = None
-                phone.check_game()
     except Unrecognized:
         # A local OCR failure is not evidence of an account conflict.
         screen_log.unknown(phase)
@@ -59,7 +66,9 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
     if isinstance(safe, str):
         screen_log.known()
         return "wait"
-    screen_log.unknown(phase, image=safe)
+    # Retain the checked gameplay frame for the administrator. Only the masked
+    # copies above may reach the external observer or model.
+    screen_log.unknown(phase, image=frame.image if safe is not None else None)
     if safe is None:
         screen_log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)
         return "stop"

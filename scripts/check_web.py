@@ -150,7 +150,7 @@ def seed_incidents(tenant, actor):
     ])
     latest = Job.objects.create(tenant=tenant, actor=actor, action="sync", active=False, result="success")
     notice = dict(wait, action="notice", outcome="executed", confidence=.94, elapsed_ms=472, reason="")
-    ScreenIncident.objects.create(job=latest, phase="login", attempts=2,
+    ScreenIncident.objects.create(job=latest, phase="home", attempts=2,
                                   decisions=[wait, notice], screenshot=portrait())
 
 

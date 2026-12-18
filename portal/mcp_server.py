@@ -222,7 +222,8 @@ def tools():
 
     @service.get("/jobs/{job_id}/incidents/{incident_id}", operation_id="get_job_screenshot")
     def screenshot(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
-        """Read one retained, masked incident image using its job_id and incident_id from get_job_log."""
+        """Read a retained gameplay screenshot using job_id and incident_id from get_job_log.
+        The image may include the player name and status bar."""
         close_old_connections()
         try:
             rows = _incidents(_jobs(request, job_id)).filter(_has_image(), pk=incident_id)

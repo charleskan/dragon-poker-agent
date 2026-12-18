@@ -41,15 +41,22 @@ class EventReader(SimpleTestCase):
         self.assertEqual(item["status"], "special")
 
     def test_icon_noise_cannot_suppress_a_visible_list_or_bypass_an_account_prompt(self):
-        for icon in ("@", "@o", "x)@&"):
-            labels = _event_labels(self.image, [text(icon, 74, 673), *banner("夏祭り")], "event_list")
+        for icon in ("@", "@o", "x)@&", "p@", "@abc", "name@example.org", "メール", "竜石", "ショップ",
+                     "スキルチャージ", "無課金", "ログインボーナス"):
+            labels = _event_labels(self.image, [text(icon, 74, 64), *banner("夏祭り")], "event_list")
             self.assertTrue(labels.event_page("event_list", ""))
-        for message in ("name@example.org", "パスワード", "購入", "ログインID"):
+        shop = _event_labels(self.image, [text("ショップ", 74, 673), *banner("夏祭り")], "event_list")
+        self.assertFalse(shop.event_page("event_list", ""))
+        for message in ("パスワード", "購入", "ログインID", "機種変更", "引き継ぎ", "支払い", "竜石を消費",
+                        "竜石を1個消費しますか", "竜石を1個使ってSTPを回復", "竜石で回復"):
             with self.assertRaises(UnsafeMenu):
                 _event_labels(self.image, [text(message, 85, 320)], "event_list")
         self.footer.return_value = False
-        with self.assertRaises(UnsafeMenu):
-            _event_labels(self.image, [text("@", 53, 720)], "event_list")
+        rows = [text("@", 53, 720), dict(text("購入", 10, 500), confidence=.1)]
+        self.assertEqual(_event_labels(self.image, rows, "event_list").clear, rows[:1])
+        for words in (("購入", "しますか"), ("パス", "ワード"), ("機種", "変更")):
+            with self.assertRaises(UnsafeMenu):
+                _event_labels(self.image, [dict(text(word, 85, 320), confidence=.1) for word in words], "event_list")
 
     def test_raw_full_screen_cost_cannot_unlock_a_tier_even_if_plausible(self):
         raw = [text("夏祭り【上級】", 277, 399), text("STP最大50消費全3戦", 280, 448)]

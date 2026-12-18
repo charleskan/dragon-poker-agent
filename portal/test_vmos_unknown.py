@@ -32,13 +32,43 @@ class PassiveUnknown(SimpleTestCase):
             self.assertEqual(phase, "sync")
             self.assertEqual(actions, set())
             self.log.unknown.assert_called_once()
-            self.assertIs(self.log.unknown.call_args.kwargs["image"], safe)
+            saved = self.log.unknown.call_args.kwargs["image"]
+            self.assertIs(saved, self.image)
+            self.assertTrue(saved[:70, :136].all() and saved[-24:].all())
+            self.assertFalse(np.shares_memory(saved, safe))
             self.assertFalse(safe[:70, :136].any())
+            self.assertFalse(safe[-24:].any())
             self.assertEqual(safe[550, 200, 0], 20)
             return Decision("wait", .95, 0, None)
         self.agent.side_effect = model
         self.assertEqual(self.ask(), "wait")
         self.assertEqual(self.log.decision.call_args.kwargs["outcome"], "waiting")
+
+    def test_ocr_noise_does_not_hide_game_frame_or_expose_identity_to_observer(self):
+        self.local.side_effect = [[{"text": "p@", "confidence": .01}],
+                                  [{"text": "@abc", "confidence": .01}]]
+        with patch("portal.vmos_unknown.observe_menu", return_value="stable") as observer:
+            self.assertEqual(consult(self.phone, self.frame, self.identity, self.log,
+                                     previous=self.image.copy(), elapsed_ms=500), "wait")
+        self.log.unknown.assert_called_once_with("menu", image=self.image)
+        for image in observer.call_args.args:
+            self.assertFalse(image[:71, :137].any() or image[-24:].any())
+        self.agent.assert_not_called()
+        self.phone.act.assert_not_called()
+
+    def test_login_and_transfer_never_use_gameplay_advice(self):
+        for phase in ("login", "transfer", "download"):
+            self.assertEqual(consult(self.phone, self.frame, self.identity, self.log, phase), "stop")
+            self.log.unknown.assert_called_with(phase, image=None)
+        self.agent.assert_not_called()
+        self.phone.act.assert_not_called()
+
+    def test_title_on_a_gameplay_route_is_withheld_even_without_recognized_text(self):
+        with patch("portal.vmos_unknown.seen", side_effect=lambda image, cue: cue == "title"):
+            self.assertEqual(self.ask(), "stop")
+        self.local.assert_not_called()
+        self.log.unknown.assert_called_once_with("sync", image=None)
+        self.agent.assert_not_called()
 
     def test_risk_or_failure_ends_without_acting(self):
         self.agent.side_effect = [Decision("stop", .99, 0, None), VisionError("timeout", called=True)]
@@ -47,8 +77,10 @@ class PassiveUnknown(SimpleTestCase):
             self.assertEqual(self.log.decision.call_args.kwargs["reason"], reason)
 
     def test_protected_context_keeps_no_pixels(self):
-        self.local.return_value = [{"text": "パスワード"}]
-        self.assertEqual(self.ask(), "stop")
+        for text in ("パスワード", "竜石を購入", "機種変更"):
+            with self.subTest(text=text):
+                self.local.return_value = [{"text": text, "confidence": .99}]
+                self.assertEqual(self.ask(), "stop")
         self.local.return_value = []
         self.phone.cmd.return_value = b"mInputShown=true"
         self.assertEqual(self.ask(), "stop")

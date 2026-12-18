@@ -93,6 +93,13 @@ class ScreenApi(TestCase):
         self.assertEqual(self.admin.get(self.image).status_code, 404)
         self.assertEqual(self.admin.get(LIST).json(), dict(episodes=0, calls=0, next=None, incidents=[]))
 
+    def test_historical_non_gameplay_screens_are_not_exposed(self):
+        for phase in ("login", "transfer", "download", "unknown", "invalid"):
+            with self.subTest(phase=phase):
+                ScreenIncident.objects.update(phase=phase)
+                self.assertIsNone(self.admin.get(LIST).json()["incidents"][0]["image"])
+                self.assertEqual(self.admin.get(self.image).status_code, 404)
+
     def test_reject_invalid_queries_and_corrupt_images(self):
         for query in ("limit=0", "limit=51", "before=-1", "before=" + "9"*20, "limit=1&limit=2",
                       "before=", "job=bad", "screenshot=1"):

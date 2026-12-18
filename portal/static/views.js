@@ -158,7 +158,7 @@ function account(){
     ${button('password',u.needsPassword?'設定登入密碼':'更改密碼','key','wide')}
     ${isAdmin()?button('mcp','MCP 連線','link','wide'):''}
     ${button('logout','登出','logout','wide quiet')}
-    ${store.cloud&&!isAdmin()?'<p class="fine">需要協助辨認時，系統可能傳送已遮蓋角色名牌的遊戲畫面。畫面仍可能包含隊友名稱。</p>':''}
+    ${store.cloud&&!isAdmin()?'<p class="fine">外部模型收到的畫面會遮蓋角色名牌，仍可能顯示隊友名稱。發生異常時，管理員可查看包含角色名稱和狀態列的遊戲截圖，最多保留 7 日。</p>':''}
     <p class="fine">登出後，已啟動的工作仍會繼續。</p>`)
 }
 

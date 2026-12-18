@@ -16,6 +16,7 @@ from portal.test_preview_image import hand
 class FailureStreamTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.phone = Mock(path="/offline")
+        self.phone.cmd.return_value = b"mInputShown=false"
         self.phone.call.return_value = {"data": {"foreground": True}}
         self.events = []
         self.role = Mock()
@@ -58,7 +59,8 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
               patch("drapo.semantic.Journey", return_value=self.runs)):
             result = await process(self.phone, self, Frame(self.image, PACKAGE, 1080, 2400, 1), self.args, self.stop)
         self.assertEqual(result, 0)
-        self.phone.cmd.assert_not_called()
+        for request in self.phone.cmd.call_args_list:
+            self.assertEqual(request.args, ("shell", "dumpsys", "input_method"))
         self.phone.observe.assert_not_called()
         return [event["stopped"] for event in self.events if "stopped" in event]
 
@@ -68,11 +70,12 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         return self.log.failure.call_args.kwargs["image"]
 
     async def test_unreadable_stp_records_only_the_last_confirmed_frame(self):
+        self.ocr.return_value = [{"text": "p@", "confidence": .01}, {"text": "@abc", "confidence": .01}]
         self.assertEqual(await self.run_stream(), ["stp_unverified"])
         image = self.evidence("stage", "stp_unverified")
-        self.assertEqual(image.shape, self.image.shape)
-        self.assertEqual(image[355, 240, 0], self.number)
-        self.assertFalse(image[:312].any() or image[680:].any())
+        expected = self.image.copy()
+        expected[355, 240] = self.number
+        np.testing.assert_array_equal(image, expected)
         self.assertEqual(self.route.balance.call_count, 3)
         self.ocr.assert_called_once()
         self.phone.act.assert_not_called()
@@ -96,6 +99,12 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.assertIsNone(self.evidence("stage", "cost_changed"))
         self.ocr.assert_not_called()
 
+    async def test_visible_keyboard_withholds_the_entire_frame(self):
+        self.phone.cmd.return_value = b"mInputShown=true"
+        self.assertEqual(await self.run_stream(), ["stp_unverified"])
+        self.assertIsNone(self.evidence("stage", "stp_unverified"))
+        self.ocr.assert_not_called()
+
     async def test_input_field_vetoes_a_recognized_menu_before_ocr(self):
         self.image[433:469, 120:420] = 255
         self.assertEqual(await self.run_stream(), ["stp_unverified"])
@@ -103,7 +112,8 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.ocr.assert_not_called()
 
     async def test_prompt_veto_and_ocr_failure_retain_only_the_reason(self):
-        for response in ([{"text": "パスワード"}], [{"text": "課金"}], ValueError("private")):
+        for response in ([{"text": "パスワード"}], [{"text": "課金"}], [{"text": "機種変更"}],
+                         [{"text": "購入しますか？", "confidence": .95}], ValueError("private")):
             with self.subTest(response=response):
                 self.events.clear()
                 self.log.reset_mock()
@@ -121,11 +131,14 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.evidence("results", "clear_unverified"))
         self.phone.act.assert_not_called()
 
-    async def test_idle_hand_is_recorded_only_after_own_departure(self):
+    async def test_owned_hand_keeps_full_frame_even_with_live_preview_off(self):
+        self.args.live_frame = None
         self.runs.commit(("stage", {}))
         self.page = "depart"
         self.args.idle = 2
         battle = hand()
+        battle[50, 80] = (0, 150, 200)
+        battle[-10, 200] = (120, 80, 0)
 
         def accept(action, *, frame):
             self.image = battle
@@ -136,6 +149,8 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_stream(), ["no_recognized_action"])
         image = self.evidence("battle", "no_recognized_action")
         self.assertGreater(image.max(), 180)
+        np.testing.assert_array_equal(image[50, 80], battle[50, 80])
+        np.testing.assert_array_equal(image[-10, 200], battle[-10, 200])
         self.assertEqual(self.phone.act.call_count, 2)
 
     async def test_battle_without_owned_departure_does_not_record_hand(self):
