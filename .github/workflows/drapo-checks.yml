@@ -6,23 +6,45 @@ on:
         value: ${{ jobs.image.outputs.artifact_id }}
       image_id:
         value: ${{ jobs.image.outputs.image_id }}
+      route:
+        value: ${{ jobs.scope.outputs.route }}
+      base_sha:
+        value: ${{ jobs.scope.outputs.base_sha }}
+      manifest_digest:
+        value: ${{ jobs.image.outputs.manifest_digest }}
+      layer_key:
+        value: ${{ jobs.image.outputs.layer_key }}
   pull_request:
-    paths:
-      - "infra/**"
-      - "portal/**"
-      - "scripts/**"
-      - "drapo/**"
-      - "tests/**"
-      - "desktop/scenes.js"
-      - "model/**"
-      - "manage.py"
-      - "Dockerfile.cloud*"
-      - "requirements*.txt"
-      - ".github/workflows/drapo-*.yml"
 permissions:
   contents: read
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      base_sha: ${{ steps.baseline.outputs.base_sha }}
+      route: ${{ steps.classify.outputs.route }}
+      expected: ${{ steps.classify.outputs.expected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: baseline
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 infra/baseline.py
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || steps.baseline.outputs.base_sha }}
+        run: python3 infra/check_scope.py
   test:
+    needs: scope
+    if: fromJSON(needs.scope.outputs.expected).test == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -44,6 +66,8 @@ jobs:
           bash -n ci.sh
           python3 -m unittest discover -s tests
   app:
+    needs: scope
+    if: fromJSON(needs.scope.outputs.expected).app == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -66,12 +90,13 @@ jobs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - name: Test web, engine and worker with SQLite
         run: |
-          for asset in portal/static/*.js; do node --check "$asset"; done
           python manage.py makemigrations --check --dry-run
           python -m unittest discover -s tests
           python -m unittest discover -s scripts
           python manage.py test portal --noinput
   postgres:
+    needs: scope
+    if: fromJSON(needs.scope.outputs.expected).postgres == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -98,14 +123,21 @@ jobs:
           DRAPO_TEST_PASSWORD: isolated-ci-test
         run: python manage.py test portal --noinput
   browser:
+    needs: scope
+    if: fromJSON(needs.scope.outputs.expected).browser == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       PLAYWRIGHT_VERSION: "1.61.1"
     steps:
       - *checkout
+      - name: Check JavaScript syntax
+        run: for asset in portal/static/*.js desktop/scenes.js; do node --check "$asset"; done
       - *restore_pip
       - *install_python
+      - name: Test asset serving when the full SQLite suite is omitted
+        if: fromJSON(needs.scope.outputs.expected).app == 'skipped'
+        run: python manage.py test portal.test_api --noinput
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -123,12 +155,33 @@ jobs:
             "$browser/node_modules/.bin/playwright" install --only-shell chromium
           fi
           python -m scripts.check_web
+  required:
+    if: always()
+    needs: [scope, test, app, postgres, browser, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require the exact set of successes and intentional skips
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .scope.result == "success" and
+            all(.[]; .result == "success" or .result == "skipped") and
+            (.scope.outputs.route | IN("app", "infra", "skip")) and
+            .image.result == (if .scope.outputs.route == "skip" then "skipped" else "success" end) and
+            (map_values(.result) == (.scope.outputs.expected | fromjson))
+          ' <<< "$JOBS"
   image:
+    needs: scope
+    if: fromJSON(needs.scope.outputs.expected).image == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       image_id: ${{ steps.smoke.outputs.image_id }}
+      layer_key: ${{ steps.bundle.outputs.large_key }}
+      manifest_digest: ${{ steps.bundle.outputs.manifest_digest }}
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
@@ -141,7 +194,8 @@ jobs:
           file: Dockerfile.cloud
           platforms: linux/amd64
           tags: drapo-cloud:check
-          outputs: type=docker,dest=${{ runner.temp }}/drapo.tar
+          provenance: false
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/drapo.tar
           cache-from: type=gha,scope=drapo-cloud-amd64
           cache-to: type=gha,scope=drapo-cloud-amd64,mode=min,ignore-error=true
       - name: Test the deployment image locally
@@ -150,13 +204,33 @@ jobs:
           docker load -i "$RUNNER_TEMP/drapo.tar"
           bash infra/smoke.sh
           echo "image_id=$(docker image inspect --format '{{.Id}}' drapo-cloud:check)" >> "$GITHUB_OUTPUT"
-      - name: Pass the tested image to this deployment
+      - name: Bind the OCI manifest and layers to the smoke-tested Docker ID
+        id: bundle
+        env:
+          TESTED_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
+        run: |
+          mkdir "$RUNNER_TEMP/layout"
+          tar -xf "$RUNNER_TEMP/drapo.tar" -C "$RUNNER_TEMP/layout" index.json oci-layout blobs
+          python3 infra/layers.py prepare "$RUNNER_TEMP/layout" "$RUNNER_TEMP/bundle"
+      # A cache hit is only a hint. The publisher checks each omitted blob in Tokyo.
+      - name: Look for this exact set of published dependency layers
+        id: receipt
+        if: github.event_name == 'push' && github.run_attempt == '1'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .drapo-layer-receipt
+          key: drapo-tokyo-v1-${{ steps.bundle.outputs.large_key }}
+          lookup-only: true
+      - name: Omit previously published dependency blobs
+        if: steps.receipt.outputs.cache-hit == 'true'
+        run: mv "$RUNNER_TEMP/bundle/large" "$RUNNER_TEMP/omitted"
+      - name: Pass the verified OCI bundle to this deployment
         id: upload
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: drapo-image-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/drapo.tar
+          path: ${{ runner.temp }}/bundle
           if-no-files-found: error
           compression-level: 0
           retention-days: 1

@@ -14,7 +14,7 @@ from state import check_state, STATE
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "drapo-prod-12345"
-RELEASE = {"openrouter_version": 1, "lookup_version": 7}
+RELEASE = {"digest": "sha256:" + "a"*64, "openrouter_version": 1, "lookup_version": 7}
 
 
 def example():
@@ -108,6 +108,10 @@ class AutoApply(unittest.TestCase):
         with self.assertRaises(ValueError):
             review(plan, "one", NUMBER, RELEASE)
 
+    def test_reject_stale_image_even_when_both_services_agree(self):
+        with self.assertRaises(ValueError):
+            review(example(), "one", NUMBER, dict(RELEASE, digest="sha256:" + "b"*64))
+
     def test_code_binds_actual_changes_and_commit(self):
         plan = example()
         fingerprint = review(plan, "one", NUMBER, RELEASE)[0]
@@ -175,7 +179,7 @@ class AutoApply(unittest.TestCase):
                 shutil.copy(ROOT / filename, d)
             (d / "runtime").mkdir()
             (d / "state.py").write_text('import os; print(os.environ["TEST_STATE"])')
-            (d / "release.py").write_text('print(\'{"openrouter_version":1,"lookup_version":7}\')')
+            (d / "release.py").write_text(f"print({json.dumps(RELEASE)!r})")
             tf = d / "terraform"
             tf.write_text("""#!/bin/bash
 if [[ -f backend.tf ]]; then target=gcs; else target=local; fi
