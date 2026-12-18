@@ -11,16 +11,17 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements-clo
 RUN python -c "from urllib.request import urlopen; from pathlib import Path; Path('scrcpy-server').write_bytes(urlopen('https://github.com/Genymobile/scrcpy/releases/download/v3.3.3/scrcpy-server-v3.3.3', timeout=60).read())" \
     && echo '7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0  scrcpy-server' | sha256sum --check \
     && chmod 0444 scrcpy-server
-COPY drapo/*.py ./drapo/
-COPY portal/*.py ./portal/
-COPY portal/migrations/*.py ./portal/migrations/
-COPY portal/static/ ./portal/static/
-COPY scripts/farm.py scripts/dashboard.py scripts/play_session.py scripts/google_play.py ./scripts/
-COPY scripts/vmos_android.py scripts/vmos_clipboard.py ./scripts/
-COPY --chmod=0555 scripts/vmos_askpass ./scripts/
-COPY model/pve.npz model/skills.npz model/vmos_labels.json ./model/
-COPY desktop/scenes.js ./desktop/
-COPY manage.py ./
+# Let BuildKit reuse each app layer when its neighbours change.
+COPY --link drapo/*.py ./drapo/
+COPY --link portal/*.py ./portal/
+COPY --link portal/migrations/*.py ./portal/migrations/
+COPY --link portal/static/ ./portal/static/
+COPY --link scripts/farm.py scripts/dashboard.py scripts/play_session.py scripts/google_play.py ./scripts/
+COPY --link scripts/vmos_android.py scripts/vmos_clipboard.py ./scripts/
+COPY --link --chmod=0555 scripts/vmos_askpass ./scripts/
+COPY --link model/pve.npz model/skills.npz model/vmos_labels.json ./model/
+COPY --link desktop/scenes.js ./desktop/
+COPY --link manage.py ./
 USER 65532:65532
 RUN DRAPO_COMPONENT=worker DRAPO_ORIGIN=https://example.invalid DATABASE_URL=postgresql://test:test@example.invalid/unit \
     python manage.py check && test -r portal/migrations/__init__.py && test -r portal/migrations/0001_initial.py \
