@@ -178,6 +178,12 @@ jobs:
         env:
           STATE_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: bash ci.sh plan
+      - name: Verify unchanged production
+        if: steps.review.outputs.changed == 'false' && (github.event_name == 'push' || !inputs.preview_only)
+        working-directory: infra
+        env:
+          STATE_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: python3 deploy_app.py verify
 
   apply:
     needs: plan
