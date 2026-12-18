@@ -24,6 +24,19 @@ def _date_bands(image):
             yield x, y, width, h
 
 
+def banner_layout(image):
+    """Two centred lines of lettering under banners, without reading the text."""
+    lines = 0
+    for x, y, w, h in _date_bands(image):
+        # A solid separator has no gaps between glyphs.
+        ink = image[y:y+h, x:x+w].min(axis=2) >= 156
+        if not ink.any(axis=0).all():
+            lines += 1
+            if lines == 2:
+                return True
+    return False
+
+
 def _caption(image, y):
     # Some collaboration banners use red letters with a white outline.
     # Follow the line of text instead of assuming the banner never moves.

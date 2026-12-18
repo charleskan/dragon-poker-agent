@@ -1,6 +1,6 @@
 """Pre-navigation only. Synthetic frames and a mocked read-only advisor."""
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import numpy as np
 from django.test import SimpleTestCase
@@ -10,7 +10,7 @@ from drapo.jev import Decision
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from .cloud_vision import connect
-from .vmos_route import NavigationIncomplete, V08Route
+from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Route
 from .vmos_unknown import consult
 
 
@@ -42,6 +42,11 @@ class V08PreNavigationTests(SimpleTestCase):
 
     def prepare(self):
         self.route.prepare(self.phone, Mock(), self.stop)
+
+    @staticmethod
+    def acknowledge(action, *, frame, before_input):
+        before_input()
+        return {"seq": frame.seq + 1}
 
     def test_connect_attaches_the_job_screen_log(self):
         args = SimpleNamespace(identity=self.identity, screen_log=self.log, quest_entry=CATALOGUE["grass"])
@@ -130,9 +135,63 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.return_value = {"seq": 3}
         self.prepare()
         self.consult.assert_not_called()
-        self.phone.act.assert_called_once_with(HOME[1], frame=frames[1])
+        self.phone.act.assert_called_once_with(HOME[1], frame=frames[1], before_input=ANY)
         self.log.game.record.assert_not_called()
         self.log.game.miss.assert_not_called()
+
+    def slow_observations(self, frames):
+        source = iter(frames)
+
+        def observe():
+            self.clock += 12
+            return next(source)
+
+        self.phone.observe.side_effect = observe
+
+    def test_slow_matching_menu_frames_can_still_navigate(self):
+        frames = self.screens(HOME, HOME, STAGE, STAGE)
+        for frame, seq in zip(frames, (1, 2, 4, 5)):
+            frame.seq = seq
+        self.slow_observations(frames)
+        self.phone.act.side_effect = self.acknowledge
+        self.prepare()
+        self.phone.act.assert_called_once_with(HOME[1], frame=frames[1], before_input=ANY)
+        self.phone.check_game.assert_not_called()
+
+    def test_total_navigation_deadline_still_applies_to_a_fresh_frame(self):
+        frames = self.screens(HOME, EVERYONE, HOME, EVERYONE, HOME, EVERYONE, HOME, HOME)
+        self.slow_observations(frames)
+
+        def queued(action, *, frame, before_input):
+            # Eight captures and seven waits took 99.5s. Only the last frame is fresh.
+            self.clock += 1
+            before_input()
+            self.fail("gesture after the navigation deadline")
+
+        self.phone.act.side_effect = queued
+        with self.assertRaises(Unrecognized):
+            self.prepare()
+        self.phone.act.assert_called_once_with(HOME[1], frame=frames[-1], before_input=ANY)
+
+    def test_expiry_or_stop_inside_input_lock_prevents_gesture(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.screens(HOME, HOME)
+
+                def queued(action, *, frame, before_input):
+                    if cancel:
+                        self.stop.is_set.return_value = True
+                    else:
+                        self.clock += MENU_MAX_AGE + 1
+                    before_input()
+                    self.fail("outdated gesture reached the handset")
+
+                self.phone.act.side_effect = queued
+                with self.assertRaises(Unrecognized):
+                    self.prepare()
+                self.phone.act.assert_called_once()
+                self.phone.act.reset_mock()
+                self.log.game.record.assert_not_called()
 
     def test_verified_transitions_share_only_menu_and_gesture_names(self):
         scroll = ("scroll", dict(op="swipe", x=862, y=1890, x2=862, y2=638, ms=375))
@@ -142,7 +201,7 @@ class V08PreNavigationTests(SimpleTestCase):
             frame.seq = index + 1 + index // 2
         for frame in frames[6:8]:
             frame.image.fill(85)
-        self.phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
+        self.phone.act.side_effect = self.acknowledge
         self.prepare()
         self.assertEqual(self.log.game.record.call_args_list, [
             call("home", "dungeon", "everyone"), call("everyone", "everyone", "areas"),
@@ -153,7 +212,7 @@ class V08PreNavigationTests(SimpleTestCase):
 
     def test_unexpected_stable_return_to_home_counts_one_miss(self):
         self.screens(EVERYONE, EVERYONE, HOME, HOME, STAGE, STAGE)
-        self.phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
+        self.phone.act.side_effect = self.acknowledge
         self.prepare()
         self.log.game.miss.assert_called_once_with("everyone", "everyone")
         self.log.game.record.assert_not_called()
@@ -171,12 +230,13 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_stable_event_menu_returns_once_and_rechecks_home_before_dungeon(self):
-        frames = self.screens(None, None, HOME, HOME, STAGE, STAGE)
-        for frame, seq in zip(frames, (1, 2, 4, 5, 7, 8)):
+        frames = self.screens(None, None, None, HOME, HOME, STAGE, STAGE)
+        for frame, seq in zip(frames, (1, 2, 3, 5, 6, 8, 9)):
             frame.seq = seq
-        self.phone.act.side_effect = [{"seq": 3}, {"seq": 6}]
-        with patch("portal.vmos_visit.event_menu", return_value=("collab", "event", (44, 1145))):
+        self.phone.act.side_effect = self.acknowledge
+        with patch("portal.vmos_visit.event_menu", side_effect=["event_list", "collab", "collab"]):
             self.prepare()
+        self.assertIs(self.phone.act.call_args_list[0].kwargs["frame"], frames[2])
         self.assertEqual([c.args[0] for c in self.phone.act.call_args_list],
                          [dict(op="tap", x=88, y=2290), HOME[1]])
         self.log.game.record.assert_called_once_with("collab", "home", "home")

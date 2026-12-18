@@ -1,4 +1,5 @@
 """V08-specific recognition with the existing guarded stream and skill policy."""
+from functools import partial
 import time
 
 import cv2 as cv
@@ -14,6 +15,9 @@ from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
 from .vmos_tiers import FIRST_TIER, TIER_OFFSET, price_row
+
+
+MENU_MAX_AGE = 20
 
 
 class NavigationIncomplete(Unrecognized):
@@ -104,10 +108,17 @@ class V08Route(CloudRoute):
 
     def prepare(self, phone, report, stop, *, snapshot=None):
         from .vmos_unknown import consult
-        from .vmos_visit import event_menu
+        from .vmos_visit import HOME, event_menu
 
         deadline = time.monotonic() + 100
-        window = FrameWindow.menu()
+        window = FrameWindow.menu(max_age=MENU_MAX_AGE)
+
+        def check_frame(start):
+            now = time.monotonic()
+            if stop.is_set() or now >= deadline or not 0 <= now - start <= MENU_MAX_AGE:
+                raise Unrecognized("已停止或未能核對初始草原，沒有出發。")
+            return now
+
         game = getattr(self.screen_log, "game", None)
         last_cue = last_action = previous_list = prior_list = unknown = None
         waited = returning = False
@@ -130,21 +141,16 @@ class V08Route(CloudRoute):
                 continue
             if not self.identity or not self.identity.owns(im):
                 raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
-            context = ()
-            if not page and not sent:
-                menu = event_menu(im)
-                if menu:
-                    cue, label, (x, y) = menu
-                    context = (cue, label)
-                    page = "home", dict(op="tap", x=2*x, y=2*y)
+            event_cue = event_menu(im) if not page and not sent else None
+            if event_cue:
+                x, y = HOME
+                page = "home", dict(op="tap", x=2*x, y=2*y)
             name, action = page or ("unknown", {})
             if (window.items and frame.seq != window.last_sequence + 1
                     or not window.push(im, at=start, received=received, number=frame.seq, sequence=frame.seq,
-                                       cue=name, key=(*context, *sorted(action.items())))):
+                                       cue=name, key=(event_cue, *sorted(action.items())))):
                 raise Unrecognized("遊戲畫面已中斷，沒有出發。")
-            now = time.monotonic()
-            if stop.is_set() or now >= min(start + 6, deadline):
-                break
+            now = check_frame(start)
             if not page:
                 if waited:
                     raise NavigationIncomplete("重新觀察後仍未辨認普通地下城選單，沒有出發。")
@@ -183,7 +189,7 @@ class V08Route(CloudRoute):
                 stop.wait(.5)
                 continue
             # Learn only after an acknowledged gesture and a fresh, stable destination.
-            cue = context[0] if context else _MENU[name]
+            cue = event_cue or _MENU[name]
             if game and last_action:
                 if cue == _DESTINATION[last_action] and (last_action != "scroll" or not unchanged):
                     game.record(last_cue, last_action, cue)
@@ -201,10 +207,8 @@ class V08Route(CloudRoute):
             elif name in sent:
                 raise NavigationIncomplete("選單未切換，沒有重送操作。")
             sent.add(name)
-            phone.check_game()
-            if stop.is_set() or time.monotonic() >= min(start + 6, deadline):
-                break
-            reply = phone.act(action, frame=frame)
+            # Android rechecks the device and foreground under the input lock.
+            reply = phone.act(action, frame=frame, before_input=partial(check_frame, start))
             seq = reply.get("seq") if isinstance(reply, dict) else None
             if type(seq) is not int or seq != frame.seq + 1:
                 raise Unrecognized("沒有收到手機操作確認，沒有重送。")

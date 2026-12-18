@@ -116,6 +116,10 @@ def candidate(items, item):
 def entry_point(image, rows, name):
     if not any(100 <= r["y"] < 254 and name in r["text"] for r in rows):
         raise Unrecognized("未能核對活動詳情標題。")
+    return dungeon_entrance(image, rows)
+
+
+def dungeon_entrance(image, rows):
     button = one(
         (
             r

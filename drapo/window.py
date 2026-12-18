@@ -40,8 +40,8 @@ class FrameWindow:
         self.dropped = 0
 
     @classmethod
-    def menu(cls):
-        return cls(seconds=20, capacity=10, max_age=10, gap=10)
+    def menu(cls, *, max_age=10):
+        return cls(seconds=2 * max_age, capacity=10, max_age=max_age, gap=max_age)
 
     def reset(self, at=None, *, reconnect=False):
         self.epoch += 1

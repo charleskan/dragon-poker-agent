@@ -345,7 +345,7 @@ class ConsoleOnly(TestCase):
         visit.confirm_tag.assert_not_called()
 
     def test_return_from_menu_requires_two_matching_frames_and_identity(self):
-        visit = Mock()
+        visit = Mock(menu_max_age=VmosVisit.menu_max_age)
         first = Mock()
         second = visit.capture.return_value
         page = ("everyone", {})
@@ -361,7 +361,7 @@ class ConsoleOnly(TestCase):
             visit.tap.assert_not_called()
             visit.identity.owns.side_effect = None
             self.assertIs(VmosVisit.return_from_menu(visit, first), visit.identity)
-            visit.tap.assert_called_once_with(second, (44, 1145))
+            visit.tap.assert_called_once_with(second, (44, 1145), max_age=VmosVisit.menu_max_age)
 
     def test_import_or_resume_rechecks_home_without_transfer_or_manual_handoff(self):
         for lease in ({"imported": True}, {"grant": {}, "transfer_sent": True, "download_sent": True}):

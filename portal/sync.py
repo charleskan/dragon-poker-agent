@@ -42,6 +42,8 @@ def locate(image, key):
 class Visit:
     """No method takes user coordinates. Unrecognized pages cause a stop."""
 
+    menu_max_age = 10
+
     def __init__(
         self,
         identity,
@@ -77,7 +79,7 @@ class Visit:
         self.character = character
         self.activities = None
         self.router = router
-        self.window = FrameWindow.menu()
+        self.window = FrameWindow.menu(max_age=self.menu_max_age)
         if self.router:
             self.router.window = self.window
 

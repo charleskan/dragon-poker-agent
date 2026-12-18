@@ -118,6 +118,13 @@ class CloudVisit(Visit):
             action = dict(op="swipe", x=424, y=1984, x2=424, y2=1336, ms=1400)
         else:
             action = menu.tap(last)
+        self._send_menu(last, action)
+        self.last_action = menu.action
+        self.memory.acknowledge(proof)
+        self.window.reset(time.monotonic())
+        self.pause(3.9)
+
+    def _send_menu(self, last, action):
         require_foreground(self.phone)
         self.check()
         self.stable()
@@ -128,10 +135,6 @@ class CloudVisit(Visit):
         if type(seq) != int or seq <= last.seq:
             raise UnsafeMenu("沒有收到手機操作確認，沒有重送。")
         self.sequence = seq
-        self.last_action = menu.action
-        self.memory.acknowledge(proof)
-        self.window.reset(time.monotonic())
-        self.pause(3.9)
 
     def screen(self):
         frame = self.capture()

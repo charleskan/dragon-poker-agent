@@ -9,7 +9,7 @@ import time
 
 from django.db import connections, transaction
 
-from drapo.discovery import ENTRANCE, entry_point
+from drapo.discovery import ACTIVITY_WORDS, BANNED, ENTRANCE, dungeon_entrance
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize, title
 from drapo.stream import SessionGuard
@@ -18,10 +18,10 @@ from .game import read_rows, stamp
 from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_events import banner_rows
-from .vmos_tiers import TIER_OFFSET, detail_rows, difficulty_rows
+from .vmos_events import banner_layout, banner_rows
+from .vmos_tiers import TIER_OFFSET, detail_button, detail_rows, difficulty_rows
 from .vmos_panels import BUTTONS, download_point, feature, name_strip, same, seen
-from .vmos_route import NavigationIncomplete, V08Identity, identify, readings
+from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
 
@@ -59,29 +59,32 @@ def _event_footer(image):
 
 
 def event_menu(image):
-    """Identify an interrupted event visit without authorizing input on an unknown page."""
+    """Recover only the kind of menu. Home needs no event name, expiry or cost."""
     if not _event_footer(image):
         return None
     try:
-        labels = _event_labels(image, recognize(image), None)
-        names = {item[0] for row in labels.clear if (item := title(row))}
-        if names:
-            if len(names) != 1:
-                return None
-            name = names.pop()
-            return ("difficulty", name, HOME) if labels.event_page("difficulty", name) else None
-        if any(ENTRANCE.fullmatch(row["text"]) for row in labels.clear):
-            headings = [row["text"] for row in (labels.detail or labels.clear) if 100 <= row["y"] < 254]
-            if len(headings) == 1:
-                entry_point(image, labels.clear, headings[0])
-                return "collab", headings[0], HOME
-            return None
-        if labels.event_page("event_list", ""):
-            return "event_list", "", HOME
+        # Keep the public UI and payment/credential checks in a single pass.
+        rows = Labels(image, recognize(image)).clear
+        if any(270 <= r["x"] <= 291 and 256 < r["y"] < 952 and title(r) for r in rows):
+            return "difficulty"
+        if detail_button(image):
+            return "collab"
+        if any(ENTRANCE.fullmatch(r["text"]) for r in rows):
+            dungeon_entrance(image, rows)
+            return "collab"
+        if (any(105 <= r["y"] < 988 and not BANNED.search(r["text"])
+                and (ACTIVITY_WORDS.search(r["text"]) or "イベントダンジョン" in r["text"])
+                for r in rows) or banner_layout(image)):
+            return "event_list"
     except UnsafeMenu:
         raise
     except Unrecognized:
         return None
+
+
+def _same_event_menu(first, follow):
+    """The event page was already identified. Recheck the current control and scene."""
+    return _event_footer(follow) and _still(first, follow, None)
 
 
 @dataclass(frozen=True)
@@ -97,8 +100,6 @@ class _EventEntry:
 
 
 class VmosLabels(Labels):
-    detail = None
-
     def home(self):
         if seen(self.image, "home"):
             return {"dungeon": (88, 966), "special": SPECIAL, "cards": (225, 1145)}
@@ -152,32 +153,27 @@ def _event_labels(image, rows, cue):
         rows = [r for r in rows if not (r["x"] > 265 and
                 any(abs(r["y"] - 333 - 115*i) < 8 for i in range(6)))]
         labels = VmosLabels(image, rows)
-    for stage, read in (("event_list", banner_rows), ("collab", detail_rows), ("difficulty", difficulty_rows)):
-        if cue and cue != stage:
-            continue
-        extra = read(image)
-        if not extra:
-            continue
-        # Whole-page OCR can split the same label into several fragments. Keep
-        # unrelated rows (including restrictions) and replace just the read lines.
-        others = [r for r in rows if not any(abs(r["y"] - e["y"]) < 12 and
-                  r["x"] < e["x"] + e["w"] and r["x"] + r["w"] > e["x"] for e in extra)]
-        labels = VmosLabels(image, others + extra)
-        if stage == "collab":
-            labels.detail = extra
-        break
-    return labels
+    read = {"event_list": banner_rows, "collab": detail_rows, "difficulty": difficulty_rows}[cue]
+    extra = read(image)
+    if not extra:
+        return labels
+    # Whole-page OCR can split the same label into several fragments. Keep
+    # unrelated rows (including restrictions) and replace just the read lines.
+    others = [r for r in rows if not any(abs(r["y"] - e["y"]) < 12 and
+              r["x"] < e["x"] + e["w"] and r["x"] + r["w"] > e["x"] for e in extra)]
+    return VmosLabels(image, others + extra)
 
 
 class StaleTap(Unrecognized):
     """The current frame expired before the tap was sent."""
 
-    def __init__(self, age):
+    def __init__(self, age, limit):
         self.elapsed_ms = round(age * 1000)
-        super().__init__("VMOS 畫面已超過 8 秒，未送出點擊。")
+        super().__init__(f"VMOS 畫面已超過 {limit} 秒，未送出點擊。")
 
 
 class VmosVisit(CloudVisit):
+    menu_max_age = MENU_MAX_AGE
     tier_offset = TIER_OFFSET
     _home_frame = None
     _opened_event = None
@@ -203,26 +199,35 @@ class VmosVisit(CloudVisit):
         finally:
             connections.close_all()
 
-    def tap(self, frame, point):
+    def _send_menu(self, frame, action):
+        self.stable()
+        self._act(frame, action, self.menu_max_age)
+
+    def _act(self, frame, action, max_age, until=None):
         def fresh():
             self.check()
             if frame.seq != self.sequence:
                 raise Unrecognized("VMOS 畫面序號已改變，未送出點擊。")
             age = time.monotonic() - frame.captured
-            if age > 8:
-                raise StaleTap(age)
+            if age > max_age:
+                raise StaleTap(age, max_age)
             if not age >= 0:
                 raise Unrecognized("VMOS 畫面時間無效，未送出點擊。")
+            if until is not None and until <= datetime.now(timezone.utc):
+                raise Unrecognized("活動已結束，沒有點擊。")
 
-        if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
-            raise Unrecognized("VMOS 按鈕位置無效，未送出點擊。")
         fresh()
         # V08.act checks device and foreground under its lock before calling fresh again.
-        reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame, before_input=fresh)
+        reply = self.phone.act(action, frame=frame, before_input=fresh)
         seq = reply.get("seq") if isinstance(reply, dict) else None
         if type(seq) is not int or seq != frame.seq + 1:
             raise UnsafeMenu("未收到 VMOS 操作確認，沒有重送。")
         self.sequence = seq
+
+    def tap(self, frame, point, *, max_age=8, until=None):
+        if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
+            raise Unrecognized("VMOS 按鈕位置無效，未送出點擊。")
+        self._act(frame, dict(op="tap", x=2*point[0], y=2*point[1]), max_age, until)
         self.pause(1.3)
 
     def screen(self):
@@ -433,32 +438,30 @@ class VmosVisit(CloudVisit):
     def return_from_menu(self, frame):
         """An interrupted visit may have left the role on a known dungeon menu."""
         page = identify(frame.image)
-        read = identify
-        if not page and self.identity:
-            read = event_menu
-            page = read(frame.image)
-        if not page or page[0] not in ("everyone", "stage", "area", "scroll", "event_list", "collab", "difficulty"):
+        event = event_menu(frame.image) if not page and self.identity else None
+        if not event and (not page or page[0] not in ("everyone", "stage", "area", "scroll")):
             return None
         tag = self.identity or V08Identity.capture(frame.image)
         self.pause(.4)
         follow = self.capture()
         if not all(tag.owns(f.image) for f in (frame, follow)):
             raise UnsafeMenu("選單或角色已改變。")
-        if read(follow.image) != page:
+        same_page = _same_event_menu(frame.image, follow.image) if event else identify(follow.image) == page
+        if not same_page:
             if self.enrol is None:
                 self._unresolved_menu(follow, "menu_changed")
             raise Unrecognized("選單或角色已改變。")
         self.rental.update()
         try:
-            self.tap(follow, HOME)
+            self.tap(follow, HOME, max_age=self.menu_max_age)
         except StaleTap as exc:
             if self.enrol is not None or self.identity is None:
                 raise
             if log := getattr(getattr(self, "runner", None), "screen_log", None):
                 log.failure("return_home", "stale", elapsed_ms=exc.elapsed_ms)
             raise NavigationIncomplete("已核對的選單畫面逾時，沒有點擊首頁。") from None
-        if read is event_menu:
-            self._event_step = (page[0], "home", "home")
+        if event:
+            self._event_step = (event, "home", "home")
         self.pause(2)
         return tag
 
@@ -582,7 +585,7 @@ class VmosVisit(CloudVisit):
         if frame is None:
             raise Unrecognized("未能確認角色首頁，沒有開啟活動。")
         self._opened_event = None
-        self.tap(frame, SPECIAL)
+        self.tap(frame, SPECIAL, max_age=self.menu_max_age)
         self._event_step = ("home", "special", "event_list")
         self.pause(2)
 
@@ -594,7 +597,7 @@ class VmosVisit(CloudVisit):
                 or (menu.cue, menu.action) not in (("event_list", "collab"), ("collab", "difficulty"))
                 or (stage == "collab" and self._opened_event != menu.event)
                 or frame.seq != self.sequence or frame.captured is None
-                or not 0 <= time.monotonic() - frame.captured <= 8):
+                or not 0 <= time.monotonic() - frame.captured <= self.menu_max_age):
             raise Unrecognized("未能核對活動入口，沒有點擊。")
 
         def verify_page(f):
@@ -610,7 +613,8 @@ class VmosVisit(CloudVisit):
         follow, labels = self.screen()
         verify_page(follow)
         current = labels.event(jp, until, jp + until)
-        if current != menu or datetime.fromisoformat(until) <= datetime.now(timezone.utc):
+        expires = datetime.fromisoformat(until)
+        if current != menu or expires <= datetime.now(timezone.utc):
             # No entry tap has been attempted. Only a separately verified Home
             # action is safe when the same event's control has moved or vanished.
             if ((current and current.cue == stage) or
@@ -622,7 +626,7 @@ class VmosVisit(CloudVisit):
         self.note(follow, stage, (menu.action, *menu.target))
         self.stable()
         self._confirm_event_step(stage)
-        self.tap(follow, current.target)
+        self.tap(follow, current.target, max_age=self.menu_max_age, until=expires)
         self._event_step = (stage, menu.action, menu.action)
         self._opened_event = menu.event if stage == "event_list" else None
         self.last_action = menu.action
@@ -630,23 +634,20 @@ class VmosVisit(CloudVisit):
         self.pause(2)
 
     def return_from_event(self, frame, labels, cue, context):
-        def verified(f, page=None):
-            if not self.identity.owns(f.image):
-                raise UnsafeMenu("無法核對活動所屬角色。")
-            if not _event_footer(f.image):
-                return False
-            page = page or _event_labels(f.image, recognize(f.image), cue)
-            return page.event_page(cue, context)
-
-        if not verified(frame, labels):
+        # scan() already identified this page and checked the event it was reading.
+        if not self.identity.owns(frame.image):
+            raise UnsafeMenu("無法核對活動所屬角色。")
+        if labels.image is not frame.image or not _event_footer(frame.image):
             raise Unrecognized("未能核對活動選單或首頁按鈕。")
         self.pause(.35)
         follow = self.capture()
-        if not verified(follow):
+        if not self.identity.owns(follow.image):
+            raise UnsafeMenu("無法核對活動所屬角色。")
+        if not _same_event_menu(frame.image, follow.image):
             raise Unrecognized("選單已變更，沒有繼續操作。")
         self._confirm_event_step(cue)
         self.memory.observe(cue)
-        self.tap(follow, HOME)
+        self.tap(follow, HOME, max_age=self.menu_max_age)
         self.pause(2)
         _, _, fresh = self.home_pair()
         self.memory.record(cue, "home", "home")

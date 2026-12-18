@@ -6,7 +6,7 @@ import os
 from threading import Event
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import cv2 as cv
 import numpy as np
@@ -254,7 +254,7 @@ class Contracts(TestCase):
         ready = ("stage", {"op": "tap", "x": 700, "y": 569})
         with patch("portal.vmos_route.identify", side_effect=[go, go, None, go, ready, ready]):
             V08Route.prepare(route, phone, Mock(), stop)
-        phone.act.assert_called_once_with(go[1], frame=frames[1])
+        phone.act.assert_called_once_with(go[1], frame=frames[1], before_input=ANY)
         phone.observe.side_effect = frames
         phone.act.reset_mock()
         route.identity.owns.side_effect = [True, True, False]

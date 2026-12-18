@@ -22,10 +22,13 @@ def _read(gray, scale, pad, minimum=.70):
         return answer
 
 
+def detail_button(image):
+    return same(feature(image[475:525, 89:451]), _COLLAB)
+
+
 def detail_rows(image):
     """Read the event name separately from the slanted lettering on the red button."""
-    button = image[475:525, 89:451]
-    if not same(feature(button), _COLLAB):
+    if not detail_button(image):
         return []
     banner = image[210:238, 261:439]
     red = banner[:, :, 2].astype(np.int16) - banner[:, :, 1]

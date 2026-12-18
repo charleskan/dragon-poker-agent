@@ -9,12 +9,13 @@ import numpy as np
 from drapo.device import Frame, PACKAGE
 from drapo.discovery import listing as read_list
 from drapo.registration import JST, Unrecognized
+from drapo.semantic import Router
 from .cloud_vision import event_quests
 from .cloud_visit import CloudVisit
 from .menus import Menu, UnsafeMenu
 from .test_event_scan import banner
 from .vmos_panels import feature
-from .vmos_route import NavigationIncomplete
+from .vmos_route import MENU_MAX_AGE, NavigationIncomplete
 from .vmos_visit import StaleTap, VmosVisit, event_menu
 
 
@@ -86,7 +87,7 @@ class V08Navigation(SimpleTestCase):
             call("home", "special", "event_list"), call("event_list", "home", "home"),
         ])
         visit.memory.inspect.assert_not_called()
-        self.assertEqual(self.ocr.call_count, 2)
+        self.assertEqual(self.ocr.call_count, 1)
         visit.open_special()
         self.assertEqual(visit.phone.actions[-1][0], 8)
         with self.assertRaises(Unrecognized):
@@ -99,13 +100,14 @@ class V08Navigation(SimpleTestCase):
         entry = [row("魔法祭", 261, 210, 178), row("コラボダンジョンへ", 89, 490, 362)]
         tiers = [row("魔法祭【初級】", 274, 284), row("STP最大24消費全3戦", 277, 333),
                  row("魔法祭【上級】", 274, 399), row("STP最大60消費全3戦", 277, 448)]
-        self.ocr.side_effect = [listing, listing, entry, entry, [], []]
+        self.ocr.side_effect = [listing, listing, entry, entry, []]
         visit = self.visit(screen(home=True), screen(home=True), screen(), screen(banner=105),
                            detail(), detail(), screen(), screen(), screen(home=True), screen(home=True))
         visit.runner = Mock()
         visit.memory.inspect.side_effect = AssertionError("local event controls do not require a model")
-        with patch("portal.vmos_visit.difficulty_rows", return_value=tiers):
+        with patch("portal.vmos_visit.difficulty_rows", return_value=tiers) as read_tiers:
             self.assertEqual(visit.session(), 1)
+        read_tiers.assert_called_once()
         self.assertTrue(visit.scan_home)
         self.assertEqual(visit.scan_error, "")
         self.assertEqual(len(visit.activities["rows"]), 3)
@@ -148,7 +150,7 @@ class V08Navigation(SimpleTestCase):
         frame, labels = visit.screen()
         item, = read_list(labels.clear, datetime.now(JST))
         link = labels.event(item["title"], item["until"], "")
-        frame.captured -= 10
+        frame.captured -= MENU_MAX_AGE + 1
         with self.assertRaises(Unrecognized):
             visit.move_verified(frame, link)
         visit.scan_stage = "collab"
@@ -174,7 +176,7 @@ class V08Navigation(SimpleTestCase):
     def test_changed_position_rechecks_home_control_instead_of_following_moving_banner(self):
         original = list(banner("魔法祭"))
         moved = [dict(r, y=r["y"] + 12) for r in original]
-        self.ocr.side_effect = [original, moved, moved]
+        self.ocr.side_effect = [original, moved]
         visit = self.visit(screen(home=True), screen(home=True), screen(), screen(),
                            screen(), screen(home=True), screen(home=True))
         visit.runner = Mock()
@@ -196,7 +198,7 @@ class V08Navigation(SimpleTestCase):
                                      ([dict(heading, x=121), button], True, True),
                                      ([heading, dict(button, y=501)], True, True),
                                      ([heading, button, button], True, True), (first, False, True)):
-            self.ocr.side_effect = [listing, listing, first, second, second]
+            self.ocr.side_effect = [listing, listing, first, second]
             visit = self.visit(screen(home=True), screen(home=True), screen(), screen(),
                                detail(), detail(red=red), detail(red=red), screen(home=True), screen(home=True))
             visit.session()
@@ -264,7 +266,7 @@ class V08Navigation(SimpleTestCase):
 
         def queued(action, *, frame, before_input):
             if frame.seq == 5:
-                frame.captured -= 10
+                frame.captured -= MENU_MAX_AGE + 1
             return send(action, frame=frame, before_input=before_input)
 
         visit.phone.act = Mock(side_effect=queued)
@@ -272,6 +274,65 @@ class V08Navigation(SimpleTestCase):
         self.assertEqual(visit.phone.act.call_count, 2)
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
         self.assertFalse(visit.scan_home)
+
+    def test_slow_event_scan_uses_the_same_window_for_both_reads_and_input(self):
+        visit = self.visit(screen(), screen())
+        visit.router = Router()
+        visit.router.window = visit.window
+        visit.scan_stage = "event_list"
+        listing = list(banner("魔法祭"))
+        now = 0
+
+        def read(image):
+            nonlocal now
+            now += 12
+            return listing
+
+        self.ocr.side_effect = read
+        with patch("time.monotonic", side_effect=lambda: now):
+            frame, labels = visit.screen()
+            item, = read_list(labels.clear, datetime.now(JST))
+            visit.move_verified(frame, labels.event(item["title"], item["until"], ""))
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=540, y=1348))])
+
+    def test_event_closes_while_queued_even_when_the_frame_is_current(self):
+        visit = self.visit(screen(), screen())
+        visit.scan_stage = "event_list"
+        self.ocr.return_value = list(banner("魔法祭"))
+        frame, labels = visit.screen()
+        item, = read_list(labels.clear, datetime.now(JST))
+        send = visit.phone.act
+
+        def queued(action, *, frame, before_input):
+            with patch("portal.vmos_visit.datetime") as clock:
+                clock.now.return_value = datetime.fromisoformat(item["until"])
+                return send(action, frame=frame, before_input=before_input)
+
+        visit.phone.act = queued
+        with self.assertRaisesRegex(Unrecognized, "活動已結束"):
+            visit.move_verified(frame, labels.event(item["title"], item["until"], ""))
+        self.assertFalse(visit.phone.actions)
+
+    def test_inventory_uses_navigation_age_for_scroll_and_rechecks_before_input(self):
+        visit = self.visit(screen(), screen())
+        menu = Menu("deck", "scroll", None, (), ("deck",))
+        frame = visit.capture()
+        frame.captured -= 12
+        visit.verify = Mock(return_value=(frame, None))
+        visit.move_verified(frame, menu)
+        self.assertEqual(visit.phone.actions[0][1]["op"], "swipe")
+        frame = visit.capture()
+        visit.verify.return_value = frame, None
+
+        def delayed(action, *, frame, before_input):
+            frame.captured -= MENU_MAX_AGE + 1
+            before_input()
+            self.fail("expired scroll")
+
+        visit.phone.act = delayed
+        with self.assertRaises(StaleTap):
+            visit.move_verified(frame, menu)
+        visit.memory.acknowledge.assert_called_once()
 
     def test_home_rejects_modal_input_role_and_stale_frame(self):
         modal, form = screen(home=True), screen(home=True)
@@ -301,17 +362,20 @@ class V08Navigation(SimpleTestCase):
         self.ocr.assert_not_called()
 
     def test_interrupted_visit_requires_a_recognized_event_page_and_visible_home_button(self):
-        self.assertEqual(event_menu(screen()), ("event_list", "", (44, 1145)))
+        self.assertEqual(event_menu(screen()), "event_list")
         self.ocr.return_value = [row("魔法祭【初級】", 277, 267)]
-        self.assertEqual(event_menu(screen()), ("difficulty", "魔法祭", (44, 1145)))
+        self.assertEqual(event_menu(screen()), "difficulty")
         detail = screen()
         detail[335:385, 93:447, 2] = 180
         self.ocr.return_value = [row("魔法祭", y=145), row("ダンジョンへ", 155, 350, 230)]
-        self.assertEqual(event_menu(detail), ("collab", "魔法祭", (44, 1145)))
+        self.assertEqual(event_menu(detail), "collab")
         detail[1130:1163, 11:77] = 0
         self.assertIsNone(event_menu(detail))
         self.assertIsNone(event_menu(screen()))
-        for rows in ([], [row("通常ダンジョン")], [row("魔法祭【初級】", 20, 20)]):
+        self.ocr.return_value = list(banner("魔法祭"))
+        self.assertEqual(event_menu(screen()), "event_list")
+        for rows in ([], [row("通常ダンジョン")], [row("魔法祭【初級】", 20, 20)],
+                     [row("ランキング最高級】", 277, 284)]):
             self.ocr.return_value = rows
             self.assertIsNone(event_menu(screen()))
         self.ocr.return_value = [row("購入")]
@@ -320,16 +384,42 @@ class V08Navigation(SimpleTestCase):
         self.ocr.side_effect = Unrecognized("timeout")
         self.assertIsNone(event_menu(screen()))
 
-    def test_interrupted_menu_noise_on_both_frames_does_not_prevent_return(self):
-        self.ocr.side_effect = [[row("チャレンジダンジョン"), dict(row(noise), confidence=.01)]
-                                for noise in ("p@", "@abc")]
+    def test_interrupted_menu_skips_event_readers_and_taps_once_at_incident_age(self):
+        first = screen()
+        for y in (600, 786, 972):
+            first[y:y+14, 144:396] = 255
+            first[y:y+14, 150:396:9] = 0
+        self.ocr.return_value = [dict(row("p@"), confidence=.01)]
+        visit = self.visit(first, first.copy(), screen(home=True), screen(home=True))
+        send = visit.phone.act
+
+        def delayed(action, *, frame, before_input):
+            frame.captured -= 11.855
+            return send(action, frame=frame, before_input=before_input)
+
+        visit.phone.act = delayed
+        with (patch("portal.vmos_visit._event_labels", side_effect=AssertionError("scanned event data")),
+              patch("portal.vmos_unknown.consult", side_effect=AssertionError("known menu"))):
+            visit.login()
+        self.ocr.assert_called_once()
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
+        visit.memory.record.assert_called_once_with("event_list", "home", "home")
+
+    def test_white_separators_and_home_alone_do_not_identify_an_activity_list(self):
+        first = screen()
+        for y in (600, 786, 972):
+            first[y:y+14, 144:396] = 255
+        self.ocr.return_value = []
+        self.assertIsNone(event_menu(first))
+
+    def test_interrupted_menu_noise_does_not_prevent_return(self):
+        self.ocr.return_value = [row("チャレンジダンジョン"), dict(row("p@"), confidence=.01)]
         visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
         visit.login()
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
         visit.memory.record.assert_called_once_with("event_list", "home", "home")
 
     def test_interrupted_page_change_keeps_only_the_current_game_frame(self):
-        self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
         visit = self.visit(screen(), screen(banner=184))
         visit.runner = Mock()
         visit.phone.cmd = Mock(return_value=b"mInputShown=false")
@@ -373,11 +463,11 @@ class V08Navigation(SimpleTestCase):
 
     def test_expired_return_home_ends_only_the_owned_visit_before_input(self):
         def expire(action, *, frame, before_input):
-            frame.captured -= 9
+            frame.captured -= MENU_MAX_AGE + 1
             before_input()
             self.fail("expired Home tap")
 
-        visit = self.visit(screen(), screen(banner=184))
+        visit = self.visit(screen(), screen())
         visit.phone.act = expire
         visit.runner = Mock()
         visit._menu_preview = Mock()
@@ -387,7 +477,7 @@ class V08Navigation(SimpleTestCase):
         failure = visit.runner.screen_log.failure
         failure.assert_called_once()
         self.assertEqual(failure.call_args.args, ("return_home", "stale"))
-        self.assertGreaterEqual(failure.call_args.kwargs["elapsed_ms"], 9000)
+        self.assertGreaterEqual(failure.call_args.kwargs["elapsed_ms"], MENU_MAX_AGE * 1000)
         self.assertNotIn("image", failure.call_args.kwargs)
         visit.memory.record.assert_not_called()
         self.assertFalse(visit.phone.actions)
@@ -412,8 +502,9 @@ class V08Navigation(SimpleTestCase):
         with self.assertRaises(UnsafeMenu):
             visit.login()
         visit.memory.record.assert_not_called()
-        self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
-        visit = self.visit(screen(), screen())
+        overlay = screen()
+        overlay[400, 99] = 1
+        visit = self.visit(screen(), overlay)
         with self.assertRaises(Unrecognized):
             visit.login()
         self.assertFalse(visit.phone.actions)
