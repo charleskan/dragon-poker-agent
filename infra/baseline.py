@@ -1,4 +1,4 @@
-"""Find the last successful production write, not just the last push or preview."""
+"""Find the last verified production deployment, not just the last push or preview."""
 import json
 import os
 import re
@@ -9,6 +9,18 @@ ACTIONS = "repos/charleskan/dragon-poker-agent/actions"
 
 def github(path):
     return json.loads(subprocess.check_output(["gh", "api", f"{ACTIONS}/{path}"], timeout=12))
+
+
+def verified(job):
+    if job["conclusion"] != "success":
+        return False
+    if job["name"] in {"apply", "deploy_app"}:
+        return True
+    # An infrastructure-only change can leave the runtime digest unchanged.
+    return job["name"] == "plan" and any(
+        step["name"] == "Verify unchanged production" and step["conclusion"] == "success"
+        for step in job["steps"]
+    )
 
 
 def deployed(fetch=github):
@@ -25,8 +37,7 @@ def deployed(fetch=github):
                 or run["actor"]["id"] != 71898304 or run["triggering_actor"]["id"] != 71898304):
             continue
         jobs = fetch(f"runs/{int(run['id'])}/jobs?filter=latest&per_page=100")["jobs"]
-        if any(job["name"] in {"apply", "deploy_app"} and job["conclusion"] == "success"
-               and job["head_sha"] == run["head_sha"] for job in jobs):
+        if any(verified(job) and job["head_sha"] == run["head_sha"] for job in jobs):
             sha = run["head_sha"]
             return sha if re.fullmatch("[0-9a-f]{40}", sha) else ""
     return ""

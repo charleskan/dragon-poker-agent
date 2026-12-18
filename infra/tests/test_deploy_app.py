@@ -172,6 +172,7 @@ class Deployment(unittest.TestCase):
             (web, "invokerIamDisabled", True), (web, "traffic", [dict(app.LATEST, tag="old")]),
             (web, "traffic", [dict(app.LATEST, percent=50)]), (web, "latestReadyRevision", "other"),
             (web["trafficStatuses"][0], "revision", "other"), (web["scaling"], "minInstanceCount", 1),
+            (web["scaling"], "scalingMode", "MANUAL"), (t, "timeout", "3600s"),
             (t["scaling"], "maxInstanceCount", 3), (t, "maxInstanceRequestConcurrency", 80),
             (t, "containers", t["containers"] * 2), (t, "serviceAccount", "another"),
             (job["template"], "taskCount", 2), (job["template"], "parallelism", 2),
@@ -252,6 +253,17 @@ class Deployment(unittest.TestCase):
         for field in (WORKER + " generation=1", WEB + " generation=1", "latestReadyRevision=drapo-web-00001-xyz",
                       NEW.removeprefix(REPO)):
             self.assertIn(field, self.output.getvalue())
+
+    def test_service_ceiling_does_not_replace_the_revision_cap(self):
+        self.prepare_verify()
+        web = self.live[WEB]
+        for maximum in (1, 2, 20, 100):
+            with self.subTest(maximum=maximum), patch.dict(web["scaling"], maxInstanceCount=maximum):
+                app.main()
+                self.assertIn(f"serviceMax={maximum} revisionMax=2", self.output.getvalue())
+                with patch.dict(web["template"]["scaling"], maxInstanceCount=3):
+                    self.fails()
+        self.assertFalse(self.writes)
 
     def test_verify_requires_exact_target_and_reports_only_safe_field_names(self):
         self.prepare_verify()

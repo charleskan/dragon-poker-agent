@@ -83,11 +83,15 @@ def web_template(service):
     for field in ("defaultUriDisabled", "iapEnabled", "sshEnabled", "customAudiences",
                   "multiRegionSettings", "buildConfig"):
         check(not service.get(field), f"{field} 不符。")
-    check(scaling.get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
-          and not any(scaling.get(k) for k in ("minInstanceCount", "maxInstanceCount", "manualInstanceCount"))
-          and t["scaling"].get("minInstanceCount", 0) == 0 and t["scaling"]["maxInstanceCount"] == 2
-          and t["maxInstanceRequestConcurrency"] == 32 and t.get("timeout", "300s") == "300s",
-          "scaling、maxInstanceRequestConcurrency 或 timeout 不符。")
+    # Terraform caps revision scaling. A simultaneous service-wide ceiling
+    # cannot increase that cap. The image PATCH must leave both policies intact.
+    check(scaling.get("scalingMode", "AUTOMATIC") in {"AUTOMATIC", "SCALING_MODE_UNSPECIFIED"}
+          and scaling.get("minInstanceCount", 0) == 0, "服務必須自動擴縮，最少零個實例。")
+    revision_scale = t["scaling"]
+    check(revision_scale.get("minInstanceCount", 0) == 0 and revision_scale["maxInstanceCount"] == 2,
+          "版本的 scaling 必須為零至兩個實例。")
+    check(t["maxInstanceRequestConcurrency"] == 32, "maxInstanceRequestConcurrency 必須為 32。")
+    check(t.get("timeout", "300s") == "300s", "Web timeout 必須為 300s。")
     # An omitted traffic spec also means 100% latest. Status uses a short revision name.
     revision = service["latestReadyRevision"]
     short = revision.rsplit("/", 1)[-1]
@@ -225,6 +229,9 @@ def verify(token, pins, target):
         line = f"- {resource['name']} generation={resource['generation']}"
         if name == WEB:
             line += " latestReadyRevision=" + resource["latestReadyRevision"].rsplit("/", 1)[-1]
+            service_max = resource.get("scaling", {}).get("maxInstanceCount", 0)
+            if isinstance(service_max, int):
+                line += f" serviceMax={service_max} revisionMax=2 concurrency=32"
         report(line)
 
 
