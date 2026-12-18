@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -58,8 +59,10 @@ def secret_version(secret, token, fetch):
 
 def release(sha, token, fetch=get):
     data = {"digest": digest(sha, token, fetch)}
-    for key, secret in SECRET_NAMES.items():
-        data[key] = secret_version(secret, token, fetch)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        versions = {key: pool.submit(secret_version, secret, token, fetch)
+                    for key, secret in SECRET_NAMES.items()}
+        data.update({key: future.result() for key, future in versions.items()})
     return data
 
 

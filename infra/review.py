@@ -90,8 +90,8 @@ def review(plan, sha, number, release):
         if actions != ["no-op"]:
             verb = "新增" if actions == ["create"] else "更新"
             lines.append(f"- {verb} {ALLOWED[address]}")
-    if len(images) != 1 or len(changes) != 2 or {r["address"] for r in changes} != set(ALLOWED):
-        raise ValueError("兩個服務必須使用同一映像。")
+    if images != {REPO + release["digest"]} or len(changes) != 2 or {r["address"] for r in changes} != set(ALLOWED):
+        raise ValueError("兩個服務必須使用本次提交的映像。")
     payload = [sha, number, changes, plan.get("output_changes", {}), plan.get("resource_drift", [])]
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return fingerprint, lines

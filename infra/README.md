@@ -64,11 +64,33 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 指定擁有人合併 PR 或直接推送到 `main` 後，[部署工作流程](../.github/workflows/drapo-apply.yml) 會自動執行。推送到其他分支不會部署。每次更新 `main` 都有機會產生 Actions、映像儲存及 Cloud Run 使用費，請在合併前檢查程式和基礎設施變更。
 
-1. GitHub Actions 同時執行基建、SQLite 與核心功能、PostgreSQL、瀏覽器及容器五組檢查。五組都沒有 GCP 權限。容器工作建置一次映像，載入並通過整合測試後，部署流程會把同一份映像檔保留一天。五組全部通過後，`publish` 按本次執行的 artifact ID 下載映像，核對檔案摘要和 Docker image ID，再取得發佈權限。首次發佈使用不可改寫的 commit 標籤，重跑已發佈的提交時沿用東京 Artifact Registry 的原有映像。Web 和 Worker 共用同一個 digest。
-2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
-3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
-4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
-5. 使用 [VMOS](VMOS.md) 時，在「我的遊戲帳號」按「新增遊戲帳號」，一次填寫顯示別名、引繼碼和引繼密碼，勾選同意後透過 HTTPS 一次提交，資料庫以明文保存遊戲引繼資料，再按「同步」完成首次綁定。下次登入可在該帳號卡片按「前往刷關」。詳見[玩家操作步驟](../CONSOLE.md#玩家)。舊有具名租戶沿用原有角色名稱核對流程。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
+### 哪些檢查會執行
+
+[分流規則](check_scope.py) 會逐一檢查新增、修改和刪除的路徑。PR 比對合併後的程式與 PR 基準。推送到 main 時，從最近十次執行找出上一次成功更新正式環境的提交，跳過預覽和只做檢查的執行。前次失敗、無法取得歷史、基準不是祖先、變更不明或手動執行時，一律採用完整檢查與 Terraform。
+
+| 變更範圍 | 檢查 | 發佈 |
+|---|---|---|
+| 只有 `drapo/*.py` | SQLite、核心及容器 | 應用 |
+| 只有已列入映像的前端資源 | JS 語法、API、瀏覽器及容器 | 應用 |
+| 只有 Portal 程式 | SQLite、核心、PostgreSQL、瀏覽器及容器 | 應用 |
+| 多類應用變更、資料庫遷移、Dockerfile.cloud 或套件 | 全部 | 應用 |
+| 僅白名單內的文件或測試 | 文件只核對分流，測試執行相關套件 | 無 |
+| `infra/`、工作流程或未知路徑 | 全部 | Terraform |
+
+`required` 核對實際結果與預期的成功和略過項目。任一必要檢查失敗、取消或意外略過，都不會發佈。檢查工作不持有 GCP 身分，PR 不會上傳部署檔案。
+
+### 映像與部署
+
+1. 建置一次 Docker 映像，執行容器測試，核對 Docker image ID、OCI manifest、壓縮層和解壓後的雜湊。[分層發佈程式](layers.py) 依 1 MiB 分組。若東京倉庫曾確認相同的大層集合，交接檔只包含小層和中繼資料。首次、快取遺失、套件層改動或手動重跑會包含大層。打包檔只保留一天。
+2. `publish` 按本次執行的 artifact ID 下載、校驗檔案，才取得發佈權限。首次發佈逐層查詢東京 Artifact Registry，只上傳缺少的內容，再登記不可改寫的 commit 標籤。若已略過的大層實際不存在，流程停止。請在最新 main 手動重跑完整流程。已發佈的提交沿用原有標籤。
+3. [應用部署](deploy_app.py) 先核對兩個服務的現行版本、設定及密鑰版本，更新前再確認 main 和資源 etag。依序更新 Worker 和 Web 的映像，逐一等候就緒。若只完成其中之一，確認提交仍是 main 最新版本才重試。版本或設定不符、輪換密鑰時，請手動跑完整流程。需要回退程式時，在 main 還原相關提交並重新發佈。資料庫遷移須另行確認相容性。
+4. 完整流程透過唯讀 `plan` 及獨立的 `apply` 再次核對計劃。Terraform 每次從本次提交讀取映像 digest，並重新讀取 Cloud Run 現況。計劃中 Web 和 Worker 必須同時指向這個 digest，避免把之前記錄在 state 的舊映像重新部署。若沒有變更便略過套用。兩條路徑共用部署鎖與現有權限，不會啟動手機工作。
+
+### 部署後登入
+
+1. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
+2. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
+3. 使用 [VMOS](VMOS.md) 時，在「我的遊戲帳號」按「新增遊戲帳號」，一次填寫顯示別名、引繼碼和引繼密碼，勾選同意後透過 HTTPS 一次提交，資料庫以明文保存遊戲引繼資料，再按「同步」完成首次綁定。下次登入可在該帳號卡片按「前往刷關」。詳見[玩家操作步驟](../CONSOLE.md#玩家)。舊有具名租戶沿用原有角色名稱核對流程。選 Clousd 時在指定裝置登入 Google Play、安裝、完成遊戲更新及引繼。先確認角色，再另外啟動刷關。
 
 ### 手動重跑和預覽
 
