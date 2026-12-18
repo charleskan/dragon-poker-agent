@@ -863,7 +863,7 @@ class PoolTest(TestCase):
         from .vmos_route import NavigationIncomplete
         device = self.link(self.t)
         lease = self.t.handover["vmos"]
-        for action in ("events", "run"):
+        for action in ("sync", "events", "run"):
             with self.subTest(action=action):
                 error = NavigationIncomplete("未能辨認選單，沒有出發。")
                 job = self.fail_navigation(action, error)

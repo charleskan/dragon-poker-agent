@@ -4,16 +4,18 @@ import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 from django.test import SimpleTestCase
 
 from drapo.device import PACKAGE
 from drapo.jev import Box, Decision
 from drapo.registration import Unrecognized
+from scripts.vmos_android import V08
 from .transfer_screen import Page, UNKNOWN
 from .vmos_fallback import Proposal, decide
 from .vmos_transfer import Transfer
-from .vmos_visit import VmosVisit
+from .vmos_visit import StaleTap, VmosVisit
 
 
 class VisitTests(SimpleTestCase):
@@ -29,7 +31,6 @@ class VisitTests(SimpleTestCase):
         v.phone.act.side_effect = self.act
         self.inputs = []
         self.decide = self.enterContext(patch("portal.vmos_fallback.decide"))
-        self.enterContext(patch("portal.vmos_visit.require_foreground"))
         self.enterContext(patch("portal.vmos_visit.seen",
                                 side_effect=lambda im, k: self.names.get(int(im[0, 0, 0])) == k))
         self.target = self.enterContext(patch("portal.vmos_visit.download_point", return_value=(359, 638)))
@@ -164,6 +165,54 @@ class VisitTests(SimpleTestCase):
             with self.assertRaises(Unrecognized):
                 self.v.advance()
         self.assertFalse(self.inputs)
+
+    def test_v08_login_checks_foreground_once_between_capture_and_tap(self):
+        phone = self.v.phone = V08("offline", "test")
+        phone.size = (720, 1600)
+        png = cv.imencode(".png", np.zeros((1600, 720, 3), np.uint8))[1].tobytes()
+        now = 0
+        latency = 1
+
+        def command(*args):
+            nonlocal now
+            if args[0] == "exec-out":
+                now += 2.5
+                return png
+            if args[1] == "input":
+                self.inputs.append(args)
+                return b""
+            now += latency
+            if args[1] == "settings":
+                return b"test"
+            self.assertEqual(args[1], "dumpsys")
+            return f"mCurrentFocus=Window{{u0 {PACKAGE}/.Main}}".encode()
+
+        phone.cmd = command
+        title = Page("title", (250, 622))
+        with patch("time.monotonic", side_effect=lambda: now):
+            frame = self.v.capture()
+            self.v.login_tap(frame, title)
+            self.assertEqual(now - frame.captured, 6.5)
+            self.assertEqual(self.v.sequence, 2)
+
+            latency = 1.5
+            frame = self.v.capture()
+            with self.assertRaises(StaleTap):
+                self.v.login_tap(frame, title)
+            self.assertEqual(now - frame.captured, 8.5)
+            self.v.runner.screen_log.failure.assert_called_once_with("login", "stale", elapsed_ms=8500)
+            self.assertEqual(phone.sequence, frame.seq)
+        self.assertEqual(self.inputs, [("shell", "input", "tap", 333, 829)])
+
+    def test_invalid_tap_is_distinct_from_expiry(self):
+        self.screens("notice")
+        frame = self.v.capture()
+        for seq, age, point in ((0, 9, (250, 622)), (1, -10, (250, 622)), (1, 9, (-1, 622))):
+            frame.seq, frame.captured = seq, time.monotonic() - age
+            with self.assertRaises(Unrecognized) as error:
+                self.v.tap(frame, point)
+            self.assertNotIsInstance(error.exception, StaleTap)
+        self.v.phone.act.assert_not_called()
 
     def test_last_foreground_roundtrip_and_acknowledgement_are_guarded(self):
         self.screens("notice", "notice")

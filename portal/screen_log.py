@@ -144,7 +144,7 @@ class ScreenLog:
                 ScreenIncident.objects.filter(pk__in=older.values("pk")[MAX_IMAGES:]).update(screenshot=None)
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
-    def failure(self, phase, reason, image=None):
+    def failure(self, phase, reason, image=None, *, elapsed_ms=0):
         """Keep diagnostic failures out of the control path. Never fetch another frame."""
         self.failed = True
         try:
@@ -153,7 +153,8 @@ class ScreenLog:
             if reason in ("protected", "session_conflict", "login_unavailable"):
                 image = None
             self.unknown(phase, image)
-            self.decision(model="local", action="stop", outcome="failed", reason=reason, called=False)
+            self.decision(model="local", action="stop", outcome="failed", reason=reason,
+                          elapsed_ms=elapsed_ms, called=False)
         except Exception:
             # A failing diagnostics store must never interrupt ADB cleanup or
             # retry an input. No exception text (which can contain user data).

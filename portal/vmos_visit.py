@@ -12,7 +12,7 @@ from django.db import connections, transaction
 from drapo.discovery import ENTRANCE, entry_point
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize, title
-from drapo.stream import SessionGuard, require_foreground
+from drapo.stream import SessionGuard
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .menus import Labels, UnsafeMenu
@@ -169,6 +169,14 @@ def _event_labels(image, rows, cue):
     return labels
 
 
+class StaleTap(Unrecognized):
+    """The current frame expired before the tap was sent."""
+
+    def __init__(self, age):
+        self.elapsed_ms = round(age * 1000)
+        super().__init__("VMOS 畫面已超過 8 秒，未送出點擊。")
+
+
 class VmosVisit(CloudVisit):
     tier_offset = TIER_OFFSET
     _home_frame = None
@@ -198,14 +206,18 @@ class VmosVisit(CloudVisit):
     def tap(self, frame, point):
         def fresh():
             self.check()
-            if frame.seq != self.sequence or not 0 <= time.monotonic() - frame.captured <= 8:
-                raise Unrecognized("未確認 VMOS 目前的按鈕，已停止。")
+            if frame.seq != self.sequence:
+                raise Unrecognized("VMOS 畫面序號已改變，未送出點擊。")
+            age = time.monotonic() - frame.captured
+            if age > 8:
+                raise StaleTap(age)
+            if not age >= 0:
+                raise Unrecognized("VMOS 畫面時間無效，未送出點擊。")
 
         if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
-            raise Unrecognized("未確認 VMOS 目前的按鈕，已停止。")
+            raise Unrecognized("VMOS 按鈕位置無效，未送出點擊。")
         fresh()
-        require_foreground(self.phone)
-        fresh()
+        # V08.act checks device and foreground under its lock before calling fresh again.
         reply = self.phone.act(dict(op="tap", x=2*point[0], y=2*point[1]), frame=frame, before_input=fresh)
         seq = reply.get("seq") if isinstance(reply, dict) else None
         if type(seq) is not int or seq != frame.seq + 1:
@@ -318,6 +330,11 @@ class VmosVisit(CloudVisit):
             outcome = "failed"
             self.tap(frame, page.target)
             outcome = "executed"
+        except StaleTap as exc:
+            if log := getattr(self.runner, "screen_log", None):
+                phase = "transfer" if transfer_check else "download" if page.kind == "download" else "login"
+                log.failure(phase, "stale", elapsed_ms=exc.elapsed_ms)
+            raise
         finally:
             if page.source == "model":
                 self._outcome("transfer" if transfer_check else page.kind, outcome)
@@ -432,7 +449,14 @@ class VmosVisit(CloudVisit):
                 self._unresolved_menu(follow, "menu_changed")
             raise Unrecognized("選單或角色已改變。")
         self.rental.update()
-        self.tap(follow, HOME)
+        try:
+            self.tap(follow, HOME)
+        except StaleTap as exc:
+            if self.enrol is not None or self.identity is None:
+                raise
+            if log := getattr(getattr(self, "runner", None), "screen_log", None):
+                log.failure("return_home", "stale", image=self._menu_preview(follow), elapsed_ms=exc.elapsed_ms)
+            raise NavigationIncomplete("已核對的選單畫面逾時，沒有點擊首頁。") from None
         if read is event_menu:
             self._event_step = (page[0], "home", "home")
         self.pause(2)

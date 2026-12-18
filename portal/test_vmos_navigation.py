@@ -15,7 +15,7 @@ from .menus import Menu, UnsafeMenu
 from .test_event_scan import banner
 from .vmos_panels import feature
 from .vmos_route import NavigationIncomplete
-from .vmos_visit import VmosVisit, event_menu
+from .vmos_visit import StaleTap, VmosVisit, event_menu
 
 
 def screen(*, home=False, role=1, banner=0):
@@ -370,6 +370,37 @@ class V08Navigation(SimpleTestCase):
         visit.runner.screen_log.unknown.assert_called_once_with("return_home", image=None)
         observe.assert_not_called()
         self.assertFalse(visit.phone.actions)
+
+    def test_expired_return_home_ends_only_the_owned_visit_before_input(self):
+        def expire(action, *, frame, before_input):
+            frame.captured -= 9
+            before_input()
+            self.fail("expired Home tap")
+
+        visit = self.visit(screen(), screen(banner=184))
+        visit.phone.act = expire
+        visit.runner = Mock()
+        visit.phone.cmd = Mock(return_value=b"mInputShown=false")
+        with patch("portal.cloud_visit.recognize", return_value=[row("@abc")]), self.assertRaises(NavigationIncomplete):
+            visit.login()
+        failure = visit.runner.screen_log.failure
+        failure.assert_called_once()
+        self.assertEqual(failure.call_args.args, ("return_home", "stale"))
+        self.assertEqual(failure.call_args.kwargs["image"][600, 0, 0], 184)
+        visit.memory.record.assert_not_called()
+        self.assertFalse(visit.phone.actions)
+
+        visit = self.visit(screen(), screen())
+        visit.phone.act = expire
+        visit.enrol = Event()
+        with self.assertRaises(StaleTap):
+            visit.return_from_menu(visit.capture())
+
+        visit = self.visit(screen(), screen())
+        visit.phone.act = Mock(return_value=None)
+        with self.assertRaises(UnsafeMenu):
+            visit.login()
+        visit.phone.act.assert_called_once()
 
     def test_recovery_requires_two_matching_pages_before_returning_home(self):
         visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
