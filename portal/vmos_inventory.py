@@ -19,10 +19,6 @@ _TARGETS = {
     "sp": "the SP装備 or SPスキル装備 entry to view equipped skills",
     "home": "the ホーム button in the bottom navigation bar",
 }
-_DESTINATIONS = {
-    "cards": {"cards", "deck", "sp"},
-    "scroll": {"deck"},
-}
 
 
 def _options(need_deck, need_sp, page):
@@ -79,7 +75,6 @@ def inventory(visit):
     visit.update("正在讀取主卡組和 SP", phase="inventory")
     visit.seen_slots = set()
     frame, visit._home_frame = visit._home_frame, None
-    pending = None
     sent = set()
     deadline = monotonic() + STEP_LIMIT
     while monotonic() < deadline:
@@ -99,9 +94,6 @@ def inventory(visit):
             break
         action = decision.choice
         if action == "wait":
-            if visit.menu_session.pending:
-                # A recovery gesture intervened. Its outcome belongs to the session.
-                pending = None
             visit.pause(min(1 + visit.menu_session.duplicates // 3, 3))
             frame = None
             continue
@@ -124,12 +116,8 @@ def inventory(visit):
             visit.sp = frame.image
             sent.clear()
 
-        visit.menu_session.observed(cue)
-        if pending:
-            source, previous = pending
-            if cue in _DESTINATIONS.get(previous, (previous,)):
-                visit.memory.record(source, previous, cue)
-                deadline = monotonic() + STEP_LIMIT
+        if visit.menu_session.observed(cue):
+            deadline = monotonic() + STEP_LIMIT
         if action == "done":
             visit.remember(frame)
             return
@@ -140,9 +128,8 @@ def inventory(visit):
             _scroll(visit, frame, decision, min(missing) < min(slots), max_age)
         else:
             visit.tap(frame, point(decision), max_age=max_age)
-        visit.menu_session.progress()
+        visit.menu_session.sent(cue, action)
         visit.last_action = action
-        pending = cue, action
-        sent.add(pending)
+        sent.add((cue, action))
         frame = None
     raise Unrecognized("卡組畫面仍在切換，未完成讀取。")

@@ -1,4 +1,5 @@
 """VMOS login policy with synthetic frames and no device, provider or model calls."""
+from datetime import timedelta
 from threading import Event
 import time
 from types import SimpleNamespace
@@ -6,19 +7,25 @@ from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
-from django.test import SimpleTestCase
+from django.test import TestCase
+from django.utils import timezone
 
 from drapo.device import PACKAGE
 from drapo.jev import Box, Decision
+from drapo.quests import Quest
+from drapo.vision_agent import RecoveryDecision
 from drapo.registration import Unrecognized
 from scripts.vmos_android import V08
+from .models import Tenant
+from .tests import synthetic_identity
 from .transfer_screen import Page, UNKNOWN
+from .visual_memory import Memory
 from .vmos_fallback import Proposal, decide
 from .vmos_transfer import Transfer
 from .vmos_visit import StaleTap, VmosVisit
 
 
-class VisitTests(SimpleTestCase):
+class VisitTests(TestCase):
     def setUp(self):
         self.v = v = VmosVisit(None, Mock())
         tenant = SimpleNamespace(pool={"bound": False, "saved": True})
@@ -33,7 +40,6 @@ class VisitTests(SimpleTestCase):
         self.decide = self.enterContext(patch("portal.vmos_fallback.decide"))
         self.enterContext(patch("portal.vmos_visit.seen",
                                 side_effect=lambda im, k: self.names.get(int(im[0, 0, 0])) == k))
-        self.target = self.enterContext(patch("portal.vmos_visit.download_point", return_value=(359, 638)))
         self.enterContext(patch("portal.vmos_transfer.keyboard", return_value=False))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
 
@@ -50,8 +56,11 @@ class VisitTests(SimpleTestCase):
         def capture():
             self.v.check()
             image = np.full((1200, 540, 3), levels[next(frames)], np.uint8)
+            if self.names[image[0, 0, 0]] == "home":
+                image[43:63, 18:126] = synthetic_identity().label[:, :, None]
             image[720:746, 100:170:3] = 230
             image[625:650, 345:375:3] = 230
+            image[355:391, 477:512:3] = 230
             self.v.sequence += 1
             return SimpleNamespace(image=image, package=PACKAGE, seq=self.v.sequence, captured=time.monotonic())
 
@@ -111,6 +120,83 @@ class VisitTests(SimpleTestCase):
         self.decide.assert_not_called()
         self.assertFalse(self.inputs)
 
+    def test_resumed_gift_notice_closes_once_then_reaches_home(self):
+        self.screens("notice", "notice", "home")
+        self.lease["download_sent"] = True
+        self.v.runner.vmos_download = False
+        self.decide.side_effect = decide
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+        rows = [dict(text=t, confidence=.99) for t in
+                ("竜石", "×", "1個 プレゼント!!", "ガチャ", "ショップ", "12345678")]
+        close = Decision("notice", .99, .99, Box(.88, .296, .95, .326, .99))
+        with (patch("portal.vmos_update.mandatory_update", return_value=False),
+              patch("portal.vmos_fallback.recognize", return_value=rows),
+              patch("portal.vmos_fallback.seen", side_effect=lambda im, key: key == "notice"),
+              patch("portal.vmos_fallback.read_menu", return_value=close) as jev):
+            self.assertEqual(self.v.advance().seq, 4)
+        jev.assert_called_once()
+        self.assertEqual(set(jev.call_args.kwargs["options"]), {"notice"})
+        self.assertEqual(self.inputs, [(2, dict(op="tap", x=988, y=746))])
+
+    def test_different_overlays_can_be_dismissed_in_order_but_a_stuck_one_is_not_replayed(self):
+        self.screens("unknown", "unknown", "unknown", "changed", "changed", "home")
+        self.decide.side_effect = decide
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+        self.lease["download_sent"] = True
+        self.v.runner.vmos_download = False
+        close = Decision("notice", .99, .99, Box(.19, .60, .31, .62, .99))
+        rows = [dict(text="閉じる", confidence=.99, x=98, y=718, w=74, h=28)]
+        with (patch("portal.vmos_update.mandatory_update", return_value=False),
+              patch("portal.vmos_fallback.recognize", return_value=rows),
+              patch("portal.vmos_fallback.read_menu", return_value=close) as jev):
+            self.v.advance()
+        self.assertEqual(jev.call_count, 2)
+        self.assertEqual([seq for seq, _ in self.inputs], [2, 6])
+
+    def test_first_binding_learns_only_after_role_check_then_both_models_get_the_hint(self):
+        tenant = Tenant.objects.create(name="test", provider="vmos", handover={"vmos": {"installed_code": 42}})
+        quest = Quest("a", "Festival", "Festival", 1, 12, "初級", timezone.now() + timedelta(hours=1))
+        self.v.runner.memory = first = Memory(tenant, {}, quest)
+        self.v.rental.t.character = "Test hero"
+        self.v.check_first_name = Mock(side_effect=lambda *args: self.assertFalse(first.changes))
+        self.v.enrol = Event()
+        self.v.phone.cmd.return_value = b"mInputShown=false"
+        self.decide.side_effect = decide
+        self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
+        self.enterContext(patch("portal.vmos_fallback.recognize", return_value=[
+            dict(text="閉じる", confidence=.99, x=98, y=718, w=74, h=28)]))
+        close = Decision("notice", .99, .99, Box(.19, .60, .31, .62, .99))
+        jev = self.enterContext(patch("portal.vmos_fallback.read_menu", return_value=close))
+        self.screens("unknown", "unknown", "unknown", *["home"] * 5)
+        self.v.bind()
+        self.v.check_first_name.assert_called_once()
+        self.assertEqual(jev.call_args.kwargs["hint"], "")
+        tenant.signature = self.v.identity.raw
+        tenant.save(update_fields=["signature"])
+        first.flush()
+        row = tenant.transitions.get()
+        self.assertEqual((row.action, row.successor, row.expires_at), ("notice", "home", None))
+
+        self.v.runner.memory = Memory(Tenant.objects.get(pk=tenant.pk), {})
+        jev.return_value = Decision("unknown", 0, 0, None)
+        self.screens("unknown", "unknown", "home")
+        with (patch("portal.vmos_unknown.recognize", return_value=[]),
+              patch("drapo.vision_agent.recover", return_value=Decision("wait", .99, 0, None)) as gemini):
+            self.v.advance()
+        for reader in (jev, gemini):
+            self.assertIn("notice -> home", reader.call_args.kwargs["hint"])
+        self.assertEqual(len(self.inputs), 1)
+
+        self.screens("unknown", "unknown", "unknown", "home")
+        with (patch("portal.vmos_unknown.recognize", return_value=[
+                dict(text="閉じる", confidence=.99, x=98, y=718, w=74, h=28)]),
+              patch("drapo.vision_agent.recover") as gemini):
+            self.v.advance()
+        gemini.assert_not_called()
+        self.assertEqual(len(self.inputs), 2)
+        self.v.runner.screen_log.decision.assert_any_call(
+            model="local", action="notice", outcome="executed", called=False)
+
     def test_local_download_needs_authority_restore_and_pooled_transfer_confirmation(self):
         for flags in (dict(download_sent=True), dict(transfer_confirmed=False),
                       dict(restored=False), dict(imported=True), {}):
@@ -154,11 +240,11 @@ class VisitTests(SimpleTestCase):
                 texts = ("お知らせ", "閉じる")
             return [dict(text=text, confidence=.98, x=98, y=718, w=74, h=28) for text in texts]
 
-        responses = [Decision(kind, .99, .99, Box(.19, .60, .31, .62, .99), probability=.98)
+        responses = [RecoveryDecision(kind, .99, .99, Box(.19, .60, .31, .62, .99), expected="menu")
                      for kind in ("download", "notice")]
         with (patch("portal.vmos_fallback.recognize", side_effect=labels),
               patch("portal.vmos_fallback.read_menu", return_value=Decision("unknown", 0, 0, None)),
-              patch("drapo.vision_agent.decide_login", side_effect=responses) as model):
+              patch("drapo.vision_agent.recover", side_effect=responses) as model):
             self.v.advance()
         self.assertEqual(model.call_count, 2)
         self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [6]])

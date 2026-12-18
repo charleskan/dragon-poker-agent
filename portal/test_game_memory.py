@@ -9,10 +9,12 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 import numpy as np
 
+from drapo.jev import Decision
 from drapo.quests import CATALOGUE
 from . import dispatch
 from .cloud_vision import connect, event_key, event_quests
 from .game_memory import finish_memory, stage_key
+from .menu_session import MenuSession
 from .models import Dispatch, StageKnowledge, Tenant, VisualTransition
 from .visual_memory import Memory
 from .vmos_observer import observe_menu
@@ -61,6 +63,27 @@ class GameKnowledgeTests(TestCase):
         other.memory.record("home", "dungeon", "stage")
         finish_memory(other, "success")
         self.assertFalse(self.job(self.first).memory.game.hint("dungeon"))
+
+    def test_both_models_get_shared_labels_without_the_other_players_screen(self):
+        image = np.random.default_rng(7).integers(0, 256, (1200, 540, 3), dtype=np.uint8)
+        a = self.job(self.first)
+        a.memory.record("home", "special", "event_list")
+        a.memory.learn("events:Scan", image, "notice", "cards")
+        finish_memory(a, "success")
+        b = self.job(self.other)
+        self.assertFalse(b.memory.confirmed)
+        session = MenuSession(clock=lambda: 3.)
+        jev = Mock(return_value=Decision("unknown", 0, 0, None))
+        with self.assertNumQueries(0), patch("drapo.vision_agent.recover",
+                                              return_value=Decision("wait", 1, 0, None)) as gemini:
+            for n in (1, 2):
+                session.read(image, seq=n, at=n, memory=b.memory, phase="events", goal="Scan",
+                             options={}, rows=[], last_action="special", reader=jev)
+            session.review()
+        for reader in (jev, gemini):
+            self.assertEqual(reader.call_args.kwargs["hint"], "home -> event_list")
+        b.memory.learn("events:Scan", image, "back", "home")
+        self.assertIn("back -> home", b.memory.hint_for("events:Scan", image, "special"))
 
     def test_changed_cost_needs_independent_confirmation_not_duplicate_rows(self):
         activity = scan(self.tier)
@@ -157,6 +180,8 @@ class WorkerCleanupTests(TransactionTestCase):
         t.transitions.create(scope="vmos-menu", cue="home", action="special", successor="event_list", vector=b"")
         now = timezone.now()
         t.transitions.update(verified=now-timedelta(days=90))
+        t.transitions.create(scope="vmos-menu", cue="home", action="cards", successor="deck",
+                             vector=b"", consecutive_failures=2)
         for key, expiry in (("old", None), ("event", now), ("recent", None)):
             StageKnowledge.objects.create(stage=key, game_version="101", stp=12, expires_at=expiry)
         StageKnowledge.objects.filter(stage="old").update(updated=now-timedelta(days=90))

@@ -79,7 +79,6 @@ def identify(im):
 
 # identify() names the available gesture, while experience names the visible menu.
 _MENU = {"dungeon": "home", "everyone": "everyone", "area": "areas", "scroll": "areas", "stage": "stage"}
-_DESTINATION = {"home": "home", "dungeon": "everyone", "everyone": "areas", "scroll": "areas", "area": "stage"}
 
 
 class V08Route(CloudRoute):
@@ -151,7 +150,6 @@ class V08Route(CloudRoute):
             if type(seq) is not int or seq != frame.seq + 1:
                 raise Unrecognized("沒有收到手機操作確認，沒有重送。")
 
-        game = getattr(self.screen_log, "game", None)
         session = MenuSession(clock=lambda: time.monotonic())
         last_cue = last_action = prior_list = seq = None
         transition_until = 0
@@ -197,15 +195,13 @@ class V08Route(CloudRoute):
                     stop.wait(.6)
                     continue
                 raise NavigationIncomplete("選單未切換，沒有重送操作。")
-            session.observed(cue)
+            if cue == "home" and last_action and not returning:
+                self.memory.miss(last_cue, last_action)
+                session.reset()
+            elif not unchanged:
+                session.observed(cue)
             if self.screen_log:
                 self.screen_log.known()
-            # Learn only from an acknowledged gesture and a fresh, recognized destination.
-            if game and last_action:
-                if cue == _DESTINATION[last_action] and (last_action != "scroll" or not unchanged):
-                    game.record(last_cue, last_action, cue)
-                elif cue == "home" and last_cue in ("everyone", "areas"):
-                    game.miss(last_cue, last_action)
             if name == "stage":
                 report("已核對初始草原，正在確認體力和 9 STP 費用。")
                 return
@@ -228,7 +224,7 @@ class V08Route(CloudRoute):
                 raise NavigationIncomplete("普通地下城選單已變更，沒有點擊舊位置。")
             # Use the new control sequence but measure age from the original decision frame.
             send(action, fresh, start)
-            session.progress()
+            session.sent(cue, name)
             sent.add(name)
             returning = name == "home"
             last_cue, last_action = cue, name

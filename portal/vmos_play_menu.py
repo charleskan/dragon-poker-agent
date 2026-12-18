@@ -212,7 +212,7 @@ def probe(route, frame, runs, victory, verify, cancelled):
             deadline=getattr(route, "menu_deadline", None))
     else:
         if protected_game(rows):
-            raise UnsafeMenu("畫面可能涉及帳戶或付款，沒有傳送畫面。")
+            raise UnsafeMenu("畫面涉及私人資料，沒有傳送畫面。")
         decision = read_menu(image, **query)
     name = decision.choice
     if name == "stop":

@@ -240,8 +240,8 @@ class V08PreNavigationTests(SimpleTestCase):
         self.prepare()
         self.recover.assert_not_called()
         self.phone.act.assert_called_once_with(dict(op="tap", x=216, y=1800), frame=frames[1], before_input=ANY)
-        self.log.game.record.assert_not_called()
-        self.log.game.miss.assert_not_called()
+        self.route.memory.record.assert_called_once_with("home", "dungeon", "stage")
+        self.route.memory.miss.assert_not_called()
 
     def test_slow_menu_can_still_navigate_but_a_stale_model_answer_is_dropped(self):
         for delay in (12, MENU_MAX_AGE + 1):
@@ -318,7 +318,7 @@ class V08PreNavigationTests(SimpleTestCase):
                     self.prepare()
                 self.phone.act.assert_called_once()
                 self.phone.act.reset_mock()
-                self.log.game.record.assert_not_called()
+                self.route.memory.record.assert_not_called()
 
     def test_verified_transitions_use_viewport_for_scroll_and_record_only_gesture_names(self):
         frames = self.screens(HOME, None, EVERYONE, None, SCROLL, None, AREA, None, STAGE)
@@ -326,11 +326,11 @@ class V08PreNavigationTests(SimpleTestCase):
         for frame in frames[6:8]:
             frame.image[500:1000, 100:300] = 85
         self.prepare()
-        self.assertEqual(self.log.game.record.call_args_list, [
+        self.assertEqual(self.route.memory.record.call_args_list, [
             call("home", "dungeon", "everyone"), call("everyone", "everyone", "areas"),
             call("areas", "scroll", "areas"), call("areas", "area", "stage"),
         ])
-        self.log.game.miss.assert_not_called()
+        self.route.memory.miss.assert_not_called()
         self.assertEqual([c.args[0] for c in self.phone.act.call_args_list], [
             dict(op="tap", x=216, y=1800), dict(op="tap", x=540, y=600),
             dict(op="swipe", x=540, y=1704, x2=540, y2=696, ms=375), dict(op="tap", x=540, y=1200),
@@ -339,15 +339,15 @@ class V08PreNavigationTests(SimpleTestCase):
     def test_unexpected_return_to_home_counts_one_miss(self):
         self.screens(EVERYONE, None, HOME, None, STAGE)
         self.prepare()
-        self.log.game.miss.assert_called_once_with("everyone", "everyone")
-        self.log.game.record.assert_not_called()
+        self.route.memory.miss.assert_called_once_with("everyone", "everyone")
+        self.route.memory.record.assert_called_once_with("home", "dungeon", "stage")
 
     def test_a_stuck_list_cannot_repeat_the_scroll(self):
         self.screens(SCROLL, None, *([SCROLL] * 22))
         with self.assertRaises(NavigationIncomplete):
             self.prepare()
         self.phone.act.assert_called_once()
-        self.log.game.record.assert_not_called()
+        self.route.memory.record.assert_not_called()
 
     def test_cancellation_during_recovery_prevents_further_wait_or_input(self):
         def cancel(*args, **kwargs):
@@ -367,7 +367,8 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertIs(self.phone.act.call_args_list[0].kwargs["frame"], frames[1])
         self.assertEqual([c.args[0] for c in self.phone.act.call_args_list],
                          [dict(op="tap", x=130, y=2280), dict(op="tap", x=216, y=1800)])
-        self.log.game.record.assert_called_once_with("collab", "home", "home")
+        self.assertEqual(self.route.memory.record.call_args_list, [
+            call("collab", "home", "home"), call("home", "dungeon", "stage")])
         self.recover.assert_not_called()
 
     def test_event_return_cannot_skip_the_lobby(self):
@@ -375,7 +376,7 @@ class V08PreNavigationTests(SimpleTestCase):
         with self.assertRaises(Unrecognized):
             self.prepare()
         self.phone.act.assert_called_once()
-        self.log.game.record.assert_not_called()
+        self.route.memory.record.assert_not_called()
 
     def test_safe_unknown_and_unconfirmed_input_do_not_share_an_outcome(self):
         self.screens(UNKNOWN, UNKNOWN)
@@ -389,8 +390,8 @@ class V08PreNavigationTests(SimpleTestCase):
             self.prepare()
         self.assertNotIsInstance(caught.exception, NavigationIncomplete)
         self.phone.act.assert_called_once()
-        self.log.game.record.assert_not_called()
-        self.log.game.miss.assert_not_called()
+        self.route.memory.record.assert_not_called()
+        self.route.memory.miss.assert_not_called()
 
     def test_duplicate_or_skipped_sequence_cannot_authorize_a_tap(self):
         for seq in (1, 9):

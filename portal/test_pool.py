@@ -779,7 +779,7 @@ class PoolTest(TestCase):
         activities = self.event_list()
 
         def scan(args):
-            args.screen_log.game.record("home", "dungeon", "everyone")
+            args.visual_route.memory.record("home", "dungeon", "everyone")
             args.inspect_account.activities = activities
             return 1
 

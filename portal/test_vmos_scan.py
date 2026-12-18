@@ -62,8 +62,9 @@ class Scan(SimpleTestCase):
             frame[470:530, 93:447, 2] = 180
         v.phone, v.sequence, v.guard = Phone(*frames), None, Event()
         v.pause, v.memory, v.menu = Mock(), Mock(), Mock(side_effect=answers)
-        v.open_special = Mock(side_effect=lambda: setattr(v, "_event_step", ("home", "special", "event_list")))
-        v.confirm_return = Mock(side_effect=lambda: v._confirm_event_step("home"))
+        v.menu_session.memory = v.memory
+        v.open_special = Mock(side_effect=lambda: v.menu_session.sent("home", "special"))
+        v.confirm_return = Mock(side_effect=lambda: v.menu_session.observed("home"))
         return v
 
     def test_events_session_uses_one_jev_observation_per_action_and_confirms_home(self):

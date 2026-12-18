@@ -246,6 +246,9 @@ class Dispatch(models.Model):
 class VisualTransition(models.Model):
     """Confirmed menu transitions. Never store thumbnails or executable commands here."""
 
+    MAX_FAILURES = 2
+    FRESH_FOR = timedelta(days=30)
+
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="transitions")
     scope = models.CharField(max_length=64)
     cue = models.CharField(max_length=24)
@@ -274,7 +277,7 @@ class VisualTransition(models.Model):
         return rows.filter(
             models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=now),
             game_version=game_version(tenant) if version is None else version,
-            verified__gt=now - timedelta(days=30), consecutive_failures__lt=2,
+            verified__gt=now - cls.FRESH_FOR, consecutive_failures__lt=cls.MAX_FAILURES,
         )
 
     class Meta:

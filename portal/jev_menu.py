@@ -24,7 +24,7 @@ _FOREGROUND = (
 
 
 def _questions(goal, options, last_action, screen_log, hint):
-    instructions = _FOREGROUND + goal + " Choose stop for any risk. A shop shortcut alone is not a purchase."
+    instructions = _FOREGROUND + goal
     if isinstance(last_action, str) and last_action in _MENU_ACTIONS:
         instructions += f" Last action: {last_action}."
         if not hint and (game := getattr(screen_log, "game", None)):
@@ -36,8 +36,7 @@ def _questions(goal, options, last_action, screen_log, hint):
     criteria.update(
         wait="Loading, scrolling, fading or another temporary transition.",
         unknown="An unmatched ordinary game screen. No clear next step.",
-        stop="Payment, currency use, refill, revival, account login, transfer, credentials, permissions, "
-             "private data, update, session conflict, error or unclear risk. Overrides every other choice.",
+        stop="Proceeding requires an unauthorized action, payment, account change or consent.",
     )
     # Jev answers in parallel. Each presence test and box needs its own complete description.
     valid = {"unknown": _FOREGROUND + "Is an unmatched ordinary game screen visible without a clear next step?"}

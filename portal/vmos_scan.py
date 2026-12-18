@@ -125,8 +125,6 @@ def _next(visit, item, catalogue, discovering, seen):
         decision = visit.menu(frame, phase=visit.scan_stage, rows=raw, options=options, event=item or target,
                               goal=goal + " Never select a level or depart.")
         if decision.choice == "wait":
-            if visit.menu_session.pending:
-                visit._event_step = None  # Recovery intervened in the original transition.
             visit.pause(min(1 + visit.menu_session.duplicates // 3, 3))
             continue
         if not page.cue or decision.choice not in options:
@@ -207,8 +205,7 @@ def _move(visit, first, latest, item, decision):
         if action == "home":
             visit.scan_stage = "return_home"
         visit.tap(latest.frame, point(decision), max_age=age, until=expires)
-    visit._event_step = (cue, action, cue if action == "scroll" else action)
-    visit.menu_session.progress()
+    visit.menu_session.sent(cue, action)
     visit.last_action = action
     if action == "home":
         visit.confirm_return()
@@ -228,14 +225,11 @@ def scan(visit):
             first, page, target, decision = _next(visit, item, catalogue, discovering, seen)
             if visit.last_action == "scroll" and not page.contents() - seen:
                 # An unchanged list is not evidence that a swipe succeeded.
-                visit._event_step = None
+                visit.menu_session.reset()
                 visit.scan_error = _PARTIAL
                 visit._scan_failure("no_progress")
             else:
                 visit.menu_session.observed(page.cue)
-            if page.cue == "difficulty" and visit._event_step == ("event_list", "collab", "collab"):
-                visit._event_step = ("event_list", "collab", "difficulty")
-            visit._confirm_event_step(page.cue)
             seen.update(page.contents())
 
             if page.cue == "event_list":

@@ -5,16 +5,16 @@ from time import monotonic
 from drapo import vision_agent
 from drapo.device import Frame, PACKAGE
 from drapo.discovery import ENTRANCE
-from drapo.jev import Box, JevError
+from drapo.jev import Box, Decision, JevError
 from drapo.jev_engine import model_image
 from drapo.jev_screen import _gesture, _still
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.vision_agent import MENU_PAGES, MODEL, RecoveryDecision
 from .jev_menu import record_decision
-from .menu_session import navigation_enabled
+from .menu_session import WAIT, navigation_enabled
 from .menus import normalize, protected_game
 from .transfer_screen import rectangles
-from .vmos_fallback import choose, _CLOSE, _LOADING
+from .vmos_fallback import choose, _CLOSE
 from .vmos_observer import _masked, observe_menu
 from .vmos_panels import seen
 
@@ -43,8 +43,7 @@ def _public_content(image):
     rows = recognize(image)
     if protected_game(rows):
         return None
-    text = "".join(clean(row["text"]) for row in rows)
-    if _LOADING.search(text) or image.std() < 3:
+    if image.std() < 3:
         return "loading"
     safe = model_image(image)
     safe[-24:] = 0
@@ -63,12 +62,12 @@ _LABELS = {
     "category": re.compile(r"(?:期間限定|スペシャル|特別|コラボ|イベント|スペダン)(?:イベント|ダンジョン|一覧|へ)?"),
     "entrance": ENTRANCE,
 }
-_NOTICE = re.compile(r"お知らせ|おしらせ|告知|ニュース|notice|information", re.I)
-_RISK = re.compile(r"出発|復活|コンティニュー|回復する|同意|許可|受け取る|ダウンロード|外部リンク|エラー|課金|購入|支払")
 _LIST = re.compile(r"エリア|ダンジョン|STP最大|解放条件|[0-9]+/[0-9]+.{3,}まで")
 
 
 def _actions(phase, options):
+    if phase == "login":
+        return options.keys() & {"notice", "download"}
     if phase not in _MENUS or options.keys() & {"depart", "confirm", "results", "teammates"}:
         return set()
     if phase in ("home", "return_home"):
@@ -94,9 +93,8 @@ def _check_proposal(result, actions):
         return "waiting", "not_ready"
     if result.choice == "unknown":
         return "rejected", "unknown"
-    if (result.choice not in actions or result.expected not in MENU_PAGES or not result.box
-            or result.choice == "home" and result.expected != "home"
-            or result.choice == "entrance" and result.expected != "difficulty"):
+    if (result.choice not in actions or not isinstance(result, RecoveryDecision)
+            or result.expected not in MENU_PAGES or not result.box):
         return "rejected", "invalid"
     if not (result.confidence >= .90 and result.probability >= .90
             and result.valid >= .95 and result.box.confidence >= .90):
@@ -120,6 +118,8 @@ def recover(history, *, goal, options, last_action, hint, phase, screen_log, tim
     try:
         result = vision_agent.recover(frames, actions, goal=goal, options=options, last_action=last_action,
                                       hint=hint, phase=phase, timeout=timeout)
+        if not isinstance(result, Decision):
+            raise vision_agent.VisionError("invalid", called=True)
         called = True
         outcome, reason = _check_proposal(result, actions)
         if outcome == "proposed" and monotonic() - began >= timeout:
@@ -128,22 +128,24 @@ def recover(history, *, goal, options, last_action, hint, phase, screen_log, tim
         result, called, outcome = _UNKNOWN, exc.called, "failed"
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames)
+    if phase == "login" and "download" not in actions and reason in ("model_timeout", "unavailable"):
+        return WAIT
     return _UNKNOWN if outcome == "rejected" else result
 
 
 def _matching_rows(rows, action):
-    """A dialog vetoes its underlying controls, including intermediate categories."""
-    labels = [clean(r["text"]) for r in rows]
-    text = "".join(labels)
-    if (protected_game(rows) or _RISK.search(text) or _LOADING.search(text)
-            or any(s.upper() == "OK" for s in labels)):
-        return []
-    if action == "notice" and not _NOTICE.search(text):
-        return []
-    if action != "notice" and (_NOTICE.search(text) or any(_CLOSE.fullmatch(s) for s in labels)):
+    """Locate the requested control. The model interprets the dialog around it."""
+    if protected_game(rows):
         return []
     match = _LIST.search if action == "scroll" else _LABELS[action].fullmatch
-    return [r for r, s in zip(rows, labels) if r["confidence"] >= .65 and match(s)]
+    candidates = [row for row in rows if row["confidence"] >= .65 and match(clean(row["text"]))]
+    # An overlapping label makes the proposed target ambiguous, regardless of its wording.
+    for row in candidates:
+        x, y = row["x"] + row["w"] / 2, row["y"] + row["h"] / 2
+        if any(other is not row and other["x"] <= x < other["x"] + other["w"]
+               and other["y"] <= y < other["y"] + other["h"] for other in rows):
+            return []
+    return candidates
 
 
 def has_category(rows):
@@ -160,9 +162,8 @@ def _targets(image, action):
 
 def learned_recovery(history, action, expected, *, phase="menu", options=None):
     """Reuse a verified transition, never its coordinates. Other actions need a new proposal."""
-    if action != "notice" and (action, expected) != ("category", "event_list"):
-        return None
-    if expected not in MENU_PAGES or not history or action not in _actions(phase, options or {}):
+    if (not history or expected not in MENU_PAGES or action not in _LABELS
+            or action not in _actions(phase, options or {})):
         return None
     try:
         rows = _targets(history[-1].image, action)
@@ -186,11 +187,11 @@ def _anchor(action, image, box, gesture):
                   and box.top*1200 <= r["y"] <= box.bottom*1200]
         if len(inside) >= 2 and max(r["y"] for r in inside)-min(r["y"] for r in inside) >= 60:
             return tuple(r["text"] for r in inside)
-    elif len(rows) == 1:
-        row, = rows
-        if (row["x"] <= gesture["x"] < row["x"]+row["w"]
-                and row["y"] <= gesture["y"] < row["y"]+row["h"]):
-            return row["text"]
+    else:
+        labels = [row["text"] for row in rows if row["x"] <= gesture["x"] < row["x"] + row["w"]
+                  and row["y"] <= gesture["y"] < row["y"] + row["h"]]
+        if len(labels) == 1:
+            return labels[0]
 
 
 def ground_recovery(decision, original, current):

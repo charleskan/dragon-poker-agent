@@ -79,6 +79,9 @@ class MenuMemoryTests(TestCase):
         self.assertTrue(Memory(self.t, {}).hint_for(self.goal, self.modal))
         self.assertCountEqual(self.t.transitions.values_list("failure_count", "verified"),
                               [(0, original), (2, original)])
+        self.assertEqual(purge_expired(), 1)
+        self.assertEqual(self.t.transitions.get().failure_count, 0)
+        self.assertTrue(Memory(self.t, {}).hint_for(self.goal, self.modal))
 
     def test_disagreeing_destinations_are_ignored_and_equivalent_actions_are_ranked(self):
         probe = (self.goal, self.screen)
@@ -92,6 +95,23 @@ class MenuMemoryTests(TestCase):
         self.assertEqual(fresh.recommend(*probe), ("back", "home"))
         fresh.learn(*probe, "back", "cards")
         self.assertFalse(fresh.hint_for(*probe))
+
+    def test_new_verified_route_displaces_only_the_old_outcome_from_that_screen(self):
+        self.memory.learn(self.goal, self.screen, "category", "event_list")
+        self.memory.learn(self.goal, self.modal, "category", "event_list")
+        self.memory.flush()
+        for count in (1, 2):
+            job = Memory(self.t, {})
+            for _ in range(3):
+                job.learn(self.goal, self.screen, "category", "difficulty")
+            job.flush()
+            fresh = Memory(self.t, {})
+            with self.assertNumQueries(0):
+                self.assertEqual(fresh.recommend(self.goal, self.screen),
+                                 None if count == 1 else ("category", "difficulty"))
+                self.assertEqual(fresh.recommend(self.goal, self.modal), ("category", "event_list"))
+        self.assertEqual(purge_expired(), 1)
+        self.assertEqual(self.t.transitions.get(successor="difficulty").success_count, 2)
 
     def test_repeated_evidence_counts_once_per_job_even_after_a_flush(self):
         # A sparse dialog can have uniform strips at both ends of the screen.

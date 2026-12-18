@@ -42,7 +42,7 @@ PAGES = {
     "level_energy": "level up with STP restoration",
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
-_MENU_ACTIONS = _ACTIONS | {"notice", "back", "category", "entrance", "event_list", "results", "teammates"}
+_MENU_ACTIONS = _ACTIONS | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
 _DESTINATIONS = frozenset(("home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
                            "areas", "stage", "menu", "category", "notice", "results", "teammates"))
 
@@ -123,6 +123,7 @@ def purge_expired(now=None):
     now = now or timezone.now()
     return VisualTransition.objects.filter(
         Q(verified__lte=now - timedelta(days=90)) | Q(expires_at__lte=now)
+        | Q(consecutive_failures__gte=VisualTransition.MAX_FAILURES)
     ).delete()[0]
 
 
@@ -131,6 +132,7 @@ class Memory:
         from .game_memory import game_version
 
         self.tenant = tenant
+        self.signature = tenant.signature
         self.quest = quest
         self.counts = counts
         self.calls = 0
@@ -167,9 +169,9 @@ class Memory:
     def _context(self, goal, image):
         # The existing unique key includes scope and cue. Give each build and
         # objective a private scope, and each distinct source screen its own cue.
-        stage = stage_key(self.quest) if self.quest else ""
+        stage = stage_key(self.quest) if self.quest and goal != "login" else ""
         scope = sha256(f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
-                       + bytes(self.tenant.signature or b"")).hexdigest()
+                       + bytes(self.signature or b"")).hexdigest()
         # Ignore the changing HUD. Compare each band independently so a dialog
         # cannot be hidden by a large, unchanged background.
         vector = embedding(np.split(image[96:1176], 4))
@@ -179,7 +181,7 @@ class Memory:
             if key[0] != scope or (vector != saved and not similar(vector, saved)):
                 continue
             entry = self.history[key]
-            if entry.verified > now - timedelta(days=30) and (not entry.expires_at or entry.expires_at > now):
+            if entry.verified > now - VisualTransition.FRESH_FOR and (not entry.expires_at or entry.expires_at > now):
                 keys.append(key)
         return scope, vector, keys
 
@@ -193,10 +195,10 @@ class Memory:
         best = max(keys, key=lambda key: self.history[key].rank())
         return best[2], best[3]
 
-    def hint_for(self, goal, image):
+    def hint_for(self, goal, image, last_action=None):
         step = self.recommend(goal, image)
         if not step:
-            return ""
+            return self.game.hint(last_action) if self.game and last_action else ""
         self.counts["memory"] = self.counts.get("memory", 0) + 1
         return f"Similar verified menu: {step[0]} -> {step[1]}."
 
@@ -204,7 +206,7 @@ class Memory:
         """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
-        if expires_at is None and self.quest:
+        if expires_at is None and self.quest and goal != "login":
             expires_at = self.quest.until
         if expires_at and expires_at <= timezone.now():
             return
@@ -215,6 +217,9 @@ class Memory:
         key = (scope, cue, action, successor)
         # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
+            for prior in keys:
+                if prior[2] == action and prior[3] != successor:
+                    self._contradict(prior)
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
 
@@ -223,9 +228,13 @@ class Memory:
         if self.version:
             _, _, keys = self._context(goal, image)
             for key in keys:
-                if key[2:] == (action, successor) and self.outcomes.get(key) is not False:
-                    self.outcomes[key] = False
-                    self._miss(key)
+                if key[2:] == (action, successor):
+                    self._contradict(key)
+
+    def _contradict(self, key):
+        if self.outcomes.get(key) is not False:
+            self.outcomes[key] = False
+            self._miss(key)
 
     def classify_menu(self, identity, context, crops):
         """Predict a page independently of the eventual action and local OCR result."""
@@ -290,6 +299,7 @@ class Memory:
 
     def record(self, cue, action, successor):
         """An acknowledged V08 menu action reached a verified game page."""
+        # A named page may have several valid paths. Only matched screens can disprove one.
         self._record(("vmos-menu", cue, action, successor), b"", None)
 
     def miss(self, cue, action):
@@ -303,7 +313,7 @@ class Memory:
         entry = self.history[key]
         entry.failures += 1
         entry.streak += 1
-        if entry.streak >= 2:
+        if entry.streak >= VisualTransition.MAX_FAILURES:
             del self.confirmed[key]
             self.session.pop(key[0], None)
 

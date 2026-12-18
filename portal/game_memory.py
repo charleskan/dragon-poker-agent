@@ -58,7 +58,6 @@ class GameMemory:
     """No database access from the screen or action loop."""
 
     def __init__(self, memory):
-        self.record, self.miss = memory.record, memory.miss
         self.version = memory.version
         self.hints = menu_hints(self.version)
         self.observation = None

@@ -2,12 +2,8 @@
 import re
 
 from drapo.registration import Unrecognized, clean, recognize
+from .menus import CREDENTIALS
 from .transfer_screen import CONTEXT, TITLE, rectangles
-
-
-_CREDENTIALS = re.compile(
-    r"パス(?:キー|ワード)|引き?継ぎ?(?:コード|キー|ID)|機種変更コード|認証コード|"
-    r"pass(?:word|key|code)|transfer(?:code|key|id)|引[繼继][碼码]|密[碼码]", re.I)
 
 
 def sensitive(image):
@@ -32,4 +28,4 @@ def sensitive(image):
     # The public title link and the help menu's issue button contain no codes.
     text = "".join(label for label in labels if not TITLE.fullmatch(label)
                    and (bars or label not in ("パスキー発行", "パスワード設定")))
-    return bool(_CREDENTIALS.search(text) or CONTEXT.search(text) and (bars or re.search(r"[●•*]{4,}", text)))
+    return bool(CREDENTIALS.search(text) or CONTEXT.search(text) and (bars or re.search(r"[●•*]{4,}", text)))

@@ -78,7 +78,7 @@ class PassiveUnknown(SimpleTestCase):
             self.assertEqual(self.log.decision.call_args.kwargs["reason"], reason)
 
     def test_protected_context_keeps_no_pixels(self):
-        for text in ("パスワード", "竜石を購入", "機種変更"):
+        for text in ("パスワード", "player@example.org", "機種変更"):
             with self.subTest(text=text):
                 self.local.return_value = [{"text": text, "confidence": .99}]
                 self.assertEqual(self.ask(), "stop")
@@ -91,11 +91,12 @@ class PassiveUnknown(SimpleTestCase):
         self.assertTrue(all(c.kwargs["image"] is None for c in self.log.unknown.call_args_list))
         self.agent.assert_not_called()
 
-    def test_known_loading_needs_no_agent(self):
-        self.local.return_value = [{"text": "Loading"}]
-        self.assertEqual(self.ask(), "wait")
-        self.log.unknown.assert_not_called()
-        self.agent.assert_not_called()
+    def test_public_words_do_not_force_a_wait_or_veto_the_model(self):
+        self.local.return_value = [{"text": "Loading"}, {"text": "竜石を購入"}]
+        self.agent.return_value = Decision("stop", .99, 0, None)
+        self.assertEqual(self.ask(), "stop")
+        self.agent.assert_called_once()
+        self.phone.act.assert_not_called()
 
     def test_sensitive_history_withholds_both_images(self):
         self.local.side_effect = [[], [{"text": "パスワード"}]]
@@ -163,7 +164,7 @@ class MenuRecovery(SimpleTestCase):
         self.agent.assert_not_called()
 
     def test_mismatched_goal_low_confidence_late_or_timeout_withhold_operations(self):
-        for action, confidence, reason in (("home", .99, "invalid"), ("entrance", .99, "invalid"),
+        for action, confidence, reason in (("depart", .99, "invalid"), ("entrance", .99, "invalid"),
                                            ("notice", .89, "low_confidence")):
             self.agent.return_value = RecoveryDecision(action, confidence, 1, self.close.box, expected="event_list")
             self.assertEqual(self.ask().choice, "unknown")
@@ -186,7 +187,7 @@ class MenuRecovery(SimpleTestCase):
                     rows.append(self.label("お知らせ", 200))
                 self.local.return_value = rows
                 self.assertTrue(ground_recovery(decision, self.image, self.image.copy()))
-                for wrong in ([self.label(label, 620)], rows + [self.label(label, 830)],
+                for wrong in ([self.label(label, 620)], rows + [self.label(label, 721)],
                               rows + [self.label("OK")], rows + [self.label("コンティニュー")]):
                     self.local.side_effect = [rows, wrong]
                     self.assertFalse(ground_recovery(decision, self.image, self.image.copy()))
@@ -209,11 +210,13 @@ class MenuRecovery(SimpleTestCase):
         with patch("portal.vmos_unknown.seen", side_effect=lambda image, cue: cue == "home"):
             self.assertFalse(ground_recovery(decision, self.image, self.image.copy()))
 
-    def test_reuse_category_only_in_an_event_task_with_a_verified_list_destination(self):
+    def test_reuse_requires_task_permission_and_uses_the_observed_destination(self):
         self.local.return_value = [self.label("期間限定イベント")]
         step = self.frames, "category", "event_list"
         self.assertIsNone(learned_recovery(*step, phase="menu", options={"stage": None}))
-        self.assertIsNone(learned_recovery(self.frames, "category", "home", phase="event_list"))
+        self.assertIsNone(learned_recovery(self.frames, "category", "unknown", phase="event_list"))
+        direct = learned_recovery(self.frames, "category", "difficulty", phase="event_list")
+        self.assertEqual(direct.expected, "difficulty")
         learned = learned_recovery(*step, phase="event_list")
         self.assertEqual(learned.expected, "event_list")
         self.assertTrue(ground_recovery(learned, self.image, self.image.copy()))
@@ -229,8 +232,19 @@ class MenuRecovery(SimpleTestCase):
         changed = self.image.copy()
         changed[550:598, 224:314] = 42
         self.assertFalse(ground_recovery(proposal, self.image, changed))
-        self.local.return_value = [self.label("閉じる")]
-        self.assertIsNone(learned_recovery(self.frames, "notice", "event_list"))
+        self.local.return_value = [self.label("閉じる"), self.label("期間限定 竜石を購入", 220)]
+        self.assertIsNotNone(learned_recovery(self.frames, "notice", "event_list"))
         self.local.return_value = [self.label("お知らせ", 200), self.label("OK")]
         self.assertIsNone(learned_recovery(self.frames, "notice", "event_list"))
+        self.agent.assert_not_called()
+
+    def test_learned_actions_are_limited_by_the_task_and_current_control(self):
+        for action, text in (("home", "ホーム"), ("back", "戻る"), ("entrance", "ダンジョンへ")):
+            self.local.return_value = [self.label(text)]
+            self.assertIsNone(learned_recovery(self.frames, action, "menu", phase="login"))
+            proposal = learned_recovery(self.frames, action, "menu", phase="collab")
+            self.assertEqual(proposal.choice, action)
+            self.assertTrue(ground_recovery(proposal, self.image, self.image.copy()))
+            self.local.return_value = [self.label("OK")]
+            self.assertIsNone(learned_recovery(self.frames, action, "menu", phase="collab"))
         self.agent.assert_not_called()

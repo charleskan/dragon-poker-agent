@@ -195,17 +195,20 @@ class PlayMenus(SimpleTestCase):
         self.assertIsNone(self.probe("depart", (260, 656)))
         # OCR places OK at (408, 656). The verified Jev target drives the tap.
         self.assertEqual(self.probe("depart", (417, 663)), ("depart", dict(op="tap", x=834, y=1326)))
+        self.ocr.return_value.append(label("竜石 × 1", 52, 84))
         self.ocr.return_value.append(label("STP最大24消費", 200, 475))
         self.assertEqual(self.probe("depart", (417, 663))[0], "depart")
         self.frame.image[476:493, 231:249] = 220
         self.assertIsNone(self.route.match(self.frame))
         self.ocr.return_value[-1]["text"] = "STP最大60消費"
         self.assertIsNone(self.probe("depart", (417, 663)))
+        self.ocr.return_value[-1]["text"] = "STP最大24消費"
         self.ocr.return_value.append(label("竜石で回復", 239, 500))
         self.jev.reset_mock()
         with self.assertRaises(UnsafeMenu):
             self.probe("depart", (417, 663))
-        self.jev.assert_not_called()
+        self.jev.assert_called_once()
+        self.assertIsNone(self.route.candidate)
 
     def test_only_funded_unchanged_stage_qualifies(self):
         self.select(CATALOGUE["grass"])

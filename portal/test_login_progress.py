@@ -31,7 +31,7 @@ class LoginProgressTests(SimpleTestCase):
         client.request_attempted = True
         self.jev = client.decide
         self.jev.return_value = WAIT
-        self.gemini = self.enterContext(patch("drapo.vision_agent.decide_login", return_value=WAIT))
+        self.gemini = self.enterContext(patch("drapo.vision_agent.recover", return_value=WAIT))
         tenant = SimpleNamespace(pool={"bound": False, "saved": True})
         lease = dict(restored=True, transfer_sent=True, transfer_confirmed=True, download_sent=True)
         self.v = v = VmosVisit(None, Mock(), enrol=Event())
@@ -110,23 +110,32 @@ class LoginProgressTests(SimpleTestCase):
                 self.assertNotEqual(frame.image[500, 270, 0], skipped[0])
         self.v.phone.act.assert_not_called()
 
-    def test_item_tip_is_private_and_passive_during_download(self):
-        self.ocr.return_value = [dict(text="アドバイス 竜石とガチャ", confidence=.95)]
+    def test_jev_can_wait_on_item_tips_during_download(self):
+        self.ocr.return_value = [dict(text="アドバイス 竜石とガチャを紹介", confidence=.95)]
         self.assertEqual(self.v.advance().seq, 9)
-        self.jev.assert_not_called()
+        self.jev.assert_called()
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 
-    def test_constant_loading_reuses_only_wait_and_keeps_checking_for_risk(self):
+    def test_cached_wait_never_skips_credentials(self):
         frames = list(self.frames())
         for frame in frames[1:-1]:
             frame.image[:] = frames[0].image
         self.v.phone.observe.side_effect = frames
-        self.ocr.side_effect = [[]] * 5 + [[dict(text="竜石を購入", confidence=.99)]]
+        self.ocr.side_effect = [[]] * 5 + [[dict(text="パスキー", confidence=.99)]]
         with self.assertRaises(Unrecognized):
             self.v.advance()
         self.jev.assert_called_once()
         self.assertEqual(self.ocr.call_count, 6)
+        self.gemini.assert_not_called()
+        self.v.phone.act.assert_not_called()
+
+    def test_purchase_dialog_reaches_jev_and_stop_does_not_tap(self):
+        self.ocr.return_value = [dict(text="竜石を購入", confidence=.99)]
+        self.jev.return_value = Decision("stop", .99, 0, None)
+        with self.assertRaises(Unrecognized):
+            self.v.advance()
+        self.jev.assert_called_once()
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 
@@ -140,8 +149,8 @@ class LoginProgressTests(SimpleTestCase):
     def test_new_close_control_ends_cached_loading_wait(self):
         frames = list(self.frames())
         frames[1].image[:] = frames[0].image
+        frames[1].image[360:390, 480:510] = 200
         self.v.phone.observe.side_effect = frames
-        self.ocr.side_effect = [[], [dict(text="閉じる", confidence=.99)]]
         self.jev.side_effect = [WAIT, Decision("stop", .99, 0, None)]
         with self.assertRaises(Unrecognized):
             self.v.advance()
@@ -149,7 +158,7 @@ class LoginProgressTests(SimpleTestCase):
         self.v.phone.act.assert_not_called()
 
     def test_weak_jev_button_reobserves_before_escalating(self):
-        self.jev.return_value = Decision("notice", .86, .91, Box(.2, .6, .35, .65, .84))
+        self.jev.return_value = Decision("notice", .76, .91, Box(.2, .6, .35, .65, .84))
         self.assertEqual(self.v.advance().seq, 9)
         self.gemini.assert_called()
         self.assertEqual([f.seq for f in self.gemini.call_args_list[0].args[0]], [1, 2])
@@ -158,14 +167,15 @@ class LoginProgressTests(SimpleTestCase):
     def test_initial_wait_does_not_override_a_later_session_conflict(self):
         conflict = [dict(text="別の端末でログイン", confidence=.99)]
         self.ocr.side_effect = lambda image: conflict if self.jev.called else []
+        self.jev.side_effect = [WAIT, Decision("stop", .99, 0, None)]
         with self.assertRaises(Unrecognized):
             self.v.advance()
-        self.jev.assert_called_once()
+        self.assertEqual(self.jev.call_count, 2)
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 
-    def test_password_conflict_and_keyboard_stop_before_either_model(self):
-        for text, keyboard in (("パスワード", False), ("別の端末でログイン", False), ("", True)):
+    def test_password_and_keyboard_stop_before_either_model(self):
+        for text, keyboard in (("パスワード", False), ("引き継ぎコード", False), ("", True)):
             with self.subTest(text=text, keyboard=keyboard):
                 self.v.sequence = 0
                 self.v.phone.observe.side_effect = self.frames()
