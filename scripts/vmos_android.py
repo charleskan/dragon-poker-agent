@@ -12,6 +12,7 @@ import threading
 import time
 
 from drapo.adb_runtime import Android
+from drapo.device import PACKAGE
 from portal.vmos import require
 
 
@@ -38,6 +39,19 @@ class V08(Android):
     """Pipe Android's native H.264 output to the existing newest-frame loop."""
 
     deadline = None
+    screen_log = None
+
+    def foreground(self):
+        package = super().foreground()
+        if self.screen_log and package != PACKAGE:
+            self.screen_log.remember(None)
+        return package
+
+    def image(self):
+        image = super().image()
+        if self.screen_log:
+            self.screen_log.remember(image)
+        return image
 
     def cmd(self, *args):
         if self.deadline and time.monotonic() >= self.deadline:

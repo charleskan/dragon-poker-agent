@@ -8,7 +8,7 @@ import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.semantic import Journey, Router
-from drapo.stream import process
+from drapo.stream import VideoLost, process
 from portal import vmos_unknown
 from portal.test_preview_image import hand
 
@@ -16,7 +16,6 @@ from portal.test_preview_image import hand
 class FailureStreamTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.phone = Mock(path="/offline")
-        self.phone.cmd.return_value = b"mInputShown=false"
         self.phone.call.return_value = {"data": {"foreground": True}}
         self.events = []
         self.role = Mock()
@@ -27,6 +26,7 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.image = np.full((1200, 540, 3), 50, np.uint8)
         self.image[::4] = 90
         self.page = "stage"
+        self.decode = lambda pixels, w, h, seq: Frame(pixels, PACKAGE, w, h, seq)
         self.route = SimpleNamespace(
             steps=("dungeon", "stage", "depart"), quest=SimpleNamespace(stp=9),
             observed=Mock(), acknowledge=Mock(), candidate=None, ready=lambda *_: False,
@@ -51,43 +51,40 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.number += 1
         sample = self.image.copy()
         sample[355, 240] = self.number
+        self.latest = sample
         return self.number, sample, self.now
 
-    async def run_stream(self):
-        with (patch("drapo.stream.as_frame", side_effect=lambda pixels, w, h, seq: Frame(pixels, PACKAGE, w, h, seq)),
+    async def run_stream(self, reopen=None):
+        with (patch("drapo.stream.as_frame", side_effect=self.decode),
               patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: self.now)),
               patch("drapo.semantic.Journey", return_value=self.runs)):
-            result = await process(self.phone, self, Frame(self.image, PACKAGE, 1080, 2400, 1), self.args, self.stop)
+            result = await process(self.phone, self, Frame(self.image, PACKAGE, 1080, 2400, 1),
+                                   self.args, self.stop, reopen=reopen)
         self.assertEqual(result, 0)
-        for request in self.phone.cmd.call_args_list:
-            self.assertEqual(request.args, ("shell", "dumpsys", "input_method"))
+        self.phone.cmd.assert_not_called()
         self.phone.observe.assert_not_called()
+        self.ocr.assert_not_called()
         return [event["stopped"] for event in self.events if "stopped" in event]
 
     def evidence(self, phase, reason):
-        self.log.failure.assert_called_once()
-        self.assertEqual(self.log.failure.call_args.args, (phase, reason))
-        return self.log.failure.call_args.kwargs["image"]
+        self.log.failure.assert_called_once_with(phase, reason)
+        return self.log.remember.call_args.args[0]
 
     async def test_unreadable_stp_records_only_the_last_confirmed_frame(self):
-        self.ocr.return_value = [{"text": "p@", "confidence": .01}, {"text": "@abc", "confidence": .01}]
         self.assertEqual(await self.run_stream(), ["stp_unverified"])
         image = self.evidence("stage", "stp_unverified")
-        expected = self.image.copy()
-        expected[355, 240] = self.number
-        np.testing.assert_array_equal(image, expected)
+        self.assertIs(image, self.latest)
         self.assertEqual(self.route.balance.call_count, 3)
-        self.ocr.assert_called_once()
         self.phone.act.assert_not_called()
 
-    async def test_changed_price_with_wrong_owner_never_records_pixels(self):
+    async def test_changed_price_keeps_frame_without_an_extra_hud_check(self):
         self.role.owns.return_value = False
         self.route.balance.return_value = (40, 85)
         self.route.cost_ok.return_value = False
         self.assertEqual(await self.run_stream(), ["cost_changed"])
-        self.assertIsNone(self.evidence("stage", "cost_changed"))
+        self.assertIs(self.evidence("stage", "cost_changed"), self.latest)
         self.log.game.confirm.assert_not_called()
-        self.ocr.assert_not_called()
+        self.phone.act.assert_not_called()
 
     async def test_game_rejects_stage_after_both_cost_checks_before_tap(self):
         self.route.balance.return_value = (40, 85)
@@ -107,47 +104,45 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.phone.act.assert_called_once()
         self.phone.cmd.assert_not_called()
 
-    async def test_superseded_confirmation_cannot_supply_pixels(self):
-        def changed(*_):
-            self.number += 1  # a newer, unread frame arrived during the price check
-            return False
+    async def test_recognition_error_keeps_current_frame_and_original_error(self):
+        self.route.match = Mock(side_effect=[None, RuntimeError("recognition failed")])
+        with self.assertRaisesRegex(RuntimeError, "recognition failed"):
+            await self.run_stream()
+        self.assertIs(self.evidence("menu", "stream_error"), self.latest)
+        self.assertEqual(self.latest[355, 240, 0], 2)
+        self.phone.cmd.assert_not_called()
+        self.phone.act.assert_not_called()
 
-        self.route.balance.return_value = (40, 85)
-        self.route.cost_ok.side_effect = changed
-        self.assertEqual(await self.run_stream(), ["cost_changed"])
-        self.assertIsNone(self.evidence("stage", "cost_changed"))
-        self.ocr.assert_not_called()
-
-    async def test_visible_keyboard_withholds_the_entire_frame(self):
-        self.phone.cmd.return_value = b"mInputShown=true"
-        self.assertEqual(await self.run_stream(), ["stp_unverified"])
-        self.assertIsNone(self.evidence("stage", "stp_unverified"))
-        self.ocr.assert_not_called()
-
-    async def test_input_field_vetoes_a_recognized_menu_before_ocr(self):
-        self.image[433:469, 120:420] = 255
-        self.assertEqual(await self.run_stream(), ["stp_unverified"])
-        self.assertIsNone(self.evidence("stage", "stp_unverified"))
-        self.ocr.assert_not_called()
-
-    async def test_prompt_veto_and_ocr_failure_retain_only_the_reason(self):
-        for response in ([{"text": "パスワード"}], [{"text": "課金"}], [{"text": "機種変更"}],
-                         [{"text": "購入しますか？", "confidence": .95}], ValueError("private")):
-            with self.subTest(response=response):
-                self.events.clear()
+    async def test_non_game_and_undecodable_video_clear_previous_pixels(self):
+        for bad in (Frame(self.image, "other.app", 1080, 2400, 1), RuntimeError("bad frame")):
+            with self.subTest(error=type(bad)):
                 self.log.reset_mock()
-                self.ocr.side_effect = [response]
-                self.route.balance.return_value = (3, 85)
-                self.assertEqual(await self.run_stream(), ["stp_unavailable"])
-                self.assertIsNone(self.evidence("stage", "stp_unavailable"))
-                self.assertNotIn("private", str(self.log.failure.call_args))
+                self.decode = [Frame(self.image, PACKAGE, 1080, 2400, 1), bad]
+                with self.assertRaises(RuntimeError):
+                    await self.run_stream()
+                self.assertIsNone(self.evidence("menu", "stream_error"))
+                self.phone.act.assert_not_called()
+
+    async def test_failed_reconnect_forgets_prior_stream(self):
+        async def reopen():
+            raise RuntimeError("reopen failed")
+
+        get = self.get
+        async def disconnect(previous, timeout):
+            if previous:
+                raise VideoLost()
+            return await get(previous, timeout)
+
+        self.get = disconnect
+        with self.assertRaisesRegex(RuntimeError, "reopen failed"):
+            await self.run_stream(reopen)
+        self.assertIsNone(self.evidence("menu", "stream_error"))
 
     async def test_unverified_clear_can_record_owned_results_but_cannot_advance(self):
         self.page = "results"
         self.runs.in_battle, self.runs.started = True, 1
-        with patch("portal.vmos_panels.seen", side_effect=lambda _, panel: panel == "results"):
-            self.assertEqual(await self.run_stream(), ["clear_unverified"])
-        self.assertIsNotNone(self.evidence("results", "clear_unverified"))
+        self.assertEqual(await self.run_stream(), ["clear_unverified"])
+        self.assertIs(self.evidence("results", "clear_unverified"), self.latest)
         self.phone.act.assert_not_called()
 
     async def test_owned_hand_keeps_full_frame_even_with_live_preview_off(self):
@@ -172,27 +167,27 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         np.testing.assert_array_equal(image[-10, 200], battle[-10, 200])
         self.assertEqual(self.phone.act.call_count, 2)
 
-    async def test_battle_without_owned_departure_does_not_record_hand(self):
+    async def test_battle_without_owned_departure_keeps_admin_evidence_but_no_preview(self):
         self.image = hand()
         self.page = None
         self.runs.in_battle, self.runs.started = True, 1
         self.args.idle = 2
         self.phone.act.side_effect = lambda action, *, frame: {"seq": frame.seq + 1}
         self.assertEqual(await self.run_stream(), ["no_recognized_action"])
-        self.assertIsNone(self.evidence("battle", "no_recognized_action"))
-        self.ocr.assert_not_called()
+        self.assertIs(self.evidence("battle", "no_recognized_action"), self.latest)
+        self.args.live_frame.assert_not_called()
 
-    async def test_idle_unknown_or_session_conflict_never_supplies_an_old_image(self):
+    async def test_unknown_and_login_use_current_frame_for_local_screening(self):
         self.page = None
         self.args.idle = 1
         self.assertEqual(await self.run_stream(), ["no_recognized_action"])
-        self.assertIsNone(self.evidence("menu", "no_recognized_action"))
+        self.assertIs(self.evidence("menu", "no_recognized_action"), self.latest)
         self.events.clear()
         self.log.reset_mock()
         self.page = "start"
         self.assertEqual(await self.run_stream(), ["session_conflict"])
-        self.assertIsNone(self.evidence("login", "session_conflict"))
-        self.ocr.assert_not_called()
+        self.assertIs(self.evidence("login", "session_conflict"), self.latest)
+        self.phone.act.assert_not_called()
 
     async def test_log_error_preserves_original_stop_and_exception(self):
         self.route.balance.return_value = (40, 85)
@@ -203,7 +198,7 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.phone.call.side_effect = RuntimeError("foreground")
         with self.assertRaisesRegex(RuntimeError, "foreground"):
             await self.run_stream()
-        self.assertIsNone(self.evidence("menu", "stream_error"))
+        self.assertIsNone(self.evidence("stage", "stream_error"))
 
     async def test_manual_stop_and_missing_log_do_not_review_any_frame(self):
         self.stop.set()

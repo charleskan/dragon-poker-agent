@@ -138,8 +138,8 @@ class V08Navigation(SimpleTestCase):
             self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
             visit.memory.record.assert_not_called()
             visit.memory.inspect.assert_not_called()
-            visit._menu_preview.assert_called_once()
-            self.assertEqual(visit._menu_preview.call_args.args[0].seq, 5)
+            visit._menu_preview.assert_not_called()
+            visit.runner.screen_log.failure.assert_called_once_with("event_list", "menu_changed")
 
     def test_stale_banner_or_detail_without_a_verified_banner_cannot_move(self):
         self.ocr.side_effect = [list(banner("魔法祭")), [row("魔法祭", y=145), row("ダンジョンへ", 155, 490, 230)]]
@@ -178,16 +178,15 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(home=True), screen(home=True), screen(), screen(),
                            screen(), screen(home=True), screen(home=True))
         visit.runner = Mock()
-        visit._menu_preview = Mock(return_value=b"preview")
+        visit._menu_preview = Mock()
         visit.session()
         self.assertTrue(visit.scan_home)
         self.assertNotIn("未能確認已返回", visit.scan_error)
         self.assertFalse(visit.activities["keys"])
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932)),
                                                (6, dict(op="tap", x=88, y=2290))])
-        visit._menu_preview.assert_called_once()
-        self.assertEqual(visit._menu_preview.call_args.args[0].seq, 5)
-        visit.runner.screen_log.failure.assert_called_once_with("event_list", "menu_changed", image=b"preview")
+        visit._menu_preview.assert_not_called()
+        visit.runner.screen_log.failure.assert_called_once_with("event_list", "menu_changed")
 
     def test_detail_needs_same_title_button_and_red_region_on_both_frames(self):
         listing = list(banner("魔法祭"))
@@ -255,6 +254,7 @@ class V08Navigation(SimpleTestCase):
             self.assertEqual(visit.memory.record.call_count, missing - 1)
             self.assertFalse(visit.scan_home)
             visit._menu_preview.assert_not_called()
+            visit.runner.screen_log.failure.assert_called_once_with(visit.scan_stage, "unconfirmed_input")
 
     def test_second_read_that_expires_in_the_input_queue_cannot_authorize_a_tap(self):
         listing = list(banner("魔法祭"))
@@ -380,13 +380,15 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(), screen(banner=184))
         visit.phone.act = expire
         visit.runner = Mock()
-        visit.phone.cmd = Mock(return_value=b"mInputShown=false")
-        with patch("portal.cloud_visit.recognize", return_value=[row("@abc")]), self.assertRaises(NavigationIncomplete):
+        visit._menu_preview = Mock()
+        with self.assertRaises(NavigationIncomplete):
             visit.login()
+        visit._menu_preview.assert_not_called()
         failure = visit.runner.screen_log.failure
         failure.assert_called_once()
         self.assertEqual(failure.call_args.args, ("return_home", "stale"))
-        self.assertEqual(failure.call_args.kwargs["image"][600, 0, 0], 184)
+        self.assertGreaterEqual(failure.call_args.kwargs["elapsed_ms"], 9000)
+        self.assertNotIn("image", failure.call_args.kwargs)
         visit.memory.record.assert_not_called()
         self.assertFalse(visit.phone.actions)
 

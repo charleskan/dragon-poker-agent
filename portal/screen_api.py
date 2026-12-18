@@ -7,7 +7,7 @@ from django.utils import timezone
 from .http import JPEG, Problem, api
 from .models import ScreenIncident
 from .pool_api import cloud
-from .screen_log import IMAGE_PHASES, IMAGE_TTL, MAX_IMAGE_BYTES, normalize_phase, sanitize_decision
+from .screen_log import IMAGE_TTL, MAX_IMAGE_BYTES, normalize_phase, sanitize_decision
 
 
 IMAGE_URL = "/api/admin/screen-incidents/image"
@@ -33,9 +33,9 @@ def _visible():
 
 
 def _has_image():
-    # Apply the gameplay-only policy to historical incidents too.
+    # The worker checks content before storage. Recheck retention on every read.
     now = timezone.now()
-    return Q(phase__in=IMAGE_PHASES, screenshot__isnull=False, created__gt=now - IMAGE_TTL, created__lte=now)
+    return Q(screenshot__isnull=False, created__gt=now - IMAGE_TTL, created__lte=now)
 
 
 def _item(row):

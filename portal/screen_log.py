@@ -1,4 +1,4 @@
-"""Admin diagnostics for VMOS. Callers check gameplay ownership and content before passing pixels."""
+"""VMOS diagnostics. Keep the latest game frame with its job until an error occurs."""
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -11,9 +11,9 @@ from .models import Job, ScreenIncident, Tenant
 IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
-IMAGE_PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
-                          "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home"))
-PHASES = IMAGE_PHASES | {"transfer", "login", "download", "unknown"}
+PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
+                    "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
+                    "transfer", "login", "download", "unknown"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
 ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan"))
 OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed"))
@@ -75,7 +75,11 @@ def _game_preview(image):
     if (not isinstance(image, np.ndarray) or image.dtype != np.uint8
             or image.shape not in ((1200, 540, 3), (1600, 720, 3), (2400, 1080, 3))):
         return None, None
+    from .diagnostic_image import sensitive
+
     preview = cv.resize(image, (540, 1200), interpolation=cv.INTER_AREA)
+    if sensitive(preview):
+        return None, None
     return preview, cv.resize(preview, (27, 60), interpolation=cv.INTER_AREA)
 
 
@@ -110,7 +114,17 @@ class ScreenLog:
             self.job_id = None
         self.execution = execution
         self.failed = False
+        self.phase = "unknown"
+        self._latest = None
         self.known()
+
+    def remember(self, image, phase=None):
+        """Frames have their own buffers. No encoding, OCR or database work on the capture path."""
+        self._latest = image
+        if image is not None:
+            self.failed = False
+        if phase:
+            self.phase = phase
 
     def known(self):
         self._incident = self._phase = self._signature = None
@@ -126,17 +140,25 @@ class ScreenLog:
             pk__in=jobs.values("tenant_id"), provider="vmos", enabled=True).only("provider", "handover").first()
         return bool(tenant and not tenant.removing and jobs.select_for_update().filter(tenant=tenant).exists())
 
-    def unknown(self, phase, image=None):
-        # A withheld observation has no pixels to compare. Consecutive withheld
-        # frames in the same phase still count as one episode.
+    def unknown(self, phase, image=None, *, final=False):
         normalized = normalize_phase(phase)
-        preview, signature = _game_preview(image if normalized in IMAGE_PHASES else None)
-        if self._incident and self._phase == normalized and _similar(self._signature, signature):
-            return
-        data = _jpeg(preview)
+        try:
+            preview, signature = _game_preview(image)
+            same = self._incident and self._phase == normalized and _similar(self._signature, signature)
+            if same and (not final or preview is None):
+                return
+            data = _jpeg(preview)
+        except Exception:
+            # Extraction or encoding must not swallow the original error.
+            same, signature, data = False, None, None
         with transaction.atomic():
             if not self._authorized():
                 self.known()
+                return
+            if same and data:
+                # Keep the decision history, replacing the episode's first image on failure.
+                ScreenIncident.objects.filter(pk=self._incident, job_id=self.job_id).update(screenshot=data)
+                self._signature = signature
                 return
             row = ScreenIncident.objects.create(job_id=self.job_id, phase=normalized, screenshot=data)
             if data:
@@ -148,11 +170,10 @@ class ScreenLog:
         """Keep diagnostic failures out of the control path. Never fetch another frame."""
         self.failed = True
         try:
-            # Withheld observations must not inherit pixels from a previous
-            # failure in the same phase. unknown() merges matching frames.
-            if reason in ("protected", "session_conflict", "login_unavailable"):
-                image = None
-            self.unknown(phase, image)
+            # VMOS can close ADB and report "off" before the caller sees the error.
+            if phase in ("off", "shutdown", None):
+                phase = self.phase
+            self.unknown(phase, self._latest if image is None else image, final=True)
             self.decision(model="local", action="stop", outcome="failed", reason=reason,
                           elapsed_ms=elapsed_ms, called=False)
         except Exception:

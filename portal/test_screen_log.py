@@ -29,74 +29,102 @@ class ScreenLogTests(TestCase):
         self.job = Job.objects.create(tenant=self.t, actor=self.u, action="run",
                                       execution="cloud", result="running")
         self.log = ScreenLog(self.job.pk, self.job.execution)
+        self.ocr = self.enterContext(patch("portal.diagnostic_image.recognize", return_value=[]))
         self.public = np.full((1200, 540, 3), 180, np.uint8)
         cv.putText(self.public, "BEFORE", (50, 610), cv.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
 
-    def event_visit(self):
-        from drapo.device import Frame, PACKAGE
-        from .vmos_visit import VmosLabels, VmosVisit
+    def test_partial_scan_saves_current_frame_without_rechecking_phone(self):
+        from .vmos_visit import VmosVisit
 
         self.job.action = "events"
         self.job.save(update_fields=["action"])
         visit = VmosVisit(Mock(), Mock(), events_only=True)
         visit.runner = Mock(screen_log=self.log)
         visit.phone = Mock()
-        visit.phone.cmd.return_value = b"mInputShown=false"
-        visit.sequence = 5
         visit.scan_stage = "event_list"
-        visit.identity.owns.return_value = True
-        labels = VmosLabels(self.public, [dict(text="チャレンジダンジョン", confidence=.95, x=110, y=352, w=210, h=18)])
-        visit.note_menu_frame(Frame(self.public, PACKAGE, 1080, 2400, 5), labels, visit.scan_stage)
-        return visit
-
-    def test_partial_scan_saves_the_current_full_menu_for_its_job(self):
-        visit = self.event_visit()
-        with patch("portal.vmos_visit._event_footer", return_value=True):
-            visit._scan_failure("menu_changed")
+        self.log.remember(self.public)
+        visit._scan_failure("menu_changed")
         row = self.job.screen_incidents.get()
         self.assertEqual((row.phase, row.attempts, row.decisions[0]["reason"]), ("event_list", 0, "menu_changed"))
         image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
         self.assertGreater(image[:110].min(), 170)
         self.assertGreater(image[-110:].min(), 170)
         self.assertGreater(image[560:620].std(), 20)
-        self.assertEqual(self.public[0, 0].tolist(), [180, 180, 180])
-        visit.phone.act.assert_not_called()
-        visit.phone.observe.assert_not_called()
+        self.assertFalse(visit.phone.mock_calls)
 
-    def test_stale_unowned_or_private_menu_does_not_reuse_the_last_public_image(self):
-        for state in ("stale", "role", "keyboard", "unknown", "protected", "no_footer"):
-            with self.subTest(state=state):
-                self.log.known()
-                self.log.unknown("event_list", self.public)
-                visit = self.event_visit()
-                if state == "stale":
-                    visit.sequence += 1
-                if state == "role":
-                    visit.identity.owns.return_value = False
-                if state in ("keyboard", "unknown"):
-                    visit.phone.cmd.return_value = b"mInputShown=true" if state == "keyboard" else b""
-                with patch("portal.vmos_visit._event_footer", return_value=state != "no_footer"):
-                    visit._scan_failure("menu_unverified", protected=state == "protected")
-                row, previous = self.job.screen_incidents.order_by("-pk")[:2]
-                self.assertIsNone(row.screenshot)
-                self.assertEqual(row.decisions[0]["reason"], "menu_unverified")
-                self.assertIsNotNone(previous.screenshot)
-                self.assertEqual(previous.decisions, [])
+    def test_end_of_job_catches_unhandled_errors_and_releases_frame(self):
+        from .jobs import Runner
 
-    def test_only_gameplay_phases_accept_images(self):
-        for phase in ("login", "transfer", "download", "unknown", "payment", "invalid"):
+        runner = Runner(self.t, "sync")
+        runner.screen_log = self.log
+        self.log.remember(self.public, "login")
+        runner.enqueue(dict(type="end", summary=dict(result="error", phase="off")))
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.phase, row.decisions[0]["reason"]), ("login", "worker_error"))
+        self.assertIsNotNone(row.screenshot)
+        self.assertIsNone(self.log._latest)
+
+    def test_capture_failure_keeps_the_error_record_without_an_image(self):
+        self.log.remember(self.public)
+        with patch("portal.screen_log._jpeg", side_effect=ValueError("encoder")):
+            self.log.failure("login", "stale")
+        row = self.job.screen_incidents.get()
+        self.assertIsNone(row.screenshot)
+        self.assertEqual(row.decisions[0]["reason"], "stale")
+
+    def test_failure_keeps_latest_frame_even_if_similar_to_first_observation(self):
+        self.log.unknown("menu", self.public)
+        self.log.decision(model=MODEL, action="wait", outcome="waiting")
+        changed = self.public.copy()
+        changed[300:320, 200:260] = 20
+        self.log.remember(changed)
+        self.log.failure("menu", "stale")
+        row = self.job.screen_incidents.get()
+        image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
+        self.assertLess(image[310, 210].mean(), 40)
+        self.assertEqual((row.attempts, len(row.decisions)), (1, 2))
+
+    def test_failure_uses_latest_frame_regardless_of_phase_or_recognition(self):
+        for phase in ("login", "transfer", "download", "unknown", "unmapped"):
             with self.subTest(phase=phase):
-                self.log.known()
-                self.log.unknown(phase, self.public)
-                self.assertIsNone(self.job.screen_incidents.first().screenshot)
-                self.log.failure(phase, "menu_unverified", self.public)
+                self.ocr.reset_mock()
+                with self.assertNumQueries(0):
+                    self.log.remember(np.zeros_like(self.public), phase)
+                    self.log.remember(self.public)
+                    self.log.known()  # A local match ends an episode, not the lifetime of its frame.
+                self.ocr.assert_not_called()
+                self.log.failure("off", "unknown_screen")
                 row = self.job.screen_incidents.first()
-                self.assertIsNone(row.screenshot)
-                self.assertEqual(row.decisions[0]["reason"], "menu_unverified")
+                self.assertEqual(row.phase, phase if phase != "unmapped" else "unknown")
+                self.assertEqual(row.decisions[0]["reason"], "unknown_screen")
+                self.assertEqual(row.attempts, 0)
+                saved = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
+                self.assertGreater(saved[:30].min(), 170)
 
-    def test_local_protection_withholds_pixels_even_in_game_and_diagnostic_errors_do_not_escape(self):
+    def test_credential_frame_replaces_old_image_and_cannot_be_stored_even_if_explicit(self):
+        self.log.remember(self.public, "menu")
+        self.log.failure("menu", "unknown_screen")
+        self.ocr.return_value = [dict(text="引き継ぎコード")]
+        self.log.remember(np.zeros_like(self.public))
+        self.log.failure("menu", "protected")
+        current, prior = self.job.screen_incidents.all()
+        self.assertIsNone(current.screenshot)
+        self.assertIsNotNone(prior.screenshot)
+        self.assertEqual(current.decisions[0]["reason"], "protected")
+        self.log.unknown("login", self.public)
+        self.assertIsNone(self.job.screen_incidents.first().screenshot)
+
+    def test_clearing_frame_or_starting_a_new_log_cannot_reuse_previous_image(self):
+        self.log.remember(self.public)
+        ScreenLog(self.job.pk, self.job.execution).failure("unknown", "worker_error")
+        self.log.remember(None)
+        self.log.failure("login", "worker_error")
+        self.assertEqual(self.job.screen_incidents.count(), 2)
+        self.assertFalse(self.job.screen_incidents.exclude(screenshot=None).exists())
+
+    def test_benign_prompt_has_pixels_and_diagnostic_errors_do_not_escape(self):
         self.log.failure("home", "protected", self.public)
-        self.assertIsNone(self.job.screen_incidents.get().screenshot)
+        self.assertIsNotNone(self.job.screen_incidents.get().screenshot)
         with patch.object(self.log, "unknown", side_effect=RuntimeError("sensitive")):
             self.log.failure("battle", "stream_error")
         self.assertEqual(self.job.screen_incidents.count(), 1)
@@ -175,7 +203,7 @@ class ScreenLogTests(TestCase):
         self.log.unknown("private", self.public)
         invalid = self.job.screen_incidents.first()
         self.assertEqual(invalid.phase, "unknown")
-        self.assertIsNone(invalid.screenshot)
+        self.assertIsNotNone(invalid.screenshot)
 
     def test_execution_and_tenant_checks_fence_late_workers(self):
         for execution in ("", None, "other"):

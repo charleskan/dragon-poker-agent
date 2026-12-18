@@ -8,12 +8,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import cv2 as cv
+import numpy as np
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from drapo.device import PACKAGE
+from drapo.device import PACKAGE, decode
 from drapo.registration import Unrecognized
 from . import dispatch, jobs, lookup, pool_secret
 from .models import Audit, Dispatch, Job, MasterImage, PoolCredential, PoolSlot, Tenant
@@ -834,6 +835,54 @@ class PoolTest(TestCase):
                 self.assertEqual(self.t.profile, profile)
                 self.assertEqual(self.t.activities, verified)
                 self.assertFalse(self.t.pool["paused"])
+
+    def pre_home_failure(self, shades, seen):
+        from scripts.vmos_android import V08
+
+        self.link(self.t)
+        phone = V08("offline", "test")
+        phone.size = (720, 1600)
+        phone.pin, phone.foreground = Mock(), Mock(return_value=PACKAGE)
+        phone.cmd = Mock(side_effect=[
+            cv.imencode(".png", np.full((1600, 720, 3), shade, np.uint8))[1].tobytes() for shade in shades
+        ])
+
+        def session(args):
+            visit = args.inspect_account
+            runner = visit.runner
+            args.vmos_until = time.monotonic() + 300
+            visit.rental = Mock(lease={"verified": True})
+
+            def login(device, options, stop):
+                # Run the failing login inline so it sees the test transaction.
+                visit.phone, visit.args, visit.guard, visit.sequence = device, options, stop, None
+                visit.pause = Mock()
+                visit.login()
+
+            with (patch("portal.vmos_visit.seen", side_effect=seen),
+                  patch("portal.vmos_visit.time", monotonic=lambda: time.monotonic() + 9)):
+                VMOS(runner.tenant, runner).session(phone, visit.rental, args, login, runner.stop)
+
+        with patch("portal.diagnostic_image.recognize", return_value=[{"text": "TOUCH START"}]):
+            job = self.offline_task("sync", session)
+        self.assertEqual([c.args for c in phone.cmd.call_args_list],
+                         [("exec-out", "screencap", "-p")] * len(shades))
+        incident = job.screen_incidents.get()
+        self.assertEqual((incident.job_id, incident.phase), (job.pk, "login"))
+        self.assertIsNotNone(incident.screenshot)
+        image = decode(incident.screenshot)
+        self.assertAlmostEqual(image[600, 270].mean(), shades[-1], delta=2)
+        return job, incident
+
+    def test_sync_stale_title_keeps_the_last_observation_without_another_capture(self):
+        job, incident = self.pre_home_failure([30, 90, 170], lambda im, cue: cue == "title")
+        self.assertIn("未送出點擊", job.detail["message"])
+        self.assertEqual(incident.decisions[0]["reason"], "stale")
+        self.assertGreater(incident.decisions[0]["elapsed_ms"], 8000)
+
+    def test_sync_failure_after_adb_close_keeps_the_pre_home_frame_and_phase(self):
+        _, incident = self.pre_home_failure([125], RuntimeError("local recognition failed"))
+        self.assertEqual(incident.decisions[0]["reason"], "worker_error")
 
     def test_unrecognized_screen_is_not_reported_as_a_protected_prompt(self):
         self.link(self.t)

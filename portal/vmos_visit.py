@@ -455,7 +455,7 @@ class VmosVisit(CloudVisit):
             if self.enrol is not None or self.identity is None:
                 raise
             if log := getattr(getattr(self, "runner", None), "screen_log", None):
-                log.failure("return_home", "stale", image=self._menu_preview(follow), elapsed_ms=exc.elapsed_ms)
+                log.failure("return_home", "stale", elapsed_ms=exc.elapsed_ms)
             raise NavigationIncomplete("已核對的選單畫面逾時，沒有點擊首頁。") from None
         if read is event_menu:
             self._event_step = (page[0], "home", "home")
@@ -605,12 +605,10 @@ class VmosVisit(CloudVisit):
 
         jp, until = menu.event
         verify_page(frame)
-        self.note_menu_frame(frame, menu.labels, stage)
         self.note(frame, stage, (menu.action, *menu.target))
         self.pause(.35)
         follow, labels = self.screen()
         verify_page(follow)
-        self.note_menu_frame(follow, labels, stage)
         current = labels.event(jp, until, jp + until)
         if current != menu or datetime.fromisoformat(until) <= datetime.now(timezone.utc):
             # No entry tap has been attempted. Only a separately verified Home
@@ -638,7 +636,6 @@ class VmosVisit(CloudVisit):
             if not _event_footer(f.image):
                 return False
             page = page or _event_labels(f.image, recognize(f.image), cue)
-            self.note_menu_frame(f, page, cue)
             return page.event_page(cue, context)
 
         if not verified(frame, labels):

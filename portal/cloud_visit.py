@@ -58,7 +58,6 @@ def live_markers(image):
 class CloudVisit(Visit):
     last_action = None
     tier_offset = 0
-    _menu_frame = None
 
     async def __call__(self, phone, args, stop):
         self.guard = SessionGuard(stop, 820 if self.enrol is None else 1000)
@@ -138,33 +137,12 @@ class CloudVisit(Visit):
         frame = self.capture()
         return frame, Labels(frame.image, recognize(frame.image))
 
-    def note_menu_frame(self, frame, labels, cue):
-        """Hold only the latest owned event menu until the next observation or input."""
-        if not getattr(getattr(self, "runner", None), "screen_log", None):
-            return
-        self._menu_frame = None
-        if cue not in ("event_list", "collab", "difficulty") or not self.identity:
-            return
-        from .vmos_visit import VmosLabels
-        if isinstance(labels, VmosLabels) and labels.image is frame.image:
-            self._menu_frame = frame, labels, cue
+    def _scan_failure(self, reason):
+        if log := getattr(getattr(self, "runner", None), "screen_log", None):
+            log.failure(getattr(self, "scan_stage", "events"), reason)
 
-    def _scan_failure(self, reason, *, protected=False):
-        log = getattr(getattr(self, "runner", None), "screen_log", None)
-        latest, self._menu_frame = self._menu_frame, None
-        if log is None:
-            return
-        stage = getattr(self, "scan_stage", "events")
-        image = None
-        if latest and not protected and (stage == latest[2] or stage == "return_home"):
-            frame, labels, _ = latest
-            if frame.seq == self.sequence:
-                image = self._menu_preview(frame, labels)
-        log.failure(stage, reason, image=image)
-
-    def _menu_preview(self, frame, labels=None):
-        # Reuse the local label inspection. A visible public menu, no keyboard,
-        # and no transfer/account prompts are prerequisites for a diagnostic.
+    def _menu_preview(self, frame):
+        """Identify an owned game menu before deciding how to end an interrupted visit."""
         from drapo.device import PACKAGE
         from .vmos_unknown import game_visible
         from .vmos_visit import _event_footer
@@ -172,8 +150,7 @@ class CloudVisit(Visit):
             if (frame.package != PACKAGE or frame.seq != self.sequence or not self.identity.owns(frame.image)
                     or not _event_footer(frame.image)):
                 return None
-            rows = labels.rows if labels is not None else recognize(frame.image)
-            if protected_game(rows):
+            if protected_game(recognize(frame.image)):
                 return None
             return frame.image if game_visible(self.phone) else None
         except Exception:
@@ -189,13 +166,10 @@ class CloudVisit(Visit):
         previous = None
         waited = False
         while True:
-            self._menu_frame = None
             # Acquisition, unsafe labels and ownership failures cannot enter the retry path.
             frame, labels = self.screen()
             if (phase == "events" or log is not None) and (not self.identity or not self.identity.owns(frame.image)):
                 raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
-            if phase == "events":
-                self.note_menu_frame(frame, labels, self.scan_stage)
             try:
                 result = read(frame, labels)
             except UnsafeMenu:
@@ -429,13 +403,15 @@ class CloudVisit(Visit):
             except Unrecognized:
                 self.check()
                 self.incomplete = True
+                if log := getattr(getattr(self, "runner", None), "screen_log", None):
+                    log.failure("sync", "menu_unverified")
                 self.update("主頁已確認，部分裝備未核對，保留上次裝備資料。", tone="warn")
                 return 1
         try:
             self.scan()
         except UnsafeMenu as exc:
             unconfirmed = str(exc) in ("未收到 VMOS 操作確認，沒有重送。", "沒有收到手機操作確認，沒有重送。")
-            self._scan_failure("unconfirmed_input" if unconfirmed else "protected", protected=True)
+            self._scan_failure("unconfirmed_input" if unconfirmed else "protected")
             raise
         except Unrecognized as exc:
             if not self.scan_home:

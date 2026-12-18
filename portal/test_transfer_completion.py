@@ -1,8 +1,10 @@
 """Offline Japanese transfer dialogs and the VMOS confirmation checkpoint."""
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from drapo.registration import Unrecognized
+from scripts.vmos_android import V08
+from .screen_log import ScreenLog
 from .transfer_screen import Field, Page, classify
 from .vmos_transfer import Transfer
 
@@ -46,6 +48,10 @@ class TransferCompletion(TestCase):
 
     def transfer(self, target):
         visit = Mock()
+        visit.phone = V08("offline", "test")
+        visit.phone.screen_log = visit.runner.screen_log = ScreenLog(None, None)
+        visit.runner.screen_log.unknown = Mock()
+        visit.runner.screen_log.remember("public title")
         visit.runner.tenant.pool = {"bound": False, "saved": True}
         visit.runner.current = {}
         visit.args.vmos_until = float("inf")
@@ -61,6 +67,32 @@ class TransferCompletion(TestCase):
         ])
         return transfer
 
+    def test_failure_before_form_keeps_public_title(self):
+        transfer = self.transfer(OK[1:])
+        transfer.stable.side_effect = [("title", Page("title", (411, 1106))), Unrecognized("no form")]
+        with self.assertRaises(Unrecognized):
+            transfer.run()
+        log = transfer.visit.runner.screen_log
+        self.assertIs(transfer.phone.screen_log, log)
+        log.failure("transfer", "timeout")
+        log.unknown.assert_called_once_with("transfer", "public title", final=True)
+
+    def test_editor_failure_clears_cached_frame_and_leaves_capture_detached(self):
+        transfer = self.transfer(OK[1:])
+
+        def enter(values):
+            self.assertIsNone(transfer.phone.screen_log)
+            transfer.phone.image()
+            raise Unrecognized("editor changed")
+
+        transfer.enter.side_effect = enter
+        with patch("drapo.adb_runtime.Android.image", return_value="native editor"), self.assertRaises(Unrecognized):
+            transfer.run()
+        self.assertIsNone(transfer.phone.screen_log)
+        log = transfer.visit.runner.screen_log
+        log.failure("transfer", "unknown_screen")
+        log.unknown.assert_called_once_with("transfer", None, final=True)
+
     def test_unavailable_or_failed_final_tap_never_records_confirmation(self):
         for target in (None, OK[1:]):
             transfer = self.transfer(target)
@@ -68,6 +100,7 @@ class TransferCompletion(TestCase):
             visit.tap.side_effect = [None, Unrecognized("lost ack")]
             with self.subTest(target=target), self.assertRaises(Unrecognized):
                 transfer.run()
+            self.assertIsNone(visit.phone.screen_log)
             self.assertEqual(visit.tap.call_count, 2 if target else 1)
             self.assertFalse(any(c.kwargs.get("transfer_confirmed") for c in visit.rental.update.call_args_list))
 
@@ -76,6 +109,12 @@ class TransferCompletion(TestCase):
         visit = transfer.visit
         checkpoints = []
         visit.tap.side_effect = lambda frame, point: checkpoints.append(frame)
-        visit.rental.update.side_effect = lambda **kw: checkpoints.extend(k for k in kw if k.startswith("transfer_"))
+
+        def checkpoint(**kw):
+            self.assertIsNone(visit.phone.screen_log)
+            checkpoints.extend(k for k in kw if k.startswith("transfer_"))
+
+        visit.rental.update.side_effect = checkpoint
         transfer.run()
+        self.assertIs(visit.phone.screen_log, visit.runner.screen_log)
         self.assertEqual(checkpoints, ["transfer_sent", "filled", "result", "transfer_confirmed"])

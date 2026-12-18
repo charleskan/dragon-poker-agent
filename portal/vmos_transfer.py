@@ -170,6 +170,12 @@ class Transfer:
         if page.kind == "title":
             visit.login_tap(frame, page, transfer_check=self.delivery.check)
             _, page = self.stable({"form"}, 35, form_only=True)
+        # The native editor may show pasted credentials without the game's input boxes.
+        # Stay detached on failure, including between the two pastes and confirmation.
+        log = getattr(self.phone, "screen_log", None)
+        if log:
+            log.remember(None)
+            self.phone.screen_log = None
         if len(page.fields) != 2 or any(f.filled for f in page.fields):
             raise Unrecognized("引繼欄並非空白，已停止。")
 
@@ -202,5 +208,7 @@ class Transfer:
         visit.rental.update()
         visit.tap(frame, page.target)
         visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        if log:
+            self.phone.screen_log = log
         visit.runner.current.pop("transferStep", None)
         visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")

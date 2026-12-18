@@ -540,6 +540,7 @@ class VMOS:
         runner = self.runner
         rental.update()
         if log := getattr(args, "screen_log", None):
+            phone.screen_log = log
             from .game_memory import game_version
             runner.memory.set_version(game_version(self.t))
             log.game = getattr(runner.memory, "game", None)

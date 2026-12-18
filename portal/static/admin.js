@@ -64,7 +64,7 @@ function mcp(){
   popup('MCP 連線',`<p>管理員可透過 MCP 唯讀查詢角色、關卡、進度及任務紀錄。將權杖填入用戶端的 Bearer Token 欄位，請勿加進網址。</p>
     ${label('伺服器網址',`<input id="mcp-address" readonly value="${e(store.mcpEndpoint||location.origin+'/mcp')}">`)}
     ${button('copy','複製網址','copy','text-btn',pick('field','mcp-address'))}
-    <p class="fine">從「紀錄」複製紀錄 ID，用 <code>get_job_log(job_id)</code> 查詢任務。若有可用的截圖，再用 <code>get_job_screenshot(job_id, incident_id)</code> 讀取遊戲截圖。截圖可能顯示角色名稱和狀態列。</p>
+    <p class="fine">從「紀錄」複製紀錄 ID，用 <code>get_job_log(job_id)</code> 查詢任務。若有可用的截圖，再用 <code>get_job_screenshot(job_id, incident_id)</code> 讀取診斷截圖。截圖可能顯示角色名稱和狀態列。</p>
     <div id="mcp-result" role="status"></div>
     <p class="fine">權杖長期有效，登出不影響使用。重新產生、撤銷、停用帳號、取消管理員權限或更改密碼都會令舊權杖失效。舊版短期權杖請重新產生。</p>
     <div class="actions">${button('issue-token','產生權杖','key','primary')}${button('revoke-token','撤銷權杖','stop','danger')}</div>`)
@@ -436,7 +436,7 @@ function incidents(){
   if(!data)return head+`<div role="status">${emptyRow(failed?'未能讀取未知畫面，請重新整理。':'正在讀取未知畫面…')}</div>`
   const rows=data.incidents.map((item,i)=>incidentRow(item,i,!!job)).join('')
   return head+(job?logId(job):'')+`<section class="panel incident-list" aria-label="未知畫面紀錄">${rows||emptyRow('暫時沒有未知畫面')}</section>
-    <div class="splitline"><small>遊戲截圖最多保留 7 日，可能顯示角色名稱和狀態列。按「只看此任務」取得紀錄 ID，管理員可配合事件 ID 透過 MCP 讀取截圖。</small>
+    <div class="splitline"><small>診斷截圖最多保留 7 日，可能顯示角色名稱和狀態列。按「只看此任務」取得紀錄 ID，管理員可配合事件 ID 透過 MCP 讀取截圖。</small>
     <nav class="actions" aria-label="未知畫面分頁">${button('incident-prev','上一頁','back','quiet',dis(!cursors.length))}
       <small>第 ${number(cursors.length+1)} 頁</small>${button('incident-next','下一頁','next','quiet',dis(!data.next))}</nav></div>`
 }

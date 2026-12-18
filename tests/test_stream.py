@@ -145,6 +145,22 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(phone.call.call_count,2)
             phone.act.assert_not_called()
 
+    async def test_sp_refresh_remembers_latest_hand_before_reader_failure(self):
+        phone = Mock(path='/devices/test', screen_log=Mock())
+        phone.call.return_value = {'data': {'foreground': True}}
+        second = Frame(BLACK.copy(), PACKAGE, 1080, 2400, 82)
+        reader = Mock()
+        reader.read.side_effect = [BOARD, RuntimeError('reader failed')]
+        with patch('drapo.stream.as_frame', side_effect=[FIRST, second]):
+            with self.assertRaisesRegex(RuntimeError, 'reader failed'):
+                await refresh_hand(phone, FakeSource(), 0, FIRST, 82, BOARD,
+                                   reader, time.monotonic()+2, Event())
+        image, phase = phone.screen_log.remember.call_args.args
+        self.assertIs(image, second.image)
+        self.assertEqual(phase, 'battle')
+        phone.call.assert_called_once()
+        phone.act.assert_not_called()
+
     async def test_managed_boot_never_plays_before_home_check(self):
         args=SimpleNamespace(route=Path('tests/no_route'),seconds=1,limit=1,idle=1,
                              team='mixed',execute=True,grassland=True,launch=True)

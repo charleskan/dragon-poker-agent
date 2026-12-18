@@ -290,6 +290,8 @@ class Runner(Panel):
             self.current["target"] = quest.title + (" · " + quest.difficulty if quest.event else "")
         if self.action in ("link", "sync", "events") and phase == "navigate":
             phase = "login"
+        if phase and phase not in ("off", "shutdown") and (log := getattr(self, "screen_log", None)):
+            log.phase = "menu" if phase == "navigate" else phase
         super().update(line, phase=phase, tone=tone)
 
     def enqueue(self, msg):
@@ -297,6 +299,11 @@ class Runner(Panel):
             # Menu classification can increment counters after the last route
             # callback. Snapshot them here with the rest of the live state.
             summary = msg.get("current") or msg["summary"]
+            if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
+                # Include failures raised after provider.run(), before the job is marked inactive.
+                if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
+                    log.failure(summary.get("phase"), "worker_error" if summary["result"] == "error" else "unknown")
+                log.remember(None)
             self.updates.put((msg["type"], deepcopy(summary), self.device.copy(), self.profile))
 
     def page_name(self, name):

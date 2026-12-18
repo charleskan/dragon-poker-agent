@@ -147,11 +147,15 @@ class MCPDiagnostics(TransactionTestCase):
             row.update(created=now, screenshot=image)
             self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
 
-    def test_historical_login_image_withheld_from_log_and_direct_lookup(self):
-        ScreenIncident.objects.filter(pk=self.incident.pk).update(phase="login")
-        log = self.read("get_job_log", job_id=self.job_id)
-        self.assertFalse(log["incidents"][0]["has_image"])
-        self.denied("get_job_screenshot", job_id=self.job_id, incident_id=self.incident.pk)
+    def test_retained_error_images_are_retrievable_across_phases(self):
+        for phase in ("unknown", "login", "download", "transfer"):
+            with self.subTest(phase=phase):
+                ScreenIncident.objects.filter(pk=self.incident.pk).update(phase=phase)
+                item, = self.read("get_job_log", job_id=self.job_id)["incidents"]
+                self.assertEqual(item["phase"], phase)
+                self.assertTrue(item["has_image"])
+                response = self.rpc("get_job_screenshot", job_id=self.job_id, incident_id=item["incident_id"])
+                self.assertEqual(response.json()["result"]["content"][0]["data"], IMAGE_DATA)
 
     def test_bounded_history_keeps_available_images(self):
         ScreenIncident.objects.bulk_create([ScreenIncident(job=self.job, phase="sync", decisions=[{}] * 18)

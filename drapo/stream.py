@@ -163,13 +163,31 @@ def as_frame(video, width, height, seq):
     return Frame(array,PACKAGE,width,height,seq)
 
 
-def require_foreground(phone):
-    if hasattr(type(phone),'check_game'):
-        return phone.check_game()
-    # app_info is read-only and does not supersede the session's control sequence.
-    d=phone.call('POST',phone.path+'/action',dict(op='app_info',package=PACKAGE))
-    if d.get('data',{}).get('foreground') is not True:
-        raise RuntimeError('Dragon Poker left the foreground')
+def require_foreground(phone, screen_log=None):
+    try:
+        if hasattr(type(phone),'check_game'):
+            return phone.check_game()
+        # app_info is read-only and does not supersede the session's control sequence.
+        d=phone.call('POST',phone.path+'/action',dict(op='app_info',package=PACKAGE))
+        if d.get('data',{}).get('foreground') is not True:
+            raise RuntimeError('Dragon Poker left the foreground')
+    except Exception:
+        if screen_log is not None:
+            screen_log.remember(None)
+        raise
+
+
+def _game_frame(video, initial, seq, screen_log):
+    """A failed decode or change of app invalidates the previous game image."""
+    try:
+        frame = as_frame(video, initial.width, initial.height, seq)
+        if frame.package != PACKAGE:
+            raise RuntimeError('Dragon Poker left the foreground')
+        return frame
+    except Exception:
+        if screen_log is not None:
+            screen_log.remember(None)
+        raise
 
 
 def verified_menu(phone,identity,image,stop):
@@ -223,7 +241,8 @@ async def refresh_hand(phone,latest,number,initial,seq,prior,reader,end,stop,
     if stop.is_set() or time.monotonic()>=end:
         return number,None
     fence=time.monotonic()
-    await asyncio.to_thread(require_foreground,phone)
+    screen_log = getattr(phone, 'screen_log', None)
+    await asyncio.to_thread(require_foreground,phone,screen_log)
     after=time.monotonic()
     first=None
     samples=FrameWindow()
@@ -234,7 +253,9 @@ async def refresh_hand(phone,latest,number,initial,seq,prior,reader,end,stop,
         except (asyncio.TimeoutError,VideoLost):
             break
         if at<max(fence,after-.12):continue
-        frame=as_frame(video,initial.width,initial.height,seq)
+        frame = _game_frame(video, initial, seq, screen_log)
+        if screen_log is not None:
+            screen_log.remember(frame.image, 'battle')
         board=reader.read(frame.image)
         if not samples.push(frame.image,at=at,received=time.monotonic(),number=number,
                             sequence=seq,cue='hand' if board else 'unknown',
@@ -278,47 +299,6 @@ def _failure_phase(runs, reason, cue, victory):
     if cue in ('stage', 'difficulty') or reason in ('stp_unverified', 'stp_unavailable', 'cost_changed'):
         return 'stage'
     return 'confirm' if runs.permit or cue == 'depart' else 'menu'
-
-
-def _failure_image(frame, cue, identity, verified_battle):
-    """Local-only review of the exact failed observation, never an earlier live preview."""
-    from portal.preview_image import encode_preview
-    from portal.vmos_panels import BUTTONS, seen
-    from portal.vmos_unknown import _public, _public_content
-
-    view = frame.image
-    if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
-            or view.shape != (1200, 540, 3) or view.dtype != 'uint8'):
-        return None
-    if cue == 'hand':
-        # No nameplate during battle. Require an owned departure, the independent
-        # live preview guard and the same sensitive-content veto as menu frames.
-        if not verified_battle or not encode_preview(view, 'battle'):
-            return None
-        safe = _public_content(view)
-    elif cue in ('dungeon', 'special', 'everyone', 'area', 'stage', 'difficulty', 'depart', 'results'):
-        if any(seen(view, panel) for panel in BUTTONS) or cue == 'results' and not seen(view, 'results'):
-            return None
-        safe = _public(view, identity)
-    else:
-        return None
-    if safe is None or isinstance(safe, str):
-        return None
-    # Admin diagnostics need the complete failed frame. The model and live
-    # preview keep their own masked copies.
-    return view.copy()
-
-
-def _record_failure(phone, log, reason, phase, frame, cue, identity, verified_battle):
-    image = None
-    if frame is not None:
-        try:
-            from portal.vmos_unknown import game_visible
-            if game_visible(phone):
-                image = _failure_image(frame, cue, identity, verified_battle)
-        except Exception:
-            pass  # An incomplete review permits only the reason.
-    log.failure(phase, reason, image=image)
 
 
 async def process(phone, latest, initial, args, stop, *, reopen=None):
@@ -365,18 +345,22 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         return bool(finish and finish.is_set() and not runs.in_battle and not runs.returning)
     seq=initial.seq
     if initial.package!=PACKAGE or type(seq) is not int or seq<0:
+        if screen_log is not None:
+            screen_log.remember(None)
         raise RuntimeError('Game observation required before streaming')
+    if screen_log is not None:
+        screen_log.remember(initial.image, 'menu')
     number=observed=count=skipped=0
     began=time.monotonic()
     deadline=began+args.seconds
     last_progress=time.monotonic()
     checked=last_progress
     last_frame=0.
-    frame = failure = None
+    failure = cue = None
 
-    def fail(reason, current=None, captured=None):
+    def fail(reason):
         nonlocal failure
-        failure = reason, current, captured
+        failure = reason
         event(device=phone.name, stopped=reason)
 
     pending=None
@@ -393,14 +377,23 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             and getattr(args,'identity',None) is not None):
         from .agent_turn import TurnFallback
         assist=TurnFallback(router.agent,stop,clock=time.monotonic)
+
     def read(video,at,n):
-        frame=as_frame(video,initial.width,initial.height,seq)
-        board=reader.read(frame.image)
-        marker=reader.detail.get('marker',0.)
-        page=route.match(frame) if not board and marker<.58 else None
+        nonlocal cue
+        cue = None
+        frame = _game_frame(video, initial, seq, screen_log)
+        try:
+            board=reader.read(frame.image)
+            marker=reader.detail.get('marker',0.)
+            page=route.match(frame) if not board and marker<.58 else None
+            cue='hand' if board else page[0] if page else 'unknown'
+        finally:
+            # Keep just the latest decoded game frame, even if recognition failed.
+            # ScreenLog reviews the pixels only on failure.
+            if screen_log is not None:
+                screen_log.remember(frame.image, _failure_phase(runs, None, cue, victory))
         can_play=runs.home_verified and (not runs.steps or runs.in_battle)
         if router:
-            cue='hand' if board else page[0] if page else 'unknown'
             key=(board.hand,board.field,board.enabled) if board else (
                 (page[1]['x'],page[1]['y']) if page else ())
             if not window.push(frame.image,at=at,received=time.monotonic(),number=n,
@@ -416,10 +409,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 event(device=phone.name,stopped='finish_round',results=runs.finished)
                 break
             if time.monotonic()-last_progress>=args.idle:
-                fail('no_recognized_action' if runs.home_verified else 'home_unverified', frame, last_frame)
+                fail('no_recognized_action' if runs.home_verified else 'home_unverified')
                 break
             if time.monotonic()-checked>3:
-                await asyncio.to_thread(require_foreground,phone)
+                await asyncio.to_thread(require_foreground,phone,screen_log)
                 checked=time.monotonic()
             timeout=max(.01,min(deadline-time.monotonic(),5 if number else 16))
             try:
@@ -434,6 +427,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 # Never re-open on a failed /act or a lost response.
                 restarts+=1
                 event(device=phone.name,reconnect=restarts)
+                if screen_log is not None:
+                    screen_log.remember(None)
+                cue = None
                 renewed=await reopen()
                 past_frames+=latest.number
                 past_drops+=latest.dropped
@@ -523,7 +519,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         def cancelled_probe():
                             return stop.is_set() or finished() or time.monotonic()>=deadline
                         await asyncio.to_thread(learning.probe,frame,runs,victory,
-                                                lambda: require_foreground(phone),cancelled_probe)
+                                                lambda: require_foreground(phone,screen_log),cancelled_probe)
                         if screen_log is not None and not consulted:
                             if getattr(learning, 'candidate', None):
                                 first_miss = previous_menu = None
@@ -665,7 +661,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 swipe=await assist.observe(
                     frame=frame,at=at,detail=reader.detail,skills=skills,window=window,gate=gate,
                     eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,
-                    foreground=require_foreground,reconnects=restarts)
+                    foreground=lambda device: require_foreground(device,screen_log),reconnects=restarts)
                 if swipe:
                     seq,partial,slot,details=swipe
                     count+=1
@@ -691,7 +687,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     gate.unsent(board)
                     window.reset(time.monotonic())
                     continue
-                fail('clear_unverified', frame, at)
+                fail('clear_unverified')
                 break
             if runs.returned(page):
                 if getattr(args,'snapshot',None):
@@ -712,10 +708,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 funds=None
                 # Confirm the package, then compare a NEW video frame with the original cue.
                 if check_stp:
-                    _,funds=await asyncio.gather(asyncio.to_thread(require_foreground,phone),
+                    _,funds=await asyncio.gather(asyncio.to_thread(require_foreground,phone,screen_log),
                                                  asyncio.to_thread(route.balance,frame))
                 else:
-                    await asyncio.to_thread(require_foreground,phone)
+                    await asyncio.to_thread(require_foreground,phone,screen_log)
                 checked=time.monotonic()
                 if checked>=deadline or checked-at>budget or stop.is_set():
                     gate.unsent(board)
@@ -777,21 +773,21 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if not funds or not route.balance_stable(frame,new):
                         unreadable+=1
                         if unreadable>=3:
-                            fail('stp_unverified', new, new_at)
+                            fail('stp_unverified')
                             break
                         gate.unsent(board)
                         continue
                     unreadable=0
                     event(device=phone.name,stamina=int(funds[0]),capacity=int(funds[1]))
                     if funds[0]<route.quest.stp:
-                        fail('stp_unavailable', new, new_at)
+                        fail('stp_unavailable')
                         break
                     if not (route.cost_ok(page,frame,funds) and route.cost_ok(new_page,new,funds)):
-                        fail('cost_changed', new, new_at)
+                        fail('cost_changed')
                         break
                     game = getattr(screen_log, 'game', None)
                     if game is not None and not game.confirm(route.quest):
-                        fail('cost_changed', new, new_at)
+                        fail('cost_changed')
                         break
                 if board and skills and runs.in_battle:
                     situation=skills.stable(evidence.image,prior_board,new.image,other)
@@ -842,7 +838,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name,stopped='finish_round',results=runs.finished)
                     break
                 if page and runs.steps and not route.open_for(page[0]):
-                    fail('quest_closed', frame, last_frame)
+                    fail('quest_closed')
                     break
                 if (strategy.rules and situation and runs.started
                         and count+3<=args.limit and gate.since is not None and
@@ -876,13 +872,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     args.snapshot(page[0],frame.image)
                 seq=await guarded_input(phone,info['action'],frame)
                 # Reuse only the final confirmed frame after the input acknowledgement.
-                # A hand has no nameplate. Verify departure for diagnostics even
-                # when the live preview is disabled.
-                if (screen_log is not None or live_frame is not None) and runs.steps and not stop.is_set():
+                # A live hand preview requires this stream's verified departure.
+                if live_frame is not None and runs.steps and not stop.is_set():
                     try:
                         if page and page[0] == runs.confirm:
                             owned_departure = runs.home_verified and identity.owns(frame.image)
-                        elif (live_frame is not None and owned_departure and runs.home_verified and runs.in_battle
+                        elif (owned_departure and runs.home_verified and runs.in_battle
                               and runs.started == runs.finished + 1 and not runs.returning):
                             if board and not victory and len(board.enabled) == 4:
                                 live_frame(frame.image, last_frame, 'battle')
@@ -912,7 +907,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 victory=False
             if count>=args.limit:break
     except Exception:
-        failure = 'stream_error', None, None
+        failure = 'stream_error'
         raise
     finally:
         if outcome_task:
@@ -923,24 +918,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             try:
                 if failure is None and not stop.is_set() and not finished() and runs.finished < runs.limit:
                     if time.monotonic() >= deadline:
-                        failure = 'timeout', frame, last_frame
+                        failure = 'timeout'
                     elif count >= args.limit:
-                        failure = 'limit', None, None
+                        failure = 'limit'
                 if failure:
-                    reason, current, captured = failure
-                    sample = window.items[-1] if window.items else None
-                    # A new observation, an input or a reconnect invalidates stale
-                    # pixels even when the engine still holds the earlier frame.
-                    if not (current and runs.home_verified and sample and sample.at == captured
-                            and current.seq == seq == sample.sequence and sample.number == number == latest.number
-                            and window.stable(time.monotonic())):
-                        current = None
-                    cue = sample.cue if current else None
-                    phase = _failure_phase(runs, reason, cue, victory)
-                    verified_battle = (owned_departure and runs.in_battle and not victory
-                                       and runs.started == runs.finished + 1 and not runs.returning)
-                    await asyncio.to_thread(_record_failure, phone, screen_log, reason, phase, current, cue, identity,
-                                            verified_battle)
+                    phase = _failure_phase(runs, failure, cue, victory)
+                    await asyncio.to_thread(screen_log.failure, phase, failure)
             except Exception:
                 pass  # Diagnostics cannot replace the stop reason or the original exception.
         event(device=phone.name,transport=getattr(type(phone),'transport','webrtc'),frames=observed,received=past_frames+latest.number,
