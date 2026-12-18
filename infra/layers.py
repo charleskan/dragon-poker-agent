@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -20,13 +21,12 @@ from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Optional
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, unquote, urlsplit
 
 import release
 
 HOST = "asia-northeast1-docker.pkg.dev"
-REPO = f"/v2/{release.PROJECT}/drapo/app"
-UPLOADS = REPO + "/blobs/uploads/"
+PACKAGE = f"{release.PROJECT}/drapo/app"
+REPO = f"/v2/{PACKAGE}"
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
@@ -185,18 +185,6 @@ def prepare(layout, out, tested):
     return dict(large_key=large_key(blobs), large_count=len(big), manifest_digest=sha256(raw))
 
 
-def upload_path(location, digest):
-    # Keep the opaque upload session and its original query, but never follow
-    # redirects or send credentials to a server selected by a Location header.
-    url = urlsplit(location)
-    if ((url.scheme, url.netloc) not in (("", ""), ("https", HOST)) or
-            not url.path.startswith(UPLOADS) or url.fragment or
-            ".." in unquote(url.path).split("/") or "\\" in unquote(url.path) or
-            "digest" in parse_qs(url.query, keep_blank_values=True)):
-        raise ValueError("Unsafe registry upload location")
-    return url.path + ("?" + url.query + "&" if url.query else "?") + "digest=" + digest
-
-
 class Registry:
     def __init__(self, token):
         self.token = token
@@ -220,14 +208,22 @@ class Registry:
         return False
 
     def upload(self, blob):
-        _, headers = self.request("POST", UPLOADS, (202,), b"")
-        path = upload_path(headers.get("Location", ""), blob.digest)
-        # Artifact Registry requires a monolithic upload with a known length.
-        fields = {"Content-Type": "application/octet-stream", "Content-Length": str(blob.size)}
-        with blob.path.open("rb") as stream:
-            _, headers = self.request("PUT", path, (201,), stream, fields)
-        if headers.get("Docker-Content-Digest", blob.digest) != blob.digest:
-            raise ValueError("Uploaded digest mismatch")
+        # Registry upload URLs are opaque. Let the pinned OCI client negotiate
+        # the session. Only pass the short-lived credential through stdin.
+        root = Path(os.environ["RUNNER_TEMP"])
+        target = f"{HOST}/{PACKAGE}@{blob.digest}"
+        command = [str(root / "oras"), "blob", "push", "--descriptor",
+                   "--username", "oauth2accesstoken", "--password-stdin", target, str(blob.path)]
+        result = subprocess.run(command, input=self.token + "\n", text=True, capture_output=True,
+                                timeout=240, env={"HOME": str(root)})
+        if result.returncode:
+            # Do not echo session URLs, headers or registry error bodies.
+            status = re.search(r"\b[45][0-9]{2}\b", result.stderr)
+            detail = "HTTP " + status[0] if status else f"exit {result.returncode}"
+            raise ValueError(f"OCI upload failed ({detail})")
+        desc = json.loads(result.stdout)
+        if desc["digest"] != blob.digest or desc["size"] != blob.size:
+            raise ValueError("Uploaded descriptor mismatch")
 
 
 def publish(raw, blobs, sha, token):
@@ -295,5 +291,5 @@ if __name__ == "__main__":
         main()
     except HTTPError as exc:
         sys.exit(f"Tag lookup failed (HTTP {exc.code})")
-    except (ValueError, KeyError, TypeError, OSError, EOFError, zlib.error, HTTPException) as exc:
+    except (ValueError, KeyError, TypeError, OSError, EOFError, zlib.error, HTTPException, subprocess.TimeoutExpired) as exc:
         sys.exit(f"Image delivery failed: {exc}")

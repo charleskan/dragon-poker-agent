@@ -64,6 +64,14 @@ jobs:
         run: |
           [[ "$GCP_WIF_PROVIDER" == "projects/481892049079/locations/global/workloadIdentityPools/drapo-actions/providers/github" ]]
           python3 infra/layers.py verify "$RUNNER_TEMP/tested"
+      - name: Verify ORAS before cloud authentication
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+            https://github.com/oras-project/oras/releases/download/v1.5.0/oras_1.5.0_linux_amd64.tar.gz -o oras.tar.gz
+          echo 'a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6  oras.tar.gz' | sha256sum --check
+          tar -xzf oras.tar.gz oras
+          ./oras version
       - id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:

@@ -53,9 +53,10 @@ class Delivery(unittest.TestCase):
         self.env = dict(TESTED_IMAGE_ID=self.config["digest"], MANIFEST_DIGEST=self.entry["digest"],
                         GITHUB_OUTPUT=str(self.output), GITHUB_STEP_SUMMARY=str(self.summary),
                         PROJECT_NUMBER=release.NUMBER,
-                        STATE_TOKEN="token", GITHUB_SHA=COMMIT)
+                        STATE_TOKEN="token", GITHUB_SHA=COMMIT, RUNNER_TEMP=tmp.name)
         self.lookup = self.start_patch(release, "build_opener").return_value.open
         self.connect = self.start_patch(layers, "HTTPSConnection")
+        self.oras = self.start_patch(layers.subprocess, "run")
 
     def start_patch(self, obj, name):
         p = patch.object(obj, name)
@@ -158,7 +159,7 @@ class Delivery(unittest.TestCase):
         self.lookup.assert_not_called()
         self.connect.assert_not_called()
 
-    def registry(self, present, location=layers.UPLOADS + "session?state=a%2Fb", status=201):
+    def registry(self, present, status=201):
         self.lookup.side_effect = [error(404), tag(self.entry["digest"])]
         calls = []
 
@@ -174,8 +175,6 @@ class Delivery(unittest.TestCase):
                     digest = path.split("/")[-1]
                     response = SimpleNamespace(status=200 if digest in present else 404,
                                                headers={"Content-Length": str(present.get(digest, 0))})
-                elif method == "POST":
-                    response = SimpleNamespace(status=202, headers={"Location": location})
                 else:
                     response = SimpleNamespace(status=status, headers={})
                 connection.getresponse.return_value = nullcontext(response)
@@ -183,22 +182,30 @@ class Delivery(unittest.TestCase):
             connection.request = request
             return connection
 
+        def upload(command, **options):
+            self.assertEqual(command[0], str(Path(self.env["RUNNER_TEMP"]) / "oras"))
+            self.assertEqual(command[1:-2], ["blob", "push", "--descriptor", "--username",
+                                           "oauth2accesstoken", "--password-stdin"])
+            self.assertEqual(options["input"], "token\n")
+            self.assertEqual(options["env"], {"HOME": self.env["RUNNER_TEMP"]})
+            data = Path(command[-1]).read_bytes()
+            desc = dict(size=len(data), digest=layers.sha256(data))
+            self.assertEqual(command[-2], "asia-northeast1-docker.pkg.dev/drapo-prod-12345/drapo/app@" + desc["digest"])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(desc))
+
+        self.oras.side_effect = upload
         self.connect.side_effect = connect
         return calls
 
-    def test_incremental_publish_keeps_original_manifest_and_session_query(self):
+    def test_incremental_publish_keeps_original_manifest_and_uses_pinned_client(self):
         self.cli("prepare")
         (self.out / "large").rename(self.out / "omitted")
         calls = self.registry({self.big["digest"]: layers.MIB})
         self.assertEqual(self.cli("publish"), dict(digest=self.entry["digest"], confirmed="true"))
         self.assertCountEqual([c[1] for c in calls[:3]], [layers.REPO + "/blobs/" + d["digest"]
                                                           for d in (self.config, self.big, self.tiny)])
-        self.assertEqual([c[0] for c in calls].count("POST"), 2)
-        puts = {p: (data, h) for method, p, data, h in calls[:-1] if method == "PUT"}
-        for desc in (self.config, self.tiny):
-            data, headers = puts[layers.UPLOADS + "session?state=a%2Fb&digest=" + desc["digest"]]
-            self.assertEqual(headers["Content-Length"], str(len(data)))
-            self.assertEqual(layers.sha256(data), desc["digest"])
+        self.assertCountEqual([c.args[0][-2].split("@")[1] for c in self.oras.call_args_list],
+                              [self.config["digest"], self.tiny["digest"]])
         self.assertEqual(calls[-1][:3], ("PUT", layers.REPO + "/manifests/" + COMMIT, self.raw))
         self.assertEqual(calls[-1][3]["Content-Type"], layers.MANIFEST)
         self.assertIn("2/3", self.summary.read_text())
@@ -210,6 +217,7 @@ class Delivery(unittest.TestCase):
         calls = self.registry({})
         with self.assertRaisesRegex(ValueError, "manually"):
             self.cli("publish")
+        self.oras.assert_not_called()
         self.assertEqual([c[0] for c in calls], ["HEAD"] * 3)
         self.assertFalse(self.output.read_text())
 
@@ -239,23 +247,26 @@ class Delivery(unittest.TestCase):
         self.assertTrue(all(c[0] == "HEAD" for c in calls))
         self.assertFalse(self.output.read_text())
 
-    def test_only_fixed_origin_and_upload_path(self):
-        path = layers.UPLOADS + "id"
-        origin = "https://" + layers.HOST
-        self.assertEqual(layers.upload_path(origin + path, OTHER), path + "?digest=" + OTHER)
-        for location in ["", "http://" + layers.HOST + path, "//evil.invalid" + path,
-                         origin + "@evil.invalid" + path, origin + "/v2/other", path + "?digest=x",
-                         path + "/%2e%2e/x", path + "#fragment"]:
-            with self.subTest(location), self.assertRaises(ValueError):
-                layers.upload_path(location, OTHER)
+    def test_reject_bad_upload_without_printing_registry_errors(self):
+        self.cli("prepare")
+        for result in [dict(returncode=0, stdout=json.dumps(dict(digest=OTHER, size=1))),
+                       dict(returncode=1, stderr="HTTP 403 private url")]:
+            calls = self.registry({})
+            self.oras.side_effect = None
+            self.oras.return_value = SimpleNamespace(**result)
+            with self.assertRaises(ValueError) as failure:
+                self.cli("publish")
+            self.assertNotIn("private", str(failure.exception))
+            self.assertTrue(all(c[0] == "HEAD" for c in calls))
+            self.assertFalse(self.output.read_text())
 
     def test_registry_failure_never_confirms_or_tags_partial_upload(self):
         self.cli("prepare")
-        for options in [dict(location="https://evil.invalid/"), dict(status=307), dict(status=403)]:
+        for options in [dict(status=307), dict(status=403)]:
             calls = self.registry({}, **options)
             with self.subTest(options), self.assertRaises(ValueError):
                 self.cli("publish")
-            self.assertFalse(any("/manifests/" in c[1] for c in calls))
+            self.assertEqual(calls[-1][0], "PUT")
             self.assertFalse(self.output.read_text())
 
     def test_new_tag_must_match_after_upload(self):
@@ -264,5 +275,5 @@ class Delivery(unittest.TestCase):
         self.lookup.side_effect = [error(404), tag(OTHER)]
         with self.assertRaisesRegex(ValueError, "Published tag"):
             self.cli("publish")
-        self.assertEqual([c[0] for c in calls].count("PUT"), 4)
+        self.assertEqual([c[0] for c in calls].count("PUT"), 1)
         self.assertFalse(self.output.read_text())
