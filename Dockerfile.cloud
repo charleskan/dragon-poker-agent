@@ -13,7 +13,7 @@ RUN python -c "from urllib.request import urlopen; from pathlib import Path; Pat
     && chmod 0444 scrcpy-server
 COPY drapo/*.py ./drapo/
 COPY portal/*.py ./portal/
-COPY --chmod=0444 portal/migrations/*.py ./portal/migrations/
+COPY portal/migrations/*.py ./portal/migrations/
 COPY portal/static/ ./portal/static/
 COPY scripts/farm.py scripts/dashboard.py scripts/play_session.py scripts/google_play.py ./scripts/
 COPY scripts/vmos_android.py scripts/vmos_clipboard.py ./scripts/
@@ -23,6 +23,7 @@ COPY desktop/scenes.js ./desktop/
 COPY manage.py ./
 USER 65532:65532
 RUN DRAPO_COMPONENT=worker DRAPO_ORIGIN=https://example.invalid DATABASE_URL=postgresql://test:test@example.invalid/unit \
-    python manage.py check && adb version && ssh -V && test -x scripts/vmos_askpass && tesseract --list-langs | grep -qx jpn \
+    python manage.py check && test -r portal/migrations/__init__.py && test -r portal/migrations/0001_initial.py \
+    && adb version && ssh -V && test -x scripts/vmos_askpass && tesseract --list-langs | grep -qx jpn \
     && python -c 'import aiortc, cv2, psycopg, google.auth, fastapi, uvicorn, fastapi_mcp; import portal.cloud; from drapo.vision import Reader; Reader()'
 ENTRYPOINT ["python", "-m", "portal.cloud"]
