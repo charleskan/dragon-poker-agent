@@ -64,8 +64,11 @@ class ScreenApi(TestCase):
 
     def test_sanitized_decisions_bounded_without_losing_counts(self):
         good = dict(model="agent", action="wait", outcome="waiting", reason="low_confidence",
+                    frame_ids=[7, 10], frame_ages_ms=[2100, 0], duplicates=2, span_ms=2500,
+                    input_tokens=500, cost=.000012,
                     elapsed_ms=105, confidence=.75, timestamp=timezone.now().isoformat(), called=True)
         bad = dict(good, model="private", reason="private", action=["private"], outcome={"private": 1},
+                   frame_ids=list(range(6)), frame_ages_ms=list(range(6)), cost="private", span_ms=-4,
                    confidence=2.5, timestamp="private", elapsed_ms=-1, raw="private")
         ScreenIncident.objects.update(attempts=100, phase="private", decisions=[good] * 99 + [bad])
         response = self.admin.get(LIST)
@@ -76,6 +79,8 @@ class ScreenApi(TestCase):
         self.assertEqual(len(row["decisions"]), 50)
         self.assertEqual(row["decisions"][0], good)
         self.assertIsNone(row["decisions"][-1]["confidence"])
+        self.assertNotIn("frame_ids", row["decisions"][-1])
+        self.assertNotIn("span_ms", row["decisions"][-1])
         ScreenIncident.objects.update(decisions={"raw": "private"})
         self.assertEqual(self.admin.get(LIST).json()["incidents"][0]["decisions"], [])
 

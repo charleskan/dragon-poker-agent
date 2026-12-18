@@ -4,23 +4,17 @@ import time
 
 import cv2 as cv
 
-from drapo.device import Frame, PACKAGE
+from drapo.device import PACKAGE
+from drapo.jev_screen import _still
 from drapo.registration import Unrecognized
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
-from .menus import Labels, normalize
+from .menus import normalize
+from .menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete, _masked, device_action
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
-from .vmos_tiers import FIRST_TIER, TIER_OFFSET, price_row
-
-
-MENU_MAX_AGE = 20
-
-
-class NavigationIncomplete(Unrecognized):
-    """An owned menu could not be resolved before any uncertain input or departure."""
 
 
 class V08Identity(Identity):
@@ -88,29 +82,31 @@ _MENU = {"dungeon": "home", "everyone": "everyone", "area": "areas", "scroll": "
 _DESTINATION = {"home": "home", "dungeon": "everyone", "everyone": "areas", "scroll": "areas", "area": "stage"}
 
 
-class _V08Labels(Labels):
-    tier_offset = TIER_OFFSET
-
-    def price_text(self, quest, y):
-        if not quest.event:
-            return super().price_text(quest, y)
-        # Use the same cost reader as the activity scan on the selected row only.
-        row = price_row(self.image, FIRST_TIER + quest.row * 115)
-        return row["text"] if row else ""
-
-
 class V08Route(CloudRoute):
     """Only pre-navigate a verified, owned lobby. Spending stays in the guarded stream."""
 
     screen_log = None
-    labels = _V08Labels
+
+    def reset(self):
+        super().reset()
+        self.menu_session = MenuSession()
+        self.selected_event = False
+
+    def acknowledge(self, page):
+        if page and self.candidate and self.candidate[2] == page:
+            if page[0] in ("event_list", "collab"):
+                self.selected_event = True
+            elif page[0] == "special":
+                self.selected_event = False
+        super().acknowledge(page)
+        self.menu_session.progress()
 
     def prepare(self, phone, report, stop, *, snapshot=None):
         from drapo.jev_prompts import _CONDITIONS
         from drapo.jev_screen import _gesture
         from .jev_menu import point, read_menu
         from .menus import UnsafeMenu
-        from .vmos_unknown import consult, keyboard_hidden
+        from .vmos_unknown import keyboard_hidden
 
         deadline = time.monotonic() + 100
         goal = "Reach the ordinary dungeon's 旅立ちエリア stage list for はじまりの草原 without selecting a stage."
@@ -126,20 +122,15 @@ class V08Route(CloudRoute):
 
         def check_frame(start):
             now = time.monotonic()
-            if stop.is_set() or now >= deadline or not 0 <= now - start <= MENU_MAX_AGE:
+            if stop.is_set() or now >= (session.until or deadline) or not 0 <= now - start <= MENU_MAX_AGE:
                 raise Unrecognized("已停止或未能核對初始草原，沒有出發。")
             return now
 
-        game = getattr(self.screen_log, "game", None)
-        last_cue = last_action = prior_list = seq = None
-        waited = False
-        transition_until = 0
-        sent = set()
-        scrolls = 0
-        while not stop.is_set() and time.monotonic() < deadline:
+        def observe():
+            nonlocal seq
             start = time.monotonic()
             frame = phone.observe()
-            received = check_frame(start)
+            check_frame(start)
             if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
                     or type(frame.seq) is not int or frame.seq <= 0
                     or seq is not None and frame.seq != seq + 1):
@@ -151,35 +142,51 @@ class V08Route(CloudRoute):
             if not keyboard_hidden(phone):
                 raise UnsafeMenu("未能確認鍵盤已關閉，沒有傳送畫面。")
             check_frame(start)
+            return frame, im, start
+
+        def send(action, frame, start):
+            nonlocal seq
+            reply = phone.act(action, frame=frame, before_input=partial(check_frame, start))
+            seq = reply.get("seq") if isinstance(reply, dict) else None
+            if type(seq) is not int or seq != frame.seq + 1:
+                raise Unrecognized("沒有收到手機操作確認，沒有重送。")
+
+        game = getattr(self.screen_log, "game", None)
+        session = MenuSession(clock=lambda: time.monotonic())
+        last_cue = last_action = prior_list = seq = None
+        transition_until = 0
+        returning = False
+        sent = set()
+        scrolls = 0
+        while not stop.is_set() and time.monotonic() < deadline:
+            frame, im, start = observe()
             choices = options if sent else options | events
-            decision = read_menu(im, goal=goal, options=choices, last_action=last_action, screen_log=self.screen_log)
+            decision = session.read(im, goal=goal, options=choices, last_action=last_action,
+                                    screen_log=self.screen_log, seq=seq, at=start, memory=self.memory,
+                                    phase="return_home" if returning else "menu", deadline=deadline, reader=read_menu)
             now = check_frame(start)
             choice = decision.choice
             if choice == "wait":
-                stop.wait(1)
+                stop.wait(min(1 + session.duplicates // 3, 3))
                 continue
             if choice == "unknown":
-                if waited:
-                    raise NavigationIncomplete("重新觀察後仍未辨認普通地下城選單，沒有出發。")
-                # No previous frame: consult goes directly to passive Gemini advice.
-                current = Frame(im, frame.package, frame.width, frame.height, frame.seq, start, received)
-                advice = consult(phone, current, self.identity, self.screen_log, phase="menu", after_jev=True)
-                check_frame(start)
-                if advice == "unknown":
-                    raise NavigationIncomplete("未能辨認普通地下城選單，沒有出發。")
-                if advice != "wait":
-                    raise Unrecognized("未能安全核對普通地下城選單，沒有出發。")
-                waited = True
-                stop.wait(3)
+                advice = session.review()
+                if stop.is_set():
+                    raise Unrecognized("已停止普通地下城導航，沒有出發。")
+                if advice.choice != "wait":
+                    fresh, image, at = observe()
+                    action = session.ground(advice, image, seq=seq, at=at)
+                    if action:
+                        send(device_action(action), fresh, start)
+                        session.acknowledge(advice)
+                        last_action = last_cue = None
+                stop.wait(1)
                 continue
             if choice not in choices:
                 raise UnsafeMenu("未能安全核對普通地下城選單，沒有出發。")
-            waited = False
-            if self.screen_log:
-                self.screen_log.known()
             name = "home" if choice in events else choice
             cue = choice if name == "home" else _MENU[name]
-            if last_action == "home" and name != "dungeon":
+            if returning and name != "dungeon":
                 raise Unrecognized("尚未確認返回角色首頁，沒有出發。")
             unchanged = False
             if last_action == "scroll":
@@ -190,6 +197,9 @@ class V08Route(CloudRoute):
                     stop.wait(.6)
                     continue
                 raise NavigationIncomplete("選單未切換，沒有重送操作。")
+            session.observed(cue)
+            if self.screen_log:
+                self.screen_log.known()
             # Learn only from an acknowledged gesture and a fresh, recognized destination.
             if game and last_action:
                 if cue == _DESTINATION[last_action] and (last_action != "scroll" or not unchanged):
@@ -212,12 +222,15 @@ class V08Route(CloudRoute):
             else:
                 x, y = point(decision)
                 action = dict(op="tap", x=2*x, y=2*y)
-            # Android checks the sequence, bounds and foreground under the input lock.
-            reply = phone.act(action, frame=frame, before_input=partial(check_frame, start))
-            seq = reply.get("seq") if isinstance(reply, dict) else None
-            if type(seq) is not int or seq != frame.seq + 1:
-                raise Unrecognized("沒有收到手機操作確認，沒有重送。")
+            fresh, latest, _ = observe()
+            _masked(latest)
+            if not _still(im, latest, decision.box):
+                raise NavigationIncomplete("普通地下城選單已變更，沒有點擊舊位置。")
+            # Use the new control sequence but measure age from the original decision frame.
+            send(action, fresh, start)
+            session.progress()
             sent.add(name)
+            returning = name == "home"
             last_cue, last_action = cue, name
             if name == "dungeon" and snapshot is not None:
                 snapshot(name, frame.image)

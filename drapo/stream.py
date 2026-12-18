@@ -216,10 +216,11 @@ def within_turn(age,cue_age,remaining):
     return remaining is None or remaining>=2
 
 
-async def guarded_input(phone, action, frame):
-    result=await asyncio.to_thread(phone.act,action,frame=frame)
+async def guarded_input(phone, action, frame, *, before_input=None):
+    checks = {"before_input": before_input} if before_input else {}
+    result=await asyncio.to_thread(phone.act,action,frame=frame,**checks)
     seq=result.get('seq') if isinstance(result,dict) else None
-    if type(seq) is not int or seq<=frame.seq:
+    if type(seq) is not int or seq<=frame.seq or (before_input and seq != frame.seq + 1):
         raise RuntimeError('No new action sequence. Stopping without retry.')
     return seq
 
@@ -321,11 +322,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     route=getattr(args,'calibrated',None) or Route(args.route)
     learning=getattr(args,'visual_route',None)
     jev_menus = getattr(learning, 'jev_menus', False)
+    menu_step = None
+    if jev_menus:
+        from .stream_menu import MenuStep
+        from portal.menu_session import NavigationIncomplete
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
-    # Only the VMOS worker attaches a screen log. Keep this passive fallback
-    # independent of the local menu agent and its input permissions.
+    # Only the VMOS worker attaches a screen log. Its menu recovery is separate
+    # from the local menu agent and the passive battle/outcome reader.
     identity = getattr(args, 'identity', None)
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
@@ -370,6 +375,27 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             from portal.vmos_unknown import keyboard_hidden
             if not keyboard_hidden(phone):
                 raise RuntimeError('Cannot verify a closed keyboard')
+
+    def idle_menu():
+        return (screen_log is not None and not runs.permit
+                and not (runs.in_battle or runs.returning or pending or watching)
+                and (runs.home_verified or learning.menu_session.phase == "home")
+                and not stop.is_set() and not finished())
+
+    def verify_menu_input():
+        # Android invokes this under its input lock, after the foreground check.
+        if (not idle_menu() or (not runs.home_verified and menu_step.decision.choice != "notice")
+                or seq != menu_step.seq or time.monotonic() >= menu_step.deadline
+                or route.quest.expired()):
+            raise NavigationIncomplete("選單操作已失效，沒有送出手勢。")
+
+    def verify_page_input():
+        # V08 calls this inside its input lock after the last foreground check.
+        now = time.monotonic()
+        if (stop.is_set() or finished() or now >= learning.menu_deadline or now-at > budget
+                or not route.open_for(page[0]) or not runs.allowed(page)
+                or learning.menu_session.until is not None and now >= learning.menu_session.until):
+            raise NavigationIncomplete("選單操作已失效，沒有送出點擊。")
 
     pending=None
     watching=None
@@ -446,6 +472,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 owned_departure = False
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
+                    if menu_step:
+                        menu_step.cancel()
+                        menu_step = None
                     learning.reset()
                     first_miss = outcome_sample = previous_menu = None
                     if outcome_task:
@@ -473,6 +502,48 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            if jev_menus:
+                # Video numbers advance independently of the device input sequence.
+                frame.number, frame.captured = number, at
+                learning.menu_deadline = min(deadline, last_progress + args.idle)
+                if marker >= .58 or cue == 'hand':
+                    learning.menu_session.reset()
+                if menu_step:
+                    if (not window.items or cue != 'unknown' or marker >= .58
+                            or not idle_menu() or seq != menu_step.seq
+                            or time.monotonic() >= menu_step.deadline):
+                        menu_step.cancel()
+                        menu_step = None
+                    elif not identity.owns(frame.image):
+                        learning.menu_session.reset()
+                        fail('unknown_screen')
+                        break
+                    else:
+                        result = await menu_step.poll(frame, learning.menu_session, verify_probe,
+                                                      window, time.monotonic)
+                        if result is None:
+                            continue
+                        if result == 'unknown':
+                            raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
+                        if result == 'stop':
+                            fail('unknown_screen')
+                            break
+                        if result == 'ready':
+                            verify_menu_input()
+                            seq = await guarded_input(phone, menu_step.action, frame, before_input=verify_menu_input)
+                            learning.last_action = menu_step.decision.choice
+                            if menu_step.decision.choice in ('home', 'back', 'category'):
+                                learning.selected_event = False
+                            await asyncio.to_thread(learning.menu_session.acknowledge, menu_step.decision)
+                            count += 1
+                            event(device=phone.name, recovery=menu_step.decision.choice, sent=True)
+                            if count >= args.limit:
+                                break
+                        # Intermediate navigation never advances Journey or grants a departure.
+                        menu_step = None
+                        window.reset(time.monotonic())
+                        gate.previous = gate.last_y = None
+                        continue
             # A pooled account can still be open on the owner's phone. Never
             # press a title/reconnect action to compete with a manual login.
             if getattr(args, "pool_guard", False) and page and page[0] in (
@@ -536,19 +607,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                          verify_probe, cancelled_probe)
                         if jev_menus:
                             first_miss = previous_menu = None
-                            if answer == 'unknown' and not cancelled_probe():
-                                # No history here. Jev has already assessed this frame.
-                                from portal.vmos_route import NavigationIncomplete
-                                from portal.vmos_unknown import consult
-                                phase = _failure_phase(runs, None, cue, victory or review_rewards)
-                                advice = 'unknown' if consulted else await asyncio.to_thread(
-                                    consult, phone, frame, identity, screen_log, phase=phase, after_jev=True)
-                                consulted = True
-                                if advice == 'unknown':
-                                    raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
-                                if advice != 'wait':
+                            if answer == 'mismatch':
+                                failure = 'model_disagreement'
+                                raise NavigationIncomplete("模型與選單資料不符，沒有送出操作。")
+                            if not cancelled_probe() and (
+                                    answer == 'unknown' or getattr(answer, 'choice', None) == 'scroll'):
+                                if not idle_menu() or not identity.owns(frame.image):
                                     fail('unknown_screen')
                                     break
+                                # A Jev scroll and a recovered button need the same new evidence.
+                                session = learning.menu_session
+                                request = (await asyncio.to_thread(session.recovery, deadline=learning.menu_deadline)
+                                           if answer == 'unknown' else lambda: answer)
+                                menu_step = MenuStep(sample, session.until, request)
                         elif screen_log is not None and not consulted:
                             if getattr(learning, 'candidate', None):
                                 first_miss = previous_menu = None
@@ -899,7 +970,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             continue
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
-                seq=await guarded_input(phone,info['action'],frame)
+                check = verify_page_input if jev_menus and page else None
+                seq=await guarded_input(phone,info['action'],frame,before_input=check)
                 # Reuse only the final confirmed frame after the input acknowledgement.
                 # A live hand preview requires this stream's verified departure.
                 if live_frame is not None and runs.steps and not stop.is_set():
@@ -935,10 +1007,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 cards_at_departure=confirmed
                 victory=False
             if count>=args.limit:break
-    except Exception:
-        failure = 'stream_error'
+    except Exception as exc:
+        if not failure:
+            failure = ('menu_unverified' if jev_menus and isinstance(exc, NavigationIncomplete)
+                       else 'stream_error')
         raise
     finally:
+        if menu_step:
+            menu_step.cancel()
         if outcome_task:
             outcome_task.cancel()
         if assist:

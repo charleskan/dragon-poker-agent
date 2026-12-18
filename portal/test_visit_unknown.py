@@ -1,93 +1,199 @@
-"""Only an unresolved Jev menu can ask Gemini for passive advice."""
+"""Recovery is an observation, a locally grounded input, then a confirmed result."""
 from threading import Event
 from unittest.mock import Mock, patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
-from drapo.jev import JevError
+from drapo.vision_agent import RecoveryDecision, VisionError
+from .menu_session import STEP_LIMIT
 from .menus import UnsafeMenu
+from .models import Tenant
 from .test_vmos_navigation import Phone, decision, screen
+from .visual_memory import Memory
 from .vmos_route import NavigationIncomplete
-from .vmos_unknown import consult
-from .vmos_visit import VmosVisit
+from .vmos_visit import StaleTap, VmosVisit
+
+
+UNKNOWN = decision("unknown")
+HOME = decision("home")
+CLOSE = RecoveryDecision("notice", .99, .99, decision("notice", (270, 600)).box, expected="home")
+NOTICE = [dict(text="お知らせ", x=220, y=530, w=85, h=25, confidence=.99),
+          dict(text="閉じる", x=246, y=586, w=48, h=28, confidence=.99)]
+
+
+def notice():
+    image = screen(banner=55)
+    image[588:613:3, 250:290] = 230
+    return image
+
+
+def visit(*images, memory=None):
+    v = VmosVisit(Mock(), Mock())
+    v.phone, v.sequence, v.guard = Phone(*images), None, Event()
+    v.runner, v.memory, v.rental, v.pause = Mock(), memory or Mock(), Mock(), Mock()
+    v.identity.owns.side_effect = lambda im: im[43, 18, 0] == 1
+    return v
 
 
 class VisitUnknown(SimpleTestCase):
     def setUp(self):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.read = self.enterContext(patch("portal.vmos_visit.read_menu"))
-        self.consult = self.enterContext(patch("portal.vmos_unknown.consult", return_value="wait"))
-        self.v = v = VmosVisit(Mock(), Mock())
-        v.phone = Phone(screen(banner=32), screen(banner=88), screen(banner=170))
-        v.sequence, v.guard = None, Event()
-        v.runner, v.memory, v.rental, v.pause = Mock(), Mock(), Mock(), Mock()
-        v.identity.owns.return_value = True
+        self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
+        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=decision("wait")))
+        self.v = visit(screen(banner=32), screen(banner=88), screen(banner=170), screen(banner=170))
 
-    def test_only_unknown_is_escalated_with_the_same_frame_and_phase(self):
-        v = self.v
-        self.read.return_value = decision("unknown")
-        frame = v.capture()
-        result = v.menu(frame, goal="Read the menu.", options={"home": ("Home lobby.", None)}, phase="events")
-        self.assertEqual(result.choice, "wait")
-        self.assertIsNone(result.box)
-        self.consult.assert_called_once_with(v.phone, frame, v.identity, v.runner.screen_log,
-                                             phase="events", after_jev=True)
-        self.assertEqual(v.phone.seq, 1)
+    def test_first_unknown_reobserved_before_any_escalation(self):
+        self.read.side_effect = [UNKNOWN, HOME]
+        self.v.login()
+        self.recover.assert_not_called()
+        self.assertEqual(self.read.call_count, 2)
+        frames = self.read.call_args.kwargs["history"]
+        self.assertEqual([f.seq for f in frames], [1, 2])
+        self.assertEqual([f.image[600, 0, 0] for f in frames], [32, 88])
+        self.assertTrue(all(not f.image[:71, :137].any() for f in frames))
+        self.assertFalse(self.v.phone.actions)
+
+    @patch.dict("os.environ", DRAPO_MENU_FRAMES="off", DRAPO_MENU_RECOVERY="off")
+    def test_single_frame_mode_and_disabled_recovery_still_require_a_fresh_read(self):
+        self.read.return_value = UNKNOWN
+        v = visit(screen(banner=20), screen(banner=160))
+        with self.assertRaises(NavigationIncomplete):
+            v.login()
+        self.assertEqual([[f.seq for f in c.kwargs["history"]] for c in self.read.call_args_list], [[1], [2]])
+        self.recover.assert_not_called()
         self.assertFalse(v.phone.actions)
 
-    def test_advice_wait_requires_jev_to_find_the_button_on_a_new_frame(self):
-        v = self.v
-        self.read.side_effect = [decision("home"), decision("unknown"), decision("special", (314, 949))]
-        v.login()
-        v.open_special()
-        self.consult.assert_called_once()
-        self.assertEqual(self.read.call_args.args[0][600, 0, 0], 88)
-        self.assertEqual(v.phone.actions, [(2, dict(op="tap", x=628, y=1898))])
-        v.memory.record.assert_not_called()
-
-    def test_second_unknown_in_one_step_ends_the_visit_without_a_second_consultation(self):
-        self.read.side_effect = [decision("home"), decision("unknown"), decision("wait"), decision("unknown")]
-        self.v.login()
-        with self.assertRaises(NavigationIncomplete):
-            self.v.open_special()
-        self.consult.assert_called_once()
-        self.assertFalse(self.v.phone.actions)
-        self.v.memory.record.assert_not_called()
-
-    def test_each_new_step_can_ask_once_after_the_previous_step_was_confirmed(self):
-        self.read.side_effect = [decision("unknown"), decision("home"),
-                                 decision("unknown"), decision("special", (288, 960))]
+    def test_wait_needs_fresh_special_target(self):
+        self.read.side_effect = [HOME, UNKNOWN, UNKNOWN, decision("special", (314, 949))]
         self.v.login()
         self.v.open_special()
-        self.assertEqual(self.consult.call_count, 2)
-        self.assertEqual(self.v.phone.actions, [(3, dict(op="tap", x=576, y=1920))])
-
-    def test_unavailable_gemini_ends_an_owned_step_without_input(self):
-        self.read.return_value = decision("unknown")
-        self.consult.side_effect = consult
-        with (patch("portal.vmos_unknown.recognize", return_value=[]),
-              patch("portal.vmos_unknown.choose", side_effect=JevError("offline")) as gemini,
-              self.assertRaises(NavigationIncomplete)):
-            self.v.login()
-        gemini.assert_called_once()
-        phase, image, actions = gemini.call_args.args
-        self.assertEqual((phase, actions), ("menu", set()))
-        self.assertFalse(image[:71, :137].any())
-        self.assertFalse(self.v.phone.actions)
+        self.recover.assert_called_once()
+        frames, actions = self.recover.call_args.args
+        self.assertEqual([f.seq for f in frames], [1, 2])
+        self.assertNotIn("special", actions)
+        self.assertEqual(self.recover.call_args.kwargs["phase"], "home")
+        self.assertEqual(self.v.phone.actions, [(4, dict(op="tap", x=628, y=1898))])
         self.v.memory.record.assert_not_called()
 
-    def test_risk_advice_stops_the_visit(self):
-        self.read.return_value = decision("unknown")
-        self.consult.return_value = "stop"
-        with self.assertRaises(UnsafeMenu):
+    def test_unresolved_step_never_retries_the_same_request(self):
+        self.read.return_value = UNKNOWN
+        with self.assertRaises(NavigationIncomplete):
             self.v.login()
-        self.consult.assert_called_once()
+        self.recover.assert_called_once()
         self.assertFalse(self.v.phone.actions)
-        self.v.memory.record.assert_not_called()
 
-    def test_explicit_jev_wait_or_stop_never_asks_for_other_advice(self):
+    def test_each_verified_step_has_a_separate_recovery_budget(self):
+        v = visit(*(screen(banner=x) for x in (20, 40, 60, 80, 100, 100)))
+        self.read.side_effect = [UNKNOWN, UNKNOWN, HOME, UNKNOWN, UNKNOWN, decision("special", (288, 960))]
+        v.login()
+        v.open_special()
+        self.assertEqual(self.recover.call_count, 2)
+        self.assertEqual([[f.seq for f in c.args[0]] for c in self.recover.call_args_list], [[1, 2], [3, 4]])
+        self.assertEqual(v.phone.actions, [(6, dict(op="tap", x=576, y=1920))])
+
+    def test_provider_timeout_is_not_a_click_or_credential_risk(self):
+        self.read.return_value = UNKNOWN
+        self.recover.side_effect = VisionError("timeout", called=True)
+        with self.assertRaises(NavigationIncomplete):
+            self.v.login()
+        self.assertEqual(self.v.runner.screen_log.decision.call_args.kwargs["reason"], "model_timeout")
+        self.assertFalse(self.v.phone.actions)
+
+    def test_stop_does_not_get_another_opinion(self):
         self.read.side_effect = [decision("wait"), decision("stop")]
         with self.assertRaises(UnsafeMenu):
             self.v.login()
-        self.consult.assert_not_called()
+        self.recover.assert_not_called()
         self.assertFalse(self.v.phone.actions)
+
+    def test_risk_advice_stops_the_visit(self):
+        self.read.return_value = UNKNOWN
+        self.recover.return_value = decision("stop")
+        with self.assertRaises(UnsafeMenu):
+            self.v.login()
+        self.recover.assert_called_once()
+        self.assertFalse(self.v.phone.actions)
+
+    def test_sensitive_frame_aborts_before_it_can_join_the_window(self):
+        self.read.return_value = UNKNOWN
+        self.ocr.side_effect = [[], [dict(text="パスワード")]]
+        with self.assertRaises(UnsafeMenu):
+            self.v.login()
+        self.assertEqual(self.read.call_count, 1)
+        self.assertFalse(self.v.menu_session.frames)
+        self.recover.assert_not_called()
+
+    def test_no_action_for_changed_role_or_unacknowledged_close(self):
+        self.read.return_value = UNKNOWN
+        self.recover.return_value = CLOSE
+        with patch("portal.vmos_unknown.recognize", return_value=NOTICE):
+            v = visit(notice(), notice(), screen(role=2))
+            with self.assertRaises(UnsafeMenu):
+                v.login()
+            self.assertFalse(v.phone.actions)
+            v = visit(notice(), notice(), notice())
+            v.phone.act = Mock(return_value={})
+            with self.assertRaises(UnsafeMenu):
+                v.login()
+            v.phone.act.assert_called_once()
+            v.memory.learn.assert_not_called()
+
+    def test_queue_cannot_extend_a_slow_recovery_proposal(self):
+        v = visit(notice(), notice(), notice())
+        self.read.return_value = UNKNOWN
+        self.recover.return_value = CLOSE
+        now = 1.
+
+        def slow_response(*args, **kwargs):
+            nonlocal now
+            now += 19
+            return CLOSE
+
+        def queued(action, *, frame, before_input):
+            nonlocal now
+            now += 2
+            before_input()
+            self.fail("queued input outlived the original proposal")
+
+        self.recover.side_effect = slow_response
+        v.phone.act = Mock(side_effect=queued)
+        with (patch("portal.vmos_unknown.recognize", return_value=NOTICE),
+              patch("time.monotonic", side_effect=lambda: now),
+              self.assertRaises(StaleTap)):
+            v.login()
+        v.phone.act.assert_called_once()
+        v.memory.learn.assert_not_called()
+
+    def test_deadline_reserves_time_for_fresh_input_check(self):
+        now = 0
+        v = self.v
+        v.menu_session.clock = lambda: now
+        self.read.return_value = UNKNOWN
+        v.menu(v.capture(), goal="Read the menu.", options={"home": ("Home", None)})
+        now = STEP_LIMIT - 2
+        v.menu(v.capture(), goal="Read the menu.", options={"home": ("Home", None)})
+        self.assertEqual(self.read.call_args.kwargs["timeout"], 2)
+        self.assertEqual(self.recover.call_args.kwargs["timeout"], 1)
+        self.assertFalse(v.phone.actions)
+
+
+class VerifiedRecovery(TestCase):
+    def test_second_job_reuses_verified_notice_but_relocates_button(self):
+        tenant = Tenant.objects.create(name="Hero", signature=b"test", provider="vmos",
+                                       handover={"vmos": {"installed_code": 42}})
+        with (patch("portal.menu_session.recognize", return_value=NOTICE),
+              patch("portal.vmos_unknown.recognize", return_value=NOTICE) as local,
+              patch("drapo.vision_agent.recover", return_value=CLOSE) as remote,
+              patch("portal.vmos_visit.read_menu", side_effect=[UNKNOWN, UNKNOWN, HOME] * 2)):
+            for count in (1, 2):
+                memory = Memory(tenant, {})
+                v = visit(notice(), notice(), notice(), screen(), memory=memory)
+                local.reset_mock()
+                v.login()
+                self.assertGreaterEqual(local.call_count, 2)
+                self.assertEqual(v.phone.actions, [(3, dict(op="tap", x=540, y=1200))])
+                self.assertEqual(remote.call_count, 1)
+                memory.flush()
+                row = tenant.transitions.get()
+                self.assertEqual((row.action, row.successor, row.success_count), ("notice", "home", count))

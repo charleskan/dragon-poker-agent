@@ -29,7 +29,7 @@ from .mcp_access import authenticate
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, normalize_phase, sanitize_decision
+from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, normalize_phase, recent_decisions
 
 
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
@@ -140,9 +140,7 @@ def _history(jobs):
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
         row["phase"] = normalize_phase(row["phase"])
-        decisions = row["decisions"]
-        recent = decisions[-10:] if type(decisions) is list else []
-        row["decisions"] = [safe for d in recent if (safe := sanitize_decision(d))]
+        row["decisions"] = recent_decisions(row["decisions"], limit=10)
         incidents.append(row)
     return dict(incidents=incidents, moreIncidents=len(rows) > MAX_IMAGES)
 
@@ -209,7 +207,8 @@ def tools():
     @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
     def job_log(request: Request, job_id: UUID):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
-        10 recent decisions per incident. Null messages were withheld. Use has_image to find retained images."""
+        10 recent decisions per incident. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
+        Null messages were withheld. Use has_image to find retained images."""
         close_old_connections()
         try:
             jobs = _jobs(request, job_id)

@@ -1,4 +1,4 @@
-"""Read the visible event list. Only a matched set of three menus can add a route."""
+"""Read dated event banners and validate local dungeon controls."""
 
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -45,11 +45,11 @@ def available(folder, snapshot):
 def listing(rows, now):
     found = []
     for date in sorted(rows, key=lambda x: x["y"]):
-        y = date["y"]
+        y, centre = date["y"], date["x"] + date["w"] / 2
         if not (
-            270 < y < 1015
+            180 <= y < 1060
             and date["w"] >= 185
-            and 218 <= date["x"] + date["w"] / 2 <= 322
+            and 0 <= date["x"] and date["x"] + date["w"] <= 540
             and DATE.search(date["text"])
         ):
             continue
@@ -57,14 +57,14 @@ def listing(rows, now):
             end = active_period(date["text"], now)
         except Unrecognized:
             continue
-        band = [x for x in rows if 45 < y - x["y"] < 151 and x["x"] < 410]
+        band = [x for x in rows if 105 <= x["y"] and 40 < y - x["y"] < 151 and x["x"] < 410]
         if any(BANNED.search(x["text"]) for x in band):
             continue
         captions = [
             x
             for x in band
-            if 50 <= y - x["y"] <= 86
-            and 100 <= x["x"] < 300
+            if 45 <= y - x["y"] <= 100
+            and abs(x["x"] + x["w"] / 2 - centre) <= 85
             and x["w"] >= 72
             and 12 <= x["h"] <= 38
             and re.search("[一-龥ァ-ンぁ-ん]", x["text"])
@@ -74,20 +74,19 @@ def listing(rows, now):
         if not re.fullmatch(r"[一-龥々ァ-ヶぁ-んー0-9A-Za-z・!！?？〜~＆&½/]{2,23}", name):
             name = ""
         points = any(
-            14 < y - x["y"] < 44 and 285 < x["x"] < 360 and re.fullmatch(r"[0-9O,]{1,10}P", x["text"])
+            14 < y - x["y"] < 44 and 15 < x["x"] - centre < 95 and re.fullmatch(r"[0-9O,]{1,10}P", x["text"])
             for x in rows
         )
         dungeon = caption and re.search(r"ダン[ジシ]ョン", caption["text"])
-        found.append(
-            dict(
-                title=name or DEFAULT_TITLE,
-                until=end.isoformat(),
-                y=y,
-                status="pending" if name and (points or dungeon) else "special",
-                locked=[],
-                levels=[],
+        item = dict(title=name or DEFAULT_TITLE, until=end.isoformat(), y=y, locked=[], levels=[],
+                    status="pending" if name and (points or dungeon) else "special")
+        # The date and caption anchor this banner only for the current frame.
+        if name:
+            item["bounds"] = (
+                min(caption["x"], date["x"]), max(105, caption["y"] - 65),
+                max(caption["x"] + caption["w"], date["x"] + date["w"]), y - 16,
             )
-        )
+        found.append(item)
     # Untimed, positively labelled special modes may be displayed but cannot
     # inherit the dates or controls of a nearby banner.
     for row in rows:
@@ -113,35 +112,60 @@ def candidate(items, item):
     )
 
 
-def entry_point(image, rows, name):
-    if not any(100 <= r["y"] < 254 and name in r["text"] for r in rows):
+def detail_header(rows, name):
+    """Require the event's complete title and reject similar names."""
+    labels = [r for r in rows if 100 <= r["y"] < 1060
+              and re.split(r"ダン[ジシ]ョン", r["text"])[-1].strip("・！!") == name]
+    if name and len(labels) == 1:
+        return labels[0]
+
+
+def detail_controls(image, rows, name):
+    header = detail_header(rows, name)
+    if not header:
         raise Unrecognized("未能核對活動詳情標題。")
-    return dungeon_entrance(image, rows)
+    button = _entrance(image, rows)
+    if header["y"] + header["h"] >= button["y"]:
+        raise Unrecognized("活動入口與標題不符。")
+    return header, button
 
 
-def dungeon_entrance(image, rows):
+def _entrance(image, rows):
     button = one(
         (
             r
             for r in rows
             if ENTRANCE.fullmatch(r["text"])
-            and 285 <= r["y"] <= 566
-            and 215 <= r["x"] + r["w"] / 2 <= 325
+            and 130 <= r["y"] <= 1020
+            and 0 <= r["x"] and r["x"] + r["w"] <= 540
             and r["w"] > 170
         ),
         "這期活動沒有可核對的地下城入口。",
     )
     y = button["y"] + button["h"] // 2
-    b, g, red = cv.split(image[y - 25 : y + 25, 93:447])
+    x = button["x"]
+    b, g, red = cv.split(image[y - 25 : y + 25, x:x + button["w"]])
     if ((red > 90) & (g < 70) & (b < 70)).mean() < 0.11:
         raise Unrecognized("地下城入口未能核對。")
-    return button["x"] + button["w"] // 2, y
+    return button
+
+
+def _centre(button):
+    return button["x"] + button["w"] // 2, button["y"] + button["h"] // 2
+
+
+def entry_point(image, rows, name):
+    return _centre(detail_controls(image, rows, name)[1])
+
+
+def dungeon_entrance(image, rows):
+    return _centre(_entrance(image, rows))
 
 
 def locked(rows):
     gates = []
     for row in rows:
-        if 270 <= row["x"] <= 296 and 325 <= row["y"] <= 965:
+        if 105 <= row["y"] < 1060:
             match = re.fullmatch(r"解放条件難.度★([1-9]\d?)を解除", row["text"])
             if match:
                 gates.append(int(match[1]))

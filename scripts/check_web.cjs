@@ -318,7 +318,8 @@ async function screenIncidents(owner,player,viewer,id){
   assert.equal(await rows.count(),20)
   assert.match(await read(owner,'.page.incidents'),/全部任務 · 21 次未知畫面 · 模型呼叫 22 次/)
   const text=await latest.innerText()
-  for(const label of ['Test account','未知階段','Gemini 4 Neon','處理公告','已執行','94%','472 ms']){
+  for(const label of ['Test account','未知階段','Gemini 4 Neon','處理公告','已執行','94%','472 ms',
+                      '2 幀','#41（早 625 ms） → #43','涵蓋 970 ms','已略去 1 幀重複畫面','1,040 tokens','US$0.00004']){
     assert.ok(text.includes(label),'Missing incident detail '+label)
   }
   await latest.locator('summary').click()

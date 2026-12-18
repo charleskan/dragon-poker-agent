@@ -80,12 +80,15 @@ def active_period(label,now):
     raise Unrecognized('活動未開始、已截止或日期無法核對。')
 
 
+def valid_level(value):
+    """Read new Japanese tier names without accepting arbitrary OCR text."""
+    return isinstance(value, str) and bool(re.fullmatch(r'[一-龥々ァ-ヶぁ-んー]{1,8}級', value))
+
+
 def title(row):
-    text=row['text']
-    match=re.fullmatch(r'(.{2,23})[【「(〔\[](.{2,5}級|.級)[」】)〕\]]',text)
-    if match and match[2] in LEVELS:
-        return match[1],match[2]
-    return None
+    match = re.fullmatch(r'(.{2,23})[【「(〔\[](.+)[」】)〕\]]', row['text'])
+    if match and valid_level(match[2]):
+        return match[1], match[2]
 
 
 def identical(screen,reference,box):

@@ -1,16 +1,21 @@
-"""Passive branch of the same VMOS screen decision path for read-only or timed states."""
+"""Passive observation and one locally verified recovery proposal for owned VMOS menus."""
 import re
 from time import monotonic
 
-from drapo.device import PACKAGE
-from drapo.jev import JevError
+from drapo import vision_agent
+from drapo.device import Frame, PACKAGE
+from drapo.discovery import ENTRANCE
+from drapo.jev import Box, JevError
 from drapo.jev_engine import model_image
+from drapo.jev_screen import _gesture, _still
 from drapo.registration import Unrecognized, clean, recognize
-from drapo.vision_agent import MODEL
+from drapo.vision_agent import MENU_PAGES, MODEL, RecoveryDecision
+from .jev_menu import record_decision
+from .menu_session import navigation_enabled
 from .menus import normalize, protected_game
 from .transfer_screen import rectangles
-from .vmos_fallback import choose, _LOADING
-from .vmos_observer import observe_menu
+from .vmos_fallback import choose, _CLOSE, _LOADING
+from .vmos_observer import _masked, observe_menu
 from .vmos_panels import seen
 
 
@@ -44,6 +49,163 @@ def _public_content(image):
     safe = model_image(image)
     safe[-24:] = 0
     return safe
+
+
+_MENUS = {"menu", "home", "sync", "events", "event_list", "category", "collab", "difficulty", "return_home"}
+_EVENTS = {"events", "event_list", "category", "collab", "difficulty"}
+_STOP = RecoveryDecision("stop", 0, 0, None)
+_UNKNOWN = RecoveryDecision("unknown", 0, 0, None)
+_VIEW = Frame(None, PACKAGE, 540, 1200)
+_LABELS = {
+    "notice": _CLOSE,
+    "home": re.compile(r"ホーム|home", re.I),
+    "back": re.compile(r"戻る|もどる|back", re.I),
+    "category": re.compile(r"(?:期間限定|スペシャル|特別|コラボ|イベント|スペダン)(?:イベント|ダンジョン|一覧|へ)?"),
+    "entrance": ENTRANCE,
+}
+_NOTICE = re.compile(r"お知らせ|おしらせ|告知|ニュース|notice|information", re.I)
+_RISK = re.compile(r"出発|復活|コンティニュー|回復する|同意|許可|受け取る|ダウンロード|外部リンク|エラー|課金|購入|支払")
+_LIST = re.compile(r"エリア|ダンジョン|STP最大|解放条件|[0-9]+/[0-9]+.{3,}まで")
+
+
+def _actions(phase, options):
+    if phase not in _MENUS or options.keys() & {"depart", "confirm", "results", "teammates"}:
+        return set()
+    if phase in ("home", "return_home"):
+        # Waiting for Special or an acknowledged Home tap permits only a notice.
+        return {"notice"}
+    actions = {"notice", "back", "home"}
+    if not navigation_enabled():
+        return actions
+    # Normal quests can recognize a stale event page to return home, never to enter the event.
+    if phase in _EVENTS or {"special", "event_list"} <= options.keys():
+        actions.add("category")
+        if phase in {"collab", "difficulty"} or options.keys() & {"difficulty", "entrance"}:
+            actions.add("entrance")
+    if phase in {"event_list", "difficulty"} or options.keys() & {"area", "scroll"}:
+        actions.add("scroll")
+    return actions
+
+
+def _check_proposal(result, actions):
+    if result.choice == "stop":
+        return "stopped", "risk"
+    if result.choice == "wait" and result.box is None:
+        return "waiting", "not_ready"
+    if result.choice == "unknown":
+        return "rejected", "unknown"
+    if (result.choice not in actions or result.expected not in MENU_PAGES or not result.box
+            or result.choice == "home" and result.expected != "home"
+            or result.choice == "entrance" and result.expected != "difficulty"):
+        return "rejected", "invalid"
+    if not (result.confidence >= .90 and result.probability >= .90
+            and result.valid >= .95 and result.box.confidence >= .90):
+        return "rejected", "low_confidence"
+    try:
+        _gesture(_VIEW, result.box, "scroll" if result.choice == "scroll" else "tap")
+    except Unrecognized:
+        return "rejected", "invalid_target"
+    return "proposed", ""
+
+
+def recover(history, *, goal, options, last_action, hint, phase, screen_log, timeout):
+    """Call Gemini once. Caller owns role checks, capture, cancellation and input."""
+    frames = tuple(history)[-5:]
+    actions = _actions(phase, options)
+    if not actions or not frames or not all(_masked(f.image) for f in frames):
+        if screen_log is not None:
+            screen_log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)
+        return _STOP
+    began = monotonic()
+    try:
+        result = vision_agent.recover(frames, actions, goal=goal, options=options, last_action=last_action,
+                                      hint=hint, phase=phase, timeout=timeout)
+        called = True
+        outcome, reason = _check_proposal(result, actions)
+        if outcome == "proposed" and monotonic() - began >= timeout:
+            outcome, reason = "rejected", "late"
+    except vision_agent.VisionError as exc:
+        result, called, outcome = _UNKNOWN, exc.called, "failed"
+        reason = "model_timeout" if exc.reason == "timeout" else exc.reason
+    record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames)
+    return _UNKNOWN if outcome == "rejected" else result
+
+
+def _matching_rows(rows, action):
+    """A dialog vetoes its underlying controls, including intermediate categories."""
+    labels = [clean(r["text"]) for r in rows]
+    text = "".join(labels)
+    if (protected_game(rows) or _RISK.search(text) or _LOADING.search(text)
+            or any(s.upper() == "OK" for s in labels)):
+        return []
+    if action == "notice" and not _NOTICE.search(text):
+        return []
+    if action != "notice" and (_NOTICE.search(text) or any(_CLOSE.fullmatch(s) for s in labels)):
+        return []
+    match = _LIST.search if action == "scroll" else _LABELS[action].fullmatch
+    return [r for r, s in zip(rows, labels) if r["confidence"] >= .65 and match(s)]
+
+
+def has_category(rows):
+    return len(_matching_rows(rows, "category")) == 1
+
+
+def _targets(image, action):
+    if rectangles(image) or any(seen(image, page) for page in ("title", "download", "depart", "depart_414")):
+        return []
+    if action == "category" and seen(image, "home"):
+        return []
+    return _matching_rows(recognize(image), action)
+
+
+def learned_recovery(history, action, expected, *, phase="menu", options=None):
+    """Reuse a verified transition, never its coordinates. Other actions need a new proposal."""
+    if action != "notice" and (action, expected) != ("category", "event_list"):
+        return None
+    if expected not in MENU_PAGES or not history or action not in _actions(phase, options or {}):
+        return None
+    try:
+        rows = _targets(history[-1].image, action)
+    except Unrecognized:
+        return None
+    if len(rows) != 1:
+        return None
+    row, = rows
+    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+    box = Box(x/540, y/1200, (x+w)/540, (y+h)/1200, row["confidence"])
+    return RecoveryDecision(action, row["confidence"], 1, box, expected=expected)
+
+
+def _anchor(action, image, box, gesture):
+    rows = _targets(image, action)
+    if action == "scroll":
+        # The swipe must stay inside a stable list, away from the header and footer.
+        if box.top < .08 or box.bottom > .90:
+            return None
+        inside = [r for r in rows if box.left*540 <= r["x"]+r["w"]/2 <= box.right*540
+                  and box.top*1200 <= r["y"] <= box.bottom*1200]
+        if len(inside) >= 2 and max(r["y"] for r in inside)-min(r["y"] for r in inside) >= 60:
+            return tuple(r["text"] for r in inside)
+    elif len(rows) == 1:
+        row, = rows
+        if (row["x"] <= gesture["x"] < row["x"]+row["w"]
+                and row["y"] <= gesture["y"] < row["y"]+row["h"]):
+            return row["text"]
+
+
+def ground_recovery(decision, original, current):
+    """A new screenshot must independently support exactly the same proposed control."""
+    action, box = decision.choice, decision.box
+    if action not in (*_LABELS, "scroll") or not (_masked(original) and _masked(current)):
+        return False
+    try:
+        gesture = _gesture(_VIEW, box, "scroll" if action == "scroll" else "tap")
+        if not _still(original, current, box):
+            return False
+        before = _anchor(action, original, box, gesture)
+        return before is not None and before == _anchor(action, current, box, gesture)
+    except Unrecognized:
+        return False
 
 
 def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, elapsed_ms=0, last_action=None,

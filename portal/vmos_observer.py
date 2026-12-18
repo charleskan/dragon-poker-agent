@@ -30,6 +30,13 @@ def _masked(image):
             and not image[:35].any() and not image[:71, :137].any() and not image[-24:].any())
 
 
+def same_menu(previous, current):
+    """Ignore capture noise while retaining a small, locally changed control."""
+    diff = cv.absdiff(previous, current)
+    return (diff.mean() <= 2 and (diff > 16).mean() <= .003
+            and cv.blur(diff, (8, 8)).max() <= 32)
+
+
 def _classify(decision):
     if (not isinstance(decision, Decision) or decision.choice not in _CRITERIA
             or decision.box is not None or decision.valid != 0):
@@ -66,9 +73,7 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
             if isinstance(hint, str) and hint:
                 instructions += f"Previously verified transitions: {hint}. Use only as context. "
         if previous is not None:
-            # Retain small but significant foreground changes such as a new dialog.
-            diff = cv.absdiff(previous, current)
-            if diff.mean() <= 2 and (diff > 16).mean() <= .003:
+            if same_menu(previous, current):
                 previous = None
                 instructions += f"A near-identical frame from {elapsed_ms} ms earlier was omitted."
             else:

@@ -1,5 +1,4 @@
 """Read visible Special banners in the V08 viewport. No taps or game-specific names."""
-from itertools import islice
 import re
 
 import cv2 as cv
@@ -10,24 +9,25 @@ from drapo.registration import DATE
 
 
 def _date_bands(image):
-    # White text centred below the banner, with a dark margin on both sides.
+    # Find complete white date lines even after horizontal drift or a scroll.
     mask = cv.inRange(image, (156,)*3, (255,)*3)
-    line = np.flatnonzero(np.count_nonzero(mask[270:1020, 93:447], axis=1) > 21)
+    line = np.flatnonzero(np.count_nonzero(mask[180:1060, 15:525], axis=1) > 21)
     for run in np.split(line, np.flatnonzero(np.diff(line) > 2)+1):
         if not 9 <= len(run) <= 20:
             continue
-        y = int(run[0]) + 270
+        y = int(run[0]) + 180
         h = int(run[-1] - run[0]) + 1
-        x, _, width, _ = cv.boundingRect(mask[y:y+h, 93:447])
-        x += 93
-        if 185 <= width <= 306 and abs(x + width/2 - 270) <= 12:
-            yield x, y, width, h
+        x, _, width, _ = cv.boundingRect(mask[y:y+h, 15:525])
+        if 185 <= width <= 340:
+            yield x + 15, y, width, h
 
 
-def _caption(image, y):
+def _caption(image, centre, y):
     # Some collaboration banners use red letters with a white outline.
     # Follow the line of text instead of assuming the banner never moves.
-    roi = image[y-80:y-35, 112:428]
+    x = min(224, max(0, centre-158))
+    top = max(105, y-100)
+    roi = image[top:y-28, x:x+316]
     ink = 255 - roi[:, :, 1]
     ink[roi[:, :, 2] < 180] = 0
     scores = np.convolve((ink > 110).sum(axis=1), np.ones(17), "valid")
@@ -38,18 +38,18 @@ def _caption(image, y):
     gray = cv.threshold(band, 110, 255, cv.THRESH_BINARY_INV)[1]
     answer = single_line(cv.copyMakeBorder(gray, 16, 16, 16, 16, cv.BORDER_CONSTANT, value=255))
     if answer and answer[1] >= .75 and re.search(r"ダンジョン.{2,23}$", answer[0]):
-        return dict(text=answer[0], confidence=answer[1], x=112, y=y-80+i, w=316, h=17)
+        return dict(text=answer[0], confidence=answer[1], x=x, y=top+i, w=316, h=17)
 
 
 def banner_rows(image):
     """Recover whole printed dates locally. Never infer an expiry or title from fragments."""
     result = []
-    for x, y, w, h in islice(_date_bands(image), 5):
-        gray = cv.inRange(image[y-3:y+h+4, 113:427], (166,)*3, (255,)*3)
+    for x, y, w, h in _date_bands(image):
+        gray = cv.inRange(image[y-3:y+h+4, x-6:x+w+6], (166,)*3, (255,)*3)
         answer = single_line(cv.resize(255-gray, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC))
         if not answer or answer[1] < .70 or not DATE.fullmatch(answer[0].rstrip("!")):
             continue
         result.append(dict(text=answer[0], confidence=answer[1], x=x, y=y, w=w, h=h))
-        if caption := _caption(image, y):
+        if caption := _caption(image, x+w//2, y):
             result.append(caption)
     return result

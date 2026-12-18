@@ -34,6 +34,8 @@ class StageObservation(SimpleTestCase):
         runs.home_verified = runs.entered_menu = True
         runs.permit = permit
         self.route = route(self.memory, self.identity, quest)
+        if route is V08Route and quest.event:
+            self.route.selected_event = True  # Price checks follow a dated banner acknowledgement.
         y = 275 + quest.row * 115 + (17 if quest.event else 0)
         self.jev.return_value = Decision(quest.steps[-2], .99, .99, Box(.51, (y-12)/1200, .73, (y+12)/1200, .99))
         self.route.probe(self.frame, runs, False, lambda: None, lambda: False)
@@ -65,7 +67,7 @@ class StageObservation(SimpleTestCase):
             self.probe(quest)
         self.memory.game.dispute.assert_called_once_with(quest, 60)
 
-    def test_v08_event_checks_only_the_selected_tier_at_the_scan_position(self):
+    def test_v08_event_checks_only_the_selected_tier_at_its_visible_position(self):
         quest = Quest("scan-x", "魔法祭", "魔法祭", 1, 60, "上級", timezone.now() + timedelta(days=1))
         self.ocr.return_value = [
             label("魔法祭【初級】", 274, 284), label("STP最大24消費全3戦", 277, 333),

@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ import requests
 
 from drapo.jev import Box, Decision
 from drapo.openrouter_agent import API, OpenRouterAgent
-from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent
+from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
 
 
 def sample(**overrides):
@@ -41,6 +42,63 @@ class VisionAgentTests(TestCase):
     def result(self, value, actions=("notice",)):
         self.response._content = json.dumps(envelope(json.dumps(value))).encode()
         return decide(self.frame, actions)
+
+    def recover(self, value, *, timeout=30, actions=("notice", "category")):
+        frames = [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
+            (12., 60), (12.5, 120), (13.25, 180))]
+        self.response._content = json.dumps(envelope(json.dumps(value))).encode()
+        return recover(frames, actions, goal="Find an activity.", options={"observe": ("menu", None)},
+                       phase="event_list", last_action="special", hint="notice -> event_list", timeout=timeout)
+
+    def test_recovery_uses_masked_ordered_frames_and_its_own_deadline(self):
+        result = self.recover(sample(expected="event_list"), timeout=44)
+        self.assertEqual((result.choice, result.expected, result.box.left), ("notice", "event_list", .31))
+        request, = self.send.call_args.args
+        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 30)
+        body = json.loads(request.body)
+        props = body["response_format"]["json_schema"]["schema"]["properties"]
+        self.assertEqual(set(props["choice"]["enum"]), {"wait", "stop", "unknown", "notice", "category"})
+        self.assertIn("category", props["expected"]["enum"])
+        self.assertIn("latest foreground", body["messages"][0]["content"])
+        text, *parts = body["messages"][1]["content"]
+        context = json.loads(text["text"])
+        self.assertEqual(set(context.pop("controls")), {"notice", "category"})
+        self.assertEqual(context, dict(
+            goal="Find an activity.", phase="event_list", task_options=["observe"], last_action="special",
+            verified_hint="notice -> event_list", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
+        self.assertEqual(len(parts), 3)
+        for n, part in zip((60, 120, 180), parts):
+            data = part["image_url"]["url"].split(",")[1]
+            image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
+            self.assertEqual(image[500, 200, 0], n)
+            self.assertFalse(image[:30].any() or image[45:60, 10:120].any() or image[-16:].any())
+        self.assertEqual(self.recover(sample(expected="category"), timeout=1.3).expected, "category")
+        self.assertAlmostEqual(sum(self.send.call_args.kwargs["timeout"]), 1.3)
+
+    def test_recovery_only_allows_expected_typed_menu_proposals(self):
+        for obj in (sample(expected="depart"), sample(expected="none"), sample(),
+                    sample(choice="confirm", expected="home"), sample(choice="category", expected="home")):
+            with self.subTest(obj=obj), self.assertRaises(VisionError):
+                self.recover(obj)
+        self.assertEqual(self.recover(sample(reason="risk", expected="home")).choice, "stop")
+        passive = sample(choice="unknown", reason="unrecognized", valid=0, box_2d=[0]*4,
+                         box_confidence=0, expected="none")
+        result = self.recover(passive)
+        self.assertEqual((result.choice, result.expected, result.box), ("unknown", "", None))
+        self.send.reset_mock()
+        for arg in (dict(timeout=0), dict(actions={"transfer"})):
+            with self.assertRaises(VisionError) as caught:
+                self.recover(passive, **arg)
+            self.assertFalse(caught.exception.called)
+        self.send.assert_not_called()
+
+    def test_recovery_discards_late_results_without_changing_passive_timeout(self):
+        with patch("drapo.openrouter_agent.monotonic", side_effect=[10., 15.]), self.assertRaises(VisionError) as caught:
+            self.recover(sample(expected="menu"), timeout=5)
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.send.assert_called_once()
+        self.result(sample())
+        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 8)
 
     def test_facade_uses_shared_worker_configuration_without_request(self):
         agent = get_agent()

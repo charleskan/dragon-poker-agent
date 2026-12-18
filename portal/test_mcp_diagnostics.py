@@ -116,6 +116,18 @@ class MCPDiagnostics(TransactionTestCase):
         self.assertEqual(incident["phase"], "collab")
         self.assertEqual(incident["decisions"][0]["reason"], "model_disagreement")
 
+    def test_frame_order_age_and_rejection_cause_survive_mcp_sanitizing(self):
+        metrics = dict(model="typesafe/jev-1.16", action="special", outcome="rejected", reason="low_validity",
+                       frame_ids=[39, 42], frame_ages_ms=[750, 0], duplicates=2, span_ms=900,
+                       input_tokens=1800, cost=.0004, elapsed_ms=350, called=True)
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(decisions=[
+            dict(metrics, raw="PRIVATE"),
+            dict(metrics, frame_ids=["PRIVATE"], frame_ages_ms=[0], cost="PRIVATE", input_tokens=-1),
+        ])
+        decision, bad = self.read("get_job_log", job_id=self.job_id)["incidents"][0]["decisions"]
+        self.assertEqual({key: decision[key] for key in metrics}, metrics)
+        self.assertFalse(bad.keys() & {"cost", "input_tokens", "frame_ids", "frame_ages_ms"})
+
     def test_no_cross_job_or_unscoped_reads(self):
         for tenant in (self.t, self.other):
             other = Job.objects.create(tenant=tenant, actor=self.u, action="run")

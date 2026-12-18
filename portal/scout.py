@@ -79,9 +79,8 @@ class Scout:
             matches = [i for i in screen.entries if self.key(i) == self.key(self.target)]
             if len(matches) == 1 and candidate(screen.entries, matches[0]):
                 # Tap within the dated banner, never the points row or shop.
-                y = matches[0]["y"] - 96
-                if 180 <= y <= 920:
-                    return dict(op="tap", x=540, y=y * 2)
+                left, top, right, bottom = matches[0]["bounds"]
+                return dict(op="tap", x=left + right, y=top + bottom)
         if screen.cue == "collab":
             return screen.action
         raise Unrecognized("這個選單沒有可核對的活動入口。")

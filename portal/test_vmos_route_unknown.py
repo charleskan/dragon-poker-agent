@@ -9,11 +9,11 @@ from drapo.device import Frame, PACKAGE
 from drapo.jev import Box, Decision, JevError
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
+from drapo.vision_agent import RecoveryDecision, VisionError
 from .cloud_vision import connect
 from .jev_menu import read_menu
 from .menus import UnsafeMenu
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Route
-from .vmos_unknown import consult
 
 
 def menu(choice, *edges):
@@ -43,13 +43,16 @@ class V08PreNavigationTests(SimpleTestCase):
         self.route = V08Route(Mock(), self.identity, CATALOGUE["grass"])
         self.route.screen_log = self.log
         self.read = self.enterContext(patch("portal.jev_menu.read_menu"))
-        self.consult = self.enterContext(patch("portal.vmos_unknown.consult", return_value="wait"))
+        self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
+        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=WAIT))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
 
     def screens(self, *pages):
-        self.read.side_effect = pages
-        frames = [Frame(np.zeros((1600, 720, 3), np.uint8), PACKAGE, 1080, 2400, n+1)
-                  for n in range(len(pages))]
+        # None marks a fresh local verification frame, which must never call either provider.
+        self.read.side_effect = [p for p in pages if p is not None]
+        image = np.zeros((1600, 720, 3), np.uint8)
+        image[::5] = 120  # Local target verification needs real contrast.
+        frames = [Frame(image.copy(), PACKAGE, 1080, 2400, n+1) for n in range(len(pages))]
         source = iter(frames)
 
         def observe():
@@ -77,10 +80,10 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertIsInstance(args.calibrated, V08Route)
         self.assertIs(args.visual_route.screen_log, self.log)
 
-    def test_one_decision_per_frame_uses_the_reported_target_and_only_observes_stage(self):
-        frames = self.screens(HOME, STAGE)
+    def test_one_decision_per_target_rechecks_fresh_pixels_and_only_observes_stage(self):
+        frames = self.screens(HOME, None, STAGE)
         self.prepare()
-        self.assertEqual(self.phone.observe.call_count, 2)
+        self.assertEqual(self.phone.observe.call_count, 3)
         self.assertEqual(self.read.call_count, 2)
         first, second = self.read.call_args_list
         self.assertEqual(first.args[0].shape, (1200, 540, 3))
@@ -89,90 +92,132 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertEqual(second.kwargs["last_action"], "dungeon")
         self.assertIsNone(second.kwargs["options"]["stage"][1])
         self.assertNotIn("depart", second.kwargs["options"])
-        self.phone.act.assert_called_once_with(dict(op="tap", x=216, y=1800), frame=frames[0], before_input=ANY)
+        self.phone.act.assert_called_once_with(dict(op="tap", x=216, y=1800), frame=frames[1], before_input=ANY)
         self.phone.check_game.assert_not_called()
-        self.consult.assert_not_called()
+        self.recover.assert_not_called()
 
-    def test_unknown_consults_only_gemini_on_the_same_frame_then_reads_a_new_stage(self):
-        frames = self.screens(UNKNOWN, STAGE)
-        frames[0].image.fill(155)
+    def test_first_unknown_reobserves_without_calling_gemini(self):
+        self.screens(UNKNOWN, STAGE)
         self.prepare()
         self.assertEqual(self.phone.observe.call_count, 2)
-        self.consult.assert_called_once()
-        phone, frame, identity, log = self.consult.call_args.args
-        self.assertIs(phone, self.phone)
-        self.assertIs(identity, self.identity)
-        self.assertIs(log, self.log)
-        self.assertEqual(self.consult.call_args.kwargs, {"phase": "menu", "after_jev": True})
-        self.assertIs(frame.image, self.read.call_args_list[0].args[0])
-        self.assertEqual((frame.seq, frame.image.shape), (1, (1200, 540, 3)))
-        self.assertLessEqual(frame.captured, frame.received)
+        self.recover.assert_not_called()
         self.log.known.assert_called_once()
-        self.stop.wait.assert_called_once_with(3)
+        self.stop.wait.assert_called_once_with(1)
         self.phone.act.assert_not_called()
 
     def test_single_bounded_wait_cannot_extend_on_a_persistent_unknown(self):
-        self.screens(UNKNOWN, UNKNOWN)
+        self.screens(UNKNOWN, UNKNOWN, UNKNOWN)
         with self.assertRaises(NavigationIncomplete):
             self.prepare()
-        self.consult.assert_called_once()
-        self.stop.wait.assert_called_once_with(3)
+        self.recover.assert_called_once()
+        frames, _ = self.recover.call_args.args
+        self.assertEqual([(f.seq, f.duplicates) for f in frames], [(2, 1)])
+        self.assertEqual(self.stop.wait.call_args_list, [call(1), call(1)])
         self.log.known.assert_not_called()
         self.phone.act.assert_not_called()
 
-    def test_passive_consult_masks_identity_and_exposes_no_gestures_to_model(self):
-        frames = self.screens(UNKNOWN, STAGE)
-        frames[0].image[:100] = 170
-        frames[0].image[400:500] = 80
-        self.consult.side_effect = consult
-        with (patch("portal.vmos_unknown.recognize", return_value=[{"text": "ダンジョン"}]),
-              patch("portal.vmos_unknown.observe_menu") as observe,
-              patch("drapo.vision_agent.decide", return_value=Decision("wait", .97, 0., None)) as model):
+    def test_ordinary_quest_cannot_use_recovery_to_enter_an_event(self):
+        frames = self.screens(UNKNOWN, UNKNOWN, STAGE)
+        for n, f in enumerate(frames[:2]):
+            f.image[:100] = 170
+            f.image[400:500] = 80 + 80*n
+        with patch("portal.vmos_unknown.observe_menu") as observe:
             self.prepare()
         observe.assert_not_called()
-        model.assert_called_once()
-        image, actions = model.call_args.args
-        self.assertFalse(actions)
-        self.assertFalse(image[:71, :137].any())
-        self.assertTrue(image[310:350].any())
+        self.recover.assert_called_once()
+        history, actions = self.recover.call_args.args
+        self.assertEqual(actions, {"notice", "home", "back", "scroll"})
+        self.assertEqual([f.seq for f in history], [1, 2])
+        self.assertEqual([f.image[310, 100, 0] for f in history], [80, 160])
+        for f in history:
+            self.assertFalse(f.image[:71, :137].any())
+        self.assertEqual(self.recover.call_args.kwargs["phase"], "menu")
+        self.assertEqual(self.recover.call_args.kwargs["timeout"], 30)
         self.log.unknown.assert_called_once()
         self.assertEqual(self.log.unknown.call_args.args, ("menu",))
         saved = self.log.unknown.call_args.kwargs["image"]
         self.assertTrue(saved[:71, :137].all())
-        self.assertFalse(np.shares_memory(saved, image))
+        self.assertFalse(np.shares_memory(saved, history[-1].image))
         self.phone.act.assert_not_called()
+
+    def notice(self):
+        frames = self.screens(UNKNOWN, UNKNOWN, None, STAGE)
+        for f in frames[:3]:
+            f.image[960:1030:3, 270:445] = 180
+        self.enterContext(patch("portal.vmos_unknown.recognize", return_value=[
+            dict(text="お知らせ", x=190, y=380, w=160, h=32, confidence=.98),
+            dict(text="閉じる", x=216, y=720, w=108, h=48, confidence=.98)]))
+        self.recover.return_value = RecoveryDecision("notice", .98, .96, Box(.4, .6, .6, .64, .98),
+                                                     expected="stage")
+        return frames
+
+    def test_notice_recovery_uses_one_fresh_acknowledged_input_then_resumes_jev(self):
+        frames = self.notice()
+        self.prepare()
+        self.recover.assert_called_once()
+        self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
+        self.assertEqual(self.read.call_count, 3)
+        self.assertEqual(frames[3].seq, 5)
+        self.route.memory.learn.assert_called_once()
+        self.assertEqual(self.route.memory.learn.call_args.args[-2:], ("notice", "stage"))
+
+    def test_repeated_verified_notice_needs_no_gemini_but_still_rechecks_the_close(self):
+        frames = self.notice()
+        self.route.memory.hint_for.return_value = "notice -> stage"
+        self.route.memory.recommend.return_value = ("notice", "stage")
+        self.prepare()
+        self.recover.assert_not_called()
+        self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
+
+    def test_notice_changed_during_recovery_cannot_enable_an_input_or_learning(self):
+        frames = self.notice()
+        frames[2].image.fill(0)
+        self.prepare()
+        self.recover.assert_called_once()
+        self.phone.act.assert_not_called()
+        self.route.memory.learn.assert_not_called()
+
+    def test_model_wait_budget_cannot_extend_input_freshness(self):
+        self.notice()
+
+        def late_reply(*args, **kwargs):
+            self.clock += MENU_MAX_AGE + 1
+            return self.recover.return_value
+
+        self.recover.side_effect = late_reply
+        self.prepare()
+        self.assertIn("stale", [c.kwargs["reason"] for c in self.log.decision.call_args_list])
+        self.phone.act.assert_not_called()
+        self.route.memory.learn.assert_not_called()
 
     def test_stop_and_unoffered_actions_never_get_a_second_opinion(self):
         for choice in ("stop", "depart"):
             with self.subTest(choice=choice), self.assertRaises(UnsafeMenu):
                 self.screens(menu(choice))
                 self.prepare()
-        self.consult.assert_not_called()
+        self.recover.assert_not_called()
         self.phone.act.assert_not_called()
 
-    def test_unavailable_models_end_only_the_owned_task_without_repeating_jev(self):
-        frame, = self.screens(UNKNOWN)
-        frame.image[400:500] = 80
+    def test_unavailable_models_end_owned_task_after_two_distinct_observations(self):
+        self.screens(UNKNOWN, UNKNOWN)
         self.read.side_effect = read_menu
-        self.consult.side_effect = consult
+        self.recover.side_effect = VisionError("unavailable", called=True)
         with (patch.dict("os.environ", DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline"),
               patch("portal.jev_menu.JevClient.decide", side_effect=JevError()) as jev,
-              patch("portal.vmos_unknown.recognize", return_value=[{"text": "ダンジョン"}]),
-              patch("drapo.vision_agent.decide", side_effect=JevError()) as gemini,
               self.assertRaises(NavigationIncomplete)):
             self.prepare()
-        jev.assert_called_once()
-        gemini.assert_called_once()
+        self.assertEqual(jev.call_count, 2)
+        self.recover.assert_called_once()
         self.phone.act.assert_not_called()
-        self.phone.observe.assert_called_once()
+        self.assertEqual(self.phone.observe.call_count, 2)
 
     def test_stop_or_unexpected_advice_cannot_authorize_input(self):
         for advice in ("stop", "tap"):
             with self.subTest(advice=advice), self.assertRaises(Unrecognized):
-                self.consult.return_value = advice
-                self.screens(UNKNOWN)
+                self.recover.return_value = menu(advice)
+                self.screens(UNKNOWN, UNKNOWN)
                 self.prepare()
-        self.assertEqual(self.consult.call_count, 2)
+        self.assertEqual(self.recover.call_count, 2)
         self.phone.act.assert_not_called()
 
     def test_no_model_without_current_identity_and_hidden_keyboard(self):
@@ -187,14 +232,14 @@ class V08PreNavigationTests(SimpleTestCase):
                 self.screens(HOME)
                 self.prepare()
         self.read.assert_not_called()
-        self.consult.assert_not_called()
+        self.recover.assert_not_called()
         self.phone.act.assert_not_called()
 
     def test_transition_wait_and_outgoing_screen_never_replay_first_tap(self):
-        frames = self.screens(HOME, WAIT, HOME, STAGE)
+        frames = self.screens(HOME, None, WAIT, HOME, STAGE)
         self.prepare()
-        self.consult.assert_not_called()
-        self.phone.act.assert_called_once_with(dict(op="tap", x=216, y=1800), frame=frames[0], before_input=ANY)
+        self.recover.assert_not_called()
+        self.phone.act.assert_called_once_with(dict(op="tap", x=216, y=1800), frame=frames[1], before_input=ANY)
         self.log.game.record.assert_not_called()
         self.log.game.miss.assert_not_called()
 
@@ -202,7 +247,7 @@ class V08PreNavigationTests(SimpleTestCase):
         for delay in (12, MENU_MAX_AGE + 1):
             with self.subTest(delay=delay):
                 self.phone.act.reset_mock()
-                self.screens(HOME, STAGE)
+                self.screens(HOME, None, STAGE)
                 replies = iter((HOME, STAGE))
 
                 def read(*args, **kwargs):
@@ -218,9 +263,23 @@ class V08PreNavigationTests(SimpleTestCase):
                         self.prepare()
                     self.phone.act.assert_not_called()
 
+    def test_same_step_without_progress_stops_at_sixty_seconds(self):
+        self.screens(*([WAIT] * 4))
+
+        def read(*args, **kwargs):
+            self.clock += 18
+            return WAIT
+
+        self.read.side_effect = read
+        with self.assertRaises(NavigationIncomplete):
+            self.prepare()
+        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "no_progress")
+        self.phone.act.assert_not_called()
+
     def test_total_navigation_deadline_still_applies_to_a_fresh_frame(self):
-        self.screens(*([WAIT] * 5), HOME)
-        replies = iter([WAIT] * 5 + [HOME])
+        pages = (WAIT, WAIT, HOME, None, WAIT, WAIT, WAIT, EVERYONE, None)
+        self.screens(*pages)
+        replies = iter(p for p in pages if p is not None)
 
         def read(*args, **kwargs):
             reply = next(replies)
@@ -229,6 +288,8 @@ class V08PreNavigationTests(SimpleTestCase):
             return reply
 
         def queued(action, *, frame, before_input):
+            if action["x"] == 216:
+                return self.acknowledge(action, frame=frame, before_input=before_input)
             self.clock += 5
             before_input()
             self.fail("gesture after the navigation deadline")
@@ -237,12 +298,12 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.side_effect = queued
         with self.assertRaises(Unrecognized):
             self.prepare()
-        self.phone.act.assert_called_once()
+        self.assertEqual(self.phone.act.call_count, 2)
 
     def test_expiry_or_stop_inside_input_lock_prevents_gesture(self):
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
-                self.screens(HOME)
+                self.screens(HOME, None)
 
                 def queued(action, *, frame, before_input):
                     if cancel:
@@ -260,9 +321,10 @@ class V08PreNavigationTests(SimpleTestCase):
                 self.log.game.record.assert_not_called()
 
     def test_verified_transitions_use_viewport_for_scroll_and_record_only_gesture_names(self):
-        frames = self.screens(HOME, EVERYONE, SCROLL, AREA, STAGE)
+        frames = self.screens(HOME, None, EVERYONE, None, SCROLL, None, AREA, None, STAGE)
         # A change in the left half of the reported viewport confirms movement.
-        frames[3].image[500:1000, 100:300] = 85
+        for frame in frames[6:8]:
+            frame.image[500:1000, 100:300] = 85
         self.prepare()
         self.assertEqual(self.log.game.record.call_args_list, [
             call("home", "dungeon", "everyone"), call("everyone", "everyone", "areas"),
@@ -275,52 +337,52 @@ class V08PreNavigationTests(SimpleTestCase):
         ])
 
     def test_unexpected_return_to_home_counts_one_miss(self):
-        self.screens(EVERYONE, HOME, STAGE)
+        self.screens(EVERYONE, None, HOME, None, STAGE)
         self.prepare()
         self.log.game.miss.assert_called_once_with("everyone", "everyone")
         self.log.game.record.assert_not_called()
 
     def test_a_stuck_list_cannot_repeat_the_scroll(self):
-        self.screens(*([SCROLL] * 22))
+        self.screens(SCROLL, None, *([SCROLL] * 22))
         with self.assertRaises(NavigationIncomplete):
             self.prepare()
         self.phone.act.assert_called_once()
         self.log.game.record.assert_not_called()
 
-    def test_cancellation_during_consult_prevents_wait_or_input(self):
+    def test_cancellation_during_recovery_prevents_further_wait_or_input(self):
         def cancel(*args, **kwargs):
             self.stop.is_set.return_value = True
-            return "wait"
+            return WAIT
 
-        self.consult.side_effect = cancel
-        self.screens(UNKNOWN)
+        self.recover.side_effect = cancel
+        self.screens(UNKNOWN, UNKNOWN)
         with self.assertRaises(Unrecognized):
             self.prepare()
-        self.stop.wait.assert_not_called()
+        self.stop.wait.assert_called_once_with(1)
         self.phone.act.assert_not_called()
 
     def test_event_menu_returns_once_to_reported_home_button_and_rechecks_role(self):
-        frames = self.screens(menu("collab", .08, .93, .16, .97), HOME, STAGE)
+        frames = self.screens(menu("collab", .08, .93, .16, .97), None, HOME, None, STAGE)
         self.prepare()
-        self.assertIs(self.phone.act.call_args_list[0].kwargs["frame"], frames[0])
+        self.assertIs(self.phone.act.call_args_list[0].kwargs["frame"], frames[1])
         self.assertEqual([c.args[0] for c in self.phone.act.call_args_list],
                          [dict(op="tap", x=130, y=2280), dict(op="tap", x=216, y=1800)])
         self.log.game.record.assert_called_once_with("collab", "home", "home")
-        self.consult.assert_not_called()
+        self.recover.assert_not_called()
 
     def test_event_return_cannot_skip_the_lobby(self):
-        self.screens(menu("event_list", .08, .93, .16, .97), STAGE)
+        self.screens(menu("event_list", .08, .93, .16, .97), None, STAGE)
         with self.assertRaises(Unrecognized):
             self.prepare()
         self.phone.act.assert_called_once()
         self.log.game.record.assert_not_called()
 
     def test_safe_unknown_and_unconfirmed_input_do_not_share_an_outcome(self):
-        self.screens(UNKNOWN)
-        self.consult.return_value = "unknown"
+        self.screens(UNKNOWN, UNKNOWN)
+        self.recover.return_value = UNKNOWN
         with self.assertRaises(NavigationIncomplete):
             self.prepare()
-        self.screens(HOME)
+        self.screens(HOME, None)
         self.phone.act.side_effect = None
         self.phone.act.return_value = {}
         with self.assertRaises(Unrecognized) as caught:
@@ -339,9 +401,34 @@ class V08PreNavigationTests(SimpleTestCase):
         self.assertEqual(self.read.call_count, 2)
         self.phone.act.assert_not_called()
 
+    def test_fresh_target_must_match_the_jev_proposal(self):
+        frames = self.screens(HOME, None)
+        # Only change the proposed button. A full-frame mean difference is too small to notice.
+        frames[1].image[1152:1248, 87:201] = 200
+        with self.assertRaises(NavigationIncomplete):
+            self.prepare()
+        self.read.assert_called_once()
+        self.phone.act.assert_not_called()
+
+    def test_role_change_after_proposal_vetoes_the_same_pixels(self):
+        self.screens(HOME, None)
+        self.identity.owns.side_effect = [True, False]
+        with self.assertRaises(Unrecognized):
+            self.prepare()
+        self.read.assert_called_once()
+        self.phone.act.assert_not_called()
+
+    def test_fresh_check_cannot_reuse_the_original_sequence(self):
+        frames = self.screens(HOME, None)
+        frames[1].seq = frames[0].seq
+        with self.assertRaises(Unrecognized):
+            self.prepare()
+        self.read.assert_called_once()
+        self.phone.act.assert_not_called()
+
     def test_sequence_must_advance_from_the_acknowledgement(self):
-        frames = self.screens(HOME, EVERYONE)
-        frames[1].seq = 1
+        frames = self.screens(HOME, None, EVERYONE)
+        frames[2].seq = 2
         with self.assertRaises(Unrecognized):
             self.prepare()
         self.phone.act.assert_called_once()

@@ -8,7 +8,7 @@ from time import monotonic
 import cv2 as cv
 from drapo.device import PACKAGE
 from drapo.quests import Quest, QuestRoute
-from drapo.registration import LEVELS, Unrecognized, recognize
+from drapo.registration import Unrecognized, recognize, valid_level
 from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
@@ -42,7 +42,7 @@ def event_quests(activities):
         try:
             jp, level, row, cost = (data[k] for k in ("jp", "level", "row", "cost"))
             until = datetime.fromisoformat(data["until"])
-            if (until.tzinfo is None or level not in LEVELS or type(row) != int or not 0 <= row <= 5
+            if (until.tzinfo is None or not valid_level(level) or type(row) != int or not 0 <= row < 64
                     or type(cost) != int or not 10 <= cost <= 99
                     or not re.fullmatch(r"[一-龥々ァ-ヶぁ-んー0-9A-Za-z・!！?？〜~＆&½/]{2,23}", jp)):
                 continue

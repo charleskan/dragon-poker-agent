@@ -86,6 +86,13 @@ class MenuObserverTests(TestCase):
         self.assertEqual(self.send.call_count, 3)
         self.log.game.hint.assert_not_called()
 
+    def test_a_small_changed_control_survives_deduplication(self):
+        prior = self.current.copy()
+        prior[570:586, 194:218] = 180
+        self.assertEqual(self.observe(previous=prior), "stable")
+        body = json.loads(self.send.call_args.args[0].body)
+        self.assertEqual(len(body["state"]), 4)
+
     def test_classification_never_outputs_a_gesture(self):
         for label, action, reason in (("wait", "wait", ""), ("unknown", "unknown", "unknown"),
                                       ("danger", "stop", "risk")):

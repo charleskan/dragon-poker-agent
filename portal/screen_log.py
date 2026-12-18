@@ -1,4 +1,5 @@
-"""VMOS diagnostics. Keep the latest game frame with its job until an error occurs."""
+"""VMOS diagnostics. Retain the latest frame and recent menu decisions until an incident."""
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -11,19 +12,28 @@ from .models import Job, ScreenIncident, Tenant
 IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
+MAX_DECISIONS = 50
 PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
-                    "transfer", "login", "download", "unknown"))
+                    "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
-ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan"))
-OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed"))
+ACTIONS = frozenset(("wait", "notice", "download", "transfer", "stop", "unknown", "rescan",
+                     "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
+                     "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
+                     "stage", "depart", "confirm", "results", "teammates", "returned", "observe",
+                     "done", "ack"))
+OUTCOMES = frozenset(("proposed", "executed", "stopped", "waiting", "rejected", "failed",
+                      "acknowledged", "verified", "learned"))
 REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unavailable", "invalid",
                      "stale", "duplicate", "cancelled", "no_action", "blocked", "unknown", "limit",
                      "menu_unverified", "menu_changed", "model_disagreement", "unconfirmed_input",
                      "incomplete_tiers", "no_recognized_action", "home_unverified", "stp_unverified",
                      "stp_unavailable", "cost_changed", "clear_unverified", "quest_closed", "defeat",
                      "session_conflict", "login_unavailable", "unknown_screen", "recovery_unverified",
-                     "stream_error", "setup_error", "worker_error", "profile_unverified"))
+                     "stream_error", "setup_error", "worker_error", "profile_unverified",
+                     "not_ready", "model_timeout", "no_progress", "late", "missing_target",
+                     "invalid_target", "low_probability", "low_validity", "low_box_confidence",
+                     "ambiguous", "mismatch", "memory_hit", "memory_miss", "memory_conflict"))
 
 
 def _enum(value, allowed, default):
@@ -49,13 +59,33 @@ def sanitize_decision(record):
                 when = moment.astimezone(UTC).isoformat()
         except (ValueError, OverflowError):
             pass
-    return dict(model=_enum(record.get("model"), MODELS, "agent"),
-                action=_enum(record.get("action"), ACTIONS, "unknown"),
-                outcome=_enum(record.get("outcome"), OUTCOMES, "failed"),
-                reason=_enum(record.get("reason", ""), REASONS, "invalid"),
-                confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
-                elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
-                timestamp=when, called=record.get("called") is True)
+    entry = dict(model=_enum(record.get("model"), MODELS, "agent"),
+                 action=_enum(record.get("action"), ACTIONS, "unknown"),
+                 outcome=_enum(record.get("outcome"), OUTCOMES, "failed"),
+                 reason=_enum(record.get("reason", ""), REASONS, "invalid"),
+                 confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
+                 elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
+                 timestamp=when, called=record.get("called") is True)
+    # Keep IDs and relative ages paired and ordered exactly as sent to the model.
+    ids, ages = record.get("frame_ids"), record.get("frame_ages_ms")
+    if (type(ids) in (list, tuple) and type(ages) in (list, tuple) and 1 <= len(ids) == len(ages) <= 5
+            and all(type(i) is int and 0 <= i < 2**53 for i in ids)
+            and all(type(ms) is int and 0 <= ms <= 600_000 for ms in ages)):
+        entry.update(frame_ids=list(ids), frame_ages_ms=list(ages))
+    for name in ("duplicates", "span_ms", "input_tokens"):
+        value = record.get(name)
+        if type(value) is int and 0 <= value < 2**31:
+            entry[name] = value
+    cost = record.get("cost")
+    if type(cost) in (float, int) and 0 <= cost < float("inf"):
+        entry["cost"] = cost
+    return entry
+
+
+def recent_decisions(records, limit=MAX_DECISIONS):
+    if type(records) is not list:
+        return []
+    return [item for record in records[-limit:] if (item := sanitize_decision(record))]
 
 
 def purge_expired():
@@ -116,6 +146,8 @@ class ScreenLog:
         self.failed = False
         self.phase = "unknown"
         self._latest = None
+        # Reserve room in the MCP's ten-entry window for recovery and its outcome.
+        self._recent = deque(maxlen=8)
         self.known()
 
     def remember(self, image, phase=None):
@@ -123,6 +155,8 @@ class ScreenLog:
         self._latest = image
         if image is not None:
             self.failed = False
+        else:
+            self._recent.clear()
         if phase:
             self.phase = phase
 
@@ -160,10 +194,13 @@ class ScreenLog:
                 ScreenIncident.objects.filter(pk=self._incident, job_id=self.job_id).update(screenshot=data)
                 self._signature = signature
                 return
-            row = ScreenIncident.objects.create(job_id=self.job_id, phase=normalized, screenshot=data)
+            history = list(self._recent)
+            row = ScreenIncident.objects.create(job_id=self.job_id, phase=normalized, screenshot=data,
+                                                decisions=history, attempts=sum(d["called"] for d in history))
             if data:
                 older = ScreenIncident.objects.filter(job_id=self.job_id, screenshot__isnull=False).order_by("-id")
                 ScreenIncident.objects.filter(pk__in=older.values("pk")[MAX_IMAGES:]).update(screenshot=None)
+        self._recent.clear()
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
@@ -181,18 +218,24 @@ class ScreenLog:
             # retry an input. No exception text (which can contain user data).
             self.known()
 
-    def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True):
-        if not self._incident:
-            return
+    def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
+                 frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
+                                       frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
+                                       span_ms=span_ms, input_tokens=input_tokens, cost=cost,
                                        timestamp=timezone.now().isoformat()))
+        if not self._incident:
+            # Preflight rejection has no model input. Keep its reason without inventing a frame.
+            if "frame_ids" in entry or not entry["called"] and entry["reason"]:
+                self._recent.append(entry)
+            return
         with transaction.atomic():
             if not self._authorized():
                 self.known()
                 return
             row = ScreenIncident.objects.select_for_update().defer("screenshot").get(
                 pk=self._incident, job_id=self.job_id)
-            row.decisions.append(entry)
+            row.decisions = (row.decisions + [entry])[-MAX_DECISIONS:]
             row.attempts += int(entry["called"])
             row.save(update_fields=["decisions", "attempts", "updated"])

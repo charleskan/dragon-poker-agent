@@ -137,6 +137,104 @@ class ScreenLogTests(TestCase):
         self.assertIsNotNone(row.screenshot)
         self.assertEqual(row.decisions[0]["reason"], "risk")
 
+    def test_menu_history_explains_a_timeout_without_writing_on_success(self):
+        with self.assertNumQueries(0):
+            for seq in range(1, 11):
+                self.log.decision(model="typesafe/jev-1.16", action="wait", outcome="waiting",
+                                  reason="not_ready", frame_ids=[seq], frame_ages_ms=[0])
+            self.log.known()
+            self.log.decision(model="typesafe/jev-1.16", action="special", outcome="rejected",
+                              reason="low_validity", frame_ids=[10, 13], frame_ages_ms=[1700, 0],
+                              duplicates=2, span_ms=2400, input_tokens=910, cost=.00021)
+        self.assertFalse(self.job.screen_incidents.exists())
+        self.log.unknown("home", self.public)
+        self.log.decision(model=MODEL, action="unknown", outcome="failed", reason="model_timeout",
+                          elapsed_ms=6067, frame_ids=[10, 13, 14], frame_ages_ms=[2300, 600, 0])
+        self.log.failure("home", "no_progress", self.public)
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.attempts, len(row.decisions)), (9, 10))
+        self.assertEqual(row.decisions[0]["frame_ids"], [4])
+        jev, gemini, local = row.decisions[-3:]
+        self.assertEqual((jev["action"], jev["reason"], jev["frame_ids"]), ("special", "low_validity", [10, 13]))
+        self.assertEqual((jev["frame_ages_ms"], jev["duplicates"], jev["span_ms"]), ([1700, 0], 2, 2400))
+        self.assertEqual((jev["input_tokens"], jev["cost"]), (910, .00021))
+        self.assertEqual((gemini["reason"], gemini["elapsed_ms"]), ("model_timeout", 6067))
+        self.assertNotIn("cost", gemini)
+        self.assertEqual((local["called"], local["reason"]), (False, "no_progress"))
+        self.log.known()
+        self.log.unknown("stage")
+        self.assertEqual(self.job.screen_incidents.first().decisions, [])
+
+    @patch.dict("os.environ", DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline")
+    @patch("requests.Session.post")
+    def test_special_replay_preserves_both_jev_rejections_before_gemini_timeout(self, post):
+        from requests import Timeout
+        from drapo.jev import MODEL as JEV
+        from .menu_session import MenuSession, NavigationIncomplete
+
+        rejected = Mock(status_code=200)
+        rejected.json.return_value = dict(model=JEV, usage={"input_tokens": 300}, answers={
+            "choice": dict(type="choice", choice="special", confidence=.95,
+                           probabilities=dict(special=.94, wait=.04, stop=.01, unknown=.01)),
+            "valid_special": dict(type="noul", noul=.55),
+            "target_special": dict(type="box", confidence=.96, box=dict(left=.4, right=.6, top=.77, bottom=.81)),
+        })
+        post.side_effect = [rejected, rejected, Timeout("private response")]
+        session = MenuSession(clock=lambda: 5.)
+        for seq, expected in ((1, "wait"), (2, "unknown")):
+            result = session.read(self.public, goal="Open Special", phase="home",
+                                  options={"special": ("Home", "Enabled Special button")},
+                                  seq=seq, at=float(seq), memory=None, rows=[], screen_log=self.log)
+            self.assertEqual(result.choice, expected)
+        with self.assertRaises(NavigationIncomplete):
+            session.review()
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.attempts, post.call_count), (3, 3))
+        self.assertEqual([(d["model"], d["reason"], d["frame_ids"]) for d in row.decisions],
+                         [(JEV, "low_validity", [1]), (JEV, "low_validity", [2]), (MODEL, "model_timeout", [2])])
+        self.assertEqual(row.decisions[-1]["duplicates"], 1)
+        self.assertNotIn("private", str(row.decisions))
+
+    def test_preincident_history_cannot_cross_reconnection_or_execution(self):
+        for log in (self.log, ScreenLog(self.job.pk, "stale-worker")):
+            log.decision(model=MODEL, action="category", outcome="proposed",
+                         frame_ids=[101], frame_ages_ms=[0])
+            if log is self.log:
+                log.remember(None)
+            log.unknown("category", self.public)
+        self.assertEqual(self.job.screen_incidents.get().decisions, [])
+
+    def test_preflight_rejection_is_not_a_model_call_or_sent_frame(self):
+        self.log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)
+        self.log.unknown("menu")
+        row = self.job.screen_incidents.get()
+        entry, = row.decisions
+        self.assertEqual((entry["reason"], row.attempts), ("protected", 0))
+        self.assertNotIn("frame_ids", entry)
+
+    def test_bad_history_metrics_cannot_save_text_pixels_or_invalid_numbers(self):
+        self.log.unknown("home")
+        self.log.decision(model=MODEL, action="entrance", outcome="proposed", frame_ids=["private"],
+                          frame_ages_ms=[1], duplicates=True, span_ms=-1, input_tokens="private", cost=float("nan"))
+        self.log.decision(model="local", action="entrance", outcome="acknowledged", called=False,
+                          frame_ids=[1, 2], frame_ages_ms=[0])
+        self.log.decision(model="local", action="entrance", outcome="verified", called=False,
+                          frame_ids=self.public, frame_ages_ms=[])
+        row = self.job.screen_incidents.get()
+        self.assertEqual(row.attempts, 1)
+        self.assertEqual([d["outcome"] for d in row.decisions], ["proposed", "acknowledged", "verified"])
+        for entry in row.decisions:
+            self.assertFalse(entry.keys() & {"frame_ids", "frame_ages_ms", "span_ms", "duplicates", "cost", "input_tokens"})
+
+    @patch("portal.screen_log.MAX_DECISIONS", 2)
+    def test_active_history_keeps_total_attempt_count_after_trimming(self):
+        self.log.unknown("menu")
+        for seq in range(3):
+            self.log.decision(model=MODEL, action="wait", outcome="waiting", frame_ids=[seq], frame_ages_ms=[0])
+        row = self.job.screen_incidents.get()
+        self.assertEqual(row.attempts, 3)
+        self.assertEqual([d["frame_ids"] for d in row.decisions], [[1], [2]])
+
     def test_first_frame_survives_similar_observations_and_execution_confirmation(self):
         self.log.unknown("home", self.public)
         initial = self.job.screen_incidents.get()

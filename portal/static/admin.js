@@ -391,12 +391,21 @@ function audit(){
 const incidentPath='/api/admin/screen-incidents'
 const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式',areas:'選擇地區',stage:'選擇關卡',confirm:'出發確認',
   return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',event_list:'活動清單',collab:'活動詳情',
+  category:'活動分類',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',
   difficulty:'選擇難度',return_home:'返回角色首頁',unknown:'未知階段'}
-const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷'}
+const incidentAction={wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷',
+  home:'角色首頁',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',scroll:'捲動',special:'特別地下城',event_list:'活動清單',
+  collab:'活動詳情',difficulty:'難度清單',category:'活動分類',entrance:'活動入口',back:'返回',dungeon:'普通地下城',
+  everyone:'一起冒險',area:'地區',stage:'關卡',depart:'出發',confirm:'確認',results:'結算',teammates:'組隊畫面',
+  returned:'已返回',observe:'觀察',done:'完成',ack:'操作回覆'}
 const incidentModels={'google/gemini-4-neon':'Gemini 4 Neon','typesafe/jev-1.16':'Jev 1.16',agent:'模型',local:'本機'}
-const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗'}
+const incidentOutcome={proposed:'已建議',executed:'已執行',stopped:'已停止',waiting:'等候中',rejected:'已拒絕',failed:'失敗',
+  acknowledged:'手機已回覆',verified:'結果已核實',learned:'已記下經驗'}
 const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout:'判讀逾時',low_confidence:'信心不足',unavailable:'暫時無法判讀',
-  invalid:'回應無效',stale:'畫面已變更',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限',
+  invalid:'回應無效',stale:'畫面已過期',duplicate:'重複操作',cancelled:'任務已取消',no_action:'沒有可用操作',blocked:'操作受限',limit:'已達次數上限',
+  not_ready:'畫面尚未就緒',model_timeout:'模型逾時',no_progress:'未有進展',late:'回覆已過期',missing_target:'未找到目標',
+  invalid_target:'目標位置無效',low_probability:'選項機率不足',low_validity:'未能確認目標可用',low_box_confidence:'定位信心不足',
+  ambiguous:'目標不明確',mismatch:'結果不符',memory_hit:'找到相符經驗',memory_miss:'未找到相符經驗',memory_conflict:'經驗有衝突',
   menu_unverified:'未能核對選單',menu_changed:'選單已變更',model_disagreement:'模型判讀結果不一致',unconfirmed_input:'未能確認操作結果',
   incomplete_tiers:'未能核對所有難度',no_recognized_action:'未能辨認可用操作',home_unverified:'未能確認角色首頁',stp_unverified:'未能核對體力',
   stp_unavailable:'體力不足',cost_changed:'所需體力已變更',clear_unverified:'未能確認通關',quest_closed:'關卡已關閉',defeat:'戰敗',
@@ -406,14 +415,24 @@ const incidentLabel=(labels,key,fallback)=>Object.hasOwn(labels,key)?labels[key]
 function decisionRow(d){
   // Show only known decision codes. Provider text can contain sensitive data.
   const model=incidentLabel(incidentModels,d.model,'模型')
-  const meta=[date(d.timestamp),d.called?model:'未呼叫模型']
+  const meta=[date(d.timestamp),d.called||d.model==='local'?model:'未呼叫模型']
   if(Number.isFinite(d.confidence))meta.push('信心 '+Math.round(d.confidence*100)+'%')
   if(Number.isFinite(d.elapsed_ms))meta.push(number(d.elapsed_ms)+' ms')
-  const tone=d.outcome==='executed'?'mint':['failed','rejected','stopped'].includes(d.outcome)?'amber':'blue'
+  if(d.input_tokens>0)meta.push('輸入 '+number(d.input_tokens)+' tokens')
+  if(Number.isFinite(d.cost))meta.push('US$'+d.cost.toLocaleString('en-US',{maximumFractionDigits:10}))
+  else if(d.called&&d.frame_ids?.length)meta.push('費用未提供')
+  const frames=[]
+  if(d.frame_ids?.length){
+    const order=d.frame_ids.map((id,i)=>'#'+number(id)+(d.frame_ages_ms[i]?'（早 '+number(d.frame_ages_ms[i])+' ms）':''))
+    frames.push(number(order.length)+' 幀',order.join(' → '))
+    if(d.span_ms)frames.push('涵蓋 '+number(d.span_ms)+' ms')
+    if(d.duplicates)frames.push('已略去 '+number(d.duplicates)+' 幀重複畫面')
+  }
+  const tone=['executed','verified','learned'].includes(d.outcome)?'mint':['failed','rejected','stopped'].includes(d.outcome)?'amber':'blue'
   return `<div class="incident-decision">
     ${badge(incidentLabel(incidentOutcome,d.outcome,'待核對'),tone)}
     <span><b>${incidentLabel(incidentAction,d.action,'未能判斷')}</b>${d.reason?' · '+incidentLabel(incidentReason,d.reason,'原因不明'):''}
-      <small>${meta.join(' · ')}</small></span></div>`
+      <small>${meta.join(' · ')}</small>${frames.length?'<small>'+frames.join(' · ')+'</small>':''}</span></div>`
 }
 function incidentRow(item,index,filtered){
   const target=pick('row',index),rows=item.decisions.map(decisionRow)

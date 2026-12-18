@@ -251,6 +251,7 @@ class Contracts(TestCase):
             self.assertIsNone(route.match(frame))
 
     def test_menu_load_waits_without_repeating_a_tap(self):
+        self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
         from drapo.device import Frame, PACKAGE
         from drapo.jev import Box, Decision
 
@@ -258,21 +259,23 @@ class Contracts(TestCase):
         stop.is_set.return_value = False
         phone.cmd.return_value = b"mInputShown=false"
         frames = [Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, seq)
-                  for seq in (4, 6, 7, 8)]
+                  for seq in (4, 5, 7, 8, 9)]
+        for frame in frames:
+            frame.image[805:1020:5] = 90
         phone.observe.side_effect = frames
         self.clock = 1.
         self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
         stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
-        phone.act.return_value = {"seq": 5}
+        phone.act.return_value = {"seq": 6}
         go = Decision("dungeon", .99, .99, Box(.15, .75, .25, .85, .99))
         wait = Decision("wait", .99, 0, None)
         ready = Decision("stage", .99, .99, None)
         with patch("portal.jev_menu.read_menu", side_effect=[go, wait, go, ready]):
             V08Route.prepare(route, phone, Mock(), stop)
-        phone.act.assert_called_once_with(dict(op="tap", x=216, y=1920), frame=frames[0], before_input=ANY)
+        phone.act.assert_called_once_with(dict(op="tap", x=216, y=1920), frame=frames[1], before_input=ANY)
         phone.observe.side_effect = frames
         phone.act.reset_mock()
-        route.identity.owns.side_effect = [True, False]
+        route.identity.owns.side_effect = [True, True, False]
         with patch("portal.jev_menu.read_menu", return_value=go) as read, self.assertRaises(Unrecognized):
             V08Route.prepare(route, phone, Mock(), stop)
         self.assertEqual(phone.act.call_count, 1)

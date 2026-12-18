@@ -5,7 +5,7 @@ from unittest.mock import patch
 from django.test import SimpleTestCase
 import numpy as np
 
-from drapo.discovery import listing
+from drapo.discovery import detail_controls, entry_point, listing, snapshot
 from drapo.registration import JST, Unrecognized, extract_open
 from .menus import UnsafeMenu
 from .test_event_scan import banner, text
@@ -72,3 +72,26 @@ class EventReader(SimpleTestCase):
             extract_open(*args)
         data, _ = extract_open(*args, tier_offset=17)
         self.assertEqual((data["row"], data["cost"]), (0, 24))
+
+    def test_shifted_and_scrolled_banners_follow_their_dates(self):
+        self.image[229:242, 42:295] = 255
+        self.image[160:174, 41:295, 2] = 220
+        with patch("portal.vmos_events.single_line", side_effect=[
+                (self.period, .91), ("コラボダンジョン星祭り", .92)]):
+            item, = listing(banner_rows(self.image), self.now)
+        self.assertEqual(item["title"], "星祭り")
+        left, top, right, bottom = item["bounds"]
+        self.assertTrue(left < 165 < right and top < 160 < bottom < 229)
+        self.assertNotIn("bounds", snapshot([item])["rows"][0])
+
+    def test_moved_entrance_keeps_exact_heading_and_red_target_checks(self):
+        header, button = text("星祭り", 221, 303), text("ダンジョンへ", 42, 701, 210)
+        rows = [header, button]
+        with self.assertRaises(Unrecognized):
+            detail_controls(self.image, rows, "星祭り")
+        self.image[686:736, 42:252, 2] = 210
+        self.assertEqual(entry_point(self.image, rows, "星祭り"), (147, 711))
+        for bad in ([dict(header, text="新星祭り"), button], [dict(header, y=901), button],
+                    [header, button, dict(button, y=612)]):
+            with self.assertRaises(Unrecognized):
+                detail_controls(self.image, bad, "星祭り")

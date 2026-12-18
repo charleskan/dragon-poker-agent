@@ -5,9 +5,11 @@ from django.test import SimpleTestCase
 import numpy as np
 
 from drapo.discovery import entry_point
-from drapo.registration import title
+from drapo.jev import Box
+from drapo.registration import title, valid_level
+from .test_event_scan import banner, text
 from .vmos_panels import feature
-from .vmos_tiers import detail_rows, difficulty_rows
+from .vmos_tiers import detail_rows, difficulty_rows, open_tiers, read_tier, scroll_region, without_prices
 
 
 class V08Tiers(SimpleTestCase):
@@ -27,6 +29,8 @@ class V08Tiers(SimpleTestCase):
             self.ocr.return_value = name, .92
             rows = detail_rows(self.image)
             self.assertEqual(entry_point(self.image, rows, name), (270, 500))
+            moved = np.roll(self.image, (123, -40), axis=(0, 1))
+            self.assertEqual(entry_point(moved, detail_rows(moved), name), (230, 623))
         self.ocr.return_value = "魔法祭", .42
         self.assertFalse(detail_rows(self.image))
         self.ocr.reset_mock()
@@ -75,3 +79,49 @@ class V08Tiers(SimpleTestCase):
         heading, = difficulty_rows(self.image)
         self.assertEqual(title(heading), ("魔法祭", "上級"))
         self.ocr.assert_called_once()
+
+    def test_scrolled_headings_and_prices_move_without_a_fixed_pitch(self):
+        self.tier(246)
+        self.tier(394)
+        self.tier(895)
+        shifted = np.roll(self.image, -124, axis=1)
+        self.ocr.side_effect = [
+            ("星祭り【超神級】", .90), ("STP最大12消費全3戦", .91), ("12", .96),
+            ("星祭り【竜級】", .90), ("STP最大38消費全3戦", .91), ("38", .96),
+            ("星祭り【星王級】", .90), ("STP最大60消費全3戦", .91), ("60", .96),
+        ]
+        rows = difficulty_rows(shifted, [text("星祭り【竜級】", 150, 394)])
+        self.assertEqual([r["y"] for r in rows], [246, 295, 394, 443, 895, 944])
+        self.assertEqual(rows[3]["digits"][0], 358-124)
+        event = dict(title="星祭り", until="2030-12-30T00:00:00+00:00")
+        tiers = open_tiers(rows, event)
+        self.assertEqual([(t["level"], t["cost"]) for t in tiers], [("超神級", 12), ("竜級", 38), ("星王級", 60)])
+        self.assertEqual(open_tiers(rows, dict(event, title="別の祭り")), [])
+
+    def test_ambiguous_band_or_other_rows_never_price_the_target(self):
+        self.tier(399)
+        self.assertIsNone(read_tier(self.image, text("星祭り【上級】", 274, 284)))
+        self.image[430:441, 280:460] = 240
+        self.assertIsNone(read_tier(self.image, text("星祭り【初級】", 274, 399)))
+        self.ocr.assert_not_called()
+        first = text("星祭り【初級】", 274, 284)
+        second = text("星祭り【上級】", 274, 310)
+        price = text("STP最大12消費全3戦", 280, 342)
+        item = dict(title="星祭り", until="2030-12-30T00:00:00+00:00")
+        for rows in ([first, second, price], [first, price, price], [first, first, price],
+                     [first, dict(price, x=70)], [first, dict(price, y=446)]):
+            self.assertEqual(open_tiers(rows, item), [])
+        self.assertEqual(without_prices([first, price]), [first])
+
+    def test_new_level_names_have_a_bounded_japanese_form(self):
+        self.assertTrue(valid_level("星王級"))
+        for label in ("級", "初", "上級123", "危"*12+"級", "STR級", "初級\n", None):
+            self.assertFalse(valid_level(label))
+
+    def test_scroll_must_cross_the_recognized_list_inside_the_viewport(self):
+        rows = [text("星祭り【星王級】", 274, 449, 212)]
+        self.assertTrue(scroll_region("difficulty", rows, Box(.5, .20, .95, .87, .95)))
+        self.assertFalse(scroll_region("difficulty", rows, Box(.03, .20, .42, .87, .95)))
+        self.assertTrue(scroll_region("event_list", banner("星祭り"), Box(.10, .16, .90, .85, .98)))
+        self.assertFalse(scroll_region("event_list", banner("星祭り"), Box(.10, .55, .90, 1, .98)))
+        self.assertFalse(scroll_region("event_list", rows, Box(.10, .16, .90, .85, .98)))

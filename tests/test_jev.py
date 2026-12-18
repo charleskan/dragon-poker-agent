@@ -84,6 +84,23 @@ class JevTests(TestCase):
         result = self.decide(payload)
         self.assertEqual((result.valid, result.confidence, result.box.confidence), (0, .04, .91))
 
+    def test_active_proposal_orders_previous_before_current_in_the_wire_payload(self):
+        previous = np.full_like(self.frame, 55)
+        self.frame.fill(176)
+        result = self.decide(sample(), dict(PROMPT, previous=previous))
+        self.send.assert_called_once()
+        body = json.loads(self.send.call_args.args[0].body)
+        first, old, last, new = body["state"]
+        self.assertIn("Previous", first)
+        self.assertIn("Current", last)
+        for part, expected in ((old, 55), (new, 176)):
+            data = base64.b64decode(part["image_url"]["url"].split(",")[1])
+            image = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
+            self.assertEqual(image.shape, self.frame.shape)
+            self.assertAlmostEqual(image.mean(), expected, delta=2)
+        self.assertEqual(set(body["questions"]), {"choice", "valid_lobby", "target_lobby"})
+        self.assertEqual(result.box, Box(.32, .75, .68, .83, .91))
+
     def test_selected_choice_cannot_borrow_unrelated_evidence(self):
         prompt = dict(PROMPT,
                       criteria=dict(PROMPT["criteria"], stage="Choose stage", clear="Victory", stop="Unsafe"),

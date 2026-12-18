@@ -17,10 +17,16 @@ MODEL = "typesafe/jev-1.16"
 
 class JevError(RuntimeError):
     """Safe to report without exposing a frame, request credentials or response text."""
+    reason = "invalid"
+
+
+class JevUnavailable(JevError):
+    reason = "unavailable"
 
 
 class JevTimeout(JevError):
     """The request timed out before a classification was available."""
+    reason = "model_timeout"
 
 
 @dataclass(frozen=True)
@@ -116,14 +122,16 @@ def _parse(payload, criteria, targets, elapsed_ms, *, passive=False):
 
 
 def _http_error(response):
+    if response.status_code in (408, 504, 524):
+        return JevTimeout("Jev request timed out")
     if response.status_code == 403:
         try:
             message = response.json()["error"]["message"]
         except (ValueError, TypeError, KeyError, RecursionError):
             message = None
         if message == "This model is not available in your region.":
-            return JevError("OpenRouter 暫不支援在目前地區使用 Jev（HTTP 403）。")
-    return JevError(f"Jev HTTP {response.status_code}")
+            return JevUnavailable("OpenRouter 暫不支援在目前地區使用 Jev（HTTP 403）。")
+    return JevUnavailable(f"Jev HTTP {response.status_code}")
 
 
 class JevClient:
@@ -132,7 +140,7 @@ class JevClient:
     def __init__(self, api_key: str, timeout=4.0):
         if (not isinstance(api_key, str) or not api_key or not api_key.isascii()
                 or not api_key.isprintable() or " " in api_key):
-            raise JevError("Missing or invalid OpenRouter API key")
+            raise JevUnavailable("Missing or invalid OpenRouter API key")
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise JevError("Invalid Jev timeout")
         self.timeout = timeout
@@ -146,8 +154,8 @@ class JevClient:
         self._session.headers.pop("Authorization", None)
 
     def decide(self, image: np.ndarray, *, instructions: str, criteria: dict[str, str],
-               valid: dict[str, str], target: dict[str, str]) -> Decision:
-        return self._request(image, instructions, criteria, valid, target)
+               valid: dict[str, str], target: dict[str, str], previous: np.ndarray | None = None) -> Decision:
+        return self._request(image, instructions, criteria, valid, target, previous=previous)
 
     def observe(self, current: np.ndarray, *, previous: np.ndarray | None = None,
                 instructions: str, criteria: dict[str, str]) -> Decision:
@@ -195,6 +203,6 @@ class JevClient:
         except requests.exceptions.JSONDecodeError:
             raise JevError("Invalid Jev JSON") from None
         except requests.RequestException:
-            raise JevError("Jev request failed") from None
+            raise JevUnavailable("Jev request failed") from None
         except (KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
             raise JevError("Invalid Jev decision") from None

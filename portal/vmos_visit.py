@@ -2,24 +2,23 @@
 import asyncio
 from base64 import b64encode
 from datetime import datetime, timezone
-import re
 import secrets
 import time
 
 from django.db import connections, transaction
 
-from drapo.jev import Decision
-from drapo.jev_screen import _still
-from drapo.registration import Unrecognized, clean
+from drapo.jev_screen import _gesture, _still
+from drapo.registration import Unrecognized, clean, title
 from drapo.stream import SessionGuard
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .jev_menu import point, read_menu
+from .menu_session import MenuSession, STEP_LIMIT, WAIT, _masked, device_action
 from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_events import banner_rows
-from .vmos_tiers import TIER_OFFSET, detail_rows, difficulty_rows
+from .vmos_tiers import detail_rows, difficulty_rows, without_prices
 from .vmos_panels import BUTTONS, download_point, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
@@ -49,33 +48,27 @@ def _blocked(image):
     return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414"))
 
 
-class VmosLabels(Labels):
-    def event_page(self, cue, context):
-        if cue != "collab":
-            return super().event_page(cue, context)
-        rows = [r for r in self.clear if 100 <= r["y"] < 254 and context and context in r["text"]]
-        return len(rows) == 1 and re.split(r"ダン[ジシ]ョン", rows[0]["text"])[-1].strip("・！!") == context
-
-
 def _event_labels(image, rows, cue):
-    """Read the event name, dates and costs independently of Jev's navigation decision."""
+    """Anchor the independent reads to the current labels, never a saved row number."""
     _no_fields(image)
-    labels = VmosLabels(image, rows)
+    labels = Labels(image, rows)
     if cue == "difficulty":
-        # A red cost can look like another valid number in a full-page read.
-        # Only a cross-checked local line can provide a playable cost.
-        rows = [r for r in rows if not (r["x"] > 265 and
-                any(abs(r["y"] - 333 - 115*i) < 8 for i in range(6)))]
-        labels = VmosLabels(image, rows)
-    read = {"event_list": banner_rows, "collab": detail_rows, "difficulty": difficulty_rows}[cue]
-    extra = read(image)
+        rows = without_prices(rows)
+        labels = Labels(image, rows)
+        extra = difficulty_rows(image, labels.clear)
+        for line in extra:
+            if title(line) and any(title(r) and title(r) != title(line) and abs(r["y"] - line["y"]) < 12
+                                   for r in labels.clear):
+                raise Unrecognized("難度名稱與局部讀數不符，沒有選擇關卡。")
+    else:
+        extra = (banner_rows if cue == "event_list" else detail_rows)(image)
     if not extra:
         return labels
     # Whole-page OCR can split the same label into several fragments. Keep
     # unrelated rows (including restrictions) and replace just the read lines.
     others = [r for r in rows if not any(abs(r["y"] - e["y"]) < 12 and
               r["x"] < e["x"] + e["w"] and r["x"] + r["w"] > e["x"] for e in extra)]
-    return VmosLabels(image, others + extra)
+    return Labels(image, others + extra)
 
 
 class StaleTap(Unrecognized):
@@ -88,10 +81,12 @@ class StaleTap(Unrecognized):
 
 class VmosVisit(CloudVisit):
     menu_max_age = MENU_MAX_AGE
-    tier_offset = TIER_OFFSET
     _home_frame = None
-    _reviewed = False
     _event_step = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.menu_session = MenuSession(clock=lambda: time.monotonic())
 
     async def __call__(self, phone, args, stop):
         budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
@@ -118,11 +113,14 @@ class VmosVisit(CloudVisit):
             self.check()
             if frame.seq != self.sequence:
                 raise Unrecognized("VMOS 畫面序號已改變，未送出點擊。")
-            age = time.monotonic() - frame.captured
+            now = time.monotonic()
+            age = now - frame.captured
             if age > max_age:
                 raise StaleTap(age, max_age)
             if not age >= 0:
                 raise Unrecognized("VMOS 畫面時間無效，未送出點擊。")
+            if self.menu_session.until is not None and now >= self.menu_session.until:
+                raise NavigationIncomplete("選單核對已逾時，沒有操作。")
             if until is not None and until <= datetime.now(timezone.utc):
                 raise Unrecognized("活動已結束，沒有點擊。")
 
@@ -133,6 +131,10 @@ class VmosVisit(CloudVisit):
         if type(seq) is not int or seq != frame.seq + 1:
             raise UnsafeMenu("未收到 VMOS 操作確認，沒有重送。")
         self.sequence = seq
+
+    def drag(self, frame, decision, *, max_age=MENU_MAX_AGE, until=None):
+        self._act(frame, _gesture(frame, decision.box, "scroll"), max_age, until)
+        self.pause(1.3)
 
     def tap(self, frame, point, *, max_age=8, until=None):
         if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
@@ -417,6 +419,8 @@ class VmosVisit(CloudVisit):
 
     def remember(self, frame):
         first = not self.images
+        self.menu_session.observed("home")
+        self.menu_session.progress()
         self._home_frame = frame
         self.images = [frame.image]
         self.at = stamp()
@@ -424,38 +428,62 @@ class VmosVisit(CloudVisit):
         if first:
             self.update("已核對 VMOS 專屬角色首頁。", phase="login")
 
-    def menu(self, frame, *, goal, options, phase="sync"):
-        """Decide one step on the latest owned game frame, without issuing any input."""
+    def _check_menu(self, frame):
         self.check()
         if frame.seq != self.sequence:
             raise NavigationIncomplete("選單畫面已改變，沒有操作。")
         if not self.identity or not self.identity.owns(frame.image):
+            self.menu_session.reset()
             raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
         if not keyboard_hidden(self.phone):
+            self.menu_session.reset()
             raise UnsafeMenu("未能確認鍵盤已關閉，沒有傳送畫面。")
+
+    def menu(self, frame, *, goal, options, phase="sync", rows=None, event=None):
+        """A recovered action only requests another observation from the same caller."""
+        self._check_menu(frame)
         log = getattr(getattr(self, "runner", None), "screen_log", None)
-        decision = read_menu(frame.image, goal=goal, options=options, last_action=self.last_action, screen_log=log)
+        session = self.menu_session
+        deadline = self.guard.begin + self.guard.seconds if isinstance(self.guard, SessionGuard) else None
+        decision = session.read(frame.image, goal=goal, options=options, seq=frame.seq, at=frame.captured,
+                                phase=phase, last_action=self.last_action, memory=getattr(self, "memory", None),
+                                screen_log=log, reader=read_menu, deadline=deadline, rows=rows, event=event)
         self.check()
         if decision.choice == "unknown":
-            from .vmos_unknown import consult
-            if not self._reviewed:
-                self._reviewed = True
-                advice = consult(self.phone, frame, self.identity, log, phase=phase, after_jev=True)
-                if advice == "wait":
-                    return Decision("wait", 1, 0, None)
-                if advice == "stop":
-                    raise UnsafeMenu("遊戲畫面需要核對，沒有操作。")
-            raise NavigationIncomplete("未能辨認目前遊戲選單，沒有操作。")
-        if decision.choice == "stop":
+            advice = session.review()
+            self.check()
+            if advice.choice != "wait":
+                fresh = self.capture()
+                self._check_menu(fresh)
+                action = session.ground(advice, fresh.image, seq=fresh.seq, at=fresh.captured)
+                if action:
+                    age = self.menu_max_age - (fresh.captured - frame.captured)
+                    self._act(fresh, device_action(action), age, session.expires_at)
+                    session.acknowledge(advice)
+                    self.last_action = advice.choice
+            return WAIT
+        if decision.choice == "stop" or decision.choice != "wait" and decision.choice not in options:
             raise UnsafeMenu("遊戲畫面需要核對，沒有操作。")
         if decision.choice != "wait":
-            self._reviewed = False
-            if log:
+            if phase == "menu":
+                session.observed(decision.choice)
+            elif phase == "home":
+                session.observed("home")
+            if log and not session.pending:
                 log.known()
         return decision
 
+    def _tap_menu(self, frame, decision):
+        fresh = self.capture()
+        self._check_menu(fresh)
+        _masked(fresh.image)
+        if not _still(frame.image, fresh.image, decision.box):
+            raise NavigationIncomplete("選單已變更，沒有繼續操作。")
+        self.tap(fresh, point(decision), max_age=self.menu_max_age - (fresh.captured - frame.captured))
+        self.menu_session.progress()
+
     def _ready(self, frame, goal, options, *, phase, timeout):
-        deadline = time.monotonic() + self.menu_max_age
+        deadline = time.monotonic() + STEP_LIMIT
         while time.monotonic() < deadline:
             if frame is None or time.monotonic() - frame.captured > self.menu_max_age:
                 frame = self.capture()
@@ -465,7 +493,7 @@ class VmosVisit(CloudVisit):
                 break
             if decision.choice != "wait":
                 return frame, decision
-            self.pause(min(1, remaining))
+            self.pause(min(1 + self.menu_session.duplicates // 3, 3, remaining))
             frame = None
         raise NavigationIncomplete(timeout)
 
@@ -482,7 +510,7 @@ class VmosVisit(CloudVisit):
             return
         self.rental.update()
         try:
-            self.tap(frame, point(decision), max_age=self.menu_max_age)
+            self._tap_menu(frame, decision)
         except StaleTap as exc:
             if log := getattr(getattr(self, "runner", None), "screen_log", None):
                 log.failure("return_home", "stale", elapsed_ms=exc.elapsed_ms)
@@ -505,7 +533,7 @@ class VmosVisit(CloudVisit):
             frame, "Open Special dungeons. Wait while the button is grey, disabled or loading.",
             {"special": ("The home lobby with the Special dungeon button enabled.", "the Special dungeon button")},
             phase="home", timeout="特別地下城按鈕仍未就緒，沒有點擊。")
-        self.tap(frame, point(decision), max_age=self.menu_max_age)
+        self._tap_menu(frame, decision)
         self.last_action = "special"
         self._event_step = ("home", "special", "event_list")
 

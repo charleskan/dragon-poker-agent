@@ -1,15 +1,15 @@
 """Local allowlist for the Japanese game. All positions use a 540 x 1200 viewport.
 
-The model has no action vocabulary. A local match requires labels, context,
-geometry and the user's selected quest. No generic OK, retry or shop action.
+An accepted proposal requires labels, context, geometry and the selected quest.
+No generic OK, retry or shop action.
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
 
 import cv2 as cv
-from drapo.discovery import candidate, entry_point, listing
-from drapo.registration import Unrecognized, clean, title
+from drapo.discovery import candidate, detail_controls, detail_header, listing
+from drapo.registration import DATE, Unrecognized, active_period, clean, title
 
 # Strict checks for the dedicated login/transfer flow only.
 UNSAFE = re.compile(
@@ -62,6 +62,13 @@ def patch(image, box):
     if x < 0 or y < 96 or y + h > 1150 or x + w > 540 or h > 130:
         raise Unrecognized("選單標籤超出允許區域。")
     return image[y:y+h, x:x+w]
+
+
+def label_box(row, pad=6):
+    """Keep the visible label itself for rechecking after the model returns."""
+    x, y = max(0, row["x"] - pad), max(96, row["y"] - pad)
+    return (x, y, min(540, row["x"] + row["w"] + pad) - x,
+            min(1150, row["y"] + row["h"] + pad) - y)
 
 
 @dataclass(frozen=True)
@@ -154,11 +161,21 @@ class Labels:
         if cue == "event_list":
             return bool(listing(self.clear, datetime.now(timezone.utc)))
         if cue == "collab" and context:
-            return sum(100 <= r["y"] < 254 and context in r["text"] for r in self.clear) == 1
+            return detail_header(self.clear, context) is not None
         if cue == "difficulty" and context:
-            return any(270 <= r["x"] <= 291 and 256 < r["y"] < 952
+            return any(96 <= r["y"] < 1080
                        and (name := title(r)) and name[0] == context for r in self.clear)
         return False
+
+    def period_matches(self, quest, selected):
+        """A tier can follow the acknowledged dated banner or show its own period."""
+        periods = [r["text"] for r in self.clear if DATE.search(r["text"])]
+        if not periods:
+            return selected
+        try:
+            return len(periods) == 1 and active_period(periods[0], datetime.now(timezone.utc)) == quest.until
+        except Unrecognized:
+            return False
 
     def navigation(self, cue, action, context=""):
         footer = self.find(r"ホーム|HOME", (0, 1081, 95, 65))
@@ -192,48 +209,65 @@ class Labels:
         items = listing(self.clear, datetime.now(timezone.utc))
         matches = [i for i in items if i["title"] == jp and i["until"] == until and candidate(items, i)]
         if len(matches) == 1:
-            y = matches[0]["y"]
-            if 180 <= y - 96 <= 920:
-                return Menu("event_list", "collab", (270, y - 96), ((90, y-112, 362, 93),
-                            (99, y-7, 342, 38)), ("collab",), context)
+            item = matches[0]
+            left, top, right, bottom = item["bounds"]
+            top = max(top, bottom-130)
+            target = ((left + right)//2, (top + bottom)//2)
+            return Menu("event_list", "collab", target, ((left, top, right-left, bottom-top),
+                        (left, item["y"]-7, right-left, 38)), ("collab", "difficulty"), context)
         try:
-            point = entry_point(self.image, self.clear, jp)
+            header, entrance = detail_controls(self.image, self.clear, jp)
         except Unrecognized:
             return None
-        return Menu("collab", "difficulty", point, ((62, 132, 405, 122),
-                    (84, point[1]-34, 372, 68)), ("difficulty",), context)
+        point = (entrance["x"] + entrance["w"]//2, entrance["y"] + entrance["h"]//2)
+        return Menu("collab", "difficulty", point, (label_box(header),
+                    (entrance["x"], point[1]-25, entrance["w"], 50)), ("difficulty",), context)
 
-    def price_text(self, quest, y):
-        return "".join(r["text"] for r in sorted(self.clear, key=lambda r: r["x"])
-                       if r["x"] > 265 and abs(r["y"] - y - 52) <= 8)
+    def stage_headings(self, quest):
+        return [r for r in self.clear if 106 <= r["y"] <= 1060 and
+                (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
 
-    def stage(self, quest, on_cost_change=None):
-        y = 264 + quest.row * 115 + (self.tier_offset if quest.event else 0)
-        matches = [r for r in self.clear if 267 <= r["x"] <= 297 and abs(r["y"] - y) <= 9 and
-                   (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
+    def stage(self, quest, on_cost_change=None, *, tier_reader=None):
+        """Use the current title to locate its price. A scanned row is never a VMOS locator."""
+        matches = self.stage_headings(quest)
         if len(matches) != 1:
             return None
-        price = re.fullmatch(r"STP最大([1-9][0-9]?)消費全3戦", self.price_text(quest, y), re.I)
-        if not price:
-            return None
-        observed = int(price[1])
+        row = matches[0]
+        if quest.event and tier_reader:
+            price = tier_reader(self, row)
+            if not price:
+                return None
+            observed = price["cost"]
+            boxes = (label_box(price), price["digits"])
+        else:
+            if quest.event and abs(row["y"] - (264 + quest.row * 115 + self.tier_offset)) > 9:
+                return None
+            line = sorted((r for r in self.clear if r["x"] >= row["x"] - 12
+                           and abs(r["y"] - row["y"] - 52) <= 8), key=lambda r: r["x"])
+            match = re.fullmatch(r"STP最大([1-9][0-9]?)消費全3戦", "".join(r["text"] for r in line), re.I)
+            if not match:
+                return None
+            observed = int(match[1])
+            boxes = tuple(label_box(r) for r in line)
         if observed != quest.stp:
             if on_cost_change:
                 on_cost_change(observed)
             return None
-        row = matches[0]
         return Menu(quest.steps[-2], "depart", (row["x"] + row["w"]//2, row["y"] + row["h"]//2),
-                    ((266, 177, 268, 57), (266, y-8, 270, 90)), ("depart",), quest.key)
+                    (label_box(row, 10), *boxes), ("depart",), quest.key)
 
     def departure(self, quest):
+        charges = [(r, int(cost)) for r in self.clear for cost in re.findall(r"STP最大([0-9]+)消費", r["text"], re.I)]
+        if any(cost != quest.stp for _, cost in charges):
+            return None
         cancel = self.find("キャンセル|戻る", (74, 628, 124, 68))
         deck = self.find("デッキ(?:確認|変更|選択)?", (209, 628, 127, 68))
         ok = self.find("OK", OK)
         titles = [r for r in self.clear if 138 <= r["y"] <= 166 and 75 < r["x"] < 270 and
                   (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
         if ok and cancel and deck and len(titles) == 1:
-            return Menu("depart", "confirm", ok, ((67, 127, 404, 61), (70, 626, 410, 70)),
-                        ("hand",), quest.key)
+            boxes = ((67, 127, 404, 61), (70, 626, 410, 70), *(label_box(r) for r, _ in charges))
+            return Menu("depart", "confirm", ok, boxes, ("hand",), quest.key)
 
     def play(self, quest, runs, victory, *, on_cost_change=None):
         context = quest.key

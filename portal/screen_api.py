@@ -7,11 +7,10 @@ from django.utils import timezone
 from .http import JPEG, Problem, api
 from .models import ScreenIncident
 from .pool_api import cloud
-from .screen_log import IMAGE_TTL, MAX_IMAGE_BYTES, normalize_phase, sanitize_decision
+from .screen_log import IMAGE_TTL, MAX_IMAGE_BYTES, normalize_phase, recent_decisions
 
 
 IMAGE_URL = "/api/admin/screen-incidents/image"
-MAX_DECISIONS = 50
 
 
 def _query(request, allowed):
@@ -39,13 +38,11 @@ def _has_image():
 
 
 def _item(row):
-    decisions = row["decisions"]
-    recent = decisions[-MAX_DECISIONS:] if isinstance(decisions, list) else []
     return dict(id=row["id"], job=str(row["job_id"]), tenant=str(row["job__tenant_id"]),
                 name=row["job__tenant__alias"] or row["job__tenant__name"],
                 phase=normalize_phase(row["phase"]), created=row["created"].isoformat(),
                 updated=row["updated"].isoformat(), attempts=row["attempts"],
-                decisions=[clean for entry in recent if (clean := sanitize_decision(entry))],
+                decisions=recent_decisions(row["decisions"]),
                 image=f'{IMAGE_URL}?id={row["id"]}' if row["has_image"] else None)
 
 

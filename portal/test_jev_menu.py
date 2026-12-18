@@ -1,13 +1,17 @@
 """Offline menu decisions through the real Jev question builder and response parser."""
+import base64
 import os
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 import requests
 
-from drapo.jev import Decision, MODEL
+from drapo.jev import Decision, MODEL, _image_url
 from .jev_menu import point, read_menu
+from .menu_session import MenuSession
 
 
 class MenuTests(TestCase):
@@ -24,8 +28,8 @@ class MenuTests(TestCase):
         self.log = Mock()
         self.log.counts = {}
 
-    def read(self, key, *, confidence=.96, probability=.97, valid=.96, box_confidence=.96,
-             bounds=(.3, .8, .5, .9), last_action=None):
+    def answer(self, key, *, confidence=.96, probability=.97, valid=.96, box_confidence=.96,
+               bounds=(.3, .8, .5, .9)):
         keys = {*self.options, "stop", "wait", "unknown"}
         scores = {k: probability if k == key else (1 - probability) / (len(keys) - 1) for k in keys}
         answers = {"choice": dict(type="choice", choice=key, probabilities=scores, confidence=confidence)}
@@ -35,8 +39,99 @@ class MenuTests(TestCase):
                 answers["target_" + key] = dict(type="box", confidence=box_confidence,
                                                box=dict(zip(("left", "top", "right", "bottom"), bounds)))
         self.send.return_value.json.return_value = dict(model=MODEL, answers=answers, usage={"input_tokens": 42})
-        return read_menu(self.image, goal="Inspect the main deck.", options=self.options,
-                         last_action=last_action, screen_log=self.log)
+
+    def read(self, key, *, last_action=None, hint="", history=(), timeout=4., **answers):
+        self.answer(key, **answers)
+        return read_menu(self.image, goal="Inspect the main deck.", options=self.options, screen_log=self.log,
+                         last_action=last_action, hint=hint, history=history, timeout=timeout)
+
+    def observation(self, seq, at, value, *, duplicates=0, span=0):
+        frame = np.zeros_like(self.image)
+        frame[100:-24] = value
+        return SimpleNamespace(seq=seq, at=at, image=frame, duplicates=duplicates, first_at=at-span)
+
+    def test_two_latest_frames_drive_active_questions_and_diagnostics(self):
+        history = [self.observation(10, 1, 25), self.observation(13, 2, 90, span=.75, duplicates=2),
+                   self.observation(14, 2.625, 120)]
+        hint = "cards -> deck"
+        self.assertEqual(self.read("cards", history=history, timeout=.8, hint=hint).choice, "cards")
+        self.assertEqual(self.send.call_args.kwargs["timeout"], .8)
+        self.assertEqual([c.args[0][500, 90, 0] for c in self.encode.call_args_list], [90, 120])
+        query = self.send.call_args.kwargs["json"]["questions"]
+        for question in query.values():
+            self.assertIn("latest screenshot", question["instructions"])
+        self.assertIn(hint, query["choice"]["instructions"])
+        self.assertIn("625 ms", query["choice"]["instructions"])
+        self.assertIn("1375 ms", query["choice"]["instructions"])
+        self.log.decision.assert_called_once()
+        entry = self.log.decision.call_args.kwargs
+        self.assertEqual(entry["frame_ids"], [13, 14])
+        self.assertEqual(entry["frame_ages_ms"], [625, 0])
+        self.assertEqual((entry["duplicates"], entry["span_ms"]), (2, 1375))
+        self.assertEqual((entry["action"], entry["outcome"], entry["called"]), ("cards", "proposed", True))
+        self.assertEqual((entry["input_tokens"], entry["cost"]), (42, None))
+
+    def test_unchanged_window_sends_one_current_frame_and_keeps_elapsed_time(self):
+        history = [self.observation(12, 3, 120, duplicates=3, span=1.5)]
+        self.assertEqual(self.read("wait", history=history).choice, "wait")
+        self.encode.assert_called_once()
+        item = self.log.decision.call_args.kwargs
+        self.assertEqual((item["frame_ids"], item["frame_ages_ms"]), ([12], [0]))
+        self.assertEqual((item["duplicates"], item["span_ms"], item["reason"]), (3, 1500, "not_ready"))
+
+    def test_special_replay_uses_distinct_fresh_captures_and_the_latest_button(self):
+        self.encode.side_effect = _image_url
+        session = MenuSession(clock=lambda: 4.)
+        self.options = {"special": ("Lobby with Special enabled.", "the Special button")}
+
+        def inspect(seq, at, key):
+            self.image[920:980, 200:340] = 185 if key == "special" else 65
+            self.answer(key, bounds=(.4, .77, .6, .81))
+            return session.read(self.image, goal="Open Special", options=self.options, seq=seq, at=at,
+                                screen_log=self.log, memory=None, rows=[])
+
+        self.assertEqual(inspect(10, 1., "wait").choice, "wait")
+        self.assertEqual(inspect(10, 1., "wait").choice, "wait")
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(inspect(11, 2., "wait").choice, "wait")
+        self.assertEqual(point(inspect(12, 3., "special")), (270, 948))
+        states = [call.kwargs["json"]["state"] for call in self.send.call_args_list]
+        self.assertEqual([len(state) for state in states], [2, 2, 4])
+        for part, expected in zip(states[-1][1::2], (65, 185)):
+            data = base64.b64decode(part["image_url"]["url"].split(",")[1])
+            image = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
+            self.assertAlmostEqual(image[945, 270].mean(), expected, delta=3)
+            self.assertFalse(image[55, 55].any() or image[-10, 270].any())
+        row = self.log.decision.call_args.kwargs
+        self.assertEqual((row["frame_ids"], row["frame_ages_ms"]), ([11, 12], [1000, 0]))
+        self.assertEqual((row["duplicates"], row["span_ms"]), (1, 2000))
+
+    def test_unmasked_or_sensitive_previous_is_never_sent(self):
+        frames = [self.observation(1, 1, 90), self.observation(2, 2, 120)]
+        frames[0].image[50, 70] = 200
+        self.assertEqual(self.read("cards", history=frames).choice, "stop")
+        frames[0].image[50, 70] = 0
+        frames[0].image[512:542, 95:441] = 255
+        self.assertEqual(self.read("cards", history=frames).choice, "stop")
+        self.send.assert_not_called()
+        self.assertFalse(self.log.decision.call_args.kwargs["called"])
+        self.assertNotIn("frame_ids", self.log.decision.call_args.kwargs)
+
+    def test_diagnostics_explain_why_a_proposal_was_rejected(self):
+        for reason, values in (("low_confidence", dict(confidence=.75)),
+                               ("low_probability", dict(probability=.7)),
+                               ("low_validity", dict(valid=.55)),
+                               ("low_box_confidence", dict(box_confidence=.4)),
+                               ("invalid_target", dict(bounds=(0, 0, 1, 1)))):
+            with self.subTest(reason):
+                self.assertEqual(self.read("cards", **values).choice, "unknown")
+                row = self.log.decision.call_args.kwargs
+                self.assertEqual((row["reason"], row["action"], row["outcome"]), (reason, "cards", "rejected"))
+
+    def test_late_response_cannot_authorize_a_button(self):
+        with patch("portal.jev_menu.monotonic", side_effect=[1, 1.8]):
+            self.assertEqual(self.read("cards", timeout=.5).choice, "unknown")
+        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "late")
 
     def test_one_masked_request_with_independent_presence_and_target_questions(self):
         self.log.game.hint.return_value = "deck -> home"
@@ -102,9 +197,11 @@ class MenuTests(TestCase):
         with patch.dict(os.environ, OPENROUTER_API_KEY=""):
             self.assertEqual(self.read("cards").choice, "unknown")
         self.assertFalse(self.log.counts)
+        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "unavailable")
         self.read("cards")
         self.send.side_effect = requests.Timeout()
         self.assertEqual(self.read("cards"), Decision("unknown", 0, 0, None))
+        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "model_timeout")
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.log.counts, {"jev": 2})
 

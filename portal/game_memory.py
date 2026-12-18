@@ -1,6 +1,7 @@
 """Shared VMOS knowledge. Read once per build, merge verified observations at job end."""
 from datetime import timedelta
 from hashlib import sha256
+import os
 
 from django.db import connection
 from django.db.models import Q
@@ -10,6 +11,10 @@ from .models import StageKnowledge, VisualTransition
 
 
 _migrated = False
+
+
+def hints_enabled():
+    return os.getenv("DRAPO_MENU_MEMORY") != "off"
 
 
 def ready():
@@ -34,13 +39,13 @@ def stage_key(quest):
 
 
 def menu_hints(version):
-    from .visual_memory import PAGES
+    from .visual_memory import PAGES, _MENU_ACTIONS
 
     pages = (PAGES.keys() | {"areas"}) - {"unknown"}
     rows = VisualTransition.active(None, version=version)
     destinations = {}
     for cue, action, target in rows.values_list("cue", "action", "successor").distinct():
-        if cue in pages and target in pages:
+        if action in _MENU_ACTIONS and cue in pages and target in pages:
             destinations.setdefault((cue, action), set()).add(target)
     hints = {}
     for (cue, action), choices in sorted(destinations.items()):
@@ -57,13 +62,14 @@ class GameMemory:
         self.version = memory.version
         self.hints = menu_hints(self.version)
         self.observation = None
+        self.flushed = False
         self.prior = None
         if self.version and memory.quest and not memory.quest.expired():
             self.prior = StageKnowledge.objects.filter(
                 game_version=self.version, stage=stage_key(memory.quest)).first()
 
     def hint(self, action):
-        return self.hints.get(action, "")
+        return self.hints.get(action, "") if hints_enabled() else ""
 
     def dispute(self, quest, observed):
         # One unexpected OCR reading can flag a conflict but cannot set a price.
@@ -79,7 +85,7 @@ class GameMemory:
     def flush(self, activities):
         from .cloud_vision import event_quests
 
-        if not self.version:
+        if not self.version or self.flushed:
             return
         # Count each stage at most once per job, even after repeated runs or scrolling.
         stages = {}
@@ -108,6 +114,7 @@ class GameMemory:
             else:
                 continue
             row.save()
+        self.flushed = True
 
 
 def finish_memory(runner, result):

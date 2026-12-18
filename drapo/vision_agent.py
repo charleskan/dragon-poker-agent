@@ -1,9 +1,18 @@
 """Worker vision-agent interface. Providers cannot receive a phone or execute an action."""
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from .jev import Decision, JevError
 
 MODEL = "google/gemini-4-neon"
+MENU_PAGES = ("menu", "home", "category", "event_list", "collab", "difficulty", "cards", "deck", "sp",
+              "everyone", "areas", "stage")
+
+
+@dataclass(frozen=True)
+class RecoveryDecision(Decision):
+    """A menu proposal still requires local grounding and a verified destination."""
+    expected: str = ""
 
 
 class VisionError(JevError):
@@ -26,6 +35,10 @@ class VisionAgent(Protocol):
         """Return one proposal from a masked screen. Empty actions permit only wait or stop."""
         ...
 
+    def recover(self, history, actions, *, goal, options, last_action, hint, phase, timeout) -> RecoveryDecision:
+        """Propose one reversible menu action using an ordered history of masked frames."""
+        ...
+
     def classify(self, crops, pages: dict[str, str]) -> str:
         """Return a page label from the supplied vocabulary, never a gesture."""
         ...
@@ -43,6 +56,10 @@ def configured() -> bool:
 
 def decide(image, actions, *, phase="unknown") -> Decision:
     return get_agent().decide(image, actions, phase=phase)
+
+
+def recover(history, actions, **context) -> RecoveryDecision:
+    return get_agent().recover(history, actions, **context)
 
 
 def check():

@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可協助判斷未知畫面是否需要等候或停止，以及辨認指定的公開登入提示。兩者都不能直接操作手機，共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
+所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可協助[恢復陌生選單](VMOS.md#未知選單)，以及辨認指定的公開登入提示。兩者都不能直接操作手機，共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -128,7 +128,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 VMOS 每次向 [Jev](../portal/jev_menu.py) 提供一個目標。Jev 判斷下一步並定位所需按鈕或捲動區。Worker 核對畫面和操作條件，另行讀取卡位、[活動資料](VMOS.md#掃描活動)、關卡及 STP。[選單記憶](../portal/visual_memory.py)可協助判讀，不能單獨授權操作。
 
-手機確認操作且預期頁面穩定顯示後，Worker 才會記下這一步。每個角色最多保留 128 筆，記憶表不存原圖、點擊座標或模型原文。若連續兩次確認到達的頁面與預期不同，便停用該筆記憶。逾時或看不清畫面不計。遊戲改版後須重新核對。滿 30 天未再核實便停用，滿 90 天或活動到期後，由下次啟動的 Worker 刪除。
+手機確認操作且預期頁面穩定顯示後，Worker 才會記下這一步。重遇陌生選單時，先按遊戲版本、角色、任務目標、活動期限及當前畫面篩選經驗，再按成功、失敗及核實時間排序。結果有衝突就另行判斷。若公告或分類入口曾經核實，可在本機重新定位並覆核按鈕，省去該次 Gemini 請求。每個角色最多保留 128 筆，記憶表不存原圖、點擊座標或模型原文。若連續兩次確認到達的頁面與預期不同，便停用該筆記憶。逾時或看不清畫面不計。遊戲改版後須重新核對。滿 30 天未再核實便停用，滿 90 天或活動到期後，由下次啟動的 Worker 刪除。
 
 只有已啟用且確認安裝相同遊戲版本的 VMOS 帳號可共享通用選單標籤。Worker 只向 Jev 提供與上次操作相關的標籤作參考，角色的視覺向量不共用。[關卡 STP 紀錄](VMOS.md#掃描活動)也按版本分開。Worker 在工作結束時寫入核實結果，共用機池亦適用，無須另設排程或增加模型及 API 呼叫。
 

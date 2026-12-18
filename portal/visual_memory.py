@@ -16,7 +16,9 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from drapo.registration import Unrecognized
+from .game_memory import hints_enabled, stage_key
 from .models import Tenant, VisualTransition
+from .vmos_observer import _ACTIONS
 
 LIMIT = 128
 # A hard ceiling on distinct, billable classifications within one session.
@@ -40,6 +42,9 @@ PAGES = {
     "level_energy": "level up with STP restoration",
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
+_MENU_ACTIONS = _ACTIONS | {"notice", "back", "category", "entrance", "event_list", "results", "teammates"}
+_DESTINATIONS = frozenset(("home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
+                           "areas", "stage", "menu", "category", "notice", "results", "teammates"))
 
 
 def classify(crops):
@@ -99,7 +104,19 @@ class _Update:
     successes: int = 0
     failures: int = 0
     vector: bytes = b""
+
+
+@dataclass
+class _History:
+    successes: int = 0
+    failures: int = 0
+    streak: int = 0
+    verified: datetime | None = None
     expires_at: datetime | None = None
+
+    def rank(self):
+        # A single success should not outrank a long, consistently verified route.
+        return (self.successes + 1) / (self.successes + self.failures + 2), self.verified
 
 
 def purge_expired(now=None):
@@ -126,21 +143,89 @@ class Memory:
             return
         self.version = version
         self.confirmed = {}
-        self.streak = {}
+        self.history = {}
+        self.outcomes = {}
         self.pending = None
         self.changes = {}
         self.session = {}
+        self.game = None
         from .game_memory import GameMemory, ready
 
         if not ready():
             return
-        if self.tenant.provider == "vmos" and self.quest:
+        if self.tenant.provider == "vmos":
             self.game = GameMemory(self)
+            if not version:
+                return
         rows = VisualTransition.active(self.tenant, version=version).order_by("-verified")[:LIMIT]
         for row in rows:
             key = (row.scope, row.cue, row.action, row.successor)
             self.confirmed[key] = bytes(row.vector)
-            self.streak[key] = row.consecutive_failures
+            self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
+                                         row.verified, row.expires_at)
+
+    def _context(self, goal, image):
+        # The existing unique key includes scope and cue. Give each build and
+        # objective a private scope, and each distinct source screen its own cue.
+        stage = stage_key(self.quest) if self.quest else ""
+        scope = sha256(f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
+                       + bytes(self.tenant.signature or b"")).hexdigest()
+        # Ignore the changing HUD. Compare each band independently so a dialog
+        # cannot be hidden by a large, unchanged background.
+        vector = embedding(np.split(image[96:1176], 4))
+        now = timezone.now()
+        keys = []
+        for key, saved in self.confirmed.items():
+            if key[0] != scope or (vector != saved and not similar(vector, saved)):
+                continue
+            entry = self.history[key]
+            if entry.verified > now - timedelta(days=30) and (not entry.expires_at or entry.expires_at > now):
+                keys.append(key)
+        return scope, vector, keys
+
+    def recommend(self, goal, image):
+        """Return one action label and its verified result. The caller must locate the target again."""
+        if not self.version or not self.confirmed or not hints_enabled():
+            return None
+        _, _, keys = self._context(goal, image)
+        if len({key[3] for key in keys}) != 1:
+            return None
+        best = max(keys, key=lambda key: self.history[key].rank())
+        return best[2], best[3]
+
+    def hint_for(self, goal, image):
+        step = self.recommend(goal, image)
+        if not step:
+            return ""
+        self.counts["memory"] = self.counts.get("memory", 0) + 1
+        return f"Similar verified menu: {step[0]} -> {step[1]}."
+
+    def learn(self, goal, image, action, successor, *, expires_at=None):
+        """The phone acknowledged the input and a fresh observation confirmed its destination."""
+        if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
+            return
+        if expires_at is None and self.quest:
+            expires_at = self.quest.until
+        if expires_at and expires_at <= timezone.now():
+            return
+        scope, vector, keys = self._context(goal, image)
+        if not any(vector):
+            return
+        cue = keys[0][1] if keys else sha256(vector).hexdigest()[:24]
+        key = (scope, cue, action, successor)
+        # Re-observing the same result on consecutive frames adds no evidence.
+        if not self.outcomes.get(key):
+            self.outcomes[key] = True
+            self._record(key, vector, expires_at)
+
+    def contradict(self, goal, image, action, successor):
+        """A stable, different destination disproved the expected successor."""
+        if self.version:
+            _, _, keys = self._context(goal, image)
+            for key in keys:
+                if key[2:] == (action, successor) and self.outcomes.get(key) is not False:
+                    self.outcomes[key] = False
+                    self._miss(key)
 
     def classify_menu(self, identity, context, crops):
         """Predict a page independently of the eventual action and local OCR result."""
@@ -215,33 +300,39 @@ class Memory:
 
     def _miss(self, key):
         self.changes.setdefault(key, _Update()).failures += 1
-        self.streak[key] += 1
-        if self.streak[key] >= 2:
+        entry = self.history[key]
+        entry.failures += 1
+        entry.streak += 1
+        if entry.streak >= 2:
             del self.confirmed[key]
             self.session.pop(key[0], None)
 
     def _record(self, key, vector, expires_at):
         change = self.changes.setdefault(key, _Update())
         change.successes += 1
-        change.vector, change.expires_at = vector, expires_at
+        change.vector = vector
+        entry = self.history.setdefault(key, _History())
+        entry.successes += 1
+        entry.verified, entry.expires_at = timezone.now(), expires_at
+        entry.streak = 0
         self.confirmed[key] = vector
-        self.streak[key] = 0
         self.counts["verified"] = self.counts.get("verified", 0) + 1
 
     def flush(self):
         from .game_memory import ready
 
-        if not self.changes or not ready():
+        if not self.changes or (self.tenant.provider == "vmos" and not self.version) or not ready():
             return
         with transaction.atomic():
             tenant = Tenant.objects.select_for_update().get(pk=self.tenant.pk)
             for key, change in self.changes.items():
                 scope, cue, action, nxt = key
+                entry = self.history[key]
                 lookup = dict(scope=scope, cue=cue, action=action, successor=nxt)
                 failures = F("failure_count") + change.failures
                 if change.successes:
-                    data = dict(vector=change.vector, expires_at=change.expires_at, game_version=self.version,
-                                consecutive_failures=self.streak[key])
+                    data = dict(vector=change.vector, expires_at=entry.expires_at, game_version=self.version,
+                                consecutive_failures=entry.streak)
                     tenant.transitions.update_or_create(
                         **lookup,
                         defaults=dict(data, success_count=F("success_count") + change.successes,
@@ -251,7 +342,7 @@ class Memory:
                 else:
                     # update() leaves auto_now untouched on failed observations.
                     tenant.transitions.filter(**lookup, game_version=self.version).update(
-                        failure_count=failures, consecutive_failures=self.streak[key])
+                        failure_count=failures, consecutive_failures=entry.streak)
             old = list(tenant.transitions.order_by("-verified").values_list("pk", flat=True)[LIMIT:])
             if old:
                 tenant.transitions.filter(pk__in=old).delete()
