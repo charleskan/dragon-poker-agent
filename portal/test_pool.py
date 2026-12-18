@@ -875,7 +875,7 @@ class PoolTest(TestCase):
         return job, incident
 
     def test_sync_stale_title_keeps_the_last_observation_without_another_capture(self):
-        job, incident = self.pre_home_failure([30, 90, 170], lambda im, cue: cue == "title")
+        job, incident = self.pre_home_failure([90, 170], lambda im, cue: cue == "title")
         self.assertIn("未送出點擊", job.detail["message"])
         self.assertEqual(incident.decisions[0]["reason"], "stale")
         self.assertGreater(incident.decisions[0]["elapsed_ms"], 8000)
@@ -907,6 +907,42 @@ class PoolTest(TestCase):
         self.assertEqual((job.result, job.detail["phase"]), ("incomplete", "paused"))
         self.assertIn(reason, job.detail["message"])
         self.assertTrue(self.t.pool["paused"])
+
+    def test_jev_home_with_disabled_special_keeps_the_verified_phone_and_prior_events(self):
+        from threading import Event
+        from .test_vmos_navigation import Phone, decision, screen
+
+        self.link(self.t)
+        self.t.activities = self.event_list()
+        self.t.save(update_fields=["activities"])
+        previous = self.t.activities
+
+        def scan(args):
+            visit = args.inspect_account
+            visit.guard, visit.sequence, visit.phone = Event(), None, Phone(screen())
+            visit.identity = Mock()
+            visit.identity.owns.return_value = True
+            visit.read = Mock(return_value={})
+            now = time.monotonic()
+
+            def pause(seconds):
+                nonlocal now
+                if seconds == 1:
+                    now += visit.menu_max_age
+
+            visit.pause = pause
+            with (patch("portal.vmos_visit.time", monotonic=lambda: now),
+                  patch("portal.vmos_visit.read_menu", side_effect=[decision("home"), decision("wait")])):
+                result = visit.session()
+            self.assertFalse(visit.phone.actions)
+            return result
+
+        job = self.offline_task("events", scan)
+        self.assertEqual(job.result, "incomplete")
+        self.assertIn("特別地下城按鈕仍未就緒，沒有點擊。", job.detail["message"])
+        self.assertEqual(self.t.activities, previous)
+        self.assertFalse(self.t.pool["paused"])
+        self.assertEqual(job.screen_incidents.get().decisions[0]["reason"], "timeout")
 
     def test_clean_menu_failure_ends_only_the_task_and_next_request_reuses_phone(self):
         from .vmos_route import NavigationIncomplete

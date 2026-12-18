@@ -121,7 +121,7 @@ def _log(job):
                                source=_choice(route.get("source"), {"local", "memory", "vision", "verified"}),
                                motion=_choice(route.get("motion"), {"new", "moving", "steady"}),
                                **_counts(route, ("frames", "span", "epoch", "dropped")))
-    result["routes"] = _counts(data.get("routes"), ("local", "recovery", "memory", "vision", "verified"))
+    result["routes"] = _counts(data.get("routes"), ("local", "recovery", "memory", "vision", "jev", "verified"))
     return result
 
 

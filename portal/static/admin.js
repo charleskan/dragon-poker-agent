@@ -108,11 +108,13 @@ function phoneStatus(t){
 }
 function routeInfo(j){
   const r=j.route
-  if(!r)return ''
+  const jev=store.cloud&&j.routes?.jev!=null?`<span>Jev 選單 ${number(j.routes.jev)} 次</span>`:''
+  if(!r)return jev?`<div class="route-info">${jev}</div>`:''
   const names={login:'登入',lobby:'角色首頁',events:'活動與選關',inventory:'卡組與 SP',results:'結算',battle:'對局',loading:'載入中',recovery:'重新觀察'}
   const source=r.source==='local'?(r.handler==='battle'?'OpenCV · Poker Engine':store.cloud?'Worker 畫面核對':'本機畫面辨認'):r.source?.startsWith('systemone')?'System One（舊紀錄）':r.source==='disagreement'?'判斷不一致':'本機視覺規則'
   return `<div class="route-info"><b>${e(names[r.handler]||'待確認')}</b><span>${source}</span>${r.frames?`<span>連續 ${number(r.frames)} 幀 · ${number(r.span)} ms</span>`:''}
     ${j.routes?.recovery?`<span>重新觀察 ${number(j.routes.recovery)} 次</span>`:''}
+    ${jev}
     ${store.cloud?`<span>記憶命中 ${number(j.routes?.memory||0)} 次 · Gemini ${number(j.routes?.vision||0)} 次</span>`:''}
     ${j.routes?.codex?`<span>Codex ${number(j.routes.codex)} 次 · 操作回覆 ${number(j.routes.agentInputs||0)} 次</span>${isAdmin()?button('recoveries','查看決策','book','quiet',pick('job',j.job)):''}`:''}</div>`
 }

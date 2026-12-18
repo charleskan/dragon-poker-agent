@@ -16,7 +16,6 @@ from .vmos_visit import _event_labels
 class EventReader(SimpleTestCase):
     def setUp(self):
         self.image = np.zeros((1200, 540, 3), np.uint8)
-        self.footer = self.enterContext(patch("portal.vmos_visit._event_footer", return_value=True))
         self.now = datetime.now(JST)
         self.period = f"{self.now-timedelta(days=1):%m/%d%H:%M}~{self.now+timedelta(days=1):%m/%d%H:%M}まで!"
 
@@ -51,7 +50,6 @@ class EventReader(SimpleTestCase):
                         "竜石を1個消費しますか", "竜石を1個使ってSTPを回復", "竜石で回復"):
             with self.assertRaises(UnsafeMenu):
                 _event_labels(self.image, [text(message, 85, 320)], "event_list")
-        self.footer.return_value = False
         rows = [text("@", 53, 720), dict(text("購入", 10, 500), confidence=.1)]
         self.assertEqual(_event_labels(self.image, rows, "event_list").clear, rows[:1])
         for words in (("購入", "しますか"), ("パス", "ワード"), ("機種", "変更")):

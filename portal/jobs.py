@@ -432,6 +432,9 @@ class Runner(Panel):
             if t.provider == "vmos" and settings.CLOUD:
                 from .screen_log import ScreenLog
                 self.screen_log = args.screen_log = ScreenLog(self.job_id, self.execution)
+                self.screen_log.counts = self.router.counts
+                if self.current is not None:
+                    self.current["routes"] = self.router.counts
             args.phone_label = t.label
             args.quest = key
             args.quest_entry = self.quests[key]

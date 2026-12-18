@@ -82,7 +82,7 @@ class MCPDiagnostics(TransactionTestCase):
             done=True, verified="PRIVATE", events=[None, {"t": 0, "text": "正在核對活動清單"},
                                                    {"t": "PRIVATE", "tone": "PRIVATE", "text": "PRIVATE"}],
             route={"cue": "event_list", "handler": "events", "motion": "PRIVATE", "frames": 2, "secret": "PRIVATE"},
-            routes={"vision": 1, "memory": 2, "verified": 0, "local": 4, "recovery": 0, "other": "PRIVATE"})
+            routes={"vision": 1, "jev": 3, "memory": 2, "verified": 0, "local": 4, "recovery": 0, "other": "PRIVATE"})
         self.job.save()
         ScreenIncident.objects.filter(pk=self.incident.pk).update(
             phase="PRIVATE", decisions=[None, {"model": "PRIVATE", "action": "stop", "outcome": "rejected",
@@ -91,7 +91,7 @@ class MCPDiagnostics(TransactionTestCase):
         self.assertEqual((data["scanStage"], data["scanPartial"], data["activityCount"], data["tierCount"]),
                          ("event_list", True, 2, 3))
         self.assertEqual((data["route"]["cue"], data["route"]["frames"]), ("event_list", 2))
-        self.assertEqual(data["routes"], dict(vision=1, memory=2, verified=0, local=4, recovery=0))
+        self.assertEqual(data["routes"], dict(vision=1, jev=3, memory=2, verified=0, local=4, recovery=0))
         self.assertIsNone(data["message"])
         self.assertIsNone(data["id"])
         self.assertNotIn("done", data)

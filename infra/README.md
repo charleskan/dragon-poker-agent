@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。遇到[未知選單](VMOS.md#未知選單)，Worker 先在本機檢查，安全時才將遮罩後的畫面按時間順序交給 Jev 1.16，仍然未知才請 Gemini 4 Neon 判讀。兩者都不能直接操作手機。Gemini 亦可協助選單分類及辨認指定的公開登入提示。兩者共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
+所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可協助判斷未知畫面是否需要等候或停止，以及辨認指定的公開登入提示。兩者都不能直接操作手機，共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -104,9 +104,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 選單如何學習
 
-[VMOS 活動掃描](VMOS.md#掃描活動)在本機連續兩次核對同一角色、活動和入口後，直接按該頁的安全位置。已核對的頁面略過下述選單分類，無須再取得外部模型同意。
-
-其餘選單先按角色、情境和遊戲版本比對[選單標籤的視覺特徵](../portal/visual_memory.py)。沒有匹配時才請 Gemini 4 Neon 分類。Worker 仍會核對最新畫面、按鈕、角色、關卡、有效期及 STP。
+VMOS 每次向 [Jev](../portal/jev_menu.py) 提供一個目標。Jev 判斷下一步並定位所需按鈕或捲動區。Worker 核對畫面和操作條件，另行讀取卡位、[活動資料](VMOS.md#掃描活動)、關卡及 STP。[選單記憶](../portal/visual_memory.py)可協助判讀，不能單獨授權操作。
 
 手機確認操作且預期頁面穩定顯示後，Worker 才會記下這一步。每個角色最多保留 128 筆，記憶表不存原圖、點擊座標或模型原文。若連續兩次確認到達的頁面與預期不同，便停用該筆記憶。逾時或看不清畫面不計。遊戲改版後須重新核對。滿 30 天未再核實便停用，滿 90 天或活動到期後，由下次啟動的 Worker 刪除。
 
@@ -116,7 +114,7 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 費用與提醒
 
-- Jev 和 Gemini 的未知畫面判讀、Gemini 選單分類及登入提示判讀均按 OpenRouter 實際用量收費。等待過場和重新判讀也可能產生請求。選單分類每次工作最多呼叫 24 次，已核對的記憶可重用。離線試跑不呼叫模型。
+- Jev 的選單導航、未知畫面判讀和 Gemini 的輔助判讀均按 OpenRouter 實際用量收費。每步導航、過場及重新判讀都可能產生請求。離線試跑不呼叫模型。
 - [Cloud Run](https://cloud.google.com/run/pricing) Web 最低為零實例。Worker 執行期間使用 2 vCPU、4 GiB，等待或掃描期間也計時。網絡、跨區資料傳輸和日誌可能另計。
 - [Neon Free](https://neon.com/pricing) 選用[新加坡](https://neon.com/docs/introduction/regions)，預設固定 0.25 CU。活躍工作會定期存取資料庫。前景分頁會保持 SSE 連線，可能延長 Web 和資料庫的活躍時間。頁面切到背景時會斷開連線，返回時重新同步。
 - [Artifact Registry](https://cloud.google.com/artifact-registry/pricing) 會累積不同版本的映像。[Secret Manager](https://cloud.google.com/secret-manager/pricing) 按有效版本及操作計算，[Cloud Storage](https://cloud.google.com/storage/pricing) 保存 state 版本。免費額度可能在同一帳單帳戶共用。GitHub Actions、Clousd 和 Neon 的費用分開計算。

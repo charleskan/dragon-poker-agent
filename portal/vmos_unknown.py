@@ -17,6 +17,10 @@ from .vmos_panels import seen
 def game_visible(phone):
     """Check foreground and keyboard without requesting another screenshot."""
     phone.check_game()
+    return keyboard_hidden(phone)
+
+
+def keyboard_hidden(phone):
     shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
     return bool(shown) and all(value == b"false" for value in shown)
 
@@ -42,10 +46,11 @@ def _public_content(image):
     return safe
 
 
-def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, elapsed_ms=0, last_action=None):
+def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, elapsed_ms=0, last_action=None,
+            after_jev=False):
     """Classify a short observation window. A wait can only request fresh local frames."""
     if screen_log is None:
-        return "stop"
+        return "unknown" if after_jev else "stop"
     safe = prior = None
     try:
         if (frame.package == PACKAGE and identity and phase not in ("login", "transfer", "download")
@@ -85,7 +90,7 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
     except JevError as exc:
         screen_log.decision(model=MODEL, action="stop", outcome="failed", reason=getattr(exc, "reason", "invalid"),
                             called=getattr(exc, "called", True), elapsed_ms=round(1000*(monotonic()-began)))
-        return "unknown" if previous is not None else "stop"
+        return "unknown" if previous is not None or after_jev else "stop"
     wait = decision.choice == "wait" and decision.box is None
     screen_log.decision(model=MODEL, action="wait" if wait else "stop", outcome="waiting" if wait else "stopped",
                         reason="" if wait else "risk", confidence=decision.confidence, elapsed_ms=decision.elapsed_ms)

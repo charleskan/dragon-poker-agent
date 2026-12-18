@@ -320,6 +320,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             skills.set_equipped(args.equipped)
     route=getattr(args,'calibrated',None) or Route(args.route)
     learning=getattr(args,'visual_route',None)
+    jev_menus = getattr(learning, 'jev_menus', False)
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
@@ -362,6 +363,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         nonlocal failure
         failure = reason
         event(device=phone.name, stopped=reason)
+
+    def verify_probe():
+        require_foreground(phone, screen_log)
+        if jev_menus:
+            from portal.vmos_unknown import keyboard_hidden
+            if not keyboard_hidden(phone):
+                raise RuntimeError('Cannot verify a closed keyboard')
 
     pending=None
     watching=None
@@ -476,6 +484,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 first_miss = outcome_sample = previous_menu = None
             if learning and window.items:
                 sample = window.items[-1]
+                review_rewards = False
                 if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
                     learning.observed(sample.cue)
                     if screen_log is not None:
@@ -486,6 +495,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         outcome_task.cancel()
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
+                        if learning.outcome_label == 'rewards':
+                            # A possible missed CLEAR only permits a results probe.
+                            # The stream still checks the fresh rewards before Next.
+                            review_rewards = runs.started == runs.finished + 1 and confirmed > cards_at_departure
+                            learning.outcome_label = None
                         if not learning.outcome_label and first_miss is None:
                             first_miss = outcome_sample
                         if getattr(args, "pool_guard", False) and learning.outcome_label=="session_conflict":
@@ -501,16 +515,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         first_miss = previous_menu = None
                     elif at - first_miss.at > 10:
                         previous_menu = None
-                if not board and not page and marker<.58 and learning.ready(window,time.monotonic(),runs):
+                if not board and not page and marker<.58 and (review_rewards or learning.ready(window,time.monotonic(),runs)):
                     can_consult = (screen_log is not None and not consulted and sample.cue == 'unknown'
                                    and frame.package == PACKAGE and (frame.width, frame.height) == (1080, 2400)
                                    and runs.home_verified and not runs.permit and not pending and not watching
                                    and not outcome_task and not learning.outcome_label)
-                    if (can_consult and first_miss is not None and at - first_miss.at >= 5
+                    if (not review_rewards and can_consult and first_miss is not None and at - first_miss.at >= 5
                             and identity.owns(frame.image)):
                         consult_phase = ('results' if victory or runs.returning else
                                          'battle' if runs.in_battle else 'menu')
-                    elif runs.in_battle and not victory:
+                    elif runs.in_battle and not victory and not review_rewards:
                         if not outcome_task and not learning.outcome_label:
                             if screen_log is not None and not consulted:
                                 outcome_sample = sample
@@ -518,9 +532,24 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     else:
                         def cancelled_probe():
                             return stop.is_set() or finished() or time.monotonic()>=deadline
-                        await asyncio.to_thread(learning.probe,frame,runs,victory,
-                                                lambda: require_foreground(phone,screen_log),cancelled_probe)
-                        if screen_log is not None and not consulted:
+                        answer = await asyncio.to_thread(learning.probe, frame, runs, victory or review_rewards,
+                                                         verify_probe, cancelled_probe)
+                        if jev_menus:
+                            first_miss = previous_menu = None
+                            if answer == 'unknown' and not cancelled_probe():
+                                # No history here. Jev has already assessed this frame.
+                                from portal.vmos_route import NavigationIncomplete
+                                from portal.vmos_unknown import consult
+                                phase = _failure_phase(runs, None, cue, victory or review_rewards)
+                                advice = 'unknown' if consulted else await asyncio.to_thread(
+                                    consult, phone, frame, identity, screen_log, phase=phase, after_jev=True)
+                                consulted = True
+                                if advice == 'unknown':
+                                    raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
+                                if advice != 'wait':
+                                    fail('unknown_screen')
+                                    break
+                        elif screen_log is not None and not consulted:
                             if getattr(learning, 'candidate', None):
                                 first_miss = previous_menu = None
                             elif first_miss is None:

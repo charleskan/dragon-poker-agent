@@ -141,15 +141,15 @@ class VisitTests(SimpleTestCase):
                                                             outcome="rejected", called=False)
 
     def test_daily_login_dismisses_notice_only_then_requires_identity(self):
-        self.screens("unknown", "unknown", "unknown", "unknown", "home")
+        self.screens("unknown", "unknown", "unknown", "home")
         self.v.runner.vmos_download = False
         self.lease["download_sent"] = True
-        self.v.return_from_menu = Mock(return_value=None)
-        self.v.home_pair = Mock(side_effect=Unrecognized("different identity"))
+        self.v.identity = Mock()
+        self.v.identity.owns.return_value = False
         self.decide.side_effect = lambda v, f, **kw: Proposal("notice", v.capture(), (413, 424))
-        with self.assertRaisesRegex(Unrecognized, "different identity"):
+        with self.assertRaisesRegex(Unrecognized, "角色畫面與原有登記不符"):
             self.v.login()
-        self.assertEqual(self.inputs, [(4, dict(op="tap", x=826, y=848))])
+        self.assertEqual(self.inputs, [(3, dict(op="tap", x=826, y=848))])
         self.assertFalse(self.v.images)
 
     def test_cancelled_stale_and_rejected_model_responses_cannot_tap(self):

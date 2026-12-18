@@ -6,7 +6,6 @@ import cv2 as cv
 
 from drapo.device import Frame, PACKAGE
 from drapo.registration import Unrecognized
-from drapo.window import FrameWindow
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
@@ -55,9 +54,9 @@ def readings(image):
 class V08Snapshot(Snapshot):
     def merge(self, profile):
         if self.home:
+            # Snapshot only stores an owned lobby on a confirmed dungeon or Special step.
             image, at = self.home
-            if self.identity.owns(image) and seen(normalize(image), "home"):
-                profile = record(profile, readings(image), "device", at)
+            profile = record(profile, readings(image), "device", at)
         if self.latest and (not self.home or self.latest[0] is not self.home[0]):
             image, at, name = self.latest
             value = fraction(image)
@@ -107,11 +106,23 @@ class V08Route(CloudRoute):
     labels = _V08Labels
 
     def prepare(self, phone, report, stop, *, snapshot=None):
-        from .vmos_unknown import consult
-        from .vmos_visit import HOME, event_menu
+        from drapo.jev_prompts import _CONDITIONS
+        from drapo.jev_screen import _gesture
+        from .jev_menu import point, read_menu
+        from .menus import UnsafeMenu
+        from .vmos_unknown import consult, keyboard_hidden
 
         deadline = time.monotonic() + 100
-        window = FrameWindow.menu(max_age=MENU_MAX_AGE)
+        goal = "Reach the ordinary dungeon's 旅立ちエリア stage list for はじまりの草原 without selecting a stage."
+        options = {key: _CONDITIONS[key] for key in ("dungeon", "everyone", "area", "scroll")}
+        # Only recognize the list here. The stream verifies STP and controls departure.
+        options["stage"] = ("旅立ちエリア stage selection showing 冒険をはじマローン！ and STP costs", None)
+        home = "the Home button in the bottom navigation bar"
+        events = {
+            "event_list": ("Special dungeon event banner list with Home available", home),
+            "collab": ("Special event details with a dungeon entrance and Home available", home),
+            "difficulty": ("Special event difficulty list with Home available", home),
+        }
 
         def check_frame(start):
             now = time.monotonic()
@@ -120,76 +131,66 @@ class V08Route(CloudRoute):
             return now
 
         game = getattr(self.screen_log, "game", None)
-        last_cue = last_action = previous_list = prior_list = unknown = None
-        waited = returning = False
+        last_cue = last_action = prior_list = seq = None
+        waited = False
         transition_until = 0
         sent = set()
         scrolls = 0
         while not stop.is_set() and time.monotonic() < deadline:
             start = time.monotonic()
             frame = phone.observe()
-            received = time.monotonic()
+            received = check_frame(start)
             if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
-                    or type(frame.seq) is not int or frame.seq <= 0):
+                    or type(frame.seq) is not int or frame.seq <= 0
+                    or seq is not None and frame.seq != seq + 1):
                 raise Unrecognized("未能核對目前遊戲畫面，沒有出發。")
+            seq = frame.seq
             im = normalize(frame.image)
-            page = identify(im)
-            # Let the outgoing page disappear. Never replay its tap.
-            if not page and received < transition_until:
-                window.reset()
-                stop.wait(.6)
-                continue
             if not self.identity or not self.identity.owns(im):
                 raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
-            event_cue = event_menu(im) if not page and not sent else None
-            if event_cue:
-                x, y = HOME
-                page = "home", dict(op="tap", x=2*x, y=2*y)
-            name, action = page or ("unknown", {})
-            if (window.items and frame.seq != window.last_sequence + 1
-                    or not window.push(im, at=start, received=received, number=frame.seq, sequence=frame.seq,
-                                       cue=name, key=(event_cue, *sorted(action.items())))):
-                raise Unrecognized("遊戲畫面已中斷，沒有出發。")
+            if not keyboard_hidden(phone):
+                raise UnsafeMenu("未能確認鍵盤已關閉，沒有傳送畫面。")
+            check_frame(start)
+            choices = options if sent else options | events
+            decision = read_menu(im, goal=goal, options=choices, last_action=last_action, screen_log=self.screen_log)
             now = check_frame(start)
-            if not page:
+            choice = decision.choice
+            if choice == "wait":
+                stop.wait(1)
+                continue
+            if choice == "unknown":
                 if waited:
                     raise NavigationIncomplete("重新觀察後仍未辨認普通地下城選單，沒有出發。")
+                # No previous frame: consult goes directly to passive Gemini advice.
                 current = Frame(im, frame.package, frame.width, frame.height, frame.seq, start, received)
-                if unknown is None or len(window.tail()) < 2:
-                    unknown = current
-                    stop.wait(.6)
-                    continue
-                decision = consult(phone, current, self.identity, self.screen_log, phase="menu",
-                                   previous=unknown.image, elapsed_ms=round(1000 * (start - unknown.captured)),
-                                   last_action=last_action)
-                if decision == "unknown":
+                advice = consult(phone, current, self.identity, self.screen_log, phase="menu", after_jev=True)
+                check_frame(start)
+                if advice == "unknown":
                     raise NavigationIncomplete("未能辨認普通地下城選單，沒有出發。")
-                if decision != "wait" or stop.is_set() or time.monotonic() >= deadline:
+                if advice != "wait":
                     raise Unrecognized("未能安全核對普通地下城選單，沒有出發。")
                 waited = True
-                unknown = None
-                window.reset(time.monotonic())
                 stop.wait(3)
                 continue
-            unknown = None
+            if choice not in choices:
+                raise UnsafeMenu("未能安全核對普通地下城選單，沒有出發。")
             waited = False
             if self.screen_log:
                 self.screen_log.known()
-            if returning and name != "dungeon":
+            name = "home" if choice in events else choice
+            cue = choice if name == "home" else _MENU[name]
+            if last_action == "home" and name != "dungeon":
                 raise Unrecognized("尚未確認返回角色首頁，沒有出發。")
-            listing = im[190:1080, 268:490]
-            unchanged = prior_list is not None and cv.absdiff(prior_list, listing).mean() < 3
-            if now < transition_until and (name in sent and name != "scroll" or name == "scroll" and unchanged):
-                window.reset()
-                stop.wait(.6)
-                continue
-            if (not window.stable(now) or name in ("area", "scroll") and
-                    (previous_list is None or cv.absdiff(previous_list, listing).mean() >= 3)):
-                previous_list = listing.copy() if name in ("area", "scroll") else None
-                stop.wait(.5)
-                continue
-            # Learn only after an acknowledged gesture and a fresh, stable destination.
-            cue = event_cue or _MENU[name]
+            unchanged = False
+            if last_action == "scroll":
+                region, listing = prior_list
+                unchanged = cv.absdiff(listing, im[region]).mean() < 3
+            if name in sent and (name != "scroll" or unchanged):
+                if now < transition_until:
+                    stop.wait(.6)
+                    continue
+                raise NavigationIncomplete("選單未切換，沒有重送操作。")
+            # Learn only from an acknowledged gesture and a fresh, recognized destination.
             if game and last_action:
                 if cue == _DESTINATION[last_action] and (last_action != "scroll" or not unchanged):
                     game.record(last_cue, last_action, cue)
@@ -199,20 +200,25 @@ class V08Route(CloudRoute):
                 report("已核對初始草原，正在確認體力和 9 STP 費用。")
                 return
             if name == "scroll":
-                if "area" in sent or scrolls >= 6 or unchanged:
+                if "area" in sent or scrolls >= 6:
                     raise NavigationIncomplete("普通地下城清單未找到旅立ちエリア，沒有出發。")
-                prior_list = listing.copy()
+                box = decision.box
+                action = _gesture(frame, box, "scroll")
+                region = (slice(round(1200 * box.top), round(1200 * box.bottom)),
+                          slice(round(540 * box.left), round(540 * box.right)))
+                prior_list = region, im[region].copy()
                 scrolls += 1
                 report("正在普通地下城清單尋找一星旅立ちエリア。")
-            elif name in sent:
-                raise NavigationIncomplete("選單未切換，沒有重送操作。")
-            sent.add(name)
-            # Android rechecks the device and foreground under the input lock.
+            else:
+                x, y = point(decision)
+                action = dict(op="tap", x=2*x, y=2*y)
+            # Android checks the sequence, bounds and foreground under the input lock.
             reply = phone.act(action, frame=frame, before_input=partial(check_frame, start))
             seq = reply.get("seq") if isinstance(reply, dict) else None
             if type(seq) is not int or seq != frame.seq + 1:
                 raise Unrecognized("沒有收到手機操作確認，沒有重送。")
-            last_cue, last_action, returning = cue, name, name == "home"
+            sent.add(name)
+            last_cue, last_action = cue, name
             if name == "dungeon" and snapshot is not None:
                 snapshot(name, frame.image)
             if name != "scroll":
@@ -220,34 +226,22 @@ class V08Route(CloudRoute):
                         "dungeon": "已進入普通地下城，等候冒險選單。",
                         "everyone": "已選擇一起冒險，等候區域清單。",
                         "area": "已選擇一星旅立ちエリア，等候初始草原。"}[name])
-            window.reset(time.monotonic())
             transition_until = time.monotonic() + 14
             stop.wait(3)
         raise Unrecognized("已停止或未能核對初始草原，沒有出發。")
 
-    def ready(self, window, now, runs):
-        # During the grassland departure animation the HUD can be read as
-        # unrelated text. No general OCR fallback may propose a confirmation.
-        # Wait for a known departure panel in match(), or stop at the idle limit.
-        if self.quest.key == "grass" and runs.permit:
-            return False
-        return super().ready(window, now, runs)
+    jev_menus = True
 
-    def match(self, frame):
-        if frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400):
-            return None
-        if self.quest.key == "grass" and self.identity and self.identity.owns(frame.image):
-            im = normalize(frame.image)
-            if seen(im, "depart_414"):
-                return "depart", dict(op="tap", x=820, y=1337)
-            if seen(im, "depart"):
-                return "depart", dict(op="tap", x=820, y=1353)
-            if seen(im, "results"):
-                return "results", dict(op="tap", x=538, y=2258)
-            page = identify(im)
-            if page and page[0] != "scroll":
-                return page
-        return super().match(frame)
+    def probe(self, frame, runs, victory, verify, cancelled):
+        from .vmos_play_menu import probe
+        return probe(self, frame, runs, victory, verify, cancelled)
+
+    def read_outcome(self, frame):
+        # The background reader can flag a missed CLEAR. Only a subsequent
+        # Jev menu proposal and a fresh local reward check can advance it.
+        if self.reward_clear(frame):
+            return "rewards"
+        return super().read_outcome(frame)
 
     def outcome(self, frame):
         if frame.package == PACKAGE and seen(normalize(frame.image), "clear"):
@@ -272,7 +266,5 @@ class V08Route(CloudRoute):
         return diff.mean() < 7 and diff.max() < 70
 
     def cost_ok(self, page, frame, balance=None):
-        if self.quest.key != "grass":
-            return super().cost_ok(page, frame, balance)
-        return bool(page and page[0] == "stage" and balance and balance[0] >= self.quest.stp == 9
-                    and seen(normalize(frame.image), "stage") and self.match(frame) == page)
+        return bool((self.quest.key != "grass" or self.quest.stp == 9)
+                    and super().cost_ok(page, frame, balance))

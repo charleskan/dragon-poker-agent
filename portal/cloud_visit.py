@@ -11,7 +11,7 @@ from drapo.stream import SessionGuard, require_foreground
 from .cloud_vision import current, event_key, inspect, scene
 from .game import active_tab, deck_data, deck_offset, header, sp_data, stamp
 from .identity import Identity, NAME, tag
-from .menus import Labels, UnsafeMenu, protected_game
+from .menus import Labels, UnsafeMenu
 from .sync import Visit
 
 
@@ -144,63 +144,11 @@ class CloudVisit(Visit):
         if log := getattr(getattr(self, "runner", None), "screen_log", None):
             log.failure(getattr(self, "scan_stage", "events"), reason)
 
-    def _menu_preview(self, frame):
-        """Identify an owned game menu before deciding how to end an interrupted visit."""
-        from drapo.device import PACKAGE
-        from .vmos_unknown import game_visible
-        from .vmos_visit import _event_footer
-        try:
-            if (frame.package != PACKAGE or frame.seq != self.sequence or not self.identity.owns(frame.image)
-                    or not _event_footer(frame.image)):
-                return None
-            if protected_game(recognize(frame.image)):
-                return None
-            return frame.image if game_visible(self.phone) else None
-        except Exception:
-            return None
-
     def _read_menu(self, phase, read):
-        """Retry only a local read. Never replay a gesture or accept a model target."""
-        log = getattr(getattr(self, "runner", None), "screen_log", None)
-        if log is not None:
-            from .vmos_visit import VmosVisit
-            if not isinstance(self, VmosVisit):
-                log = None
-        previous = None
-        waited = False
-        while True:
-            # Acquisition, unsafe labels and ownership failures cannot enter the retry path.
-            frame, labels = self.screen()
-            if (phase == "events" or log is not None) and (not self.identity or not self.identity.owns(frame.image)):
-                raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
-            try:
-                result = read(frame, labels)
-            except UnsafeMenu:
-                raise
-            except Unrecognized:
-                if log is None or waited:
-                    raise
-                if previous is None:
-                    previous = frame
-                    self.pause(.4)
-                    continue
-                from .vmos_unknown import consult
-                # Transitions are useful context. The observer screens each image
-                # independently and can only ask us to read again or stop.
-                self.check()
-                elapsed_ms = int((frame.captured - previous.captured) * 1000)
-                decision = consult(self.phone, frame, self.identity, log, phase=phase,
-                                   previous=previous.image, elapsed_ms=elapsed_ms, last_action=self.last_action)
-                if decision == "stop":
-                    raise UnsafeMenu("畫面有操作風險，已停止操作。") from None
-                if decision != "wait":
-                    raise
-                waited = True
-                self.pause(2)
-                continue
-            if log is not None:
-                log.known()
-            return frame, labels, result
+        frame, labels = self.screen()
+        if phase == "events" and (not self.identity or not self.identity.owns(frame.image)):
+            raise UnsafeMenu("無法核對選單所屬角色，已停止操作。")
+        return frame, labels, read(frame, labels)
 
     def bind(self):
         from .imports import matches_name
@@ -419,6 +367,7 @@ class CloudVisit(Visit):
         except Unrecognized as exc:
             if not self.scan_home:
                 self._scan_failure({
+                    "特別地下城按鈕仍未就緒，沒有點擊。": "timeout",
                     "選單已變更，沒有繼續操作。": "menu_changed",
                     "模型與本地選單核對結果不一致，沒有送出操作。": "model_disagreement",
                 }.get(str(exc), "menu_unverified"))
@@ -431,7 +380,9 @@ class CloudVisit(Visit):
                 "difficulty": "未能核對活動難度頁。",
                 "return_home": "未能確認已返回角色首頁。",
             }[self.scan_stage]
-            if str(exc) in ("選單已變更，沒有繼續操作。", "未能核對活動選單或首頁按鈕。",
+            if str(exc) == "特別地下城按鈕仍未就緒，沒有點擊。":
+                self.scan_error = str(exc)
+            elif str(exc) in ("選單已變更，沒有繼續操作。", "未能核對活動選單或首頁按鈕。",
                             "模型與本地選單核對結果不一致，沒有送出操作。"):
                 self.scan_error += str(exc)
             if self.scan_home:

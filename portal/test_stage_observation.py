@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from django.test import SimpleTestCase
 from django.utils import timezone
 
+from drapo.jev import Box, Decision
 from drapo.quests import CATALOGUE, Quest
 from drapo.registration import Unrecognized
 from drapo.semantic import Journey
@@ -21,6 +22,8 @@ class StageObservation(SimpleTestCase):
         self.frame = screen(self.identity)
         self.memory = Mock()
         self.ocr = self.enterContext(patch("portal.cloud_vision.recognize"))
+        self.enterContext(patch("portal.vmos_play_menu.recognize", self.ocr))
+        self.jev = self.enterContext(patch("portal.jev_menu.read_menu"))
         self.quest = CATALOGUE["grass"]
         self.heading = label("冒険をはじマローン!", 274, 265)
         self.cost = label("STP最大12消費全3戦", 305, 316)
@@ -31,6 +34,8 @@ class StageObservation(SimpleTestCase):
         runs.home_verified = runs.entered_menu = True
         runs.permit = permit
         self.route = route(self.memory, self.identity, quest)
+        y = 275 + quest.row * 115 + (17 if quest.event else 0)
+        self.jev.return_value = Decision(quest.steps[-2], .99, .99, Box(.51, (y-12)/1200, .73, (y+12)/1200, .99))
         self.route.probe(self.frame, runs, False, lambda: None, lambda: False)
         return self.route.match(self.frame)
 
@@ -72,7 +77,7 @@ class StageObservation(SimpleTestCase):
         # The full-screen price can misread red numbers. Use the corroborated row.
         self.ocr.return_value[-1]["text"] = "STP最大50消費全3戦"
         ocr.side_effect = [("STP最大60消費全3戦", .92), ("60", .95)]
-        self.assertEqual(self.probe(quest, route=V08Route), ("difficulty", dict(op="tap", x=632, y=818)))
+        self.assertEqual(self.probe(quest, route=V08Route), ("difficulty", dict(op="tap", x=670, y=814)))
         self.memory.game.dispute.assert_not_called()
         ocr.side_effect = [("STP最大60消費全3戦", .92), ("50", .95)]
         self.assertIsNone(self.probe(quest, route=V08Route))
@@ -90,8 +95,9 @@ class StageObservation(SimpleTestCase):
         self.frame.image[331:351, 277:481, 2] = 235
         ocr = self.enterContext(patch("portal.vmos_tiers.single_line"))
         ocr.side_effect = [("STP最大24消費全3戦", .92), ("24", .95)]
-        self.memory.classify_menu.return_value = "difficulty", b""
         self.assertEqual(self.probe(quest, route=V08Route)[0], "difficulty")
+        self.jev.assert_called_once()
+        self.memory.classify_menu.assert_not_called()
 
     def test_no_dispute_on_uncertain_read_departure_or_foreign_role(self):
         for rows in ([self.heading], [self.heading, self.cost, self.cost],

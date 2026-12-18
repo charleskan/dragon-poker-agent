@@ -177,7 +177,7 @@ class Contracts(TestCase):
         snap = V08Snapshot(Mock(), verified=True)
         snap("dungeon", image)
         prior = record({}, {"level": 302, "stones": 12}, "device", "2020-01-01")
-        with patch("portal.vmos_route.seen", return_value=True), \
+        with patch("portal.vmos_route.seen", side_effect=AssertionError("no lobby template")), \
                 patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
                 patch("portal.vmos_route.read_stats", return_value={"stones": 0}), \
                 patch("portal.vmos_route.fraction", return_value=(855, 855)) as stp:
@@ -223,44 +223,60 @@ class Contracts(TestCase):
 
     def test_departure_only_from_the_verified_grassland_panel(self):
         from drapo.device import Frame, PACKAGE
+        from drapo.jev import Box, Decision
         from drapo.quests import CATALOGUE
-        from .cloud_vision import CloudRoute
+        from drapo.semantic import Journey
+        from .test_cloud import label
 
         frame = Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, 1)
-        route = V08Route(Mock(), Mock(), CATALOGUE["grass"])
-        with patch.object(CloudRoute, "ready", return_value=True) as probe:
-            self.assertFalse(route.ready(None, 0, SimpleNamespace(permit=True)))
-            probe.assert_not_called()
-            self.assertTrue(route.ready(None, 0, SimpleNamespace(permit=False)))
-        for cue, y in (("depart", 1353), ("depart_414", 1337)):
-            with patch("portal.vmos_route.seen", side_effect=lambda image, key: key == cue):
-                self.assertEqual(route.match(frame), ("depart", dict(op="tap", x=820, y=y)))
-                route.identity.owns.return_value = False
-                self.assertIsNone(route.match(frame))
-                route.identity.owns.return_value = True
+        route = V08Route(Mock(), Mock(raw=b"role"), CATALOGUE["grass"])
+        route.identity.owns.return_value = True
+        runs = Journey(1, steps=route.steps)
+        runs.commit(("stage", {}))
+        self.assertTrue(runs.permit)
+        self.assertIsNone(route.match(frame))
+        decision = Decision("depart", .99, .99, Box(.71, .53, .80, .56, .99))
+        rows = [label("冒険をはじマローン!", 153, 150), label("キャンセル", 82, 646),
+                label("デッキ", 222, 646), label("OK", 384, 646, 48)]
+        with patch("portal.jev_menu.read_menu", return_value=decision) as jev, \
+                patch("portal.vmos_play_menu.recognize", return_value=rows):
+            route.probe(frame, runs, False, lambda: None, lambda: False)
+            self.assertEqual(set(jev.call_args.kwargs["options"]), {"depart"})
+            self.assertEqual(route.match(frame), ("depart", dict(op="tap", x=816, y=1308)))
+            route.identity.owns.return_value = False
+            self.assertIsNone(route.match(frame))
+            route.identity.owns.return_value = True
+            rows.pop(0)
+            route.probe(frame, runs, False, lambda: None, lambda: False)
+            self.assertIsNone(route.match(frame))
 
     def test_menu_load_waits_without_repeating_a_tap(self):
+        from drapo.device import Frame, PACKAGE
+        from drapo.jev import Box, Decision
+
         phone, route, stop = Mock(), Mock(), Mock()
         stop.is_set.return_value = False
-        from drapo.device import Frame, PACKAGE
+        phone.cmd.return_value = b"mInputShown=false"
         frames = [Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, seq)
-                  for seq in (4, 5, 7, 8, 9, 10)]
+                  for seq in (4, 6, 7, 8)]
         phone.observe.side_effect = frames
         self.clock = 1.
         self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
         stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
-        phone.act.return_value = {"seq": 6}
-        go = ("dungeon", {"op": "tap", "x": 177, "y": 1932})
-        ready = ("stage", {"op": "tap", "x": 700, "y": 569})
-        with patch("portal.vmos_route.identify", side_effect=[go, go, None, go, ready, ready]):
+        phone.act.return_value = {"seq": 5}
+        go = Decision("dungeon", .99, .99, Box(.15, .75, .25, .85, .99))
+        wait = Decision("wait", .99, 0, None)
+        ready = Decision("stage", .99, .99, None)
+        with patch("portal.jev_menu.read_menu", side_effect=[go, wait, go, ready]):
             V08Route.prepare(route, phone, Mock(), stop)
-        phone.act.assert_called_once_with(go[1], frame=frames[1], before_input=ANY)
+        phone.act.assert_called_once_with(dict(op="tap", x=216, y=1920), frame=frames[0], before_input=ANY)
         phone.observe.side_effect = frames
         phone.act.reset_mock()
-        route.identity.owns.side_effect = [True, True, False]
-        with patch("portal.vmos_route.identify", side_effect=[go, go, ready]), self.assertRaises(Unrecognized):
+        route.identity.owns.side_effect = [True, False]
+        with patch("portal.jev_menu.read_menu", return_value=go) as read, self.assertRaises(Unrecognized):
             V08Route.prepare(route, phone, Mock(), stop)
         self.assertEqual(phone.act.call_count, 1)
+        read.assert_called_once()
 
     def test_failed_connection_still_closes_both_adb_endpoints(self):
         client = Mock(pad="only-this-child")

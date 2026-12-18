@@ -65,6 +65,7 @@ class SharedV08Controller(SimpleTestCase):
         self.assertIs(args.calibrated, args.visual_route)
         self.assertIs(args.calibrated.identity, args.identity)
         self.assertIs(args.calibrated.screen_log, runner.screen_log)
+        self.assertIs(runner.screen_log.counts, runner.router.counts)
         self.assertIsInstance(args.snapshot, V08Snapshot)
         prepare.assert_called_once_with(self.phone, runner.update, runner.stop, snapshot=args.snapshot)
 
