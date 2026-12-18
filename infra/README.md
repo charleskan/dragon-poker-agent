@@ -64,7 +64,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 指定擁有人合併 PR 或直接推送到 `main` 後，[部署工作流程](../.github/workflows/drapo-apply.yml) 會自動執行。推送到其他分支不會部署。每次更新 `main` 都有機會產生 Actions、映像儲存及 Cloud Run 使用費，請在合併前檢查程式和基礎設施變更。
 
-1. GitHub Actions 先在無 GCP 權限的工作執行測試。通過後，建置映像並將不可改寫的 commit 標籤發佈至東京 Artifact Registry。Web 和 Worker 共用同一個 digest。
+1. GitHub Actions 同時執行基建、SQLite 與核心功能、PostgreSQL、瀏覽器及容器五組檢查。五組都沒有 GCP 權限。容器工作建置一次映像，載入並通過整合測試後，部署流程會把同一份映像檔保留一天。五組全部通過後，`publish` 按本次執行的 artifact ID 下載映像，核對檔案摘要和 Docker image ID，再取得發佈權限。首次發佈使用不可改寫的 commit 標籤，重跑已發佈的提交時沿用東京 Artifact Registry 的原有映像。Web 和 Worker 共用同一個 digest。
 2. 唯讀的 `plan` 工作核對兩個資源，將計劃摘要傳給同一次執行的 `apply` 工作。若沒有變更，便會跳過套用。部署前會再次計劃，核對提交、專案、映像、密鑰版本、變更內容和最新的 `main`，只套用核對過的計劃檔。內容改動、刪除、取代、匿名存取、運算資源規格不符或額外資源都會令工作停止。遇到舊版本或計劃不符，請確認變更後由最新的 `main` 重跑整個流程。
 3. 部署後在 Mac 雙擊 **drapo-console.command**。它使用現有 Google Cloud CLI 登入身分，須有該服務的呼叫權。登入已過期時可在 Mac Terminal 執行 `gcloud auth login`。瀏覽器會開 [本機私人入口](http://localhost:8732)，請用 Chrome。只有本機的這個連接埠接收瀏覽器請求，上游固定為指定專案的 HTTPS 服務。關閉終端機只會中斷本機入口。
 4. 在 [初始管理員密碼](https://console.cloud.google.com/security/secret-manager/secret/drapo-initial-admin/versions?project=drapo-prod-12345) 查看啟用版本的值，用帳戶 `admin` 登入，立即在個人設定更改密碼。其他使用者也要有 Google Cloud Run 呼叫權和自己的 Drapo 帳戶。
@@ -124,4 +124,6 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 離線驗證
 
-[PR 檢查](../.github/workflows/drapo-checks.yml) 使用 Terraform mock provider、模擬供應商、合成畫面、SQLite 及測試用 PostgreSQL。容器測試會在內部 Docker 網絡檢查 TLS、首次登入、改密碼、重啟、空白記憶及無工作時退出。測試不會啟動手機、建立 Neon 或呼叫 Gemini、OpenRouter。
+[PR 檢查](../.github/workflows/drapo-checks.yml) 使用 Terraform mock provider、模擬供應商、合成畫面、SQLite 及測試用 PostgreSQL。容器測試會在內部 Docker 網絡檢查 TLS、首次登入、改密碼、重啟、空白記憶及無工作時退出。PR 不會上載供部署使用的映像檔。測試不會啟動手機、建立 Neon 或呼叫 Gemini、OpenRouter。
+
+Python 工作按 Python 版本和全部 `requirements*.txt` 共用 pip 下載快取。瀏覽器工作按 Playwright 版本快取 npm 套件，有系統 Chrome 時直接使用，否則安裝並快取 Chromium。BuildKit 透過 GitHub Actions 快取 Docker 層。快取未命中時各組仍可獨立執行。若測試映像檔已過期，請重跑完整部署流程以重新產生映像檔。

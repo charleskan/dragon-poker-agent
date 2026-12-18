@@ -1,6 +1,11 @@
 name: Drapo · 離線檢查
 on:
   workflow_call:
+    outputs:
+      artifact_id:
+        value: ${{ jobs.image.outputs.artifact_id }}
+      image_id:
+        value: ${{ jobs.image.outputs.image_id }}
   pull_request:
     paths:
       - "infra/**"
@@ -41,6 +46,34 @@ jobs:
   app:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Only app writes the shared pip cache. Other jobs can start on a cold cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &pip_cache
+          path: ~/.cache/pip
+          key: drapo-pip-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements*.txt') }}
+      - &install_python
+        name: Install Python dependencies
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/appenv"
+          source "$RUNNER_TEMP/appenv/bin/activate"
+          python -m pip install --only-binary=:all: -r requirements-cloud.txt
+          python -m pip check
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - name: Test web, engine and worker with SQLite
+        run: |
+          for asset in portal/static/*.js; do node --check "$asset"; done
+          python manage.py makemigrations --check --dry-run
+          python -m unittest discover -s tests
+          python -m unittest discover -s scripts
+          python manage.py test portal --noinput
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17-alpine
@@ -54,26 +87,35 @@ jobs:
           --health-cmd "pg_isready -U drapo_test -d drapo"
           --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - &restore_pip
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *pip_cache
+      - *install_python
+      - name: Test portal with PostgreSQL
+        env:
+          DJANGO_SETTINGS_MODULE: portal.qa_settings
+          DRAPO_TEST_PASSWORD: isolated-ci-test
+        run: python manage.py test portal --noinput
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_VERSION: "1.61.1"
+    steps:
+      - *checkout
+      - *restore_pip
+      - *install_python
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          persist-credentials: false
-      - name: Test web, engine, worker and PostgreSQL without provider accounts
-        run: |
-          python3.12 -m venv "$RUNNER_TEMP/appenv"
-          source "$RUNNER_TEMP/appenv/bin/activate"
-          python -m pip install --only-binary=:all: -r requirements-cloud.txt
-          python -m pip check
-          for asset in portal/static/*.js; do node --check "$asset"; done
-          python manage.py makemigrations --check --dry-run
-          python -m unittest discover -s tests
-          python -m unittest discover -s scripts
-          python manage.py test portal --noinput
-          DJANGO_SETTINGS_MODULE=portal.qa_settings DRAPO_TEST_PASSWORD=isolated-ci-test python manage.py test portal --noinput
+          path: |
+            ~/.npm/_cacache
+            ~/.cache/ms-playwright
+          key: drapo-npm-${{ runner.os }}-${{ runner.arch }}-playwright-${{ env.PLAYWRIGHT_VERSION }}
       - name: Exercise FastAPI with isolated administrator, player and viewer browsers
         run: |
-          source "$RUNNER_TEMP/appenv/bin/activate"
           browser="$RUNNER_TEMP/drapo-playwright"
-          npm install --prefix "$browser" --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.61.1
+          npm install --prefix "$browser" --prefer-offline --no-package-lock --ignore-scripts --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
           export NODE_PATH="$browser/node_modules"
           if command -v google-chrome >/dev/null; then
             export CHROME_BIN="$(command -v google-chrome)"
@@ -81,7 +123,40 @@ jobs:
             "$browser/node_modules/.bin/playwright" install --only-shell chromium
           fi
           python -m scripts.check_web
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      image_id: ${{ steps.smoke.outputs.image_id }}
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps:
+      - *checkout
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the Web and Worker image once
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.cloud
+          platforms: linux/amd64
+          tags: drapo-cloud:check
+          outputs: type=docker,dest=${{ runner.temp }}/drapo.tar
+          cache-from: type=gha,scope=drapo-cloud-amd64
+          cache-to: type=gha,scope=drapo-cloud-amd64,mode=min,ignore-error=true
       - name: Test the deployment image locally
+        id: smoke
         run: |
-          docker build --platform linux/amd64 -f Dockerfile.cloud -t drapo-cloud:check .
+          docker load -i "$RUNNER_TEMP/drapo.tar"
           bash infra/smoke.sh
+          echo "image_id=$(docker image inspect --format '{{.Id}}' drapo-cloud:check)" >> "$GITHUB_OUTPUT"
+      - name: Pass the tested image to this deployment
+        id: upload
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drapo-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/drapo.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
