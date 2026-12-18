@@ -24,6 +24,15 @@ class Baseline(unittest.TestCase):
                                           conclusion="success" if number == 3 else "skipped")]}
                 self.assertEqual(deployed(fetch), run(3)["head_sha"])
 
+    def test_clean_plan_only_counts_after_live_verification(self):
+        for outcome in ("skipped", "failure", "success"):
+            def fetch(path):
+                if path.startswith("workflows/"):
+                    return {"workflow_runs": [run(1)]}
+                return {"jobs": [dict(name="plan", head_sha=run(1)["head_sha"], conclusion="success",
+                                      steps=[dict(name="Verify unchanged production", conclusion=outcome)])]}
+            self.assertEqual(deployed(fetch), run(1)["head_sha"] if outcome == "success" else "")
+
     def test_missing_untrusted_or_interrupted_history_forces_reconciliation(self):
         for runs in ([], [run(4, conclusion="failure"), run(3)], [run(3, conclusion="cancelled")],
                      [run(2, actor={"id": 1})], [run(1, event="pull_request")]):
