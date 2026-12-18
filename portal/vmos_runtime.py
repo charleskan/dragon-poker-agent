@@ -539,6 +539,10 @@ class VMOS:
     def session(self, phone, rental, args, inspect, stop):
         runner = self.runner
         rental.update()
+        if log := getattr(args, "screen_log", None):
+            from .game_memory import game_version
+            runner.memory.set_version(game_version(self.t))
+            log.game = getattr(runner.memory, "game", None)
         phone.deadline = args.vmos_until
         runner.set_device("attached")
         runner.update("已接上 VMOS 香港 V08，正在核對遊戲。", phase="login")

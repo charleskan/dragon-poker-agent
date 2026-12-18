@@ -41,6 +41,7 @@ class MenuObserverTests(TestCase):
         return observe_menu(**{**params, **changes})
 
     def test_one_request_orders_frames_and_sends_only_a_choice(self):
+        self.log.game.hint.return_value = "everyone -> everyone -> areas"
         self.assertEqual(self.observe(), "stable")
         self.send.assert_called_once()
         request, = self.send.call_args.args
@@ -65,7 +66,8 @@ class MenuObserverTests(TestCase):
         self.assertEqual(question["type"], "choice")
         self.assertEqual(set(question["criteria"]), {"wait", "stable", "unknown", "danger"})
         self.assertIn("625 ms", question["instructions"])
-        self.assertIn("everyone", question["instructions"])
+        self.log.game.hint.assert_called_once_with("everyone")
+        self.assertIn("everyone -> everyone -> areas", question["instructions"])
         self.log.decision.assert_called_once()
         row = self.log.decision.call_args.kwargs
         self.assertGreaterEqual(row.pop("elapsed_ms"), 0)
@@ -82,6 +84,7 @@ class MenuObserverTests(TestCase):
             self.assertIn("Current", caption)
             self.assertEqual("omitted" in body["questions"]["choice"]["instructions"], prior is not None)
         self.assertEqual(self.send.call_count, 3)
+        self.log.game.hint.assert_not_called()
 
     def test_classification_never_outputs_a_gesture(self):
         for label, action, reason in (("wait", "wait", ""), ("unknown", "unknown", "unknown"),
@@ -108,6 +111,7 @@ class MenuObserverTests(TestCase):
                     dict(elapsed_ms=True), dict(previous=self.previous[1:]), dict(current=None),
                     dict(current=self.current.astype(float))):
             self.assertEqual(self.observe(**bad), "unknown")
+        self.log.game.hint.assert_not_called()
         for env in (dict(DRAPO_COMPONENT="web"), dict(OPENROUTER_API_KEY="")):
             with patch.dict(os.environ, **env):
                 self.assertEqual(self.observe(), "unknown")

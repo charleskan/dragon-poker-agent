@@ -607,7 +607,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     # consult checks and masks both frames before any remote observation.
                     decision = await asyncio.to_thread(
                         consult, phone, frame, identity, screen_log, phase=consult_phase,
-                        previous=previous_menu, elapsed_ms=int((at - first_miss.at) * 1000), last_action=None)
+                        previous=previous_menu, elapsed_ms=int((at - first_miss.at) * 1000),
+                        last_action=getattr(learning, 'last_action', None))
                 else:
                     decision = await asyncio.to_thread(consult, phone, frame, identity, screen_log, phase=consult_phase)
                 first_miss = previous_menu = None
@@ -786,6 +787,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         fail('stp_unavailable', new, new_at)
                         break
                     if not (route.cost_ok(page,frame,funds) and route.cost_ok(new_page,new,funds)):
+                        fail('cost_changed', new, new_at)
+                        break
+                    game = getattr(screen_log, 'game', None)
+                    if game is not None and not game.confirm(route.quest):
                         fail('cost_changed', new, new_at)
                         break
                 if board and skills and runs.in_battle:

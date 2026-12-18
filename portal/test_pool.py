@@ -721,8 +721,9 @@ class PoolTest(TestCase):
         self.assertTrue(PoolCredential.objects.filter(tenant=self.t).exists())
         self.assertEqual(len(self.cloud.submissions), 2)
 
-    def offline_task(self, action, session, *, closed=True, verified=True):
-        self.launch(self.t, action)
+    def offline_task(self, action, session, *, closed=True, verified=True, tenant=None):
+        tenant = tenant or self.t
+        self.launch(tenant, action)
         job, rental = self.claim()
         rental.prepare()
         if not verified:
@@ -743,7 +744,7 @@ class PoolTest(TestCase):
         while not runner.updates.empty():
             jobs.persist(job, runner, *runner.updates.get_nowait())
         job.refresh_from_db()
-        self.t.refresh_from_db()
+        tenant.refresh_from_db()
         self.assertFalse(job.active)
         return job
 
@@ -758,18 +759,61 @@ class PoolTest(TestCase):
         self.assertIn(str(error), job.detail["message"])
         return job
 
-    def test_events_save_a_verified_list_without_hud_and_keep_it_when_next_scan_is_empty(self):
+    @staticmethod
+    def event_list():
         from drapo.discovery import snapshot
         from .cloud_vision import event_key
+
+        tier = dict(jp="魔法祭", level="初級", row=0, cost=12, until=(timezone.now()+timedelta(days=1)).isoformat())
+        key = event_key(tier)
+        verified = snapshot([dict(title=tier["jp"], until=tier["until"], status="ready", levels=[key])])
+        verified["events"] = {key: tier}
+        return verified
+
+    def test_only_verified_pool_close_shares_menu_hint_and_event_cost(self):
+        from .models import StageKnowledge
+
+        self.publish_image()
+        self.link(self.t)
+        activities = self.event_list()
+
+        def scan(args):
+            args.screen_log.game.record("home", "dungeon", "everyone")
+            args.inspect_account.activities = activities
+            return 1
+
+        hints = []
+
+        def sync(args):
+            hints.append(args.screen_log.game.hint("dungeon"))
+            return 1
+
+        with patch("portal.vmos_visit.VmosVisit.read", return_value=None):
+            for flags in (dict(closed=False), dict(verified=False)):
+                with self.subTest(**flags), transaction.atomic():
+                    job = self.offline_task("events", scan, **flags)
+                    self.assertEqual(job.result, "incomplete", job.detail)
+                    self.assertFalse(self.t.transitions.exists())
+                    self.assertFalse(StageKnowledge.objects.exists())
+                    transaction.set_rollback(True)
+
+            job = self.offline_task("events", scan)
+            self.assertEqual(job.result, "success", job.detail)
+            stage = StageKnowledge.objects.get()
+            self.assertEqual((stage.game_version, stage.stp), ("321", 12))
+            self.link(self.other)
+            job = self.offline_task("sync", sync, tenant=self.other)
+            self.assertEqual(job.result, "success", job.detail)
+            self.assertEqual(hints, ["home -> everyone"])
+            self.assertFalse(self.other.transitions.exists())
+
+    def test_events_save_a_verified_list_without_hud_and_keep_it_when_next_scan_is_empty(self):
         from .game import record
 
         self.link(self.t)
         profile = self.t.profile = record({}, dict(stp=27, capacity=45), "device")
         self.t.save(update_fields=["profile"])
-        tier = dict(jp="魔法祭", level="初級", row=0, cost=12, until=(timezone.now()+timedelta(days=1)).isoformat())
-        key = event_key(tier)
-        verified = snapshot([dict(title=tier["jp"], until=tier["until"], status="ready", levels=[key])])
-        verified["events"] = {key: tier}
+        verified = self.event_list()
 
         def scan(args):
             visit = args.inspect_account

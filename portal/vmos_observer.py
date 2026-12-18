@@ -61,6 +61,10 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
                 or previous is not None and (type(elapsed_ms) is not int or not 0 <= elapsed_ms <= 600_000)):
             raise ValueError
         instructions = _INSTRUCTIONS + f"Last local action: {last_action or 'none'}. "
+        if last_action and (game := getattr(screen_log, "game", None)):
+            hint = game.hint(last_action)
+            if isinstance(hint, str) and hint:
+                instructions += f"Previously verified transitions: {hint}. Use only as context. "
         if previous is not None:
             # Retain small but significant foreground changes such as a new dialog.
             diff = cv.absdiff(previous, current)

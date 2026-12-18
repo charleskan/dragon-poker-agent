@@ -19,7 +19,7 @@ from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_events import banner_rows
-from .vmos_tiers import detail_rows, difficulty_rows
+from .vmos_tiers import TIER_OFFSET, detail_rows, difficulty_rows
 from .vmos_panels import BUTTONS, download_point, feature, name_strip, same, seen
 from .vmos_route import NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
@@ -170,9 +170,10 @@ def _event_labels(image, rows, cue):
 
 
 class VmosVisit(CloudVisit):
-    tier_offset = 17
+    tier_offset = TIER_OFFSET
     _home_frame = None
     _opened_event = None
+    _event_step = None
 
     async def __call__(self, phone, args, stop):
         budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
@@ -432,6 +433,8 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("選單或角色已改變。")
         self.rental.update()
         self.tap(follow, HOME)
+        if read is event_menu:
+            self._event_step = (page[0], "home", "home")
         self.pause(2)
         return tag
 
@@ -489,6 +492,12 @@ class VmosVisit(CloudVisit):
             self.rental.update(verified=True, event="已核對還原後的角色名牌")
         self.remember(fresh)
 
+    def _confirm_event_step(self, cue):
+        """Consume one acknowledged step after the destination and role agree on both frames."""
+        step, self._event_step = self._event_step, None
+        if step and step[2] == cue:
+            self.memory.record(*step)
+
     def remember(self, frame):
         first = not self.images
         self._home_frame = frame
@@ -534,6 +543,7 @@ class VmosVisit(CloudVisit):
                     self.advance()
             first = None
         _, _, fresh = self.home_pair(first)
+        self._confirm_event_step("home")
         self.remember(fresh)
 
     def confirm_home(self, frame, labels):
@@ -549,6 +559,7 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("未能確認角色首頁，沒有開啟活動。")
         self._opened_event = None
         self.tap(frame, SPECIAL)
+        self._event_step = ("home", "special", "event_list")
         self.pause(2)
 
     def move_verified(self, frame, menu):
@@ -588,7 +599,9 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("選單已變更，沒有繼續操作。")
         self.note(follow, stage, (menu.action, *menu.target))
         self.stable()
+        self._confirm_event_step(stage)
         self.tap(follow, current.target)
+        self._event_step = (stage, menu.action, menu.action)
         self._opened_event = menu.event if stage == "event_list" else None
         self.last_action = menu.action
         self.window.reset(time.monotonic())
@@ -610,10 +623,12 @@ class VmosVisit(CloudVisit):
         follow = self.capture()
         if not verified(follow):
             raise Unrecognized("選單已變更，沒有繼續操作。")
+        self._confirm_event_step(cue)
         self.memory.observe(cue)
         self.tap(follow, HOME)
         self.pause(2)
         _, _, fresh = self.home_pair()
+        self.memory.record(cue, "home", "home")
         self.remember(fresh)
 
     def read_home(self, image):

@@ -1,5 +1,6 @@
 """Owned game accounts and legacy role assignments share one task and profile model."""
 
+from datetime import timedelta
 from uuid import uuid4
 
 from django.conf import settings
@@ -252,6 +253,29 @@ class VisualTransition(models.Model):
     successor = models.CharField(max_length=24)
     vector = models.BinaryField()
     verified = models.DateTimeField(auto_now=True)
+    game_version = models.CharField(max_length=64, default="", db_default="")
+    success_count = models.PositiveIntegerField(default=1, db_default=1)
+    failure_count = models.PositiveIntegerField(default=0, db_default=0)
+    consecutive_failures = models.PositiveIntegerField(default=0, db_default=0)
+    expires_at = models.DateTimeField(null=True)
+
+    @classmethod
+    def active(cls, tenant, now=None, *, version=None):
+        from .game_memory import game_version
+
+        now = now or timezone.now()
+        if tenant is None:
+            if not version or not version.strip():
+                return cls.objects.none()
+            rows = cls.objects.filter(tenant__enabled=True, tenant__provider="vmos",
+                                      scope="vmos-menu", vector=b"")
+        else:
+            rows = tenant.transitions
+        return rows.filter(
+            models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=now),
+            game_version=game_version(tenant) if version is None else version,
+            verified__gt=now - timedelta(days=30), consecutive_failures__lt=2,
+        )
 
     class Meta:
         constraints = [
@@ -345,4 +369,19 @@ class ScreenIncident(models.Model):
             models.Index(fields=["job", "-created"], name="incident_job_created"),
             models.Index(fields=["created"], condition=models.Q(screenshot__isnull=False),
                          name="incident_image_age"),
+        ]
+
+
+class StageKnowledge(models.Model):
+    """One public STP observation per game build and stage, independent of its row."""
+    game_version = models.CharField(max_length=64)
+    stage = models.CharField(max_length=64)
+    stp = models.PositiveSmallIntegerField(null=True)
+    pending_stp = models.PositiveSmallIntegerField(null=True)
+    expires_at = models.DateTimeField(null=True)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["game_version", "stage"], name="unique_stage_build")
         ]

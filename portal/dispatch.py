@@ -501,8 +501,10 @@ def serve(execution, shutdown, *, pause=1):
     update_stop = Event()
     until = monotonic() + 21600 - 120  # reserve cleanup time before Cloud Run SIGTERM
     try:
-        from .screen_log import purge_expired
-        purge_expired()
+        from . import game_memory, screen_log
+        screen_log.purge_expired()
+        if game_memory.ready():
+            game_memory.purge_expired(timezone.now())
         previews = _previews_ready()
         if previews:
             LivePreview.objects.filter(until__lte=timezone.now()).delete()

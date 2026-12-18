@@ -703,9 +703,9 @@ def persist(job, runner, kind, detail, device, profile):
             if final and "revision" in values:
                 values["preferences"] = checked_preferences(runner, profile, values.get("activities"))
             Tenant.objects.filter(pk=job.tenant_id).update(**values)
-            if (settings.CLOUD and final and changes["result"] in ("success", "incomplete")
-                    and getattr(runner, "memory", None) and not runner.stop.is_set()):
-                runner.memory.flush()
+            if settings.CLOUD and final:
+                from .game_memory import finish_memory
+                finish_memory(runner, changes["result"])
 
 
 def execute(job, runner, choice):

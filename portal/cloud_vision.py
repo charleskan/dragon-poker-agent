@@ -13,6 +13,7 @@ from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
 from .menus import Labels, normalize, patch
+from .models import VisualTransition
 from .visual_memory import Memory, scope_for
 
 
@@ -54,7 +55,10 @@ def preview(tenant, quest):
     if not tenant.signature:
         return "incomplete", "請先綁定角色。"
     scope = scope_for(Identity(tenant.signature), quest.key)
-    learned = set(tenant.transitions.filter(scope=scope).values_list("cue", "action", "successor"))
+    from .game_memory import ready
+
+    rows = VisualTransition.active(tenant) if ready() else VisualTransition.objects.none()
+    learned = set(rows.filter(scope=scope).values_list("cue", "action", "successor"))
     steps = quest.steps
     path = [("home", steps[0], steps[1]), *((a, b, b) for a, b in zip(steps[1:], steps[2:])),
             ("depart", "confirm", "hand")]
@@ -103,6 +107,7 @@ class CloudRoute:
 
     def reset(self):
         self.candidate = None
+        self.last_action = None
         self.memory.acknowledge(None)
         self.outcome_label = None
 
@@ -133,14 +138,27 @@ class CloudRoute:
         value, self.outcome_label = self.outcome_label, None
         return value
 
+    labels = Labels
+
     def probe(self, frame, runs, victory, verify, cancelled):
         self.candidate = None
         if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
                 or not self.identity or cancelled() or (runs.in_battle and not victory)):
             return
         im = normalize(frame.image)
-        labels = Labels(im, recognize(im))
-        menu = labels.play(self.quest, runs, victory)
+
+        def dispute(observed):
+            game = getattr(self.memory, "game", None)
+            if game is None or not self.identity.owns(im) or self.quest.expired():
+                return
+            verify()
+            if not cancelled():
+                game.dispute(self.quest, observed)
+                from .vmos_route import NavigationIncomplete
+                raise NavigationIncomplete("關卡體力消耗與記錄不符，沒有出發。")
+
+        labels = self.labels(im, recognize(im))
+        menu = labels.play(self.quest, runs, victory, on_cost_change=dispute)
         if not menu and not runs.in_battle and not runs.permit and self.identity.owns(im):
             regions = labels.fragments(self.quest)
             if regions:
@@ -155,8 +173,8 @@ class CloudRoute:
                     return
                 gray = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
                 contrast = cv.createCLAHE(clipLimit=2).apply(gray)
-                reread = Labels(im, recognize(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR)))
-                menu = reread.play(self.quest, runs, victory)
+                reread = self.labels(im, recognize(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR)))
+                menu = reread.play(self.quest, runs, victory, on_cost_change=dispute)
                 if not menu or menu.cue != guess or menu.boxes != regions:
                     return
         if not menu or (menu.owns and not self.identity.owns(im)) or cancelled():
@@ -190,13 +208,18 @@ class CloudRoute:
                     balance[0] >= self.quest.stp > 0 and self.match(frame) == page)
 
     def observed(self, cue):
+        self.last_action = None
         if cue == "hand":
             self.candidate = None
         self.memory.observe("home" if cue == self.steps[0] else cue)
 
     def acknowledge(self, page):
+        self.last_action = None
         if page and self.candidate and self.candidate[2] == page:
             self.memory.acknowledge(self.candidate[3])
+            action = self.candidate[0].action
+            if action in ("special", "collab", "difficulty"):
+                self.last_action = action
         else:
             self.memory.acknowledge(None)
         self.candidate = None
@@ -206,7 +229,7 @@ class CloudRoute:
 
 
 def connect(runner, args, visit):
-    runner.memory = memory = Memory(runner.tenant, runner.router.counts)
+    runner.memory = memory = Memory(runner.tenant, runner.router.counts, quest=args.quest_entry)
     route = CloudRoute
     if runner.tenant.provider == "vmos":
         from .vmos_route import V08Route
@@ -214,6 +237,8 @@ def connect(runner, args, visit):
     args.visual_route = args.calibrated = route(memory, args.identity, args.quest_entry)
     if runner.tenant.provider == "vmos":
         args.visual_route.screen_log = getattr(args, "screen_log", None)
+        if args.visual_route.screen_log:
+            args.visual_route.screen_log.game = getattr(memory, "game", None)
     if visit:
         visit.memory = memory
     return visit

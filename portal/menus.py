@@ -104,6 +104,8 @@ class Labels:
         if values:
             self.ambiguous = True
 
+    tier_offset = 0
+
     def fragments(self, quest):
         """Partial text may identify safe label areas even if the action is unknown."""
         if self.ambiguous:
@@ -113,7 +115,7 @@ class Labels:
         cards = self.find(r"カード", (174, 1081, 100, 65))
         if sum(bool(p) for p in (normal, special, cards)) >= 2 and not self.ambiguous:
             return HOME, NAV
-        y = 264 + quest.row * 115
+        y = 264 + quest.row * 115 + (self.tier_offset if quest.event else 0)
         if (self.find(r".*(?:エリア|ダンジョン|クエスト).*", (251, 98, 289, 142)) and
                 self.find(r"STP最大.*消費全3戦", (266, y+32, 270, 55)) and not self.ambiguous):
             return (266, 177, 268, 57), (266, y-8, 270, 90)
@@ -201,13 +203,23 @@ class Labels:
         return Menu("collab", "difficulty", point, ((62, 132, 405, 122),
                     (84, point[1]-34, 372, 68)), ("difficulty",), context)
 
-    def stage(self, quest):
-        y = 264 + quest.row * 115
+    def price_text(self, quest, y):
+        return "".join(r["text"] for r in sorted(self.clear, key=lambda r: r["x"])
+                       if r["x"] > 265 and abs(r["y"] - y - 52) <= 8)
+
+    def stage(self, quest, on_cost_change=None):
+        y = 264 + quest.row * 115 + (self.tier_offset if quest.event else 0)
         matches = [r for r in self.clear if 267 <= r["x"] <= 297 and abs(r["y"] - y) <= 9 and
                    (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
-        costs = "".join(r["text"] for r in sorted(self.clear, key=lambda r: r["x"])
-                        if r["x"] > 265 and abs(r["y"] - y - 52) <= 8)
-        if len(matches) != 1 or not re.fullmatch(rf"STP最大{quest.stp}消費全3戦", costs, re.I):
+        if len(matches) != 1:
+            return None
+        price = re.fullmatch(r"STP最大([1-9][0-9]?)消費全3戦", self.price_text(quest, y), re.I)
+        if not price:
+            return None
+        observed = int(price[1])
+        if observed != quest.stp:
+            if on_cost_change:
+                on_cost_change(observed)
             return None
         row = matches[0]
         return Menu(quest.steps[-2], "depart", (row["x"] + row["w"]//2, row["y"] + row["h"]//2),
@@ -223,7 +235,7 @@ class Labels:
             return Menu("depart", "confirm", ok, ((67, 127, 404, 61), (70, 626, 410, 70)),
                         ("hand",), quest.key)
 
-    def play(self, quest, runs, victory):
+    def play(self, quest, runs, victory, *, on_cost_change=None):
         context = quest.key
         if runs.in_battle or runs.returning:
             nxt = self.find("次へ|つぎへ|NEXT", (40, 1066, 464, 75))
@@ -248,7 +260,7 @@ class Labels:
             return Menu("home", quest.steps[0], buttons[quest.steps[0]], (HOME, NAV), (quest.steps[1],), context)
         if not runs.home_verified or runs.permit:
             return None
-        stage = self.stage(quest)
+        stage = self.stage(quest, on_cost_change)
         if stage:
             return stage
         if quest.event:

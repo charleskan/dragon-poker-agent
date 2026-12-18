@@ -551,6 +551,9 @@ def finish(job, t, runner, detail, device):
         detail.update(phase="paused", result="stopped" if job.stop else "incomplete",
                       message=reason + " 已暫停管理。")
         return False
+    if not job.stop and not getattr(runner, "pool_conflict", False):
+        from .game_memory import finish_memory
+        finish_memory(runner, detail["result"])
     slot.job = None
     slot.receipt = lease
     # Only a verified menu return can move a running task across phones.

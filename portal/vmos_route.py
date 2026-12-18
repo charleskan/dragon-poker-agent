@@ -9,10 +9,11 @@ from drapo.window import FrameWindow
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
-from .menus import normalize
+from .menus import Labels, normalize
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
+from .vmos_tiers import FIRST_TIER, TIER_OFFSET, price_row
 
 
 class NavigationIncomplete(Unrecognized):
@@ -79,10 +80,27 @@ def identify(im):
             return "scroll", dict(op="swipe", x=862, y=1890, x2=862, y2=638, ms=375)
 
 
+# identify() names the available gesture, while experience names the visible menu.
+_MENU = {"dungeon": "home", "everyone": "everyone", "area": "areas", "scroll": "areas", "stage": "stage"}
+_DESTINATION = {"home": "home", "dungeon": "everyone", "everyone": "areas", "scroll": "areas", "area": "stage"}
+
+
+class _V08Labels(Labels):
+    tier_offset = TIER_OFFSET
+
+    def price_text(self, quest, y):
+        if not quest.event:
+            return super().price_text(quest, y)
+        # Use the same cost reader as the activity scan on the selected row only.
+        row = price_row(self.image, FIRST_TIER + quest.row * 115)
+        return row["text"] if row else ""
+
+
 class V08Route(CloudRoute):
     """Only pre-navigate a verified, owned lobby. Spending stays in the guarded stream."""
 
     screen_log = None
+    labels = _V08Labels
 
     def prepare(self, phone, report, stop, *, snapshot=None):
         from .vmos_unknown import consult
@@ -90,7 +108,8 @@ class V08Route(CloudRoute):
 
         deadline = time.monotonic() + 100
         window = FrameWindow.menu()
-        last_action = previous_list = prior_list = unknown = None
+        game = getattr(self.screen_log, "game", None)
+        last_cue = last_action = previous_list = prior_list = unknown = None
         waited = returning = False
         transition_until = 0
         sent = set()
@@ -163,6 +182,13 @@ class V08Route(CloudRoute):
                 previous_list = listing.copy() if name in ("area", "scroll") else None
                 stop.wait(.5)
                 continue
+            # Learn only after an acknowledged gesture and a fresh, stable destination.
+            cue = context[0] if context else _MENU[name]
+            if game and last_action:
+                if cue == _DESTINATION[last_action] and (last_action != "scroll" or not unchanged):
+                    game.record(last_cue, last_action, cue)
+                elif cue == "home" and last_cue in ("everyone", "areas"):
+                    game.miss(last_cue, last_action)
             if name == "stage":
                 report("已核對初始草原，正在確認體力和 9 STP 費用。")
                 return
@@ -182,7 +208,7 @@ class V08Route(CloudRoute):
             seq = reply.get("seq") if isinstance(reply, dict) else None
             if type(seq) is not int or seq != frame.seq + 1:
                 raise Unrecognized("沒有收到手機操作確認，沒有重送。")
-            last_action, returning = name, name == "home"
+            last_cue, last_action, returning = cue, name, name == "home"
             if name == "dungeon" and snapshot is not None:
                 snapshot(name, frame.image)
             if name != "scroll":

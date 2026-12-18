@@ -1,6 +1,6 @@
 """Pre-navigation only. Synthetic frames and a mocked read-only advisor."""
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 from django.test import SimpleTestCase
@@ -16,6 +16,7 @@ from .vmos_unknown import consult
 
 STAGE = ("stage", dict(op="tap", x=700, y=569))
 HOME = ("dungeon", dict(op="tap", x=177, y=1932))
+EVERYONE = ("everyone", dict(op="tap", x=530, y=614))
 
 
 class V08PreNavigationTests(SimpleTestCase):
@@ -130,6 +131,32 @@ class V08PreNavigationTests(SimpleTestCase):
         self.prepare()
         self.consult.assert_not_called()
         self.phone.act.assert_called_once_with(HOME[1], frame=frames[1])
+        self.log.game.record.assert_not_called()
+        self.log.game.miss.assert_not_called()
+
+    def test_verified_transitions_share_only_menu_and_gesture_names(self):
+        scroll = ("scroll", dict(op="swipe", x=862, y=1890, x2=862, y2=638, ms=375))
+        area = ("area", dict(op="tap", x=644, y=2090))
+        frames = self.screens(HOME, HOME, EVERYONE, EVERYONE, scroll, scroll, area, area, STAGE, STAGE)
+        for index, frame in enumerate(frames):
+            frame.seq = index + 1 + index // 2
+        for frame in frames[6:8]:
+            frame.image.fill(85)
+        self.phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
+        self.prepare()
+        self.assertEqual(self.log.game.record.call_args_list, [
+            call("home", "dungeon", "everyone"), call("everyone", "everyone", "areas"),
+            call("areas", "scroll", "areas"), call("areas", "area", "stage"),
+        ])
+        self.log.game.miss.assert_not_called()
+        self.assertEqual(self.phone.act.call_count, 4)
+
+    def test_unexpected_stable_return_to_home_counts_one_miss(self):
+        self.screens(EVERYONE, EVERYONE, HOME, HOME, STAGE, STAGE)
+        self.phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
+        self.prepare()
+        self.log.game.miss.assert_called_once_with("everyone", "everyone")
+        self.log.game.record.assert_not_called()
 
     def test_cancellation_during_consult_prevents_wait_or_input(self):
         def cancel(*args, **kwargs):
@@ -152,6 +179,7 @@ class V08PreNavigationTests(SimpleTestCase):
             self.prepare()
         self.assertEqual([c.args[0] for c in self.phone.act.call_args_list],
                          [dict(op="tap", x=88, y=2290), HOME[1]])
+        self.log.game.record.assert_called_once_with("collab", "home", "home")
         self.consult.assert_not_called()
 
     def test_safe_unknown_and_unconfirmed_input_do_not_share_an_outcome(self):
@@ -165,6 +193,8 @@ class V08PreNavigationTests(SimpleTestCase):
             self.prepare()
         self.assertNotIsInstance(caught.exception, NavigationIncomplete)
         self.phone.act.assert_called_once()
+        self.log.game.record.assert_not_called()
+        self.log.game.miss.assert_not_called()
 
     def test_duplicate_sequence_cannot_authorize_a_tap(self):
         frames = self.screens(HOME, HOME)

@@ -175,6 +175,20 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.log.unknown.assert_called_once_with("menu", image=None)
         self.phone.act.assert_not_called()
 
+    async def test_event_tap_supplies_acknowledged_action_to_passive_observer(self):
+        self.route.steps = ("special", "event_list", "collab", "difficulty", "depart")
+        self.journey = Journey(2, steps=self.route.steps)
+        page = ("event_list", dict(op="tap", x=20, y=50))
+        self.route.match.side_effect = lambda _: None if self.phone.act.called else page
+        self.route.acknowledge.side_effect = lambda _: setattr(self.route, "last_action", "collab")
+        with (patch.object(vmos_unknown, "recognize", return_value=[]),
+              patch.object(vmos_unknown, "observe_menu", return_value="wait") as observer):
+            await self.play()
+        self.phone.act.assert_called_once()
+        self.route.acknowledge.assert_called_once_with(page)
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.kwargs["last_action"], "collab")
+
     async def test_aged_menu_is_not_supplied_as_history(self):
         self.route.ready = lambda window, now, runs: (now < 11 or now >= 22) and len(window.items) > 1
         with patch.object(vmos_unknown, "consult", return_value="stop") as consult:

@@ -86,7 +86,26 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.route.cost_ok.return_value = False
         self.assertEqual(await self.run_stream(), ["cost_changed"])
         self.assertIsNone(self.evidence("stage", "cost_changed"))
+        self.log.game.confirm.assert_not_called()
         self.ocr.assert_not_called()
+
+    async def test_game_rejects_stage_after_both_cost_checks_before_tap(self):
+        self.route.balance.return_value = (40, 85)
+        self.log.game.confirm.return_value = False
+        self.assertEqual(await self.run_stream(), ["cost_changed"])
+        self.assertEqual(self.route.cost_ok.call_count, 2)
+        self.log.game.confirm.assert_called_once_with(self.route.quest)
+        self.phone.act.assert_not_called()
+
+    async def test_stage_without_game_uses_existing_cost_checks(self):
+        del self.log.game
+        self.route.balance.return_value = (40, 85)
+        self.args.limit = 1
+        self.phone.act.side_effect = lambda action, *, frame: {"seq": frame.seq + 1}
+        self.assertEqual(await self.run_stream(), [])
+        self.assertEqual(self.route.cost_ok.call_count, 2)
+        self.phone.act.assert_called_once()
+        self.phone.cmd.assert_not_called()
 
     async def test_superseded_confirmation_cannot_supply_pixels(self):
         def changed(*_):

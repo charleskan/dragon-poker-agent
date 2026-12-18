@@ -1,7 +1,7 @@
 """V08 navigation with synthetic frames and a local, sequence-checked handset."""
 from datetime import datetime, timedelta
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from django.test import SimpleTestCase
 import numpy as np
@@ -82,6 +82,9 @@ class V08Navigation(SimpleTestCase):
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932)),
                                                (5, dict(op="tap", x=88, y=2290))])
         self.assertEqual(visit.phone.seq, 8)
+        self.assertEqual(visit.memory.record.call_args_list, [
+            call("home", "special", "event_list"), call("event_list", "home", "home"),
+        ])
         visit.memory.inspect.assert_not_called()
         self.assertEqual(self.ocr.call_count, 2)
         visit.open_special()
@@ -112,6 +115,10 @@ class V08Navigation(SimpleTestCase):
             (2, dict(op="tap", x=532, y=1932)), (5, dict(op="tap", x=540, y=1382)),
             (8, dict(op="tap", x=540, y=1000)), (11, dict(op="tap", x=88, y=2290)),
         ])
+        self.assertEqual(visit.memory.record.call_args_list, [
+            call("home", "special", "event_list"), call("event_list", "collab", "collab"),
+            call("collab", "difficulty", "difficulty"), call("difficulty", "home", "home"),
+        ])
         visit.memory.inspect.assert_not_called()
         visit.runner.screen_log.failure.assert_not_called()
 
@@ -129,6 +136,7 @@ class V08Navigation(SimpleTestCase):
             self.assertFalse(visit.scan_home)
             self.assertFalse(visit.activities["keys"])
             self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=532, y=1932))])
+            visit.memory.record.assert_not_called()
             visit.memory.inspect.assert_not_called()
             visit._menu_preview.assert_called_once()
             self.assertEqual(visit._menu_preview.call_args.args[0].seq, 5)
@@ -198,6 +206,9 @@ class V08Navigation(SimpleTestCase):
             expected = [(2, dict(op="tap", x=532, y=1932)), (5, dict(op="tap", x=540, y=1348))]
             if returns:
                 expected.append((9, dict(op="tap", x=88, y=2290)))
+                visit.memory.record.assert_called_with("collab", "home", "home")
+            else:
+                visit.memory.record.assert_called_once_with("home", "special", "event_list")
             self.assertEqual(visit.phone.actions, expected)
 
     def test_role_change_or_sensitive_second_frame_never_triggers_recovery(self):
@@ -241,6 +252,7 @@ class V08Navigation(SimpleTestCase):
             with self.assertRaisesRegex(UnsafeMenu, "沒有重送"):
                 visit.session()
             self.assertEqual(len(visit.phone.actions), missing)
+            self.assertEqual(visit.memory.record.call_count, missing - 1)
             self.assertFalse(visit.scan_home)
             visit._menu_preview.assert_not_called()
 
@@ -314,6 +326,7 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
         visit.login()
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
+        visit.memory.record.assert_called_once_with("event_list", "home", "home")
 
     def test_interrupted_page_change_keeps_only_the_current_game_frame(self):
         self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
@@ -362,6 +375,10 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(), screen(), screen(home=True), screen(home=True))
         visit.login()
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=88, y=2290))])
+        visit = self.visit(screen(), screen(), screen(home=True), screen(home=True, role=2))
+        with self.assertRaises(UnsafeMenu):
+            visit.login()
+        visit.memory.record.assert_not_called()
         self.ocr.side_effect = [[row("チャレンジダンジョン")], [row("魔法祭【初級】", 277, 267)]]
         visit = self.visit(screen(), screen())
         with self.assertRaises(Unrecognized):
@@ -384,9 +401,11 @@ class V08Navigation(SimpleTestCase):
             with self.assertRaises(UnsafeMenu):
                 visit.session()
             self.assertEqual(len(visit.phone.actions), count)
+            self.assertEqual(visit.memory.record.call_count, count - 1)
             self.assertFalse(visit.scan_home)
         visit = self.visit(screen(home=True), screen(home=True))
         visit.phone.act = Mock(return_value=None)
         with self.assertRaisesRegex(UnsafeMenu, "沒有重送"):
             visit.session()
         visit.phone.act.assert_called_once()
+        visit.memory.record.assert_not_called()

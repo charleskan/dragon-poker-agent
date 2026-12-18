@@ -100,6 +100,8 @@ def verify_installation(phone, rental, target):
     """Never enter a role on a fresh clone whose Android build differs from the release."""
     actual = installed_version(phone)
     if actual == target or (rental.lease.get("verified") and actual[1] > target[1]):
+        if actual[1] != rental.lease.get("installed_code", rental.lease.get("version_code")):
+            rental.update(installed_code=actual[1])
         return
     if rental.just_restored and actual[1] < target[1] and suspend(rental, actual, stale_restore=True):
         raise UpdateRequired(dispatch.UPDATE_REQUIRED)

@@ -16,7 +16,7 @@ from .audience import PHASES
 from .game import modes, record, value, strategies
 from .http import Problem, api, error
 from .jobs import catalogue_for, job_info, validate_choice
-from .models import Job, MasterImage, Membership, Tenant
+from .models import Job, MasterImage, Membership, Tenant, VisualTransition
 
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
@@ -258,7 +258,7 @@ def _detail(t, user):
                             "defaultCodex": can_diagnose and t.original}
     elif admin:
         result["router"] = {"engine": "worker", "codex": False, "defaultCodex": False,
-                            "verified": t.transitions.count()}
+                            "verified": VisualTransition.active(t).count()}
     return result
 
 

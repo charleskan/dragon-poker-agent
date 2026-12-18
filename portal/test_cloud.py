@@ -94,6 +94,28 @@ class LearningTests(TestCase):
         self.route.flush()
         self.assertFalse(VisualTransition.objects.exists())
 
+    def test_only_matching_event_actions_survive_until_next_verified_page(self):
+        route = CloudRoute(Mock(), self.identity, CATALOGUE["ranma-easy"])
+        for cue, action, destination in (("special", "special", "event_list"),
+                                         ("event_list", "collab", "collab"),
+                                         ("collab", "difficulty", "difficulty")):
+            page = (cue, {"op": "tap", "x": 20, "y": 50})
+            route.candidate = (SimpleNamespace(action=action), (), page, Mock())
+            self.assertIsNone(route.last_action)
+            route.acknowledge(page)
+            self.assertEqual(route.last_action, action)
+            route.observed(destination)
+            self.assertIsNone(route.last_action)
+        route.candidate = (SimpleNamespace(action="collab"), (), page, Mock())
+        route.acknowledge(("other", {}))
+        self.assertIsNone(route.last_action)
+        route.candidate = (SimpleNamespace(action="depart"), (), page, Mock())
+        route.acknowledge(page)
+        self.assertIsNone(route.last_action)
+        route.last_action = "special"
+        route.reset()
+        self.assertIsNone(route.last_action)
+
     def test_changed_role_quest_other_tenant_or_corrupt_vector_is_cache_miss(self):
         self.learn()
         for tenant, quest in [(self.other, self.quest), (self.t, CATALOGUE["blue"])]:

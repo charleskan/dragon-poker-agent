@@ -41,10 +41,14 @@ def detail_rows(image):
     ]
 
 
+TIER_OFFSET = 17
+FIRST_TIER = 267 + TIER_OFFSET
+
+
 def difficulty_rows(image):
     """Keep titles for navigation. Only a complete, corroborated STP line prices a tier."""
     rows = []
-    for y in range(284, 284 + 6 * 115, 115):
+    for y in range(FIRST_TIER, FIRST_TIER + 6 * 115, 115):
         # Locked rows have a dark title. Do not OCR their unlock requirements as a price.
         heading = image[y-2:y+18, 274:486]
         if np.count_nonzero(heading.min(axis=2) > 185) < 150:
@@ -57,17 +61,20 @@ def difficulty_rows(image):
         if not title(row):
             continue
         rows.append(row)
-        # Game text is white, but the two cost digits can be red. In grayscale
-        # a 6 can resemble a 5. Read both the whole line and the isolated number.
-        band = image[y+47:y+67, 277:481, 2]
-        if np.count_nonzero(band > 180) < 450:
-            continue
-        cost = _read(255 - band, 1.8, 15)
-        match = cost and re.fullmatch(r"STP最大([1-9][0-9])消費全3戦", cost[0])
-        if not match:
-            continue
-        digits = _read(255 - band[:, 81:103], 3, 15, .80)
-        if digits and digits[0] == match[1]:
-            rows.append(dict(text=cost[0], confidence=min(cost[1], digits[1]),
-                             x=277, y=y+49, w=204, h=16))
+        if price := price_row(image, y):
+            rows.append(price)
     return rows
+
+
+def price_row(image, y):
+    """Red digits can look like a different valid STP price in grayscale."""
+    band = image[y+47:y+67, 277:481, 2]
+    if np.count_nonzero(band > 180) < 450:
+        return
+    cost = _read(255 - band, 1.8, 15)
+    match = cost and re.fullmatch(r"STP最大([1-9][0-9])消費全3戦", cost[0])
+    if not match:
+        return
+    digits = _read(255 - band[:, 81:103], 3, 15, .80)
+    if digits and digits[0] == match[1]:
+        return dict(text=cost[0], confidence=min(cost[1], digits[1]), x=277, y=y+49, w=204, h=16)
