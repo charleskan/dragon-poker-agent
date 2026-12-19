@@ -189,15 +189,14 @@ class V08Navigation(SimpleTestCase):
         self.assertFalse(visit.phone.actions)
         visit.memory.record.assert_not_called()
 
-    def test_role_change_while_waiting_never_reaches_jev(self):
-        visit = self.visit(screen(), screen(role=2))
-        self.read.side_effect = [decision("home"), decision("wait")]
+    def test_dimmed_transition_after_login_reaches_jev(self):
+        visit = self.visit(screen(), screen() // 5, screen(banner=90), screen(banner=90))
+        self.read.side_effect = [decision("home"), decision("wait"), decision("wait"),
+                                 decision("special", (301, 931))]
         visit.login()
-        with self.assertRaises(UnsafeMenu):
-            visit.open_special()
-        self.assertEqual(self.read.call_count, 2)
-        self.assertFalse(visit.phone.actions)
-        visit.memory.record.assert_not_called()
+        visit.open_special()
+        visit.identity.owns.assert_called_once()
+        self.assertEqual(len(visit.phone.actions), 1)
 
     def test_keyboard_and_rectangular_controls_do_not_veto_a_menu_read(self):
         image = screen()
@@ -219,14 +218,13 @@ class V08Navigation(SimpleTestCase):
         self.assertEqual(len(visit.phone.actions), 1)
         visit.memory.record.assert_not_called()
 
-    def test_other_role_after_acknowledged_home_button_is_not_a_success(self):
-        visit = self.visit(screen(), screen(), screen(role=2))
-        self.read.return_value = decision("cards", (51, 1122))
-        with self.assertRaises(UnsafeMenu):
-            visit.login()
-        self.read.assert_called_once()
+    def test_return_transition_does_not_require_a_visible_name(self):
+        visit = self.visit(screen(), screen(), screen() // 5, screen())
+        self.read.side_effect = [decision("cards", (51, 1122)), decision("wait"), decision("home")]
+        visit.login()
+        visit.identity.owns.assert_called_once()
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=102, y=2244))])
-        visit.memory.record.assert_not_called()
+        visit.memory.record.assert_called_once_with("cards", "home", "home")
 
     def test_fresh_target_cannot_extend_the_step_in_the_input_queue(self):
         visit = self.visit(screen(), screen(), screen())

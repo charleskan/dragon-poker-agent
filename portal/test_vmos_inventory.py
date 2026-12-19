@@ -225,12 +225,21 @@ class InventoryTest(SimpleTestCase):
         self.assertFalse(visit.phone.actions)
         visit.memory.record.assert_not_called()
 
-    def test_another_role_before_input_stops_with_no_tap(self):
+    def test_inventory_reads_through_dimmed_frame_after_agent_tap(self):
+        from drapo.vision_agent import RecoveryDecision
+
         visit = self.visit()
-        visit.phone = Phone(screen(), screen(role=2))
-        with self.assertRaises(UnsafeMenu):
-            visit.inventory()
-        self.assertFalse(visit.phone.actions)
+        dim = screen(banner=100) // 5
+        visit.phone = Phone(screen(), screen(), screen(), dim, screen(banner=140))
+        self.read.side_effect = [decision("unknown"), decision("unknown")]
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 500))
+        with patch("drapo.vision_agent.recover", side_effect=[tap, decision("wait"), decision("finish")]) as agent:
+            for _ in range(4):
+                visit.menu(visit.capture(), goal="View the equipped main deck.", options={})
+        self.assertEqual(len(visit.phone.actions), 1)
+        self.assertEqual(agent.call_count, 3)
+        self.assertEqual(agent.call_args_list[1].args[0][-1].image[600, 0, 0], 20)
+        visit.identity.owns.assert_not_called()
 
     def test_queued_scroll_rechecks_age_immediately_before_input(self):
         visit = self.visit(deck(706, 401, 533, 664, 796, 928))

@@ -125,14 +125,10 @@ class VisitUnknown(SimpleTestCase):
         self.assertEqual([f.seq for f in self.recover.call_args.args[0]], [1, 2])
         self.assertFalse(self.v.phone.actions)
 
-    def test_no_action_for_changed_role_or_unacknowledged_close(self):
+    def test_unacknowledged_close_is_not_learned(self):
         self.read.return_value = UNKNOWN
         self.recover.return_value = CLOSE
         with patch("portal.vmos_unknown.recognize", return_value=NOTICE):
-            v = visit(notice(), notice(), screen(role=2))
-            with self.assertRaises(UnsafeMenu):
-                v.login()
-            self.assertFalse(v.phone.actions)
             v = visit(notice(), notice(), notice())
             v.phone.act = Mock(return_value={})
             with self.assertRaises(UnsafeMenu):

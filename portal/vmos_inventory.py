@@ -48,7 +48,7 @@ def _options(need_deck, need_sp, page):
 
 
 def _confirm(visit, frame, decision, page, slots):
-    """Only a fresh, unchanged player screen can confirm the target and equipment."""
+    """Confirm the target and equipment on a fresh frame."""
     fresh = visit.capture()
     visit._check_menu(fresh)
     if not _still(frame.image, fresh.image, decision.box):

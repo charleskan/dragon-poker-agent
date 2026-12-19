@@ -434,9 +434,6 @@ class VmosVisit(CloudVisit):
         self.check()
         if frame.seq != self.sequence:
             raise NavigationIncomplete("選單畫面已改變，沒有操作。")
-        if not self.identity or not self.identity.owns(frame.image):
-            self.menu_session.reset()
-            raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
 
     def menu(self, frame, *, goal, options, phase="sync", rows=None, event=None):
         """A recovered action only requests another observation from the same caller."""
@@ -499,6 +496,8 @@ class VmosVisit(CloudVisit):
         if not self.identity or not self.identity.owns(frame.image):
             # Credentials, notices and resource downloads stay on the login path.
             frame = self.advance(frame)
+            if not self.identity or not self.identity.owns(frame.image):
+                raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
         frame, decision = self._ready(frame, "Reach the game home lobby. Stay there if already at home.",
                                       _RETURN, phase="menu", timeout="遊戲首頁仍在載入，已結束今次同步。")
         if decision.choice == "home":

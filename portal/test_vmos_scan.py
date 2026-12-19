@@ -207,7 +207,7 @@ class Scan(SimpleTestCase):
         self.assertEqual(len(v.phone.actions), 2)
         self.assertEqual(v.scan_error, "")
 
-    def test_direct_difficulty_rejects_changed_period_and_role(self):
+    def test_direct_difficulty_rejects_changed_period(self):
         now = datetime.now(JST)
         changed = f"{now-timedelta(days=1):%m/%d%H:%M}～{now+timedelta(days=2):%m/%d%H:%M}まで"
         v = self.visit([self.items, [text(changed, 125, 211)]], [OPEN, HOME])
@@ -215,12 +215,12 @@ class Scan(SimpleTestCase):
             scan(v)
         self.assertFalse(v.activities["keys"])
         self.assertEqual(len(v.phone.actions), 1)
+
+    def test_difficulty_recapture_does_not_require_the_home_name_strip(self):
         v = self.visit([self.items, []], [OPEN, HOME])
-        v.identity.owns.side_effect = [True, False]
-        with self.assertRaises(UnsafeMenu):
-            scan(v)
-        self.assertFalse(v.activities["keys"])
-        self.assertEqual(len(v.phone.actions), 1)
+        scan(v)
+        v.identity.owns.assert_not_called()
+        self.assertEqual(len(v.phone.actions), 2)
 
     def test_banner_move_or_replacement_between_prediction_and_input_prevents_tap(self):
         for after in (list(banner(NAME, 460)), list(banner("三国志"))):
