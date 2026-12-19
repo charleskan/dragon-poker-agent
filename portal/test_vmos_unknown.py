@@ -191,7 +191,7 @@ class MenuRecovery(SimpleTestCase):
             self.assertEqual(action, dict(op="tap", x=270, y=744))
         changed = self.image.copy()
         changed[730:756, 245:295] = 40
-        self.assertIsNone(session.ground(self.close, changed, seq=2, at=4, rows=[]))
+        self.assertEqual(session.ground(self.close, changed, seq=2, at=4, rows=[]), action)
 
     def test_swipe_in_any_direction_without_ocr_list_or_keyword(self):
         swipe = RecoveryDecision("swipe", None, None, None, points=(250, 500, 750, 550))

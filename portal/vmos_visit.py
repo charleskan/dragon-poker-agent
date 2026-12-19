@@ -7,6 +7,7 @@ import time
 
 from django.db import connections, transaction
 
+from drapo.jev import Decision
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean
 from drapo.stream import SessionGuard
@@ -19,7 +20,7 @@ from .menus import UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_panels import BUTTONS, name_strip, seen
-from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
+from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
 
@@ -209,8 +210,7 @@ class VmosVisit(CloudVisit):
             # The lobby can be visible behind a dialog. Once control passes to the
             # agent, let it finish before the caller verifies the destination.
             if session.review_source != "model":
-                owned = self.enrol is None and self.identity and self.identity.owns(frame.image)
-                if (owned or seen(frame.image, "home")) and not _blocked(frame.image):
+                if seen(frame.image, "home") and not _blocked(frame.image):
                     return frame
             frame, page = self.login_state(frame, None, deadline)
             if page.kind == "wait":
@@ -303,35 +303,13 @@ class VmosVisit(CloudVisit):
             self.check()
         self.confirm_tag(tag)
 
-    def return_from_menu(self, frame):
-        """An interrupted visit may have left the role on a known dungeon menu."""
-        page = identify(frame.image)
-        if not page or page[0] not in ("everyone", "stage", "area", "scroll"):
-            return None
-        tag = self.identity or V08Identity.capture(frame.image)
-        self.pause(.4)
-        follow = self.capture()
-        if not all(tag.owns(f.image) for f in (frame, follow)):
-            raise UnsafeMenu("選單或角色已改變。")
-        if identify(follow.image) != page:
-            raise Unrecognized("選單或角色已改變。")
-        self.rental.update()
-        self.tap(follow, (44, 1145), max_age=self.menu_max_age)
-        self.pause(2)
-        return tag
-
     def bind(self):
         self.pause(2)
         lease = self.rental.lease
         delegated = "grant" in lease or bool(self.rental.t.pool)
         resume = bool(lease.get("imported") or lease.get("transfer_sent"))
         automatic = self.runner.vmos_transfer
-        menu_tag = None
-        if resume:
-            # The imported or previously submitted role must never see a new
-            # credential challenge, even after a lost worker acknowledgement.
-            menu_tag = self.return_from_menu(self.capture())
-        elif automatic:
+        if automatic and not resume:
             try:
                 Transfer(self).run()
             except UpdateRequired:
@@ -347,7 +325,10 @@ class VmosVisit(CloudVisit):
             self.manual("請在 VMOS 原機完成遊戲登入，核對指定角色後確認。")
         if resume or automatic or self.runner.vmos_download:
             try:
-                self.advance()
+                if lease.get("imported"):
+                    self.login()
+                else:
+                    self.advance()
             except UpdateRequired:
                 raise
             except Unrecognized:
@@ -357,8 +338,6 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
         tag, first, second = self.home_pair()
-        if menu_tag and not all(menu_tag.owns(f.image) for f in (first, second)):
-            raise UnsafeMenu("返回首頁後角色已改變，沒有綁定。")
         if self.identity is None:
             # An alias labels the account only. Trust the HUD after the game
             # confirmed this owner's transfer, then pin it across both pairs.
@@ -411,6 +390,8 @@ class VmosVisit(CloudVisit):
         if decision.choice == "unknown":
             advice = session.review()
             self.check()
+            if advice.choice == "finish" and "home" in options:
+                return Decision("home", 1, 0, None)
             if advice.choice not in ("wait", "finish"):
                 fresh = self.capture()
                 self._check_menu(fresh)
@@ -434,8 +415,6 @@ class VmosVisit(CloudVisit):
     def _tap_menu(self, frame, decision):
         fresh = self.capture()
         self._check_menu(fresh)
-        if not _still(frame.image, fresh.image, decision.box):
-            raise NavigationIncomplete("選單已變更，沒有繼續操作。")
         self.tap(fresh, point(decision), max_age=self.menu_max_age - (fresh.captured - frame.captured))
 
     def _ready(self, frame, goal, options, *, phase, timeout):
@@ -456,11 +435,6 @@ class VmosVisit(CloudVisit):
     def login(self):
         self.pause(2)
         frame = self.capture()
-        if not self.identity or not self.identity.owns(frame.image):
-            # Credentials, notices and resource downloads stay on the login path.
-            frame = self.advance(frame)
-            if not self.identity or not self.identity.owns(frame.image):
-                raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
         frame, decision = self._ready(frame, "Reach the game home lobby. Stay there if already at home.",
                                       _RETURN, phase="menu", timeout="遊戲首頁仍在載入，已結束今次同步。")
         if decision.choice == "home":

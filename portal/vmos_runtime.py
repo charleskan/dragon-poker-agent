@@ -590,11 +590,8 @@ class VMOS:
             scope = scope_for(self.t, runner.job_id, runner.execution, runner.actor_id)
             runner.live_feed = args.live_frame = feed = Feed(runner.job_id, scope)
         try:
-            if args.quest_entry.key == "grass":
-                runner.update("正在核對初始草原入口。", phase="navigate")
-                args.calibrated.prepare(phone, runner.update, stop, snapshot=getattr(args, "snapshot", None),
-                                        deadline=args.vmos_until)
-                args.launch = False
+            # session() has already brought the game to the foreground.
+            args.launch = False
             return asyncio.run(run_live(phone, args, stop))
         finally:
             if feed is not None:

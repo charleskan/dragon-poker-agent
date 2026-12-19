@@ -11,7 +11,7 @@ import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Decision
-from drapo.jev_screen import _gesture, _still
+from drapo.jev_screen import _gesture
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.vision_agent import RecoveryDecision
 from .jev_menu import frame_evidence, menu_image, read_menu
@@ -120,6 +120,7 @@ class MenuSession:
         self.pending = None
         self.before = None
         self.completed = []
+        self.trail = []
         self.last_input = None
         self.paused_until = None
         self.retry = False
@@ -148,7 +149,7 @@ class MenuSession:
         return remaining
 
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
-             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None):
+             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None):
         """Observe the current task frame. Only memory uses text to locate a previous tap."""
         from .visual_memory import menu_vector
 
@@ -170,13 +171,18 @@ class MenuSession:
             return WAIT
         self.paused_until = None
         self.vector = menu_vector(safe)
-        if self.pending and self.before and same_menu(self.before.image, safe):
+        failed = False
+        previous_action = self.pending.action if self.pending else last_action
+        if memory_key and self.pending and self.before:
+            failed = self._transition(safe)
+        elif self.pending and self.before and same_menu(self.before.image, safe):
             self._local(self.pending.action, "rejected", "no_progress")
             if self.review_source != "model" and not self.frames:
                 self.frames.observe(safe, seq, at)
                 return WAIT
             if self.memory is not None:
                 self.memory.failed_step(self.pending, "no_progress")
+            failed = True
             self.pending = None
             self.review_source = "model"
         elif self.pending and self.completed and any(self.vector):
@@ -186,6 +192,7 @@ class MenuSession:
                     if self.memory is not None:
                         for detour in [*self.completed[i:], self.pending]:
                             self.memory.failed_step(detour, "loop")
+                    failed = True
                     del self.completed[i:]
                     self.pending = None
                     self.review_source = "model"
@@ -195,9 +202,9 @@ class MenuSession:
         self.wait_until = None
         self.frames.observe(safe, seq, at)
         self.goal, self.phase = goal, phase
-        self.last_action = self.pending.action if self.pending else last_action
+        self.last_action = previous_action
         self.memory = memory
-        self.key = phase if phase == "login" else f"{phase}:{goal}"
+        self.key = memory_key or (phase if phase == "login" else f"{phase}:{goal}")
         self.expires_at = None
         if event:
             self.key += f":{event['title']}:{event['until']}"
@@ -209,12 +216,12 @@ class MenuSession:
         self.hint = ""
         if memory is not None:
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
-            step = memory.recommend(self.key, self.vector, self.landmarks)
+            step = None if failed else memory.recommend(self.key, self.vector, self.landmarks)
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""
             if self.hint:
                 self._local("rescan", "proposed", "memory_hit")
-            if (isinstance(step, tuple) and self.review_source != "model"
+            if (isinstance(step, tuple)
                     and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
                 action, _, label, points, key = step
                 if action == "download" and "download" in options:
@@ -250,6 +257,27 @@ class MenuSession:
             return self._handoff(image)
         self.misses = 0
         return decision
+
+    def _transition(self, image):
+        """Observe one acknowledged gesture even if the job never reaches its final goal."""
+        step, self.pending = self.pending, None
+        if self.memory is None:
+            return False
+        if same_menu(self.before.image, image):
+            self.memory.failed_step(step, "no_progress")
+            self.review_source = "model"
+            return True
+        for i, prior in enumerate(self.trail):
+            if prior.vector == self.vector:
+                for detour in [*self.trail[i:], step]:
+                    self.memory.failed_step(detour, "loop")
+                del self.trail[i:]
+                self.review_source = "model"
+                return True
+        key = self.memory.learn(step.source, step.vector, step.action, "menu", points=step.points,
+                                after=self.vector, expires_at=step.expires_at)
+        self.trail.append(Step(step.source, step.action, step.vector, replay=key))
+        return False
 
     def _handoff(self, image):
         if self.log is not None and self.review_source != "model":
@@ -343,25 +371,12 @@ class MenuSession:
         if seq <= prior.seq or not prior.at <= at <= now or now - at > MENU_MAX_AGE:
             self._local(decision.choice, "rejected", "stale")
             return None
-        safe = menu_image(image)
-        if not _still(prior.image, safe, decision.box):
-            self._local(decision.choice, "rejected", "menu_changed")
-            return None
-        self._remaining()
-        if self.clock() - at > MENU_MAX_AGE:
-            self._local(decision.choice, "rejected", "stale")
-            return None
         if isinstance(decision, RecoveryDecision):
             action = decision.gesture()
         else:
             action = _gesture(_VIEW, decision.box, "scroll" if decision.choice == "scroll" else "tap")
-        if action["op"] in ("tap", "select_level", "confirm_departure"):
+        if action["op"] == "tap":
             x, y = action["x"], action["y"]
-            # A small changed control can be invisible in a whole-frame average.
-            region = np.s_[max(0, y-12):y+12, max(0, x-18):x+18]
-            if np.abs(prior.image[region].astype(float) - safe[region]).mean() >= 9:
-                self._local(decision.choice, "rejected", "menu_changed")
-                return None
             expected = self.landmark
             matches = [key for key, box in self.landmarks.items() if _under(box, x, y)]
             self.landmark = matches[0] if len(matches) == 1 else None

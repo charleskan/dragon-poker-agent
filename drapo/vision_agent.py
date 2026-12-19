@@ -14,7 +14,6 @@ class RecoveryDecision(Decision):
     points: tuple[int, ...] = ()
     ms: int = 0
     event: dict | None = None
-    stp: int | None = None
 
     def gesture(self):
         """Translate tool arguments to the same viewport as a Jev gesture."""

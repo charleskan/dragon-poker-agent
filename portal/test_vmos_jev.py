@@ -51,8 +51,7 @@ class SharedV08Controller(SimpleTestCase):
     def test_worker_connects_visual_route_and_shared_snapshot_for_single_round(self):
         self.tenant.device, self.tenant.label = "phone-a", "offline"
         with self.settings(TESTING=False, CLOUD=True, LOCAL=False), patch("portal.jobs.keep_awake"), \
-                patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"), \
-                patch.object(V08Route, "prepare") as prepare:
+                patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"):
             runner = Runner(self.tenant, "run")
             runner.job_id, runner.execution = uuid4(), "worker"
             runner.update, runner.set_device = Mock(), Mock()
@@ -67,16 +66,13 @@ class SharedV08Controller(SimpleTestCase):
         self.assertIs(args.calibrated.screen_log, runner.screen_log)
         self.assertIs(runner.screen_log.counts, runner.router.counts)
         self.assertIsInstance(args.snapshot, V08Snapshot)
-        prepare.assert_called_once_with(self.phone, runner.update, runner.stop, snapshot=args.snapshot,
-                                        deadline=args.vmos_until)
+        self.phone.observe.assert_not_called()
 
-    def test_one_round_sp_off_warms_policy_and_prepares_once_before_stream(self):
+    def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)
         self.assertEqual(self.execute(), 1)
         self.assertEqual(self.warm.call_args_list, [call(self.args.team), call("cpu")])
-        self.args.calibrated.prepare.assert_called_once_with(
-            self.phone, self.runner.update, self.runner.stop, snapshot=self.args.snapshot,
-            deadline=self.args.vmos_until)
+        self.args.calibrated.prepare.assert_not_called()
         self.assertFalse(self.args.launch)
         self.assertEqual((self.args.runs, self.args.sp), (1, "off"))
         self.stream.assert_awaited_once_with(self.phone, self.args, self.runner.stop)
@@ -107,18 +103,10 @@ class SharedV08Controller(SimpleTestCase):
             self.execute()
         self.handset.assert_not_called()
 
-    def test_unverified_navigation_never_enters_stream(self):
-        self.args.calibrated.prepare.side_effect = Unrecognized("stop")
-        with self.assertRaises(Unrecognized):
-            self.execute()
-        self.args.calibrated.prepare.assert_called_once()
-        self.stream.assert_not_called()
-        self.assertTrue(self.runner.pool_closed)
-
     def test_unknown_stream_outcome_never_restarts_navigation_or_stream(self):
         self.stream.side_effect = Unrecognized("stop")
         with self.assertRaises(Unrecognized):
             self.execute()
-        self.args.calibrated.prepare.assert_called_once()
+        self.args.calibrated.prepare.assert_not_called()
         self.stream.assert_awaited_once()
         self.assertTrue(self.runner.pool_closed)

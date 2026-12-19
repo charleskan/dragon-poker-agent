@@ -148,16 +148,16 @@ class V08Navigation(SimpleTestCase):
         with patch("drapo.vision_agent.recover", side_effect=[decision("wait"), tap, decision("finish")]) as agent:
             visit.scan()
         self.assertEqual(agent.call_count, 3)
-        visit.identity.owns.assert_called_once()
+        visit.identity.owns.assert_not_called()
         self.assertEqual(visit.phone.actions, [(4, dict(op="tap", x=540, y=1152))])
 
-    def test_changed_screen_discards_the_gesture_and_reobserves(self):
+    def test_animation_does_not_override_the_agent_gesture(self):
         visit = self.visit(screen(banner=20), screen(banner=180), screen())
         tap = RecoveryDecision("tap", None, None, None, points=(500, 500))
         with patch("drapo.vision_agent.recover", side_effect=[tap, decision("finish")]) as model:
             visit.scan()
         self.assertEqual(model.call_count, 2)
-        self.assertFalse(visit.phone.actions)
+        self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=540, y=1200))])
 
     def test_keyboard_and_rectangular_controls_do_not_veto_a_menu_read(self):
         image = screen()
@@ -183,7 +183,7 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(), screen(), screen() // 5, screen())
         self.read.side_effect = [decision("cards", (51, 1122)), decision("wait"), decision("home")]
         visit.login()
-        visit.identity.owns.assert_called_once()
+        visit.identity.owns.assert_not_called()
         self.assertEqual(visit.phone.actions, [(2, dict(op="tap", x=102, y=2244))])
         visit.memory.record.assert_called_once_with("cards", "home", "home")
 

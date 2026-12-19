@@ -161,7 +161,7 @@ class MenuMemoryTests(TestCase):
         self.assertEqual(self.t.transitions.get().failure_count, 0)
         self.assertTrue(Memory(self.t, {}).hint_for(self.goal, self.modal))
 
-    def test_disagreeing_destinations_are_ignored_and_equivalent_actions_are_ranked(self):
+    def test_alternative_destinations_are_ranked_by_outcome(self):
         probe = (self.goal, self.screen)
         self.memory.learn(*probe, "back", "home")
         self.memory.learn(*probe, "home", "home")
@@ -172,7 +172,7 @@ class MenuMemoryTests(TestCase):
         fresh.contradict(*probe, "home", "home")
         self.assertEqual(fresh.recommend(*probe)[:3], ("back", "home", None))
         fresh.learn(*probe, "back", "cards")
-        self.assertFalse(fresh.hint_for(*probe))
+        self.assertEqual(fresh.recommend(*probe)[:2], ("back", "cards"))
 
     def test_new_verified_route_displaces_only_the_old_outcome_from_that_screen(self):
         self.memory.learn(self.goal, self.screen, "category", "event_list")
@@ -186,7 +186,7 @@ class MenuMemoryTests(TestCase):
             fresh = Memory(self.t, {})
             with self.assertNumQueries(0):
                 step = fresh.recommend(self.goal, self.screen)
-                self.assertEqual(step and step[:3], None if count == 1 else ("category", "difficulty", None))
+                self.assertEqual(step and step[:3], ("category", "difficulty", None))
                 self.assertEqual(fresh.recommend(self.goal, self.modal)[:3], ("category", "event_list", None))
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get(successor="difficulty").success_count, 2)
@@ -195,12 +195,12 @@ class MenuMemoryTests(TestCase):
         marker = "@" + "d" * 23
         self.memory.learn(self.goal, self.screen, "tap", "menu", landmark=marker)
         self.memory.flush()
-        for expected in (None, ("tap", "home", None)):
+        for _ in range(2):
             job = Memory(self.t, {})
             job.learn(self.goal, self.screen, "tap", "home")
             job.flush()
             step = Memory(self.t, {}).recommend(self.goal, self.screen, [marker])
-            self.assertEqual(step and step[:3], expected)
+            self.assertEqual(step[:3], ("tap", "home", None))
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get().successor, "home")
 
@@ -265,3 +265,32 @@ class MenuMemoryTests(TestCase):
         self.assertEqual(self.t.transitions.count(), LIMIT)
         finish_memory(runner, "incomplete")
         self.assertFalse(self.t.transitions.exclude(success_count=1).exists())
+
+    def test_partial_run_reuses_gesture_after_model_even_when_prompt_changes(self):
+        other = Tenant.objects.create(name="B", signature=b"other", provider="vmos", handover=self.t.handover)
+        quest = Quest("festival", "魔法祭", "魔法祭", 1, 12, "初級", timezone.now()+timedelta(days=1))
+        memory = Memory(self.t, {}, quest)
+        session = MenuSession(clock=lambda: 5.)
+
+        def see(memory, image, seq, prompt, key="event_run"):
+            session.read(image, goal=prompt, phase="event_run", memory_key=key, options={},
+                         seq=seq, at=seq, rows=[], memory=memory, reader=None)
+
+        see(memory, self.screen, 1, "first prompt")
+        session.acknowledge(RecoveryDecision("tap", None, None, None, points=(300, 500)))
+        see(memory, self.modal, 2, "first prompt")
+        memory.flush()
+        self.assertTrue(self.t.transitions.get().successor.startswith("#"))
+        session.reset()
+        session.review_source = "model"
+        foreign = Memory(other, {}, quest)
+        see(foreign, self.screen, 3, "changed prompt")
+        with patch("drapo.vision_agent.recover") as model:
+            self.assertEqual(session.review().points, (300, 500))
+            model.assert_not_called()
+        see(foreign, self.screen, 4, "personal", "loadout:1:2")
+        self.assertIsNone(session.learned)
+        memory.learn("loadout:1:2", self.screen, "tap", "battle", points=(123, 456))
+        memory.flush()
+        self.assertIsNone(Memory(other, {}, quest).recommend("loadout:1:2", self.screen))
+        self.assertEqual(Memory(self.t, {}, quest).recommend("loadout:1:2", self.screen)[3], (123, 456))

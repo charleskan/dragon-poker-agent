@@ -74,7 +74,8 @@ def scan(visit):
         saved = visit.activities["observations"] if visit.activities else []
         state = json.dumps(saved, ensure_ascii=False, separators=(",", ":"))
         step = session.read(frame.image, goal=f"{goal} {feedback} Saved observations: {state}", options={},
-                            seq=frame.seq, at=frame.captured, phase="events", memory=None, reader=None,
+                            seq=frame.seq, at=frame.captured, phase="events", memory=visit.memory, reader=None,
+                            memory_key=f"events:{len(saved)}",
                             screen_log=log, deadline=deadline, rows=[])
         if step.choice == "wait":
             visit.pause(1)
@@ -94,6 +95,7 @@ def scan(visit):
             visit.activities = activity_snapshot(catalogue, visit.memory.version)
             visit.update(f"已記錄 {len(catalogue)} 個活動、{sum(map(len, catalogue.values()))} 個難度。")
         elif decision.choice == "finish":
+            session.observed("home")
             visit.scan_home = True
             visit.scan_stage = "done"
             if not catalogue:

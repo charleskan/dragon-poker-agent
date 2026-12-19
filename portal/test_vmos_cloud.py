@@ -27,7 +27,7 @@ from .views import compact
 from .vmos import DayOffer, InventoryError, device_key
 from .vmos_delivery import Delivery
 from .vmos_panels import BOXES, fraction, grass_rewards, header_image, name_strip, patterns, seen
-from .vmos_route import V08Identity, V08Route, V08Snapshot, readings
+from .vmos_route import V08Identity, V08Snapshot, readings
 from .vmos_visit import VmosVisit
 from .vmos_runtime import Client, Rental, VMOS, daily, expiry
 
@@ -188,17 +188,11 @@ class Contracts(TestCase):
         self.assertEqual(profile["stp"]["value"], 855)
         self.assertNotIn("bag", profile)
 
-    def test_stp_left_gauge_requires_three_consistent_reads_and_stable_pixels(self):
+    def test_stp_left_gauge_requires_three_consistent_reads_for_profile(self):
         im = np.zeros((1200, 540, 3), np.uint8)
         # Synthetic strokes at the left edge of the 4.14.0 STP gauge.
         for x in (190, 201, 212, 226, 242, 253, 264):
             im[83:96, x:x+4] = (180, 176, 250)
-        first = SimpleNamespace(image=im)
-        changed = im.copy()
-        changed[86:91, 201:205] = 15
-        self.assertTrue(V08Route.balance_stable(None, first, first))
-        self.assertFalse(V08Route.balance_stable(None, first, SimpleNamespace(image=changed)))
-        self.assertFalse(V08Route.balance_stable(None, first, SimpleNamespace(image=np.roll(im, 105, axis=1))))
         with patch("portal.vmos_panels.recognize") as legacy, patch("portal.vmos_panels.subprocess.run") as ocr:
             ocr.return_value.stdout = b"106/320"
             self.assertEqual(fraction(im), (106, 320))
@@ -220,66 +214,6 @@ class Contracts(TestCase):
                            [100, 100, 108, 108]+samples[4:]):
                 read.side_effect = values
                 self.assertFalse(grass_rewards(im))
-
-    def test_departure_only_from_the_verified_grassland_panel(self):
-        from drapo.device import Frame, PACKAGE
-        from drapo.jev import Box, Decision
-        from drapo.quests import CATALOGUE
-        from drapo.semantic import Journey
-        from .test_cloud import label
-
-        frame = Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, 1)
-        route = V08Route(Mock(), Mock(raw=b"role"), CATALOGUE["grass"])
-        route.identity.owns.return_value = True
-        runs = Journey(1, steps=route.steps)
-        runs.commit(("stage", {}))
-        self.assertTrue(runs.permit)
-        self.assertIsNone(route.match(frame))
-        decision = Decision("depart", .99, .99, Box(.71, .53, .80, .56, .99))
-        rows = [label("冒険をはじマローン!", 153, 150), label("キャンセル", 82, 646),
-                label("デッキ", 222, 646), label("OK", 384, 646, 48)]
-        with patch("portal.jev_menu.read_menu", return_value=decision) as jev, \
-                patch("portal.menu_session.recognize", return_value=rows):
-            route.probe(frame, runs, False, lambda: None, lambda: False)
-            self.assertEqual(set(jev.call_args.kwargs["options"]), {"depart"})
-            self.assertEqual(route.match(frame), ("depart", dict(op="tap", x=816, y=1308)))
-            route.identity.owns.return_value = False
-            self.assertIsNone(route.match(frame))
-            route.identity.owns.return_value = True
-            rows.pop(0)
-            route.probe(frame, runs, False, lambda: None, lambda: False)
-            self.assertIsNone(route.match(frame))
-
-    def test_menu_load_waits_without_repeating_a_tap(self):
-        self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
-        from drapo.device import Frame, PACKAGE
-        from drapo.jev import Box, Decision
-
-        phone, route, stop = Mock(), Mock(), Mock()
-        stop.is_set.return_value = False
-        phone.cmd.return_value = b"mInputShown=false"
-        frames = [Frame(np.zeros((1200, 540, 3), np.uint8), PACKAGE, 1080, 2400, seq)
-                  for seq in (4, 5, 7, 8, 9)]
-        for frame in frames:
-            frame.image[805:1020:5] = 90
-        phone.observe.side_effect = frames
-        self.clock = 1.
-        self.enterContext(patch("portal.vmos_route.time", monotonic=lambda: self.clock))
-        stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + delay)
-        phone.act.return_value = {"seq": 6}
-        go = Decision("dungeon", .99, .99, Box(.15, .75, .25, .85, .99))
-        wait = Decision("wait", .99, 0, None)
-        ready = Decision("stage", .99, .99, None)
-        with patch("portal.jev_menu.read_menu", side_effect=[go, wait, go, ready]):
-            V08Route.prepare(route, phone, Mock(), stop)
-        phone.act.assert_called_once_with(dict(op="tap", x=216, y=1920), frame=frames[1], before_input=ANY)
-        phone.observe.side_effect = frames
-        phone.act.reset_mock()
-        route.identity.owns.side_effect = [True, True, False]
-        with patch("portal.jev_menu.read_menu", return_value=go) as read, self.assertRaises(Unrecognized):
-            V08Route.prepare(route, phone, Mock(), stop)
-        self.assertEqual(phone.act.call_count, 1)
-        read.assert_called_once()
 
     def test_failed_connection_still_closes_both_adb_endpoints(self):
         client = Mock(pad="only-this-child")
@@ -332,8 +266,8 @@ class PersonalVmosBindingTests(SimpleTestCase):
 
         image = np.zeros((1200, 540, 3), np.uint8)
         name_strip(image)[:] = cv.cvtColor(synthetic_identity().label, cv.COLOR_GRAY2BGR)
-        # Resume check, advance, then two independent pairs of home observations.
-        self.frames = [SimpleNamespace(image=image.copy()) for _ in range(6)]
+        # Advance, then two independent pairs of home observations.
+        self.frames = [SimpleNamespace(image=image.copy()) for _ in range(5)]
         visit.capture = Mock(side_effect=self.frames)
 
     def tearDown(self):
@@ -382,7 +316,7 @@ class PersonalVmosBindingTests(SimpleTestCase):
         self.assertIsNone(self.visit.identity)
 
     def test_first_home_pair_rejects_a_changed_tag(self):
-        self.frames[3].image = np.roll(self.frames[3].image, 9, axis=0)
+        self.frames[2].image = np.roll(self.frames[2].image, 9, axis=0)
         self.assert_bind_rejected()
 
     def test_last_home_pair_must_still_match_the_first_tag(self):

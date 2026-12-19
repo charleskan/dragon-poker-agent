@@ -13,7 +13,6 @@ from drapo.semantic import Journey
 from .cloud_vision import CloudRoute
 from .test_cloud import label, screen
 from .tests import synthetic_identity
-from .vmos_route import NavigationIncomplete, V08Route
 
 
 class StageObservation(SimpleTestCase):
@@ -42,7 +41,6 @@ class StageObservation(SimpleTestCase):
     def test_matching_price_only_proposes_the_stage(self):
         self.cost["text"] = "STP最大9消費全3戦"
         self.assertEqual(self.probe(self.quest)[0], "stage")
-        self.assertEqual(self.probe(self.quest, route=V08Route)[0], "stage")
         self.assertFalse(self.memory.game.mock_calls)
 
     def test_changed_price_ends_probe_before_creating_a_tap(self):
@@ -64,22 +62,6 @@ class StageObservation(SimpleTestCase):
         with self.assertRaises(Unrecognized):
             self.probe(quest)
         self.memory.game.dispute.assert_called_once_with(quest, 60)
-
-    def test_v08_event_proposal_with_changed_cost_does_not_create_a_tap(self):
-        from drapo.vision_agent import RecoveryDecision
-        from .vmos_play_menu import propose
-
-        quest = Quest("scan-x", "Artist X", "Artist X", 0, 120, "Hard+", timezone.now()+timedelta(days=1))
-        runs = Journey(1, steps=quest.steps)
-        runs.entered_menu = True
-        route = V08Route(self.memory, self.identity, quest)
-        selection = RecoveryDecision("select_level", None, None, None, points=(423, 350), stp=40)
-        with self.assertRaises(NavigationIncomplete):
-            propose(route, self.frame, runs, selection)
-        self.memory.game.dispute.assert_called_once_with(quest, 40)
-        self.assertIsNone(route.candidate)
-        propose(route, self.frame, runs, replace(selection, stp=120))
-        self.assertEqual(route.match(self.frame)[0], "difficulty")
 
     def test_no_dispute_on_uncertain_read_departure_or_foreign_role(self):
         for rows in ([self.heading], [self.heading, self.cost, self.cost],

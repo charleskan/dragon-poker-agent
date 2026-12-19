@@ -344,30 +344,10 @@ class ConsoleOnly(TestCase):
         visit.manual.assert_not_called()
         visit.confirm_tag.assert_not_called()
 
-    def test_return_from_menu_requires_two_matching_frames_and_identity(self):
-        visit = Mock(menu_max_age=VmosVisit.menu_max_age)
-        first = Mock()
-        second = visit.capture.return_value
-        page = ("everyone", {})
-        visit.identity.owns.return_value = True
-        for mismatch in (("stage", {}), None):
-            with patch("portal.vmos_visit.identify", side_effect=[page, mismatch]):
-                with self.assertRaises(Unrecognized):
-                    VmosVisit.return_from_menu(visit, first)
-        with patch("portal.vmos_visit.identify", return_value=page):
-            visit.identity.owns.side_effect = [True, False]
-            with self.assertRaises(Unrecognized):
-                VmosVisit.return_from_menu(visit, first)
-            visit.tap.assert_not_called()
-            visit.identity.owns.side_effect = None
-            self.assertIs(VmosVisit.return_from_menu(visit, first), visit.identity)
-            visit.tap.assert_called_once_with(second, (44, 1145), max_age=VmosVisit.menu_max_age)
-
     def test_import_or_resume_rechecks_home_without_transfer_or_manual_handoff(self):
         for lease in ({"imported": True}, {"grant": {}, "transfer_sent": True, "download_sent": True}):
             visit = Mock(identity=None)
             visit.rental.lease = lease
-            visit.return_from_menu.return_value = None
             visit.runner.vmos_transfer = visit.runner.vmos_download = False
             frame = Mock()
             visit.home_pair.return_value = (synthetic_identity(), frame, frame)
@@ -375,6 +355,6 @@ class ConsoleOnly(TestCase):
                 VmosVisit.bind(visit)
                 transfer.assert_not_called()
             visit.manual.assert_not_called()
-            visit.advance.assert_called_once()
+            (visit.login if lease.get("imported") else visit.advance).assert_called_once()
             self.assertEqual(visit.home_pair.call_count, 2)
             visit.remember.assert_called_once_with(frame)

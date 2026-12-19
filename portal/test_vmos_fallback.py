@@ -324,10 +324,9 @@ class FallbackTests(TestCase):
         self.primary.assert_called_once()
         self.visit.capture.assert_not_called()
 
-    def test_only_changed_pixels_invalidate_a_gesture_not_an_ocr_label(self):
+    def test_animation_and_ocr_labels_do_not_override_agent_tap(self):
         self.next.image[720:746, 100:170] = 0
-        self.assertEqual(self.login().kind, "wait")
-        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "menu_changed")
+        self.assertEqual(self.login().gesture, dict(op="tap", x=135, y=732))
         self.next.image[:] = self.im
         self.visit.sequence = self.frame.seq
         self.ocr.side_effect = [labels("お知らせ", "閉じる"), labels("パスキー", "閉じる")]

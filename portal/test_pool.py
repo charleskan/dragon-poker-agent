@@ -858,7 +858,7 @@ class PoolTest(TestCase):
                 # Run the failing login inline so it sees the test transaction.
                 visit.phone, visit.args, visit.guard, visit.sequence = device, options, stop, None
                 visit.pause = Mock()
-                visit.login()
+                visit.advance()
 
             with (patch("portal.vmos_visit.seen", side_effect=seen),
                   patch("portal.vmos_visit.time", monotonic=lambda: time.monotonic() + 9)):

@@ -64,10 +64,11 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
             raise vision_agent.VisionError("invalid", called=True)
         if result.choice == "stop":
             outcome, reason = "stopped", "no_action"
-        elif result.choice in ("screenshot", "wait", "finish"):
+        elif result.choice == "finish":
+            outcome, reason = "proposed", ""
+        elif result.choice in ("screenshot", "wait"):
             outcome, reason = "waiting", "not_ready" if result.choice == "wait" else ""
-        elif (phase, result.choice) in (("events", "record_event"), ("event_run", "select_level"),
-                                         ("loadout", "confirm_departure")):
+        elif phase == "events" and result.choice == "record_event":
             outcome, reason = "proposed", ""
         elif result.choice not in GESTURES or not isinstance(result, RecoveryDecision):
             outcome, reason = "rejected", "invalid"

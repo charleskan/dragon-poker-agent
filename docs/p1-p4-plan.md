@@ -2,6 +2,8 @@
 
 2026-12-18 · 已實作，待 VMOS 實機驗收 · VMOS 香港 V08 · Rabbit Hole `dragon-poker-agent` v13，交接文件 `bb819be3410c`
 
+現行刷關與記憶範圍見 [VMOS 刷關停止條件](../infra/VMOS.md#刷關停止條件)。下文 Journey 出發授權和舊測試數字屬歷史紀錄。
+
 本文保留 12 月 18 日的計劃及驗收結果。12 月 19 日起，Gemini 接手公開登入及選單導航後，透過 Worker 的通用 ADB 手勢連續操作。下文 P2 的逐頁工具、目標框和信心欄位已由[現行接手流程](../infra/VMOS.md#未知選單)取代。另見 [VMOS 登入與下載](../infra/VMOS.md#vmos-登入與下載)和[選單如何學習](../infra/README.md#選單如何學習)。
 
 **交付目標**是讓同一份任務在活動換期、入口移位或多一層選單時，仍能同步卡組、掃出活動及難度、刷完指定輪數。每次操作都要有當前畫面支持，並可從工作紀錄追查當時看到了甚麼、為何操作或停止。
@@ -82,7 +84,7 @@ P1 先定義全程共用的紀錄格式，P2 和 P3 從第一個操作起就產�
 | --- | --- | --- |
 | 同步角色及裝備 | 舊版卡組同步（已移除） 按缺少的資料選下一步，捲動須出現新卡位 | 已確認同一角色、主卡組、SP 裝備並返回首頁。Special 未亮不阻擋同步 |
 | 掃活動 | [掃描](../portal/vmos_scan.py) 解除清單、詳情、難度固定順序，按活動名稱和期限追蹤，動態尋找入口 | 核實可讀的活動、期限、難度、鎖定狀態及 STP，確認返回首頁。掃描不選關、不出發，部分成功保留已核實資料 |
-| 刷指定關卡 | [普通關](../portal/vmos_route.py)及[活動關](../portal/vmos_play_menu.py)共用目標判斷，保留 [Journey](../drapo/semantic.py) 的單次出發授權 | 核對角色、關卡、難度、期限、費用和餘額。確認出發、戰鬥、結算並返回選單後才計一輪，達指定輪數即停 |
+| 刷指定關卡 | [普通關](../portal/vmos_route.py)及[活動關](../portal/vmos_route.py)共用目標判斷，保留 [Journey](../drapo/semantic.py) 的單次出發授權 | 核對角色、關卡、難度、期限、費用和餘額。確認出發、戰鬥、結算並返回選單後才計一輪，達指定輪數即停 |
 
 **位置改動也要改驗證器。** [活動資料讀取](../drapo/registration.py)、舊版難度讀取（已移除）和[選單核對](../portal/menus.py)仍有固定列距或區域限制。以新畫面中的文字、按鈕及同列數值重新建立關聯，使用不同幀核實。缺少活動詳情頁時要有等效的名稱、期限和難度證據。資料衝突時標為待核實，禁止用舊列號、另一行的價格或模型猜測補值。
 
@@ -105,7 +107,7 @@ P1 先定義全程共用的紀錄格式，P2 和 P3 從第一個操作起就產�
 | 階段 | 優先擴充的現有測試 |
 | --- | --- |
 | P1 | [Jev 請求](../tests/test_jev.py)、[選單判斷](../portal/test_jev_menu.py)、[雙幀觀察](../portal/test_vmos_observer.py)、[MCP 診斷](../portal/test_mcp_diagnostics.py) |
-| P2 | [模型介面](../tests/test_vision_agent.py)、[同步復原](../portal/test_visit_unknown.py)、[普通關復原](../portal/test_vmos_route_unknown.py)、[敏感畫面](../portal/test_vmos_unknown.py) |
+| P2 | [模型介面](../tests/test_vision_agent.py)、[同步復原](../portal/test_visit_unknown.py)、[普通關復原](../portal/test_vmos_play_menu.py)、[敏感畫面](../portal/test_vmos_unknown.py) |
 | P3 | [選單導航](../portal/test_vmos_navigation.py)、[活動掃描](../portal/test_vmos_scan.py)、[難度及費用](../portal/test_stage_observation.py)、[串流選單](../portal/test_vmos_play_menu.py) |
 | P4 | [角色經驗](../portal/test_visual_experience.py)、[遊戲知識](../portal/test_game_memory.py)、[關卡觀察](../portal/test_stage_observation.py) |
 

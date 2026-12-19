@@ -299,7 +299,7 @@ def _failure_phase(runs, reason, cue, victory):
         return 'battle'
     if cue in ('stage', 'difficulty') or reason in ('stp_unverified', 'stp_unavailable', 'cost_changed'):
         return 'stage'
-    return 'confirm' if runs.permit or cue == 'depart' else 'menu'
+    return 'confirm' if cue == 'depart' or getattr(runs, 'permit', False) else 'menu'
 
 
 async def process(phone, latest, initial, args, stop, *, reopen=None):
@@ -309,10 +309,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     reader,gate=Reader(),Gate()
     router=getattr(args,'router',None)
     window=FrameWindow()
+    learning=getattr(args,'visual_route',None)
+    navigating = getattr(learning, "agent_navigation", False) is True and args.execute
     if router:
         from .semantic import Journey
         router.window=window
-        Runs=Journey
+        if not navigating:
+            Runs=Journey
     skills=None
     if getattr(args,'grassland',False) and getattr(args,'skills',True):
         from .skills import SkillReader
@@ -320,10 +323,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if getattr(args,'equipped',None):
             skills.set_equipped(args.equipped)
     route=getattr(args,'calibrated',None) or Route(args.route)
-    learning=getattr(args,'visual_route',None)
-    jev_menus = getattr(learning, 'jev_menus', False)
-    menu_step = None
-    if jev_menus:
+    menu_step = discarded_request = None
+    if navigating:
         from .stream_menu import MenuStep
         from portal.menu_session import NavigationIncomplete
     outcome_task=None
@@ -343,7 +344,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     # For a managed launch, the dungeon button includes a per-role label.
     # Landing straight in another character's battle must never enable input.
     runs=Runs(getattr(args,'runs',1),steps=getattr(route,'steps',()),require_home=bool(
-        getattr(args,'grassland',False) and getattr(args,'launch',False)))
+        not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
     victory=False
     unreadable=0
@@ -358,7 +359,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         screen_log.remember(initial.image, 'menu')
     number=observed=count=skipped=0
     began=time.monotonic()
-    deadline=began+args.seconds
+    deadline=min(began+args.seconds, getattr(args, "vmos_until", float("inf")))
     last_progress=time.monotonic()
     checked=last_progress
     last_frame=0.
@@ -369,34 +370,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         failure = reason
         event(device=phone.name, stopped=reason)
 
-    def verify_probe():
-        require_foreground(phone, screen_log)
-
-    def idle_menu():
-        return (screen_log is not None and (not runs.permit or learning.agent_menu(runs))
-                and not (runs.in_battle or runs.returning or pending or watching)
-                and (runs.home_verified or learning.menu_session.phase == "home")
-                and not stop.is_set() and not finished())
-
     def verify_menu_input():
-        # Android invokes this under its input lock, after the foreground check.
-        if (not idle_menu()
-                or seq != menu_step.seq or time.monotonic() >= menu_step.deadline
-                or route.quest.expired()):
-            raise NavigationIncomplete("選單操作已失效，沒有送出手勢。")
-
-    def verify_page_input():
-        # V08 calls this inside its input lock after the last foreground check.
-        now = time.monotonic()
-        if (stop.is_set() or finished() or now >= learning.menu_deadline or now-at > budget
-                or not route.open_for(page[0]) or not runs.allowed(page)
-                or learning.menu_session.until is not None and now >= learning.menu_session.until):
-            raise NavigationIncomplete("選單操作已失效，沒有送出點擊。")
+        if stop.is_set() or finished() or time.monotonic() >= deadline or seq != menu_step.seq:
+            raise NavigationIncomplete("任務已停止或手機操作序號已變更。")
 
     pending=None
     watching=None
     confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
+    navigation_actions = 0
+    awaiting_hand = False
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
     strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
@@ -415,14 +398,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         try:
             board=reader.read(frame.image)
             marker=reader.detail.get('marker',0.)
-            page=route.match(frame) if not board and marker<.58 else None
+            page=route.match(frame) if not navigating and not board and marker<.58 else None
             cue='hand' if board else page[0] if page else 'unknown'
         finally:
             # Keep just the latest decoded game frame, even if recognition failed.
             # ScreenLog reviews the pixels only on failure.
             if screen_log is not None:
                 screen_log.remember(frame.image, _failure_phase(runs, None, cue, victory))
-        can_play=runs.home_verified and (not runs.steps or runs.in_battle)
+        can_play=navigating or runs.home_verified and (not runs.steps or runs.in_battle)
         if router:
             key=(board.hand,board.field,board.enabled) if board else (
                 (page[1]['x'],page[1]['y']) if page else ())
@@ -438,7 +421,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if finished():
                 event(device=phone.name,stopped='finish_round',results=runs.finished)
                 break
-            if time.monotonic()-last_progress>=args.idle and not (jev_menus and idle_menu()):
+            if (not navigating or runs.in_battle) and time.monotonic()-last_progress>=args.idle:
                 fail('no_recognized_action' if runs.home_verified else 'home_unverified')
                 break
             if time.monotonic()-checked>3:
@@ -469,16 +452,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     if menu_step:
-                        menu_step.cancel()
+                        discarded_request = menu_step.discard()
                         menu_step = None
+                    awaiting_hand = False
                     learning.reset()
                     first_miss = outcome_sample = previous_menu = None
                     if outcome_task:
                         outcome_task.cancel()
                         outcome_task=None
-                    runs.permit=False
-                    if not (runs.in_battle or runs.returning):
-                        runs.home_verified=runs.entered_menu=False
+                    if not navigating:
+                        runs.permit=False
+                        if not (runs.in_battle or runs.returning):
+                            runs.home_verified=runs.entered_menu=False
                 if router:
                     router.reset_unknown()
                 unknown_at=None
@@ -498,48 +483,64 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
-            if jev_menus:
-                # Video numbers advance independently of the device input sequence.
-                frame.number, frame.captured = number, at
-                learning.menu_deadline = deadline if jev_menus and idle_menu() else min(deadline, last_progress + args.idle)
-                if marker >= .58 or cue == 'hand':
-                    learning.menu_session.reset()
-                if menu_step:
-                    if (not window.items or cue != 'unknown' or marker >= .58
-                            or not idle_menu() or seq != menu_step.seq
-                            or time.monotonic() >= menu_step.deadline):
-                        menu_step.cancel()
+            if navigating:
+                session = learning.menu_session
+                if board and not runs.in_battle and not runs.returning:
+                    if menu_step:
+                        discarded_request = menu_step.discard()
                         menu_step = None
-                    elif not learning.agent_menu(runs) and not identity.owns(frame.image):
-                        learning.menu_session.reset()
-                        fail('unknown_screen')
-                        break
-                    else:
-                        result = await menu_step.poll(frame, learning.menu_session, verify_probe,
-                                                      window, time.monotonic)
-                        if result is None:
-                            continue
-                        if result == 'unknown':
-                            raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
-                        if result == 'stop':
-                            raise NavigationIncomplete("Agent 未找到可繼續的操作，未完成目前目標。")
-                        if result == 'proposal':
-                            from portal.vmos_play_menu import propose
-                            propose(learning, frame, runs, menu_step.decision)
-                        if result == 'ready':
-                            verify_menu_input()
-                            seq = await guarded_input(phone, menu_step.action, frame, before_input=verify_menu_input)
-                            learning.last_action = menu_step.decision.choice
-                            await asyncio.to_thread(learning.menu_session.acknowledge, menu_step.decision)
-                            count += 1
-                            event(device=phone.name, recovery=menu_step.decision.choice, sent=True)
-                            if count >= args.limit:
-                                break
-                        # Intermediate navigation never advances Journey or grants a departure.
-                        menu_step = None
-                        window.reset(time.monotonic())
-                        gate.previous = gate.last_y = None
+                    await asyncio.to_thread(session.observed, 'battle')
+                    awaiting_hand = False
+                    gate = Gate()
+                    sp_lock_until = 0.
+                    session.progress()
+                    runs.started += 1
+                    runs.in_battle = owned_departure = True
+                    cards_at_departure = confirmed
+                    last_progress = time.monotonic()
+                    event(device=phone.name, page='depart', started=runs.started)
+                if not runs.in_battle:
+                    if awaiting_hand or board or marker >= .58 or not window.items:
                         continue
+                    frame.number, frame.captured = number, at
+                    if not menu_step:
+                        if discarded_request and not discarded_request.done():
+                            continue
+                        discarded_request = None
+                        await asyncio.to_thread(require_foreground, phone, screen_log)
+                        request = await asyncio.to_thread(learning.request, frame, runs.returning, deadline)
+                        if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
+                            menu_step = MenuStep(seq, request)
+                        continue
+                    if not menu_step.task.done():
+                        continue
+                    decision = session.accept(menu_step.task.result())
+                    if decision.choice == 'stop':
+                        raise NavigationIncomplete("Agent 回報無法完成目前目標。")
+                    if decision.choice == 'finish' and not runs.returning:
+                        # A hand, not the model response, starts the battle counter.
+                        awaiting_hand = True
+                    elif decision.choice == 'finish':
+                        await asyncio.to_thread(session.observed, 'menu')
+                        session.progress()
+                        runs.returning = victory = False
+                        runs.finished += 1
+                        event(device=phone.name, returned='menu', results=runs.finished)
+                        if runs.finished >= runs.limit or finished():
+                            event(device=phone.name, stopped='run_limit' if runs.finished >= runs.limit
+                                  else 'finish_round', results=runs.finished)
+                            break
+                    elif decision.choice in ('tap', 'swipe', 'back'):
+                        verify_menu_input()
+                        seq = await guarded_input(phone, menu_step.action(decision), frame,
+                                                  before_input=verify_menu_input)
+                        await asyncio.to_thread(session.acknowledge, decision)
+                        navigation_actions += 1
+                        event(device=phone.name, navigation=decision.choice, sent=True)
+                    menu_step = None
+                    window.reset(time.monotonic())
+                    gate.previous = gate.last_y = None
+                    continue
             # A pooled account can still be open on the owner's phone. Never
             # press a title/reconnect action to compete with a manual login.
             if getattr(args, "pool_guard", False) and page and page[0] in (
@@ -552,7 +553,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if learning and window.items:
                 sample = window.items[-1]
                 review_rewards = False
-                if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
+                if not navigating and window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
                     learning.observed(sample.cue)
                     if screen_log is not None:
                         screen_log.known()
@@ -562,7 +563,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         outcome_task.cancel()
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
-                        if learning.outcome_label == 'rewards':
+                        if navigating and learning.outcome_label == 'rewards':
+                            learning.outcome_label = 'clear' if confirmed > cards_at_departure else None
+                        elif learning.outcome_label == 'rewards':
                             # A possible missed CLEAR only permits a results probe.
                             # The stream still checks the fresh rewards before Next.
                             review_rewards = runs.started == runs.finished + 1 and confirmed > cards_at_departure
@@ -582,8 +585,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         first_miss = previous_menu = None
                     elif at - first_miss.at > 10:
                         previous_menu = None
-                if not board and not page and marker<.58 and (review_rewards or learning.ready(window,time.monotonic(),runs)):
-                    can_consult = (screen_log is not None and not consulted and sample.cue == 'unknown'
+                if (not board and not page and marker<.58
+                        and (discarded_request is None or discarded_request.done())
+                        and (review_rewards or learning.ready(window,time.monotonic(),runs))):
+                    can_consult = (not navigating and screen_log is not None and not consulted and sample.cue == 'unknown'
                                    and frame.package == PACKAGE and (frame.width, frame.height) == (1080, 2400)
                                    and runs.home_verified and not runs.permit and not pending and not watching
                                    and not outcome_task and not learning.outcome_label)
@@ -599,26 +604,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     else:
                         def cancelled_probe():
                             return stop.is_set() or finished() or time.monotonic()>=deadline
-                        answer = await asyncio.to_thread(learning.probe, frame, runs, victory or review_rewards,
-                                                         verify_probe, cancelled_probe)
-                        if jev_menus:
-                            first_miss = previous_menu = None
-                            if answer == 'mismatch':
-                                if not idle_menu():
-                                    failure = 'model_disagreement'
-                                    raise NavigationIncomplete("模型與選單資料不符，沒有送出操作。")
-                                answer = 'unknown'
-                            if not cancelled_probe() and (
-                                    answer == 'unknown' or getattr(answer, 'choice', None) == 'scroll'):
-                                if not idle_menu() or not learning.agent_menu(runs) and not identity.owns(frame.image):
-                                    fail('unknown_screen')
-                                    break
-                                # A Jev scroll and a recovered button need the same new evidence.
-                                session = learning.menu_session
-                                request = (await asyncio.to_thread(session.recovery, deadline=learning.menu_deadline)
-                                           if answer == 'unknown' else lambda: answer)
-                                menu_step = MenuStep(sample, session.until, request)
-                        elif screen_log is not None and not consulted:
+                        await asyncio.to_thread(learning.probe, frame, runs, victory or review_rewards,
+                                                lambda: require_foreground(phone, screen_log), cancelled_probe)
+                        if screen_log is not None and not consulted:
                             if getattr(learning, 'candidate', None):
                                 first_miss = previous_menu = None
                             elif first_miss is None:
@@ -689,6 +677,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         first_miss = previous_menu = consult_phase = None
                         consulted = False
                     event(device=phone.name,victory=runs.started)
+                    if navigating:
+                        runs.in_battle = False
+                        runs.returning = True
+                        pending = watching = None
+                        if live_frame is not None:
+                            try:
+                                live_frame(frame.image, at, 'results')
+                            except Exception:
+                                live_frame = None
+                        window.reset(time.monotonic())
+                        continue
             if consult_phase:
                 # Fast local outcome recognition above always has priority. The
                 # model cannot supply a button, authorize input or credit a win.
@@ -968,8 +967,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             continue
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
-                check = verify_page_input if jev_menus and page else None
-                seq=await guarded_input(phone,info['action'],frame,before_input=check)
+                seq=await guarded_input(phone,info['action'],frame)
                 # Reuse only the final confirmed frame after the input acknowledgement.
                 # A live hand preview requires this stream's verified departure.
                 if live_frame is not None and runs.steps and not stop.is_set():
@@ -1007,12 +1005,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if count>=args.limit:break
     except Exception as exc:
         if not failure:
-            failure = ('menu_unverified' if jev_menus and isinstance(exc, NavigationIncomplete)
+            failure = ('menu_unverified' if navigating and isinstance(exc, NavigationIncomplete)
                        else 'stream_error')
         raise
     finally:
         if menu_step:
-            menu_step.cancel()
+            menu_step.discard()
         if outcome_task:
             outcome_task.cancel()
         if assist:
@@ -1030,9 +1028,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             except Exception:
                 pass  # Diagnostics cannot replace the stop reason or the original exception.
         event(device=phone.name,transport=getattr(type(phone),'transport','webrtc'),frames=observed,received=past_frames+latest.number,
-              actions=count,confirmed_cards=confirmed,completed=runs.finished,discarded=skipped,
+              actions=count+navigation_actions,confirmed_cards=confirmed,completed=runs.finished,discarded=skipped,
               backlog_drops=past_drops+latest.dropped,reconnects=restarts,
-              sent=bool(args.execute and count))
+              sent=bool(args.execute and (count or navigation_actions)))
     return runs.finished
 
 

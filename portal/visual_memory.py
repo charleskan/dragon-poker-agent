@@ -25,7 +25,7 @@ from .vmos_observer import _ACTIONS
 LIMIT = 128
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
-_SHARED_PHASES = {"event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
+_SHARED_PHASES = {"results", "event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
 # A hard ceiling on distinct, billable classifications within one session.
 MAX_REQUESTS = 24
 PAGES = {
@@ -48,7 +48,7 @@ PAGES = {
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
 _MENU_ACTIONS = _ACTIONS | GESTURES.keys() | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
-_DESTINATIONS = frozenset(("depart", "home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
+_DESTINATIONS = frozenset(("battle", "depart", "home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
                            "areas", "stage", "menu", "category", "notice", "download", "results", "teammates"))
 
 
@@ -193,7 +193,7 @@ class Memory:
                                          row.verified, row.expires_at)
 
     def _context(self, goal, image):
-        stage = stage_key(self.quest) if self.quest and goal != "login" else ""
+        stage = stage_key(self.quest) if self.quest and goal not in ("login", "results", "home") else ""
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private
@@ -223,7 +223,8 @@ class Memory:
         if not self.version or not self.confirmed or not hints_enabled():
             return None
         _, _, keys = self._context(goal, image)
-        if len({self._result(key) for key in keys}) != 1:
+        keys = [k for k in keys if self.outcomes.get(k) is not False or k[2] not in GESTURES]
+        if not keys:
             return None
         best = max(keys, key=lambda key: (self.history[key].rank(), key[1] in landmarks,
                                          key not in self.borrowed, self.history[key].verified))
@@ -259,10 +260,11 @@ class Memory:
         if not self.outcomes.get(key):
             self.points[key] = points
             for prior in keys:
-                if prior[2] == action and self._result(prior) != self._result(key):
+                if not points and prior[2] == action and self._result(prior) != self._result(key):
                     self._contradict(prior)
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
+        return key
 
     def failed_step(self, step, outcome):
         """A stalled input or a loop is evidence against this particular gesture."""

@@ -69,7 +69,7 @@ class VisitUnknown(SimpleTestCase):
         self.v.login()
         self.v.scan()
         self.assertEqual(self.recover.call_count, 2)
-        self.assertEqual([[f.seq for f in c.args[0]] for c in self.recover.call_args_list], [[1, 2], [4]])
+        self.assertEqual([[f.seq for f in c.args[0]] for c in self.recover.call_args_list], [[1, 2], [3]])
         self.assertEqual(self.recover.call_args.kwargs["phase"], "events")
         self.assertFalse(self.v.phone.actions)
 

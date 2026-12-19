@@ -255,7 +255,7 @@ class VisitTests(TestCase):
         self.assertEqual(agent.call_args_list[1].kwargs["last_action"], dict(op="tap", x=250, y=610))
         self.assertEqual(self.inputs, [(3, dict(op="tap", x=270, y=1464)), (6, dict(op="tap", x=540, y=1464))])
         self.assertEqual([c.kwargs["outcome"] for c in self.v.runner.screen_log.decision.call_args_list],
-                         ["proposed", "executed", "proposed", "executed", "waiting"])
+                         ["proposed", "executed", "proposed", "executed", "proposed"])
 
     def test_integrated_927_mb_download_then_notice_each_count_once(self):
         self.screens("unknown", "unknown", "unknown", "changed", "changed", "home")
@@ -283,7 +283,7 @@ class VisitTests(TestCase):
         records = [call.kwargs for call in self.v.runner.screen_log.decision.call_args_list]
         self.assertEqual([(row["action"], row["outcome"], row["called"]) for row in records],
                          [("tap", "proposed", True), ("download", "executed", False),
-                          ("tap", "proposed", True), ("tap", "executed", False), ("finish", "waiting", True)])
+                          ("tap", "proposed", True), ("tap", "executed", False), ("finish", "proposed", True)])
 
     @patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline")
     def test_agent_teaches_verified_path_and_next_job_relocates_after_size_change(self):
@@ -295,7 +295,7 @@ class VisitTests(TestCase):
         self.v.phone.cmd.return_value = b"mInputShown=false"
         self.decide.side_effect = decide
         self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
-        self.screens("unknown", "unknown", "unknown", "unknown", "changed", "changed", *["home"] * 5)
+        self.screens("unknown", "unknown", "unknown", "changed", "changed", *["home"] * 5)
         jev = self.enterContext(patch("portal.vmos_fallback.read_menu", return_value=Decision("unknown", 0, 0, None)))
         calls = []
 
@@ -361,17 +361,16 @@ class VisitTests(TestCase):
         self.v.runner.screen_log.decision.assert_called_with(model="google/gemini-4-neon", action="download",
                                                             outcome="rejected", called=False)
 
-    def test_daily_login_dismisses_notice_only_then_requires_identity(self):
+    def test_daily_login_accepts_home_without_a_name_match(self):
         self.screens("unknown", "unknown", "home")
         self.v.runner.vmos_download = False
         self.lease["download_sent"] = True
         self.v.identity = Mock()
         self.v.identity.owns.return_value = False
-        self.decide.side_effect = lambda v, f, **kw: Proposal("tap", v.capture(), (413, 424))
-        with self.assertRaisesRegex(Unrecognized, "角色畫面與原有登記不符"):
+        with patch("portal.vmos_visit.read_menu", return_value=Decision("home", 1, 0, None)):
             self.v.login()
-        self.assertEqual(self.inputs, [(2, dict(op="tap", x=826, y=848))])
-        self.assertFalse(self.v.images)
+        self.v.identity.owns.assert_not_called()
+        self.assertTrue(self.v.images)
 
     def test_cancelled_stale_and_rejected_model_responses_cannot_tap(self):
         def cancelled(v, frame, **kwargs):
