@@ -88,6 +88,8 @@ class V08Route(CloudRoute):
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
             key = f"loadout:{deck}:{sp}" if deck or sp else "event_run"
+        # Exclude legacy gestures rewarded solely for a pixel change.
+        key += ":goal-v2"
         session = self.menu_session
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             seq=frame.number, at=frame.captured, rows=[], reader=None,

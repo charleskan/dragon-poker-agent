@@ -98,3 +98,21 @@ class AgentScan(TestCase):
         with self.assertRaises(UnsafeMenu):
             scan(self.visit)
         self.visit.phone.act.assert_called_once()
+
+    def test_repeated_difficulty_screen_uses_catalogue_not_a_saved_swipe(self):
+        self.visit.memory.recommend.return_value = ("swipe", "menu", None, (400, 700, 400, 200), "old")
+        self.visit.memory.hint.return_value = "Event list leads to difficulties."
+        self.visit.phone = Phone(*(screen(banner=100) for _ in range(9)))
+        report = self.report(tier("EX", 24), until=self.until)
+        self.agent.side_effect = [report, tool("swipe", points=(400, 700, 400, 200)),
+                                  report, tool("back"), tool("finish")]
+        scan(self.visit)
+        self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["swipe", "back"])
+        self.assertEqual(self.agent.call_count, 5)
+        self.assertIn("unchanged", self.agent.call_args_list[2].kwargs["goal"])
+        self.assertIn("No new catalogue", self.agent.call_args_list[3].kwargs["goal"])
+        self.assertIn("EX", self.agent.call_args_list[3].kwargs["goal"])
+        self.assertIn("Event list", self.agent.call_args_list[3].kwargs["hint"])
+        self.visit.memory.recommend.assert_not_called()
+        self.visit.memory.learn.assert_not_called()
+        self.assertEqual(len(self.visit.activities["keys"]), 1)

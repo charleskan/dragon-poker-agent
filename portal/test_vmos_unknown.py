@@ -218,7 +218,7 @@ class MenuRecovery(SimpleTestCase):
         agent = self.agent
         memory = session.memory
         reader = Mock()
-        for seq, image in ((2, self.image // 2 + 45), (3, self.image)):
+        for seq, image in ((2, np.roll(self.image, 200, axis=0)), (3, self.image // 2 + 45)):
             session.acknowledge(session.review())
             session.read(image, goal="Explore", options={}, seq=seq, at=seq, memory=memory, rows=[row],
                          reader=reader)

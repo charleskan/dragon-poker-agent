@@ -120,7 +120,6 @@ class MenuSession:
         self.pending = None
         self.before = None
         self.completed = []
-        self.trail = []
         self.last_input = None
         self.paused_until = None
         self.retry = False
@@ -151,7 +150,7 @@ class MenuSession:
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
              screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None):
         """Observe the current task frame. Only memory uses text to locate a previous tap."""
-        from .visual_memory import menu_vector
+        from .visual_memory import menu_vector, similar
 
         self.log = screen_log
         if phase != "login" and self.phase == "login":
@@ -173,9 +172,11 @@ class MenuSession:
         self.vector = menu_vector(safe)
         failed = False
         previous_action = self.pending.action if self.pending else last_action
-        if memory_key and self.pending and self.before:
-            failed = self._transition(safe)
-        elif self.pending and self.before and same_menu(self.before.image, safe):
+
+        def revisited(step):
+            return step.vector == self.vector or similar(step.vector, self.vector)
+
+        if self.pending and self.before and (same_menu(self.before.image, safe) or revisited(self.pending)):
             self._local(self.pending.action, "rejected", "no_progress")
             if self.review_source != "model" and not self.frames:
                 self.frames.observe(safe, seq, at)
@@ -188,7 +189,7 @@ class MenuSession:
         elif self.pending and self.completed and any(self.vector):
             # Returning to a previous screen erases the detour from the learned path.
             for i, step in enumerate(self.completed):
-                if step.vector == self.vector:
+                if revisited(step):
                     if self.memory is not None:
                         for detour in [*self.completed[i:], self.pending]:
                             self.memory.failed_step(detour, "loop")
@@ -214,6 +215,13 @@ class MenuSession:
         self.learned = None
         self.replay = None
         self.hint = ""
+        if phase == "events":
+            # Exploration needs the catalogue and the last gesture, never a replay.
+            hint = memory.hint(None, self.last_action) if memory is not None else ""
+            self.hint = hint if isinstance(hint, str) else ""
+            if self.before and same_menu(self.before.image, safe):
+                self.goal += " The view is unchanged since the previous gesture. Check for unread data or move on."
+            return self._handoff(image)
         if memory is not None:
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
             step = None if failed else memory.recommend(self.key, self.vector, self.landmarks)
@@ -257,27 +265,6 @@ class MenuSession:
             return self._handoff(image)
         self.misses = 0
         return decision
-
-    def _transition(self, image):
-        """Observe one acknowledged gesture even if the job never reaches its final goal."""
-        step, self.pending = self.pending, None
-        if self.memory is None:
-            return False
-        if same_menu(self.before.image, image):
-            self.memory.failed_step(step, "no_progress")
-            self.review_source = "model"
-            return True
-        for i, prior in enumerate(self.trail):
-            if prior.vector == self.vector:
-                for detour in [*self.trail[i:], step]:
-                    self.memory.failed_step(detour, "loop")
-                del self.trail[i:]
-                self.review_source = "model"
-                return True
-        key = self.memory.learn(step.source, step.vector, step.action, "menu", points=step.points,
-                                after=self.vector, expires_at=step.expires_at)
-        self.trail.append(Step(step.source, step.action, step.vector, replay=key))
-        return False
 
     def _handoff(self, image):
         if self.log is not None and self.review_source != "model":
@@ -400,6 +387,9 @@ class MenuSession:
         if self.pending and self.pending.vector is not None:
             self.completed.append(self.pending)
         self.before = self.frames[-1]
+        if self.phase == "events":
+            self.discard_frames()
+            return
         points = tuple(self.last_input[k] for k in ("x", "y", "x2", "y2") if gesture and k in self.last_input)
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay)
         self.discard_frames()

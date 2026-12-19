@@ -15,7 +15,9 @@ _GOAL = (
     "append visible levels to that same title and end time as you explore. Read exact game titles, "
     "difficulty names, STP cost and whether this account can enter. Use null for unreadable data. "
     "Record only game catalogue data, never player text. Dates are Japan time. "
-    "Do not repeat saved observations. When exploration is complete return home and finish."
+    "Compare the current view with saved observations. Record new events or missing level details first. "
+    "If scrolling reveals nothing new, change approach or move on. Do not report duplicates. "
+    "When exploration is complete return home and finish."
 )
 
 
@@ -75,7 +77,7 @@ def scan(visit):
         state = json.dumps(saved, ensure_ascii=False, separators=(",", ":"))
         step = session.read(frame.image, goal=f"{goal} {feedback} Saved observations: {state}", options={},
                             seq=frame.seq, at=frame.captured, phase="events", memory=visit.memory, reader=None,
-                            memory_key=f"events:{len(saved)}",
+                            last_action=session.last_input.get("op") if session.last_input else None,
                             screen_log=log, deadline=deadline, rows=[])
         if step.choice == "wait":
             visit.pause(1)
@@ -93,9 +95,13 @@ def scan(visit):
                 feedback = "That event has already ended. Continue with current events."
                 continue
             visit.activities = activity_snapshot(catalogue, visit.memory.version)
+            if saved == visit.activities["observations"]:
+                feedback = "No new catalogue information. Move on to unread levels or another event."
+                continue
+            feedback = "Catalogue updated. Check what remains unread."
             visit.update(f"已記錄 {len(catalogue)} 個活動、{sum(map(len, catalogue.values()))} 個難度。")
         elif decision.choice == "finish":
-            session.observed("home")
+            session.progress()
             visit.scan_home = True
             visit.scan_stage = "done"
             if not catalogue:
@@ -114,5 +120,6 @@ def scan(visit):
             if action:
                 visit._act(fresh, device_action(action), visit.menu_max_age)
                 session.acknowledge(decision)
+                feedback = ""
                 visit.pause(1)
     raise Unrecognized("活動掃描已達工作時限。")

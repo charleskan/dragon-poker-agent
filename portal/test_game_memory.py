@@ -64,7 +64,7 @@ class GameKnowledgeTests(TestCase):
         finish_memory(other, "success")
         self.assertFalse(self.job(self.first).memory.game.hint("dungeon"))
 
-    def test_both_models_get_shared_labels_without_the_other_players_screen(self):
+    def test_exploration_sends_shared_labels_only_to_gemini_without_other_players_screen(self):
         image = np.random.default_rng(7).integers(0, 256, (1200, 540, 3), dtype=np.uint8)
         a = self.job(self.first)
         a.memory.record("home", "special", "event_list")
@@ -80,8 +80,9 @@ class GameKnowledgeTests(TestCase):
                 session.read(image, seq=n, at=n, memory=b.memory, phase="events", goal="Scan",
                              options={}, rows=[], last_action="special", reader=jev)
             session.review()
-        for reader in (jev, gemini):
-            self.assertEqual(reader.call_args.kwargs["hint"], "home -> event_list")
+        jev.assert_not_called()
+        gemini.assert_called_once()
+        self.assertEqual(gemini.call_args.kwargs["hint"], "home -> event_list")
         b.memory.learn("events:Scan", image, "back", "home")
         self.assertIn("back -> home", b.memory.hint_for("events:Scan", image, "special"))
 

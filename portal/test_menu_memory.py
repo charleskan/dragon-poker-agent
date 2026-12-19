@@ -279,8 +279,11 @@ class MenuMemoryTests(TestCase):
         see(memory, self.screen, 1, "first prompt")
         session.acknowledge(RecoveryDecision("tap", None, None, None, points=(300, 500)))
         see(memory, self.modal, 2, "first prompt")
+        self.assertFalse(memory.changes)
+        session.acknowledge(RecoveryDecision("tap", None, None, None, points=(800, 200)))
+        session.observed("battle")
         memory.flush()
-        self.assertTrue(self.t.transitions.get().successor.startswith("#"))
+        self.assertTrue(self.t.transitions.filter(successor__startswith="#").exists())
         session.reset()
         session.review_source = "model"
         foreign = Memory(other, {}, quest)

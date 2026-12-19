@@ -193,7 +193,7 @@ class Memory:
                                          row.verified, row.expires_at)
 
     def _context(self, goal, image):
-        stage = stage_key(self.quest) if self.quest and goal not in ("login", "results", "home") else ""
+        stage = stage_key(self.quest) if self.quest and goal.partition(":")[0] not in ("login", "results", "home") else ""
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private
