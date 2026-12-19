@@ -111,14 +111,14 @@ class V08PreNavigationTests(SimpleTestCase):
         with self.assertRaises(Unrecognized):
             self.prepare()
         self.recover.assert_called_once()
-        frames, _ = self.recover.call_args.args
+        frames, = self.recover.call_args.args
         self.assertEqual([(f.seq, f.duplicates) for f in frames], [(2, 1)])
         self.assertEqual(self.stop.wait.call_args_list, [call(1), call(1)])
         self.log.known.assert_not_called()
         self.phone.act.assert_not_called()
 
-    def test_ordinary_quest_cannot_use_recovery_to_enter_an_event(self):
-        self.recover.return_value = menu("resume")
+    def test_ordinary_quest_hands_over_navigation_goal_and_masked_frames(self):
+        self.recover.return_value = menu("finish")
         frames = self.screens(UNKNOWN, UNKNOWN, STAGE)
         for n, f in enumerate(frames[:2]):
             f.image[:100] = 170
@@ -127,14 +127,14 @@ class V08PreNavigationTests(SimpleTestCase):
             self.prepare()
         observe.assert_not_called()
         self.recover.assert_called_once()
-        history, actions = self.recover.call_args.args
-        self.assertEqual(actions, {"notice", "home", "back", "scroll"})
+        history, = self.recover.call_args.args
+        self.assertIn("without selecting a stage", self.recover.call_args.kwargs["goal"])
         self.assertEqual([f.seq for f in history], [1, 2])
         self.assertEqual([f.image[310, 100, 0] for f in history], [80, 160])
         for f in history:
             self.assertFalse(f.image[:71, :137].any())
         self.assertEqual(self.recover.call_args.kwargs["phase"], "menu")
-        self.assertEqual(self.recover.call_args.kwargs["timeout"], 30)
+        self.assertEqual(self.recover.call_args.kwargs["timeout"], MENU_MAX_AGE-1)
         self.log.unknown.assert_called_once()
         self.assertEqual(self.log.unknown.call_args.args, ("menu",))
         saved = self.log.unknown.call_args.kwargs["image"]
@@ -146,29 +146,29 @@ class V08PreNavigationTests(SimpleTestCase):
         frames = self.screens(UNKNOWN, None, None, None, STAGE)
         for f in frames[:3]:
             f.image[960:1030:3, 270:445] = 180
-        self.enterContext(patch("portal.vmos_unknown.recognize", return_value=[
+        self.enterContext(patch("portal.menu_session.recognize", return_value=[
             dict(text="お知らせ", x=190, y=380, w=160, h=32, confidence=.98),
             dict(text="閉じる", x=216, y=720, w=108, h=48, confidence=.98)]))
-        self.recover.return_value = RecoveryDecision("notice", .98, .96, Box(.4, .6, .6, .64, .98),
-                                                     expected="stage")
-        self.recover.side_effect = [self.recover.return_value, menu("resume")]
+        self.recover.return_value = RecoveryDecision("tap", None, None, None, points=(500, 620))
+        self.recover.side_effect = [self.recover.return_value, menu("finish")]
         return frames
 
     def test_notice_recovery_uses_one_fresh_acknowledged_input_then_resumes_jev(self):
         frames = self.notice()
         self.prepare()
         self.assertEqual(self.recover.call_count, 2)
-        self.assertEqual(self.recover.call_args.kwargs["last_action"], "notice")
+        self.assertEqual(self.recover.call_args.kwargs["last_action"], dict(op="tap", x=500, y=620))
         self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
         self.assertEqual(self.read.call_count, 2)
         self.assertEqual(frames[4].seq, 6)
         self.route.memory.learn.assert_called_once()
-        self.assertEqual(self.route.memory.learn.call_args.args[-2:], ("notice", "stage"))
+        self.assertEqual(self.route.memory.learn.call_args.args[-2:], ("tap", "stage"))
 
     def test_repeated_verified_notice_needs_no_gemini_but_still_rechecks_the_close(self):
         frames = self.notice()
-        self.route.memory.hint.return_value = "notice -> stage"
-        self.route.memory.recommend.side_effect = [None, ("notice", "stage", None), None]
+        self.route.memory.hint.return_value = "tap -> stage"
+        self.route.memory.recommend.side_effect = lambda key, image, labels: (
+            ("tap", "stage", list(labels)[-1]) if self.phone.observe.call_count == 2 else None)
         self.prepare()
         self.recover.assert_not_called()
         self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
@@ -186,7 +186,7 @@ class V08PreNavigationTests(SimpleTestCase):
 
         def late_reply(*args, **kwargs):
             if self.recover.call_count > 1:
-                return menu("resume")
+                return menu("finish")
             self.clock += MENU_MAX_AGE + 1
             return self.recover.return_value
 
@@ -198,7 +198,8 @@ class V08PreNavigationTests(SimpleTestCase):
 
     def test_stop_and_unoffered_actions_never_get_a_second_opinion(self):
         for choice in ("stop", "depart"):
-            with self.subTest(choice=choice), self.assertRaises(UnsafeMenu):
+            with (self.subTest(choice=choice), self.assertRaises(UnsafeMenu),
+                  patch("portal.menu_session.recognize", return_value=[{"text": "竜石を購入"}])):
                 self.screens(menu(choice))
                 self.prepare()
         self.recover.assert_not_called()
@@ -270,7 +271,8 @@ class V08PreNavigationTests(SimpleTestCase):
                     self.phone.act.assert_not_called()
 
     def test_same_step_without_progress_stops_at_sixty_seconds(self):
-        self.screens(*([WAIT] * 4))
+        for i, frame in enumerate(self.screens(*([WAIT] * 4))):
+            frame.image[500:900] = 50 * i  # Ongoing animation, no repeated static frame.
 
         def read(*args, **kwargs):
             self.clock += 18
@@ -284,7 +286,9 @@ class V08PreNavigationTests(SimpleTestCase):
 
     def test_total_navigation_deadline_still_applies_to_a_fresh_frame(self):
         pages = (WAIT, WAIT, HOME, None, WAIT, WAIT, WAIT, EVERYONE, None)
-        self.screens(*pages)
+        for i, (page, frame) in enumerate(zip(pages, self.screens(*pages))):
+            if page == WAIT:
+                frame.image[500:900] = 30 * i
         replies = iter(p for p in pages if p is not None)
 
         def read(*args, **kwargs):

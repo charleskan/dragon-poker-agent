@@ -198,7 +198,7 @@ class Scan(SimpleTestCase):
         category = [text("期間限定イベント", 138, 396)]
         v = self.visit([category, self.items, []], [decision("wait"), OPEN, HOME])
         scan(v)
-        self.assertEqual(list(v.menu.call_args_list[0].kwargs["options"]), ["observe"])
+        self.assertEqual(v.menu.call_args_list[0].kwargs["options"], {})
         self.assertEqual([c.kwargs["phase"] for c in v.menu.call_args_list],
                          ["event_list", "event_list", "difficulty"])
         self.assertEqual([(q.jp, q.stp) for q in event_quests(v.activities)], [(NAME, 24), (NAME, 60)])
@@ -387,20 +387,18 @@ class RepeatScan(TestCase):
         role = Tenant.objects.create(name="Hero", signature=b"test", provider="vmos",
                                      handover={"vmos": {"installed_code": 72}})
         notice_rows = [text("お知らせ", 160, 158), text("閉じる", 228, 734)]
-        category_rows = [text("期間限定イベント", 228, 734)]
+        category_rows = [text("冒険の扉", 228, 734)]
         notice, category = screen(banner=112), screen(banner=35)
         notice[240:480, 82:465] = 213
         for image in (notice, category):
             image[720:768:2, 208:340] = 220
-        box = Box(.4, .6, .6, .64, .99)
-        proposals = [RecoveryDecision("notice", .99, 1, box, expected="category"),
-                     RecoveryDecision("category", .99, 1, box), decision("resume")]
+        proposals = [RecoveryDecision("tap", None, None, None, points=(500, 620))] * 2 + [decision("finish")]
         recover = self.enterContext(patch("drapo.vision_agent.recover", side_effect=proposals))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
         self.enterContext(patch("portal.vmos_visit.banner_rows", return_value=[]))
         self.enterContext(patch("portal.vmos_visit.detail_rows", return_value=[]))
-        self.enterContext(patch("portal.vmos_unknown.recognize", side_effect=lambda image:
+        self.enterContext(patch("portal.menu_session.recognize", side_effect=lambda image:
                                 notice_rows if image[300, 110, 0] == 213 else category_rows))
         changed = [TIERS[0], dict(TIERS[1], text="STP最大55消費全3戦"), *TIERS[2:]]
         for number, y in enumerate((770, 555), 1):
@@ -430,6 +428,6 @@ class RepeatScan(TestCase):
             self.assertEqual(bool(v.scan_error), number == 2)
             v.memory.flush()
             self.assertFalse(role.transitions.filter(action="special").exists())
-            learned = role.transitions.filter(action__in=["notice", "category"])
+            learned = role.transitions.filter(action="tap")
             self.assertCountEqual(learned.values_list("action", "successor", "success_count"),
-                                  [("notice", "category", number), ("category", "event_list", number)])
+                                  [("tap", "event_list", number)] * 2)

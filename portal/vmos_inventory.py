@@ -89,7 +89,8 @@ def inventory(visit):
         goals = (["main deck"] if missing else []) + (["SP skills"] if need_sp else [])
         goal = "View the equipped " + " and ".join(goals) + "." if goals else "Return to the home lobby."
         options = _options(bool(missing), need_sp, page)
-        decision = visit.menu(frame, goal=goal + " Do not change equipment.", options=options)
+        decision = visit.menu(frame, goal=goal + " Finish on the first needed screen. Do not change equipment.",
+                              options=options)
         if monotonic() >= deadline:
             break
         action = decision.choice

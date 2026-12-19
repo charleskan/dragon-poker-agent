@@ -12,7 +12,7 @@ from drapo.registration import Unrecognized, recognize, valid_level
 from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
-from .menus import Labels, normalize, patch
+from .menus import SESSION_CONFLICT, Labels, normalize, patch
 from .models import VisualTransition
 from .visual_memory import Memory, scope_for
 
@@ -128,7 +128,7 @@ class CloudRoute:
         try:
             rows = recognize(im)
             text = "".join(r.get("text", "") for r in rows if r.get("confidence", 0) >= .5)
-            if any(term in text for term in ("別の端末", "他の端末", "ほかの端末", "他のデバイス", "重複ログイン")):
+            if SESSION_CONFLICT.search(text):
                 return "session_conflict"
             return Labels(im, rows).outcome()
         except Unrecognized:

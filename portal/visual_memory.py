@@ -16,6 +16,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from drapo.registration import Unrecognized
+from drapo.vision_agent import GESTURES
 from .game_memory import hints_enabled, stage_key
 from .models import Tenant, VisualTransition
 from .vmos_observer import _ACTIONS
@@ -42,7 +43,7 @@ PAGES = {
     "level_energy": "level up with STP restoration",
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
-_MENU_ACTIONS = _ACTIONS | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
+_MENU_ACTIONS = _ACTIONS | GESTURES.keys() | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
 _DESTINATIONS = frozenset(("home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
                            "areas", "stage", "menu", "category", "notice", "download", "results", "teammates"))
 
@@ -73,6 +74,11 @@ def embedding(crops):
         hist /= np.maximum(1, np.linalg.norm(hist, axis=1)[:, None])
         features.append(np.rint(hist * 255).astype(np.uint8).tobytes())
     return b"".join(features)
+
+
+def menu_vector(image):
+    """Represent each band independently, omitting the changing HUD."""
+    return embedding(np.split(image[96:1176], 4))
 
 
 def similar(left, right):
@@ -166,24 +172,21 @@ class Memory:
             self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
                                          row.verified, row.expires_at)
 
-    def _context(self, goal, image, landmarks=()):
+    def _context(self, goal, image):
         # The existing unique key includes scope and cue. Give each build and
         # objective a private scope, and each distinct source screen its own cue.
         stage = stage_key(self.quest) if self.quest and goal != "login" else ""
         scope = sha256(f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
                        + bytes(self.signature or b"")).hexdigest()
-        # Ignore the changing HUD. Compare each band independently so a dialog
-        # cannot be hidden by a large, unchanged background.
-        vector = embedding(np.split(image[96:1176], 4))
+        vector = image if isinstance(image, bytes) else menu_vector(image)
         now = timezone.now()
         keys = []
         for key, saved in self.confirmed.items():
             if key[0] != scope:
                 continue
-            if key[1].startswith("@"):
-                if key[1] not in landmarks:
-                    continue
-            elif vector != saved and not similar(vector, saved):
+            # A missing OCR label can still yield a hint for the same visual.
+            # Replaying a tap separately requires its unique, visible label.
+            if vector != saved and not similar(vector, saved):
                 continue
             entry = self.history[key]
             if entry.verified > now - VisualTransition.FRESH_FOR and (not entry.expires_at or entry.expires_at > now):
@@ -191,13 +194,13 @@ class Memory:
         return scope, vector, keys
 
     def recommend(self, goal, image, landmarks=()):
-        """Return the action, observed destination and optional heading digest. Never a position."""
+        """Return the action, observed destination and optional label digest. Never a position."""
         if not self.version or not self.confirmed or not hints_enabled():
             return None
-        _, _, keys = self._context(goal, image, landmarks)
+        _, _, keys = self._context(goal, image)
         if len({key[3] for key in keys}) != 1:
             return None
-        best = max(keys, key=lambda key: self.history[key].rank())
+        best = max(keys, key=lambda key: (key[1] in landmarks, self.history[key].rank()))
         return best[2], best[3], best[1] if best[1].startswith("@") else None
 
     def hint_for(self, goal, image, last_action=None):
@@ -217,10 +220,11 @@ class Memory:
             expires_at = self.quest.until
         if expires_at and expires_at <= timezone.now():
             return
-        scope, vector, keys = self._context(goal, image, (landmark,))
+        scope, vector, keys = self._context(goal, image)
         if not any(vector):
             return
-        cue = landmark or (keys[0][1] if keys else sha256(vector).hexdigest()[:24])
+        cue = landmark or next((k[1] for k in keys if not k[1].startswith("@")),
+                               sha256(vector).hexdigest()[:24])
         key = (scope, cue, action, successor)
         # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
@@ -230,10 +234,10 @@ class Memory:
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
 
-    def contradict(self, goal, image, action, successor, *, landmark=None):
+    def contradict(self, goal, image, action, successor):
         """A stable, different destination disproved the expected successor."""
         if self.version:
-            _, _, keys = self._context(goal, image, (landmark,))
+            _, _, keys = self._context(goal, image)
             for key in keys:
                 if key[2:] == (action, successor):
                     self._contradict(key)

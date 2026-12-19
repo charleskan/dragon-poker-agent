@@ -176,16 +176,16 @@ class InventoryTest(SimpleTestCase):
             decision("unknown") if image[615, 266, 0] == 78 else read(image, **kw))
         rows = [dict(text="お知らせ", x=230, y=500, w=80, h=20, confidence=.98),
                 dict(text="閉じる", x=245, y=585, w=50, h=30, confidence=.98)]
-        close = RecoveryDecision("notice", .99, .99, decision("notice", (270, 600)).box, expected="cards")
+        close = RecoveryDecision("tap", None, None, None, points=(500, 500))
         with patch("portal.vmos_unknown.recognize", return_value=rows), \
-                patch("drapo.vision_agent.recover", side_effect=[close, decision("resume")]) as recover:
+                patch("drapo.vision_agent.recover", side_effect=[close, decision("finish")]) as recover:
             visit.inventory()
         self.assertEqual(recover.call_count, 2)
         self.assertEqual(visit.phone.actions[1][1], dict(op="tap", x=540, y=1200))
         self.assertEqual(visit.seen_slots, set(range(13)))
         self.assertNotIn(call("home", "cards", "cards"), visit.memory.record.call_args_list)
         visit.memory.learn.assert_called_once()
-        self.assertEqual(visit.memory.learn.call_args.args[2:], ("notice", "cards"))
+        self.assertEqual(visit.memory.learn.call_args.args[2:], ("tap", "cards"))
 
     def test_last_slot_does_not_hide_a_gap_and_reverse_scroll_fills_it(self):
         visit = self.visit(deck(706, 401, 533, 796, 928), deck(1050, 410, 541, 673, 805, 936),

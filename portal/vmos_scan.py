@@ -11,7 +11,6 @@ from .cloud_vision import event_key
 from .jev_menu import point
 from .menu_session import STEP_LIMIT, navigation_enabled
 from .vmos_tiers import open_tiers, scroll_region
-from .vmos_unknown import has_category
 
 
 _PAGES = {
@@ -49,8 +48,6 @@ def _read(frame, raw, item):
     if item is None:
         rows = _event_labels(frame.image, raw, "event_list").clear
         banners = listing(rows, now)
-        if not any(b["until"] for b in banners) and has_category(rows):
-            return _Page(frame, "", rows)
         return _Page(frame, "event_list" if banners else "", rows, tuple(banners))
 
     # A dated banner may lead straight to the tier list. Never substitute a
@@ -63,8 +60,6 @@ def _read(frame, raw, item):
     if any(ENTRANCE.fullmatch(r["text"]) for r in detail.clear):
         _, button = detail_controls(frame.image, detail.clear, item["title"])
         return _Page(frame, "collab", detail.clear, entrance=button)
-    if has_category(detail.clear) and not any(title(r) for r in detail.clear):
-        return _Page(frame, "", detail.clear)
     tiers = _event_labels(frame.image, raw, "difficulty")
     if tiers.event_page("difficulty", item["title"]):
         return _Page(frame, "difficulty", tiers.clear)
@@ -75,7 +70,7 @@ def _read(frame, raw, item):
 
 def _options(page, target, more):
     if not page.cue:
-        return {"observe": ("A fully loaded dated list or dungeon page. An intermediate category is unknown.", None)}
+        return {}
     description = _PAGES[page.cue]
     choices = {}
     if more and navigation_enabled() and page.cue in ("event_list", "difficulty"):
@@ -94,22 +89,15 @@ def _options(page, target, more):
 
 def _next(visit, item, catalogue, discovering, seen):
     deadline = monotonic() + STEP_LIMIT
-    category = None
     while monotonic() < deadline:
         frame = visit.capture()
         raw = recognize(frame.image)
-        page = _read(frame, raw, item)
+        # Interpret the catalogue only after the agent yields. Intermediate
+        # pages can legitimately contain unrelated event names and dates.
+        agent = visit.menu_session.review_source == "model"
+        page = _Page(frame, "", raw) if agent else _read(frame, raw, item)
         if page.cue:
             visit.scan_stage = page.cue
-        # Closing a notice can expose a second unfamiliar menu. Confirm
-        # this intermediate destination without granting a button press.
-        if not page.cue and visit.last_action == "notice" and has_category(page.rows):
-            if category is not None and _still(category, frame.image, None):
-                visit._check_menu(frame)
-                visit.menu_session.observed("category")
-            category = frame.image
-        else:
-            category = None
         if page.cue == "collab" and visit.last_action == "difficulty":
             # The previous entrance press was acknowledged. Never repeat it.
             visit.pause(1)
@@ -121,9 +109,9 @@ def _next(visit, item, catalogue, discovering, seen):
                        (discovering or _key(b) in catalogue and catalogue[_key(b)]["status"] == "pending")), None)
         more = bool(page.contents() - seen) and (discovering or target is None)
         options = _options(page, target, more)
-        goal = ("Inspect the selected event's difficulties." if item else "Inspect all dated Special banners.")
+        goal = ("Reach the selected event's difficulty list." if item else "Reach the dated Special event list.")
         decision = visit.menu(frame, phase=visit.scan_stage, rows=raw, options=options, event=item or target,
-                              goal=goal + " Never select a level or depart.")
+                              goal=goal + " Finish when visible. Never select a level or depart.")
         if decision.choice == "wait":
             visit.pause(min(1 + visit.menu_session.duplicates // 3, 3))
             continue

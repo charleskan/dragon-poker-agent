@@ -17,7 +17,7 @@ PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
                     "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
-ACTIONS = frozenset(("wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
+ACTIONS = frozenset(("tap", "swipe", "screenshot", "finish", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
                      "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
                      "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
                      "stage", "depart", "confirm", "results", "teammates", "returned", "observe",

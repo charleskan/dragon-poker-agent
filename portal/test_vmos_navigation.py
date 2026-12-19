@@ -181,8 +181,10 @@ class V08Navigation(SimpleTestCase):
         visit.phone.frames = repeat(screen())
         self.read.return_value = decision("wait")
         start = self.now
-        with self.assertRaisesRegex(NavigationIncomplete, "特別地下城按鈕仍未就緒，沒有點擊。"):
+        with (patch("drapo.vision_agent.recover", return_value=decision("wait")) as agent,
+              self.assertRaisesRegex(NavigationIncomplete, "特別地下城按鈕仍未就緒，沒有點擊。")):
             visit.open_special()
+        agent.assert_called()
         self.assertAlmostEqual(self.now - start, STEP_LIMIT)
         self.assertFalse(visit.phone.actions)
         visit.memory.record.assert_not_called()
@@ -216,7 +218,8 @@ class V08Navigation(SimpleTestCase):
     def test_stop_during_return_does_not_register_success(self):
         visit = self.visit(screen(), screen(), screen())
         self.read.side_effect = [decision("dungeon", (42, 1123)), decision("stop")]
-        with self.assertRaises(UnsafeMenu):
+        with (patch("drapo.vision_agent.recover", return_value=decision("stop")),
+              self.assertRaises(NavigationIncomplete)):
             visit.login()
         self.assertEqual(len(visit.phone.actions), 1)
         visit.memory.record.assert_not_called()

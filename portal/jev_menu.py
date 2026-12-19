@@ -15,7 +15,7 @@ from .vmos_panels import seen
 
 _VIEW = Frame(None, PACKAGE, 540, 1200)
 _UNKNOWN = Decision("unknown", 0, 0, None)
-_MENU_ACTIONS = _ACTIONS | {"notice", "category", "entrance", "back", "event_list"}
+_MENU_ACTIONS = _ACTIONS | {"tap", "swipe", "download", "notice", "category", "entrance", "back", "event_list"}
 _FOREGROUND = (
     "Use only the visible Dragon Poker foreground in the latest screenshot. "
     "An earlier image only explains change. A dialog overrides the menu behind it. "
@@ -52,9 +52,9 @@ def _questions(goal, options, last_action, screen_log, hint):
 def _classify(result, options, targets):
     key = result.choice
     if key == "stop":
-        return "stopped", "risk"
-    # Login taps are independently identified on two actual frames in vmos_fallback.
-    grounded = key in ("download", "notice") and key in targets
+        return "stopped", "no_action"
+    # The download control is independently checked on two frames in vmos_fallback.
+    grounded = key == "download" and key in targets
     if not grounded and result.confidence < .80:
         return "rejected", "low_confidence"
     if not grounded and result.probability < .80:

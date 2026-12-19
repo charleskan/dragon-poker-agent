@@ -379,5 +379,7 @@ class Adb:
             self.cmd('shell', 'input', 'swipe', a['x'], a['y'], a['x2'], a['y2'], a['ms'])
         elif a['op'] == 'tap':
             self.cmd('shell', 'input', 'tap', a['x'], a['y'])
+        elif a['op'] == 'back':
+            self.cmd('shell', 'input', 'keyevent', 'KEYCODE_BACK')
         else:
             raise ValueError('Unsupported action')

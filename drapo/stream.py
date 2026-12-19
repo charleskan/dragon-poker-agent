@@ -384,7 +384,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
     def verify_menu_input():
         # Android invokes this under its input lock, after the foreground check.
-        if (not idle_menu() or (not runs.home_verified and menu_step.decision.choice != "notice")
+        if (not idle_menu()
                 or seq != menu_step.seq or time.monotonic() >= menu_step.deadline
                 or route.quest.expired()):
             raise NavigationIncomplete("選單操作已失效，沒有送出手勢。")
@@ -526,13 +526,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         if result == 'unknown':
                             raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
                         if result == 'stop':
-                            fail('unknown_screen')
-                            break
+                            raise NavigationIncomplete("Agent 未找到可繼續的操作，未完成目前目標。")
                         if result == 'ready':
                             verify_menu_input()
                             seq = await guarded_input(phone, menu_step.action, frame, before_input=verify_menu_input)
                             learning.last_action = menu_step.decision.choice
-                            if menu_step.decision.choice in ('home', 'back', 'category'):
+                            if menu_step.decision.choice in ("tap", "back"):
                                 learning.selected_event = False
                             await asyncio.to_thread(learning.menu_session.acknowledge, menu_step.decision)
                             count += 1
@@ -608,8 +607,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         if jev_menus:
                             first_miss = previous_menu = None
                             if answer == 'mismatch':
-                                failure = 'model_disagreement'
-                                raise NavigationIncomplete("模型與選單資料不符，沒有送出操作。")
+                                if not idle_menu():
+                                    failure = 'model_disagreement'
+                                    raise NavigationIncomplete("模型與選單資料不符，沒有送出操作。")
+                                answer = 'unknown'
                             if not cancelled_probe() and (
                                     answer == 'unknown' or getattr(answer, 'choice', None) == 'scroll'):
                                 if not idle_menu() or not identity.owns(frame.image):

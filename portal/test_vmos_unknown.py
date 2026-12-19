@@ -4,11 +4,11 @@ from django.test import SimpleTestCase
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
-from drapo.jev import Box, Decision
+from drapo.jev import Decision
 from drapo.registration import Unrecognized
 from drapo.vision_agent import RecoveryDecision, VisionError
-from .menu_session import Observation
-from .vmos_unknown import consult, ground_recovery, has_category, learned_recovery, recover
+from .menu_session import MenuSession, Observation, _landmarks
+from .vmos_unknown import consult, recover
 
 
 class PassiveUnknown(SimpleTestCase):
@@ -124,48 +124,43 @@ class MenuRecovery(SimpleTestCase):
         self.image = np.zeros((1200, 540, 3), dtype=np.uint8)
         self.image[150:950:2, 100:500] = 175
         self.frames = [Observation(self.image, 4, 2., 1., 2), Observation(self.image.copy(), 7, 3., 3.)]
-        self.close = RecoveryDecision("notice", .97, .99, Box(.4, .6, .6, .64, .98), expected="event_list")
+        self.close = RecoveryDecision("tap", None, None, None, points=(500, 620))
         self.agent.return_value = self.close
 
     @staticmethod
     def label(text, y=720):
         return dict(text=text, x=224, y=y, w=90, h=48, confidence=.99)
 
-    def ask(self, phase="event_list", option="observe"):
-        return recover(self.frames, goal="Inspect the list", options={option: ("activity list", None)},
+    def ask(self, phase="event_list"):
+        return recover(self.frames, goal="Inspect the list",
                        last_action="special", hint="", phase=phase, screen_log=self.log, timeout=10.)
 
     def test_recovery_reports_only_evidence_sent_and_permitted_actions(self):
         self.assertEqual(self.ask(), self.close)
-        frames, actions = self.agent.call_args.args
+        frames, = self.agent.call_args.args
         self.assertEqual(frames, tuple(self.frames))
-        self.assertEqual(actions, {"notice", "home", "back", "category", "scroll"})
+        self.assertNotIn("options", self.agent.call_args.kwargs)
         self.assertEqual(self.log.counts, {"vision": 1})
         entry = self.log.decision.call_args.kwargs
-        self.assertEqual((entry["action"], entry["outcome"]), ("notice", "proposed"))
+        self.assertEqual((entry["action"], entry["outcome"]), ("tap", "proposed"))
         self.assertEqual((entry["frame_ids"], entry["frame_ages_ms"]), ([4, 7], [1000, 0]))
         self.assertEqual((entry["duplicates"], entry["span_ms"]), (2, 2000))
-        self.ask("home", "special")
-        self.assertEqual(self.agent.call_args.args[1], {"notice"})
+        self.assertEqual(self.ask("home"), self.close)
 
-    def test_no_second_home_tap_and_no_shortcut_when_navigation_is_disabled(self):
-        self.ask("return_home", "home")
-        self.assertEqual(self.agent.call_args.args[1], {"notice"})
-        with patch.dict("os.environ", DRAPO_MENU_NAVIGATION="off"):
-            self.ask()
-        self.assertEqual(self.agent.call_args.args[1], {"notice", "home", "back"})
+    def test_same_gesture_available_in_all_navigation_goals(self):
+        for phase in ("login", "home", "menu", "sync", "event_list", "difficulty", "return_home"):
+            self.assertEqual(self.ask(phase), self.close)
+            self.assertEqual(self.agent.call_args.kwargs["phase"], phase)
+            self.assertEqual(len(self.agent.call_args.args), 1)
 
-    def test_recovery_cannot_cross_task_or_public_frame_boundary(self):
-        for phase in ("login", "transfer", "download", "battle", "confirm", "results"):
-            self.assertEqual(self.ask(phase).choice, "stop")
-        self.assertEqual(self.ask("menu", "depart").choice, "stop")
+    def test_no_agent_control_from_unmasked_frame(self):
         self.image[65, 80] = 255
         self.assertEqual(self.ask().choice, "stop")
         self.agent.assert_not_called()
 
     def test_mismatched_goal_late_or_timeout_withhold_operations(self):
         for action, confidence, reason in (("depart", .99, "invalid"), ("entrance", .99, "invalid")):
-            self.agent.return_value = RecoveryDecision(action, confidence, 1, self.close.box, expected="event_list")
+            self.agent.return_value = RecoveryDecision(action, confidence, 1, None)
             self.assertEqual(self.ask().choice, "unknown")
             self.assertEqual(self.log.decision.call_args.kwargs["reason"], reason)
         self.agent.return_value = self.close
@@ -176,74 +171,78 @@ class MenuRecovery(SimpleTestCase):
         self.assertEqual(self.ask().choice, "unknown")
         self.assertEqual(self.log.decision.call_args.kwargs["reason"], "model_timeout")
 
-    def test_grounding_requires_matching_unique_local_label_on_both_frames(self):
-        for action, label in (("home", "ホーム"), ("back", "戻る"), ("category", "期間限定イベント"),
-                              ("entrance", "ダンジョンへ"), ("notice", "閉じる")):
-            with self.subTest(action=action):
-                decision = RecoveryDecision(action, 1, 1, self.close.box, expected="menu")
-                rows = [self.label(label)]
-                if action == "notice":
-                    rows.append(self.label("お知らせ", 200))
-                self.local.return_value = rows
-                self.assertTrue(ground_recovery(decision, self.image, self.image.copy()))
-                for wrong in ([self.label(label, 620)], rows + [self.label(label, 721)],
-                              rows + [self.label("OK")], rows + [self.label("コンティニュー")]):
-                    self.local.side_effect = [rows, wrong]
-                    self.assertFalse(ground_recovery(decision, self.image, self.image.copy()))
-                self.local.side_effect = None
+    def test_agent_abstention_is_recorded_without_claiming_a_risk(self):
+        self.agent.return_value = RecoveryDecision("stop", None, None, None)
+        self.assertEqual(self.ask("login").choice, "stop")
+        self.assertEqual(self.log.decision.call_args.kwargs["reason"], "no_action")
 
-    def test_scroll_needs_independent_evidence_of_a_list_inside_the_viewport(self):
-        scroll = RecoveryDecision("scroll", 1, 1, Box(.22, .2, .88, .8, 1), expected="event_list")
-        self.local.return_value = [self.label("ダンジョンA", 350), self.label("ダンジョンB", 520)]
-        self.assertTrue(ground_recovery(scroll, self.image, self.image.copy()))
-        self.local.return_value = [self.label("ダンジョンA", 350), self.label("ダンジョンB", 210)]
-        self.assertFalse(ground_recovery(scroll, self.image, self.image.copy()))
+    def session(self, rows=(), step=None):
+        session = MenuSession(clock=lambda: 4.)
+        memory = Mock()
+        memory.recommend.return_value = step
+        session.read(self.image, goal="Explore", options={}, seq=1, at=1, memory=memory, rows=rows,
+                     reader=Mock(return_value=Decision("unknown", 0, 0, None)))
+        return session
 
-    def test_intermediate_category_requires_one_visible_unobstructed_entry(self):
-        category = self.label("イベント一覧")
-        self.assertTrue(has_category([category]))
-        for text in ("お知らせ", "閉じる", "購入", "OK", "イベント"):
-            self.assertFalse(has_category([category, self.label(text)]))
-        self.local.return_value = [category]
-        decision = RecoveryDecision("category", 1, 1, self.close.box, expected="event_list")
-        with patch("portal.vmos_unknown.seen", side_effect=lambda image, cue: cue == "home"):
-            self.assertFalse(ground_recovery(decision, self.image, self.image.copy()))
-
-    def test_reuse_requires_task_permission_and_uses_the_observed_destination(self):
-        self.local.return_value = [self.label("期間限定イベント")]
-        step = self.frames, "category", "event_list"
-        self.assertIsNone(learned_recovery(*step, phase="menu", options={"stage": None}))
-        self.assertIsNone(learned_recovery(self.frames, "category", "unknown", phase="event_list"))
-        direct = learned_recovery(self.frames, "category", "difficulty", phase="event_list")
-        self.assertEqual(direct.expected, "difficulty")
-        learned = learned_recovery(*step, phase="event_list")
-        self.assertEqual(learned.expected, "event_list")
-        self.assertTrue(ground_recovery(learned, self.image, self.image.copy()))
-        self.local.return_value.append(self.label("コラボ"))
-        self.assertIsNone(learned_recovery(*step, phase="event_list"))
-        self.agent.assert_not_called()
-
-    def test_verified_notice_relocates_and_requires_a_fresh_matching_control(self):
-        self.local.return_value = [self.label("お知らせ", 200), self.label("閉じる", 550)]
-        proposal = learned_recovery(self.frames, "notice", "event_list")
-        self.assertEqual(proposal.box.top, 550/1200)
-        self.assertTrue(ground_recovery(proposal, self.image, self.image.copy()))
+    def test_new_button_does_not_need_a_matching_label_or_template(self):
+        for rows in ([], [self.label("受け取る")], [self.label("未知のボタン")]):
+            session = self.session(rows)
+            action = session.ground(self.close, self.image.copy(), seq=2, at=4, rows=rows)
+            self.assertEqual(action, dict(op="tap", x=270, y=744))
         changed = self.image.copy()
-        changed[550:598, 224:314] = 42
-        self.assertFalse(ground_recovery(proposal, self.image, changed))
-        self.local.return_value = [self.label("閉じる"), self.label("期間限定 竜石を購入", 220)]
-        self.assertIsNotNone(learned_recovery(self.frames, "notice", "event_list"))
-        self.local.return_value = [self.label("お知らせ", 200), self.label("OK")]
-        self.assertIsNone(learned_recovery(self.frames, "notice", "event_list"))
+        changed[730:756, 245:295] = 40
+        self.assertIsNone(session.ground(self.close, changed, seq=2, at=4, rows=[]))
+
+    def test_swipe_in_any_direction_without_ocr_list_or_keyword(self):
+        swipe = RecoveryDecision("swipe", None, None, None, points=(250, 500, 750, 550))
+        result = self.session().ground(swipe, self.image.copy(), seq=2, at=4, rows=[])
+        self.assertEqual(result, dict(op="swipe", x=135, y=600, x2=405, y2=660, ms=375))
+
+    def test_learned_tap_uses_new_unique_label_and_checks_fresh_position(self):
+        row = self.label("未知のボタン", 550)
+        key, = _landmarks([row])
+        step = ("tap", "home", key)
+        for rows in ([], [row, self.label(row["text"], 800)]):
+            self.assertIsNone(self.session(rows, step).learned)
+        session = self.session([row], step)
+        tap = session.review()
+        self.assertEqual(tap.gesture(), dict(op="tap", x=269, y=574))
+        self.assertIsNone(session.ground(tap, self.image, seq=2, at=4, rows=[dict(row, y=900)]))
         self.agent.assert_not_called()
 
-    def test_learned_actions_are_limited_by_the_task_and_current_control(self):
-        for action, text in (("home", "ホーム"), ("back", "戻る"), ("entrance", "ダンジョンへ")):
-            self.local.return_value = [self.label(text)]
-            self.assertIsNone(learned_recovery(self.frames, action, "menu", phase="login"))
-            proposal = learned_recovery(self.frames, action, "menu", phase="collab")
-            self.assertEqual(proposal.choice, action)
-            self.assertTrue(ground_recovery(proposal, self.image, self.image.copy()))
-            self.local.return_value = [self.label("OK")]
-            self.assertIsNone(learned_recovery(self.frames, action, "menu", phase="collab"))
-        self.agent.assert_not_called()
+    def test_loop_in_learned_taps_hands_over_instead_of_replaying_again(self):
+        row = self.label("扉")
+        key, = _landmarks([row])
+        session = self.session([row], ("tap", "home", key))
+        agent = self.agent
+        memory = session.memory
+        reader = Mock()
+        for seq, image in ((2, self.image // 2 + 45), (3, self.image)):
+            session.acknowledge(session.review())
+            session.read(image, goal="Explore", options={}, seq=seq, at=seq, memory=memory, rows=[row],
+                         reader=reader)
+        agent.assert_not_called()
+        self.assertEqual(session.review(), self.close)
+        agent.assert_called_once()
+        reader.assert_not_called()
+        memory.learn.assert_not_called()
+
+    def test_wait_and_screenshot_keep_control_finish_hands_it_back(self):
+        session = self.session()
+        session.review_source = "model"
+        reader = Mock(return_value=Decision("home", 1, 1, None))
+
+        def observe(n):
+            session.clock = lambda: float(n)
+            return session.read(self.image, goal="Explore", options={}, seq=n, at=n, memory=None,
+                                rows=[], reader=reader).choice
+
+        session.accept(RecoveryDecision("wait", None, None, None, ms=2000))
+        self.assertEqual(observe(5), "wait")
+        self.assertEqual(observe(6), "unknown")
+        session.accept(RecoveryDecision("screenshot", None, None, None))
+        self.assertEqual(observe(7), "unknown")
+        reader.assert_not_called()
+        session.accept(RecoveryDecision("finish", None, None, None))
+        self.assertEqual(observe(8), "home")
+        reader.assert_called_once()

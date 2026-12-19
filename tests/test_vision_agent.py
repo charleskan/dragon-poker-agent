@@ -55,85 +55,74 @@ class VisionAgentTests(TestCase):
         return [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
             (12., 60), (12.5, 120), (13.25, 180))]
 
-    def recover(self, value, *, timeout=30, actions=("notice", "category")):
+    def recover(self, value, *, timeout=30, frames=None, phase="event_list"):
         self.response._content = json.dumps(answer(value)).encode()
-        return recover(self.history(), actions, goal="Find an activity.", options={"observe": ("menu", None)},
-                       phase="event_list", last_action="special", hint="notice -> event_list", timeout=timeout)
+        return recover(self.history() if frames is None else frames, goal="Find an activity.",
+                       phase=phase, last_action="special", hint="tap -> event_list", timeout=timeout)
 
-    def test_login_shares_history_schema_but_only_offers_its_authorized_controls(self):
-        def request(actions, value, *, frames=None, timeout=30):
-            self.response._content = json.dumps(answer(value)).encode()
-            return recover(self.history() if frames is None else frames, actions, goal="Reach the lobby",
-                           options={}, phase="login", last_action=None, hint="notice -> home", timeout=timeout)
-
-        wait = WAIT
-        self.assertEqual(request({"notice"}, wait).choice, "wait")
-        body = json.loads(self.send.call_args.args[0].body)
-        context = json.loads(body["messages"][1]["content"][0]["text"])
-        self.assertEqual(context["verified_hint"], "notice -> home")
-        self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"notice", "wait", "stop"})
-        self.assertEqual(context["phase"], "login")
-        download = tool("download", box_2d=[611, 310, 690, 551])
-        self.assertEqual(request({"notice", "download"}, download).choice, "download")
-        with self.assertRaises(VisionError):
-            request({"notice"}, download)
+    def test_navigation_tools_do_not_depend_on_page_or_button_names(self):
+        for phase in ("login", "home", "sync", "difficulty", "event_list", "return_home", "menu"):
+            self.assertEqual(self.recover(tool("screenshot"), phase=phase).choice, "screenshot")
+            body = json.loads(self.send.call_args.args[0].body)
+            schema = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+            self.assertNotIn("response_format", body)
+            self.assertEqual(body["tool_choice"], "required")
+            self.assertEqual(set(schema), {"screenshot", "wait", "stop", "finish", "tap", "swipe", "back"})
+            self.assertEqual(schema["tap"]["required"], ["x", "y"])
+            self.assertEqual(schema["swipe"]["required"], ["x1", "y1", "x2", "y2"])
+            self.assertEqual(schema["back"]["properties"], {})
+            self.assertEqual(schema["wait"]["required"], ["ms"])
         self.send.reset_mock()
         for frames in ([], self.history()*2, self.history()[::-1]):
             with self.assertRaises(VisionError):
-                request({"notice"}, wait, frames=frames)
-        for action in ("transfer", "home", "category"):
-            with self.assertRaises(VisionError):
-                request({action}, wait)
-        with self.assertRaises(VisionError):
-            self.recover(download, actions={"download"})
+                self.recover(tool("back"), frames=frames)
         self.send.assert_not_called()
 
+    def test_agent_gestures_use_whole_image_normalized_coordinates(self):
+        self.assertEqual(self.recover(tool("tap", x=1000, y=0)).gesture(), dict(op="tap", x=539, y=0))
+        swipe = self.recover(tool("swipe", x1=800, y1=400, x2=100, y2=850))
+        self.assertEqual(swipe.gesture(), dict(op="swipe", x=432, y=480, x2=54, y2=1020, ms=375))
+        self.assertEqual(self.recover(tool("back")).gesture(), dict(op="back"))
+        self.assertEqual(self.recover(tool("wait", ms=1200)).ms, 1200)
+
     def test_recovery_uses_masked_ordered_frames_and_its_own_deadline(self):
-        result = self.recover(tool(box_2d=[611, 310, 690, 551], landmark=[200, 480]), timeout=44)
-        self.assertEqual((result.choice, result.landmark, result.box.left), ("notice", (.2, .48), .31))
+        result = self.recover(tool("tap", x=310, y=690), timeout=44)
+        self.assertEqual((result.choice, result.points), ("tap", (310, 690)))
         request, = self.send.call_args.args
         self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 30)
         body = json.loads(request.body)
-        self.assertNotIn("response_format", body)
-        self.assertEqual(body["tool_choice"], "required")
-        schema = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
-        self.assertEqual(set(schema), {"wait", "stop", "resume", "notice", "category"})
-        self.assertEqual(schema["notice"]["required"], ["box_2d"])
-        self.assertEqual(set(schema["notice"]["properties"]), {"box_2d", "landmark"})
-        self.assertEqual(schema["wait"]["properties"], {})
         self.assertIn("latest foreground", body["messages"][0]["content"])
         text, *parts = body["messages"][1]["content"]
         context = json.loads(text["text"])
         self.assertEqual(context, dict(
-            goal="Find an activity.", phase="event_list", task_options=["observe"], last_action="special",
-            verified_hint="notice -> event_list", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
+            goal="Find an activity.", phase="event_list", last_action="special",
+            verified_hint="tap -> event_list", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
         self.assertEqual(len(parts), 3)
         for n, part in zip((60, 120, 180), parts):
             data = part["image_url"]["url"].split(",")[1]
             image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
             self.assertEqual(image[500, 200, 0], n)
             self.assertFalse(image[:30].any() or image[45:60, 10:120].any() or image[-16:].any())
-        self.assertEqual(self.recover(tool("resume"), timeout=1.3).choice, "resume")
+        self.assertEqual(self.recover(tool("finish"), timeout=1.3).choice, "finish")
         self.assertAlmostEqual(sum(self.send.call_args.kwargs["timeout"]), 1.3)
 
-    def test_response_must_be_one_permitted_tool_and_learning_is_optional(self):
+    def test_response_must_be_one_device_tool_and_nothing_else(self):
         for reply, reason in ((envelope("private"), "tool_count"), (answer(TAP, TAP), "tool_count"),
-                              (answer(tool("confirm")), "tool_forbidden"), (answer(tool("notice")), "tool_args"),
-                              (answer(tool("wait", click=True)), "tool_args")):
+                              (answer(tool("shell")), "tool_forbidden"), (answer(TAP), "tool_forbidden"),
+                              (answer(tool("tap", x=1)), "tool_args"), (answer(tool("back", click=True)), "tool_args"),
+                              (answer(tool("tap", x=True, y=0)), "tool_args"),
+                              (answer(tool("swipe", x1=0, y1=1, x2=1, y2=1001)), "tool_args"),
+                              (answer(tool("wait", ms=-1)), "tool_args")):
             self.response._content = json.dumps(reply).encode()
             with self.subTest(reply=reply), self.assertRaises(VisionError) as caught:
-                recover(self.history(), ["notice"], phase="login", goal="lobby", options={},
-                        last_action=None, hint="", timeout=10)
+                recover(self.history(), phase="login", goal="lobby", last_action=None, hint="", timeout=10)
             self.assertEqual(caught.exception.reason, reason)
             self.assertTrue(caught.exception.called)
             self.assertNotIn("private", str(caught.exception))
-        result = self.recover(tool(box_2d=[610, 200, 650, 400], landmark=[-5, 0]))
-        self.assertEqual((result.choice, result.landmark), ("notice", None))
         self.send.reset_mock()
-        for arg in (dict(timeout=0), dict(actions={"transfer"})):
-            with self.assertRaises(VisionError) as caught:
-                self.recover(WAIT, **arg)
-            self.assertFalse(caught.exception.called)
+        with self.assertRaises(VisionError) as caught:
+            self.recover(tool("back"), timeout=0)
+        self.assertFalse(caught.exception.called)
         self.send.assert_not_called()
 
     def test_recovery_discards_late_results_without_changing_passive_timeout(self):

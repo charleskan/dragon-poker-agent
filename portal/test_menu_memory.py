@@ -113,6 +113,18 @@ class MenuMemoryTests(TestCase):
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get(successor="difficulty").success_count, 2)
 
+    def test_new_tap_outcome_retires_an_obsolete_label_across_jobs(self):
+        marker = "@" + "d" * 23
+        self.memory.learn(self.goal, self.screen, "tap", "menu", landmark=marker)
+        self.memory.flush()
+        for expected in (None, ("tap", "home", None)):
+            job = Memory(self.t, {})
+            job.learn(self.goal, self.screen, "tap", "home")
+            job.flush()
+            self.assertEqual(Memory(self.t, {}).recommend(self.goal, self.screen, [marker]), expected)
+        self.assertEqual(purge_expired(), 1)
+        self.assertEqual(self.t.transitions.get().successor, "home")
+
     def test_repeated_evidence_counts_once_per_job_even_after_a_flush(self):
         # A sparse dialog can have uniform strips at both ends of the screen.
         sparse = np.zeros_like(self.screen)

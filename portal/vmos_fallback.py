@@ -12,18 +12,18 @@ from drapo.jev_engine import model_image
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize
 from .jev_menu import point as menu_point, read_menu
-from .menu_session import MENU_MAX_AGE
 from .menus import CHARGE, UNSAFE, protected_game
 from .transfer_screen import CONTEXT, DENIED, TITLE, UNSAFE as ACCOUNT, rectangles
-from .vmos_panels import BUTTONS, download_point, seen
+from .vmos_panels import download_point
 
 
 @dataclass(frozen=True)
 class Proposal:
     kind: str
     frame: object = None
-    point: tuple | None = None
+    target: tuple | None = None
     source: str = "model"
+    gesture: dict | None = None
 
 
 _BLOCKED = "未能安全核對遊戲畫面，已停止操作。"
@@ -37,7 +37,7 @@ class _Rejected(JevError):
 
 def choose(phase, image, actions) -> Decision:
     """Use the secondary model only. Never pass the primary client's credentials."""
-    if not isinstance(actions, (set, frozenset, list, tuple)) or not set(actions) <= _TARGETS.keys():
+    if not isinstance(actions, (set, frozenset, list, tuple)) or not set(actions) <= {"transfer", "notice", "download"}:
         raise _Rejected("invalid", called=False)
     return _validate(vision_agent.decide(image, actions, phase=phase), actions)
 
@@ -53,10 +53,8 @@ def _validate(result, actions):
     return result
 
 
-_CLOSE = re.compile(r"閉じる|とじる|close|×|x", re.I)
 _YES = re.compile(r"OK|ダウンロード(?:する)?", re.I)
 _START = re.compile(r"(?:touch|tap)(?:to|the)?(?:start|screen)|タッチしてスタート|ゲームスタート", re.I)
-_TARGETS = {"transfer": TITLE, "notice": _CLOSE, "download": _YES}
 
 
 class _Blocked(Unrecognized):
@@ -99,13 +97,9 @@ def _inspect(visit, frame, before):
         actions = {"transfer"}
     else:
         _require(not protected_game(rows))
-        downloaded = lease.get("download_sent") is True
-        _require(visit.runner.vmos_download is True or downloaded, "blocked")
-        actions = {"notice"} if downloaded else {"notice", "download"}
-        panels = {name for name in _PUBLIC if seen(im, name)}
-        if panels:
-            _require(len(panels) == 1 and panels <= actions, "mismatch")
-            actions = panels
+        actions = {"tap", "home"}
+        if visit.runner.vmos_download is True and not lease.get("download_sent"):
+            actions.add("download")
     visit.phone.check_game()
     shown = re.findall(rb"\bmInputShown=(\S+)", visit.phone.cmd("shell", "dumpsys", "input_method"))
     _require(shown, "keyboard_unavailable")
@@ -115,51 +109,35 @@ def _inspect(visit, frame, before):
     return actions, rows
 
 
-def login_target(action, image, rows):
-    """Locate a previously verified prompt on this screen. Never reuse a stored position."""
-    if action == "download" and (point := download_point(image)):
-        x, y = point
-        return Box((x-20)/540, (y-12)/1200, (x+20)/540, (y+12)/1200, None)
-    candidates = [row for row in rows if _TARGETS[action].fullmatch(clean(row["text"])) and row["confidence"] >= .65]
-    if len(candidates) != 1:
-        return None
-    row, = candidates
-    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
-    if not (17 <= w <= 300 and 13 <= h <= 80):
-        return None
-    return Box(x/540, y/1200, (x+w)/540, (y+h)/1200, row["confidence"])
+def _label(rows, pattern, point):
+    return any(pattern.fullmatch(clean(r["text"])) and r["confidence"] >= .65
+               and r["x"] <= point[0] < r["x"] + r["w"] and r["y"] <= point[1] < r["y"] + r["h"]
+               for r in rows)
 
 
-def _ground(action, point, rows, image):
-    """Require a reviewed panel or a unique matching label on both frames."""
-    if action == "download":
-        known = download_point(image)
-    elif action == "notice":
-        known = next((target for name, target in BUTTONS.items()
-                      if name not in ("title", "download") and seen(image, name)), None)
-    else:
-        known = None
-    if known:
-        _require(all(abs(a-b) <= 12 for a, b in zip(known, point)), "invalid_target")
-        return
-    if action == "download":
-        body = "".join(clean(r["text"]) for r in rows)
-        _require("ダウンロード" in body and "データ" in body and not CHARGE.search(body), "invalid_target")
-    matches = [r for r in rows if r["confidence"] >= .65 and _TARGETS[action].fullmatch(clean(r["text"]))
-               and 0 < r["w"] <= 300 and 0 < r["h"] <= 80
-               and r["x"] <= point[0] < r["x"] + r["w"] and r["y"] <= point[1] < r["y"] + r["h"]]
-    _require(len(matches) == 1, "invalid_target")
+def _download(image, rows, point):
+    """Recognize the effect that consumes the one-time download authorization."""
+    known = download_point(image)
+    if known and all(abs(a-b) <= 12 for a, b in zip(known, point)):
+        return True
+    body = "".join(clean(r["text"]) for r in rows)
+    if "ダウンロード" in body and "データ" in body and _label(rows, _YES, point):
+        _require(not CHARGE.search(body), "invalid_target")
+        return True
+    return False
 
 
 _GOAL = (
-    "Reach the lobby after account transfer. Wait through loading. "
-    "Judge the effect of the visible control. Use only the listed actions."
+    "Reach the transferred character's home lobby. Wait during loading. "
+    "You may collect free login rewards and navigate without changing account or spending anything. "
+    "Finish when the unobstructed lobby is visible."
 )
 _PUBLIC = {
-    "notice": ("An informational overlay that can be dismissed without committing to anything.",
-               "the visible close or continue control that only dismisses this overlay"),
-    "download": ("A free game-data download confirmation with a distinct Cancel option, not an app update.",
-                 "the OK or ダウンロード button on that game-data dialog"),
+    "home": ("The unobstructed character home lobby is visible.", None),
+    "tap": ("A free action advances login without downloading, accepting terms or spending.",
+            "the enabled foreground control that advances login"),
+    "download": ("A free game-data download confirmation, not an app update.",
+                 "the confirmation for the free game data"),
 }
 
 
@@ -185,14 +163,14 @@ def _title(frame, allowed, log):
 
 
 def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
-    """A wait needs no button evidence. A tap always needs two independent local checks."""
+    """The isolated transfer form and ordinary post-transfer navigation have different owners."""
     log = getattr(visit.runner, "screen_log", None)
     stage = "transfer" if before_transfer else "login"
     visit.rental.update()
     try:
         allowed, rows = _inspect(visit, frame, before_transfer)
         if allowed is None:
-            visit.menu_session.reset()
+            visit.menu_session.discard_frames()
             if log is not None:
                 log.known()
             return Proposal("wait")
@@ -201,8 +179,10 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
         else:
             session = visit.menu_session
             source = "jev"
+            permission = ("One free game-data download is authorized." if "download" in allowed
+                          else "Do not initiate another download.")
             result = session.read(
-                frame.image, phase=stage, goal=_GOAL, options={k: _PUBLIC[k] for k in allowed},
+                frame.image, phase=stage, goal=f"{_GOAL} {permission}", options={k: _PUBLIC[k] for k in allowed},
                 seq=frame.seq, at=frame.captured, rows=rows, reader=read_menu, deadline=deadline,
                 memory=getattr(visit.runner, "memory", None), screen_log=log)
             if result.choice == "unknown":
@@ -215,20 +195,42 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
             return Proposal("wait")
         if result.choice == "stop":
             raise Unrecognized(_BLOCKED)
-        _require(result.choice in allowed, "invalid")
-        point = menu_point(result)
-        _ground(result.choice, point, rows, frame.image)
+        if before_transfer:
+            _require(result.choice == "transfer", "invalid")
+            point = menu_point(result)
+            _require(_label(rows, TITLE, point), "invalid_target")
+        elif result.choice == "home":
+            return Proposal("home", frame, source=source)
+
         fresh = visit.capture()
         _require(fresh.seq == frame.seq + 1)
-        _require(_still(frame.image, fresh.image, result.box), "menu_changed")
         current, targets = _inspect(visit, fresh, before_transfer)
-        max_age = 12 if before_transfer else MENU_MAX_AGE
-        _require(current == allowed and monotonic() - frame.captured <= max_age, "stale")
-        _ground(result.choice, point, targets, fresh.image)
-        return Proposal(result.choice, fresh, point, source)
+        _require(current == allowed, "menu_changed")
+        if before_transfer:
+            _require(monotonic() - frame.captured <= 12, "stale")
+            _require(_still(frame.image, fresh.image, result.box), "menu_changed")
+            _require(_label(targets, TITLE, point), "invalid_target")
+            return Proposal("transfer", fresh, point, source)
+
+        gesture = session.ground(result, fresh.image, seq=fresh.seq, at=fresh.captured, rows=targets,
+                                 allow_download="download" in current)
+        if not gesture:
+            return Proposal("wait")
+        kind = gesture["op"]
+        point = None
+        if kind == "tap":
+            point = gesture["x"], gesture["y"]
+            download = _download(frame.image, rows, point)
+            _require(download == _download(fresh.image, targets, point), "menu_changed")
+            if download:
+                _require("download" in current, "blocked")
+                kind = "download"
+            elif result.choice == "download":
+                raise _Blocked("invalid_target")
+        return Proposal(kind, fresh, point, source, gesture)
     except _Blocked as exc:
         # A slow capture or an OCR outage grants no input and cannot establish a risk.
-        if not before_transfer and exc.reason == "invalid_target" and source in ("jev", "local"):
+        if not before_transfer and exc.reason == "invalid_target":
             # Re-locate from a fresh frame before any input when a proposed control misses.
             session.review_source = "model"
             if log is not None:
@@ -246,5 +248,5 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
                          outcome="waiting" if waiting else "rejected", reason=exc.reason)
         if not waiting:
             raise
-        visit.menu_session.reset()
+        visit.menu_session.discard_frames()
         return Proposal("wait")

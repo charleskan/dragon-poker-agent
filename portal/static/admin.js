@@ -394,7 +394,7 @@ const incidentPhase={...phases,home:'角色首頁',everyone:'選擇冒險方式'
   return:'返回選單',menu:'遊戲選單',sync:'同步遊戲',events:'活動',event_list:'活動清單',collab:'活動詳情',
   category:'活動分類',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',
   difficulty:'選擇難度',return_home:'返回角色首頁',unknown:'未知階段'}
-const incidentAction={resume:'交回 Jev',wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷',
+const incidentAction={tap:'點擊',swipe:'滑動',screenshot:'重新看畫面',finish:'交回任務核對',resume:'交回 Jev',wait:'等候',notice:'處理公告',download:'下載資源',transfer:'遊戲引繼',stop:'停止',rescan:'重新判讀',unknown:'未能判斷',
   home:'角色首頁',cards:'卡片選單',deck:'主卡組',sp:'SP 裝備',scroll:'捲動',special:'特別地下城',event_list:'活動清單',
   collab:'活動詳情',difficulty:'難度清單',category:'活動分類',entrance:'活動入口',back:'返回',dungeon:'普通地下城',
   everyone:'一起冒險',area:'地區',stage:'關卡',depart:'出發',confirm:'確認',results:'結算',teammates:'組隊畫面',

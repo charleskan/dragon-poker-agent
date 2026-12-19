@@ -10,6 +10,7 @@ from django.db import connections, transaction
 from drapo.jev_screen import _gesture, _still
 from drapo.registration import Unrecognized, clean, title
 from drapo.stream import SessionGuard
+from drapo.vision_agent import GESTURES
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .jev_menu import point, read_menu
@@ -166,22 +167,15 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
         if not before_transfer:
             lease = self.rental.lease
-            public = (lease.get("transfer_confirmed") and lease.get("restored") and not lease.get("imported")
-                      and (self.runner.vmos_download or lease.get("download_sent")))
-            matches = [kind for kind in BUTTONS if seen(im, kind)]
-            if len(matches) > 1:
-                return frame, Page("wait")
-            if matches:
-                kind, = matches
-                if kind == "download" and (not public or lease.get("download_sent")):
+            public = lease.get("transfer_confirmed") and lease.get("restored") and not lease.get("imported")
+            if seen(im, "download"):
+                if not public or not self.runner.vmos_download or lease.get("download_sent"):
                     if log := getattr(self.runner, "screen_log", None):
                         log.known()
                     raise Unrecognized("無法確認新的下載授權，沒有重送。")
-                if not public or kind == "title":
-                    return frame, Page(kind, BUTTONS[kind])
-            elif seen(im, "home"):
+            elif seen(im, "home") and not _blocked(im):
                 return frame, Page("home")
-            elif transfer_title(im):
+            elif seen(im, "title") or transfer_title(im):
                 return frame, Page("title", BUTTONS["title"])
         elif unknown is None or not _still(unknown.image, im, None):
             return frame, UNKNOWN
@@ -194,21 +188,18 @@ class VmosVisit(CloudVisit):
         if time.monotonic() >= deadline:
             raise Unrecognized("已達登入畫面核對時限。")
         proposal = decide(self, frame, before_transfer=before_transfer, deadline=deadline)
-        allowed = ("transfer",) if before_transfer else ("notice", "download")
-        try:
-            self.check()
-            if time.monotonic() >= deadline:
-                raise Unrecognized("已達登入畫面核對時限。")
-            if proposal.kind == "wait":
-                return frame, Page("wait")
-            if (proposal.kind not in allowed or not proposal.point or proposal.frame is None
-                    or proposal.frame.seq != frame.seq + 1 or proposal.frame.seq != self.sequence):
-                raise Unrecognized("未能核對登入畫面，沒有操作。")
-        except Unrecognized:
-            if proposal.kind in ("transfer", "notice", "download"):
-                self._outcome(proposal.kind, "rejected", proposal.source)
-            raise
-        return proposal.frame, Page(proposal.kind, proposal.point, source=proposal.source)
+        self.check()
+        if time.monotonic() >= deadline:
+            raise Unrecognized("已達登入畫面核對時限。")
+        if proposal.kind == "wait":
+            return frame, Page("wait")
+        if not before_transfer and proposal.kind == "home" and proposal.frame is frame:
+            return frame, Page("home")
+        operations = {"transfer"} if before_transfer else GESTURES.keys() | {"download"}
+        if (proposal.kind not in operations or proposal.frame is None
+                or proposal.frame.seq != frame.seq + 1 or proposal.frame.seq != self.sequence):
+            raise Unrecognized("未能核對登入畫面，沒有操作。")
+        return proposal.frame, proposal
 
     def _outcome(self, kind, outcome, source):
         if log := getattr(self.runner, "screen_log", None):
@@ -221,8 +212,6 @@ class VmosVisit(CloudVisit):
             raise Unrecognized("相同提示仍在畫面上，沒有重送。")
         lease = self.rental.lease
         downloaded = lease.get("download_sent") is True
-        if kind != "title" and not self.runner.vmos_download and not downloaded:
-            raise Unrecognized("登入提示需要管理員核對。")
         if kind != "download":
             self.rental.update()
             return
@@ -244,7 +233,12 @@ class VmosVisit(CloudVisit):
             else:
                 self._authorize_prompt(page.kind, sent)
             outcome = "failed"
-            self.tap(frame, page.target)
+            if gesture := getattr(page, "gesture", None):
+                original = self.menu_session.frames[-1]
+                self._act(frame, device_action(gesture), MENU_MAX_AGE - (frame.captured - original.at))
+                self.pause(1.3)
+            else:
+                self.tap(frame, page.target)
             outcome = "executed"
         except StaleTap as exc:
             if log := getattr(self.runner, "screen_log", None):
@@ -291,7 +285,7 @@ class VmosVisit(CloudVisit):
             if not page.source or kind == "download":
                 sent.add(kind)
             if page.source and session.frames:
-                session.expect(kind)
+                session.expect(kind, page.gesture)
             else:
                 session.reset()
             previous = None
@@ -339,8 +333,16 @@ class VmosVisit(CloudVisit):
         self.pause(.35)
         second = self.capture()
         for f in (first, second):
-            if not seen(f.image, "home") or _blocked(f.image):
-                raise Unrecognized("未能確認遊戲首頁，可能仍在切換畫面或有提示遮擋。")
+            if _blocked(f.image):
+                raise Unrecognized("遊戲首頁仍有其他前景，未完成綁定。")
+            if not seen(f.image, "home"):
+                # A changed lobby layout can still be verified independently of the agent.
+                if not keyboard_hidden(self.phone):
+                    raise UnsafeMenu("未能確認鍵盤已關閉。")
+                result = read_menu(_masked(f.image), goal="Verify the unobstructed home lobby.",
+                                   options={"home": _LOBBY}, screen_log=getattr(self.runner, "screen_log", None))
+                if result.choice != "home":
+                    raise Unrecognized("未能確認遊戲首頁，未完成綁定。")
         tag = self.identity or V08Identity.capture(first.image)
         if not all(tag.owns(f.image) for f in (first, second)):
             raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
@@ -540,7 +542,7 @@ class VmosVisit(CloudVisit):
         if frame is None:
             raise NavigationIncomplete("未能確認角色首頁，沒有開啟活動。")
         frame, decision = self._ready(
-            frame, "Open Special dungeons. Wait while the button is grey, disabled or loading.",
+            frame, "Reach the lobby with Special enabled. Return control before pressing it.",
             {"special": ("The home lobby with the Special dungeon button enabled.", "the Special dungeon button")},
             phase="home", timeout="特別地下城按鈕仍未就緒，沒有點擊。")
         self._tap_menu(frame, decision)

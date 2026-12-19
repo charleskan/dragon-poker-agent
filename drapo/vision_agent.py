@@ -5,15 +5,25 @@ from typing import Protocol, runtime_checkable
 from .jev import Decision, JevError
 
 MODEL = "google/gemini-4-neon"
-MENU_PAGES = ("menu", "home", "category", "event_list", "collab", "difficulty", "cards", "deck", "sp",
-              "everyone", "areas", "stage")
+GESTURES = {"tap": ("x", "y"), "swipe": ("x1", "y1", "x2", "y2"), "back": ()}
 
 
 @dataclass(frozen=True)
 class RecoveryDecision(Decision):
-    """Only a previously learned transition has a known destination."""
-    expected: str = "menu"
-    landmark: tuple[float, float] | None = None
+    """A single menu tool call. Coordinates are normalized to the whole frame."""
+    points: tuple[int, ...] = ()
+    ms: int = 0
+
+    def gesture(self):
+        """Translate tool arguments to the same viewport as a Jev gesture."""
+        if self.choice == "back":
+            return dict(op="back")
+        x, y, *end = self.points
+        action = dict(op=self.choice, x=min(539, round(x * .54)), y=min(1199, round(y * 1.2)))
+        if end:
+            action.update(x2=min(539, round(end[0] * .54)), y2=min(1199, round(end[1] * 1.2)),
+                          ms=375)
+        return action
 
 
 class VisionError(JevError):
@@ -36,8 +46,8 @@ class VisionAgent(Protocol):
         """Return one proposal from a masked screen. Empty actions permit only wait or stop."""
         ...
 
-    def recover(self, history, actions, *, goal, options, last_action, hint, phase, timeout) -> RecoveryDecision:
-        """Propose one reversible menu action using an ordered history of masked frames."""
+    def recover(self, history, *, goal, last_action, hint, phase, timeout) -> RecoveryDecision:
+        """Choose the next device tool while the agent owns navigation."""
         ...
 
     def classify(self, crops, pages: dict[str, str]) -> str:
@@ -59,8 +69,8 @@ def decide(image, actions, *, phase="unknown") -> Decision:
     return get_agent().decide(image, actions, phase=phase)
 
 
-def recover(history, actions, **context) -> RecoveryDecision:
-    return get_agent().recover(history, actions, **context)
+def recover(history, **context) -> RecoveryDecision:
+    return get_agent().recover(history, **context)
 
 
 def check():

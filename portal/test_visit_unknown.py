@@ -16,7 +16,7 @@ from .vmos_visit import StaleTap, VmosVisit
 
 UNKNOWN = decision("unknown")
 HOME = decision("home")
-CLOSE = RecoveryDecision("notice", .99, .99, decision("notice", (270, 600)).box, expected="home")
+CLOSE = RecoveryDecision("tap", None, None, None, points=(500, 500))
 NOTICE = [dict(text="お知らせ", x=220, y=530, w=85, h=25, confidence=.99),
           dict(text="閉じる", x=246, y=586, w=48, h=28, confidence=.99)]
 
@@ -40,7 +40,7 @@ class VisitUnknown(SimpleTestCase):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
         self.read = self.enterContext(patch("portal.vmos_visit.read_menu"))
         self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
-        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=decision("resume")))
+        self.recover = self.enterContext(patch("drapo.vision_agent.recover", return_value=decision("finish")))
         self.v = visit(screen(banner=32), screen(banner=88), screen(banner=170), screen(banner=170))
 
     def test_first_unknown_reobserved_before_any_escalation(self):
@@ -69,9 +69,9 @@ class VisitUnknown(SimpleTestCase):
         self.v.login()
         self.v.open_special()
         self.recover.assert_called_once()
-        frames, actions = self.recover.call_args.args
+        frames, = self.recover.call_args.args
         self.assertEqual([f.seq for f in frames], [1, 2])
-        self.assertNotIn("special", actions)
+        self.assertNotIn("options", self.recover.call_args.kwargs)
         self.assertEqual(self.recover.call_args.kwargs["phase"], "home")
         self.assertEqual(self.v.phone.actions, [(4, dict(op="tap", x=628, y=1898))])
         self.v.memory.record.assert_not_called()
@@ -102,17 +102,18 @@ class VisitUnknown(SimpleTestCase):
         self.assertEqual(self.v.runner.screen_log.decision.call_args.kwargs["reason"], "model_timeout")
         self.assertFalse(self.v.phone.actions)
 
-    def test_stop_does_not_get_another_opinion(self):
+    def test_unauthorized_purchase_does_not_get_another_opinion(self):
+        self.ocr.return_value = [{"text": "購入"}]
         self.read.side_effect = [decision("wait"), decision("stop")]
         with self.assertRaises(UnsafeMenu):
             self.v.login()
         self.recover.assert_not_called()
         self.assertFalse(self.v.phone.actions)
 
-    def test_risk_advice_stops_the_visit(self):
+    def test_stop_without_payment_evidence_is_incomplete(self):
         self.read.return_value = UNKNOWN
         self.recover.return_value = decision("stop")
-        with self.assertRaises(UnsafeMenu):
+        with self.assertRaises(NavigationIncomplete):
             self.v.login()
         self.recover.assert_called_once()
         self.assertFalse(self.v.phone.actions)
@@ -149,12 +150,12 @@ class VisitUnknown(SimpleTestCase):
 
         def slow_response(*args, **kwargs):
             nonlocal now
-            now += 19
+            now += 18
             return CLOSE
 
         def queued(action, *, frame, before_input):
             nonlocal now
-            now += 2
+            now += 3
             before_input()
             self.fail("queued input outlived the original proposal")
 
@@ -184,9 +185,8 @@ class VerifiedRecovery(TestCase):
     def test_second_job_reuses_verified_notice_but_relocates_button(self):
         tenant = Tenant.objects.create(name="Hero", signature=b"test", provider="vmos",
                                        handover={"vmos": {"installed_code": 42}})
-        with (patch("portal.menu_session.recognize", return_value=NOTICE),
-              patch("portal.vmos_unknown.recognize", return_value=NOTICE) as local,
-              patch("drapo.vision_agent.recover", side_effect=[CLOSE, decision("resume")]) as remote,
+        with (patch("portal.menu_session.recognize", return_value=NOTICE) as local,
+              patch("drapo.vision_agent.recover", side_effect=[CLOSE, decision("finish")]) as remote,
               patch("portal.vmos_visit.read_menu", side_effect=[UNKNOWN, HOME, HOME])):
             for count in (1, 2):
                 memory = Memory(tenant, {})
@@ -199,4 +199,4 @@ class VerifiedRecovery(TestCase):
                 self.assertEqual(remote.call_count, 2)
                 memory.flush()
                 row = tenant.transitions.get()
-                self.assertEqual((row.action, row.successor, row.success_count), ("notice", "home", count))
+                self.assertEqual((row.action, row.successor, row.success_count), ("tap", "home", count))

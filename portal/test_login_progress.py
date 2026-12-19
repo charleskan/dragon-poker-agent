@@ -79,8 +79,8 @@ class LoginProgressTests(SimpleTestCase):
         self.assertEqual(self.v.advance().seq, 9)
         self.assertEqual([c[0] for c in calls.mock_calls[:2]], ["jev", "jev"])
         self.gemini.assert_called()
-        history, actions = self.gemini.call_args_list[0].args
-        self.assertLessEqual(set(actions), {"notice"})
+        history, = self.gemini.call_args_list[0].args
+        self.assertNotIn("options", self.gemini.call_args.kwargs)
         self.assertLessEqual(2, len(history))
         self.assertLessEqual(len(history), 5)
         self.assertEqual([f.seq for f in history], sorted({f.seq for f in history}))
@@ -152,13 +152,13 @@ class LoginProgressTests(SimpleTestCase):
         frames[1].image[360:390, 480:510] = 200
         self.v.phone.observe.side_effect = frames
         self.jev.side_effect = [WAIT, Decision("stop", .99, 0, None)]
-        with self.assertRaises(Unrecognized):
-            self.v.advance()
+        self.assertEqual(self.v.advance().seq, 9)
         self.assertEqual(self.jev.call_count, 2)
+        self.gemini.assert_called()
         self.v.phone.act.assert_not_called()
 
     def test_weak_jev_button_reobserves_before_escalating(self):
-        self.jev.return_value = Decision("notice", .76, .91, Box(.2, .6, .35, .65, .84))
+        self.jev.return_value = Decision("tap", .76, .91, Box(.2, .6, .35, .65, .84))
         self.assertEqual(self.v.advance().seq, 9)
         self.gemini.assert_called()
         self.assertEqual([f.seq for f in self.gemini.call_args_list[0].args[0]], [1, 2])
@@ -170,7 +170,7 @@ class LoginProgressTests(SimpleTestCase):
         self.jev.side_effect = [WAIT, Decision("stop", .99, 0, None)]
         with self.assertRaises(Unrecognized):
             self.v.advance()
-        self.assertEqual(self.jev.call_count, 2)
+        self.assertEqual(self.jev.call_count, 1)
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 

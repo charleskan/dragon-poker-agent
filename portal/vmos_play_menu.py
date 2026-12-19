@@ -197,8 +197,11 @@ def probe(route, frame, runs, victory, verify, cancelled):
         goal = "Check the victory rewards or identify the return to a dungeon menu."
     elif runs.permit:
         goal = f"Confirm only the selected 「{quest.jp}」 {quest.difficulty}, {quest.stp} STP."
+    elif not runs.home_verified:
+        goal = "Reach the home lobby and finish there before entering a dungeon."
     else:
-        goal = f"Reach 「{quest.jp}」 {quest.difficulty}, {quest.stp} STP. Use the menu already visible."
+        goal = (f"Find the list showing 「{quest.jp}」 {quest.difficulty}, {quest.stp} STP. "
+                "Finish with the row visible. Do not select a stage or depart.")
     query = dict(goal=goal, options=options, last_action=route.last_action, screen_log=route.screen_log)
     rows = recognize(image)
     if cancelled():

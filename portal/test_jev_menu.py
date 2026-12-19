@@ -129,7 +129,7 @@ class MenuTests(TestCase):
                 self.assertEqual((row["reason"], row["action"], row["outcome"]), (reason, "cards", "rejected"))
 
     def test_verified_login_buttons_can_be_grounded_despite_uncertain_box_score(self):
-        self.options = {"download": ("free data", "OK"), "notice": ("public announcement", "close")}
+        self.options = {"download": ("free data", "OK")}
         for choice in self.options:
             with self.subTest(choice=choice):
                 result = self.read(choice, box_confidence=.02, valid=.35)
@@ -189,6 +189,10 @@ class MenuTests(TestCase):
         self.options["scroll"] = ("Main deck is open.", "the equipped cards viewport")
         self.assertEqual(self.read("scroll", bounds=(.1, .1, .9, .9)).choice, "scroll")
         self.assertEqual(self.read("scroll"), unknown)
+
+    def test_generic_login_tap_with_low_confidence_yields_to_agent(self):
+        self.options = {"tap": ("Continue login.", "an enabled control")}
+        self.assertEqual(self.read("tap", confidence=.35).choice, "unknown")
 
     def test_stamina_actions_need_stronger_presence_evidence(self):
         for action in ("stage", "difficulty", "depart", "confirm"):

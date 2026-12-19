@@ -80,6 +80,7 @@ class PlayMenus(SimpleTestCase):
         self.assertIsNone(self.probe("wait"))
         self.assertIsNone(self.probe("special", (100, 963)))
         self.assertIsNone(self.probe("depart", (410, 668)))
+        self.ocr.return_value = [label("竜石を購入", 200, 320)]
         with self.assertRaises(UnsafeMenu):
             self.probe("stop")
         self.assertIsNone(self.route.candidate)
@@ -294,14 +295,16 @@ class PlayMenus(SimpleTestCase):
         self.jev.assert_not_called()
         self.phone.act.assert_not_called()
 
-    async def test_conflicting_target_never_uses_advice_to_tap(self):
+    async def test_rejected_jev_location_yields_navigation_control_without_authorizing_departure(self):
+        proposal = self.notice()
         self.jev.return_value = decision("special", (90, 965))
-        with patch("portal.vmos_unknown.recover") as recover:
-            with self.assertRaises(NavigationIncomplete):
-                await self.run_stream()
+        with patch("drapo.vision_agent.recover", return_value=proposal) as agent:
+            self.assertEqual(await self.run_stream(), 0)
         self.jev.assert_called_once()
-        recover.assert_not_called()
-        self.phone.act.assert_not_called()
+        agent.assert_called_once()
+        self.assertIn("Do not select a stage", agent.call_args.kwargs["goal"])
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=1424))
+        self.assertFalse(self.runs.permit)
 
     def notice(self):
         from drapo.vision_agent import RecoveryDecision
@@ -311,7 +314,7 @@ class PlayMenus(SimpleTestCase):
         self.ocr.return_value = [label("お知らせ", 202, 300), label("閉じる", 246, 702, 48)]
         self.enterContext(patch("portal.vmos_unknown.recognize", self.ocr))
         self.jev.return_value = decision("unknown")
-        return RecoveryDecision("notice", .99, .99, decision("notice", (270, 712)).box, expected="home")
+        return RecoveryDecision("tap", None, None, None, points=(500, 593))
 
     async def test_notice_uses_a_fresh_frame_and_resumes_the_original_run(self):
         proposal = self.notice()
@@ -327,25 +330,26 @@ class PlayMenus(SimpleTestCase):
                 self.ocr.return_value = []
             return {"seq": frame.seq + 1}
 
-        with patch("drapo.vision_agent.recover", side_effect=[proposal, decision("resume")]) as provider:
+        with patch("drapo.vision_agent.recover", side_effect=[proposal, decision("finish")]) as provider:
             self.assertEqual(await self.run_stream(limit=2, act=act), 0)
         self.assertEqual([call.args[0] for call in self.phone.act.call_args_list],
                          [dict(op="tap", x=540, y=1424), dict(op="tap", x=520, y=1930)])
         fresh = self.phone.act.call_args_list[0].kwargs["frame"]
         self.assertGreater(fresh.number, provider.call_args_list[0].args[0][-1].seq)
-        self.assertEqual(provider.call_args.args[1], {"notice"})
+        self.assertNotIn("options", provider.call_args.kwargs)
         self.assertTrue(self.runs.home_verified)
-        self.assertEqual(self.jev.call_args.kwargs["last_action"], "notice")
-        self.assertEqual(self.memory.learn.call_args.args[2:], ("notice", "home"))
+        self.assertIn("home lobby", provider.call_args.kwargs["goal"])
+        self.assertEqual(self.jev.call_args.kwargs["last_action"], "tap")
+        self.assertEqual(self.memory.learn.call_args.args[2:], ("tap", "home"))
         self.assertEqual((self.runs.started, self.runs.finished, self.runs.permit), (0, 0, False))
 
-    async def test_before_home_verification_any_other_recovery_action_is_rejected(self):
+    async def test_legacy_category_is_never_a_valid_agent_tool(self):
         self.runs = Journey(1, require_home=True, steps=self.route.quest.steps)
-        proposal = replace(self.notice(), choice="category", expected="event_list")
+        proposal = replace(self.notice(), choice="category")
         with (patch("drapo.vision_agent.recover", return_value=proposal) as provider,
               self.assertRaises(NavigationIncomplete)):
             await self.run_stream()
-        self.assertEqual(provider.call_args.args[1], {"notice"})
+        self.assertNotIn("options", provider.call_args.kwargs)
         self.assertFalse(self.runs.home_verified)
         self.phone.act.assert_not_called()
 

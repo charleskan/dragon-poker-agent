@@ -11,6 +11,7 @@ import cv2 as cv
 from drapo.discovery import candidate, detail_controls, detail_header, listing
 from drapo.registration import DATE, Unrecognized, active_period, clean, title
 
+SESSION_CONFLICT = re.compile(r"別の端末|他の端末|ほかの端末|他のデバイス|重複ログイン")
 # A stone balance and the stage's separate STP cost can appear on the same screen.
 CHARGE = re.compile(
     r"購入|課金|支払|決済|(?:有償(?:竜石)?|竜石)[をで]?(?:[0-9]+個?を?)?(?:使|消費|回復)|"
