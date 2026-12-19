@@ -11,18 +11,13 @@ import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Decision
-from drapo.jev_engine import model_image
 from drapo.jev_screen import _gesture, _still
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.vision_agent import RecoveryDecision
-from .jev_menu import frame_evidence, read_menu
-from .menus import CHARGE, SESSION_CONFLICT, UnsafeMenu, protected_game
-from .transfer_screen import rectangles
+from .jev_menu import frame_evidence, menu_image, read_menu
 from .vmos_observer import same_menu
-from .vmos_panels import seen
 
 MENU_MAX_AGE = 20
-STEP_LIMIT = 60
 WAIT = Decision("wait", 1, 0, None)
 _VIEW = Frame(None, PACKAGE, 540, 1200)
 
@@ -46,12 +41,14 @@ class Observation:
 
 @dataclass(frozen=True)
 class Step:
-    """A named page is public. A screen matched by appearance belongs to the role."""
+    """One acknowledged input, pending evidence of its result."""
     source: str
     action: str
     vector: bytes | None = None
     expires_at: datetime | None = None
     landmark: str | None = None
+    points: tuple = ()
+    replay: tuple | None = None
 
 
 def _landmarks(rows):
@@ -82,17 +79,12 @@ class FrameWindow(deque):
         self.append(record)
 
 
-def _masked(image, rows=None, *, allow_download=False):
-    if rows is None:
-        rows = recognize(image)
-    if SESSION_CONFLICT.search("".join(r["text"] for r in rows)):
-        raise UnsafeMenu("原機出現另一部裝置登入的提示，已停止。")
-    if (rectangles(image) or seen(image, "title") or (not allow_download and seen(image, "download"))
-            or protected_game(rows)):
-        raise UnsafeMenu("遊戲畫面需要持有人核對，沒有傳送畫面。")
-    safe = model_image(image)
-    safe[-24:] = 0
-    return safe
+def menu_rows(image):
+    """Text helps relocate learned taps. Navigation can use the image alone."""
+    try:
+        return recognize(image)
+    except Unrecognized:
+        return ()
 
 
 def _under(box, x, y):
@@ -133,6 +125,7 @@ class MenuSession:
         self.retry = False
         self.landmark = None
         self.landmarks = {}
+        self.replay = None
 
     reset = progress
 
@@ -156,23 +149,14 @@ class MenuSession:
 
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
              screen_log=None, deadline=None, reader=read_menu, rows=None, event=None):
-        """Called after foreground, ownership, keyboard and control-sequence checks."""
+        """Observe the current task frame. Only memory uses text to locate a previous tap."""
         from .visual_memory import menu_vector
 
         self.log = screen_log
-        if phase == "login":
-            self.until = deadline
-        elif self.phase == "login":
-            # The role strip has reappeared. Let the owning task identify the lobby.
-            self.frames.clear()
+        if phase != "login" and self.phase == "login":
+            self.discard_frames()
             self.review_source = None
-            self.misses = 0
-            self.until = None
-        if self.until is None:
-            self.until = self.clock() + STEP_LIMIT
-        self.deadline = deadline
-        if deadline is not None:
-            self.until = min(self.until, deadline)
+        self.until = deadline if deadline is not None else float("inf")
         self._remaining()
         if at is None:
             at = self.clock()
@@ -181,15 +165,7 @@ class MenuSession:
         if self.frames and (seq <= self.frames[-1].seq or at < self.frames[-1].at):
             self._local("rescan", "rejected", "duplicate")
             return WAIT
-        try:
-            if rows is None:
-                rows = recognize(image)
-            safe = _masked(image, rows, allow_download="download" in options)
-        except Unrecognized as exc:
-            reason = "protected" if isinstance(exc, UnsafeMenu) else "unavailable"
-            self._local("stop", "rejected", reason)
-            self.reset()
-            raise
+        safe = menu_image(image)
         if self.paused_until and self.clock() < self.paused_until:
             return WAIT
         self.paused_until = None
@@ -199,13 +175,17 @@ class MenuSession:
             if self.review_source != "model" and not self.frames:
                 self.frames.observe(safe, seq, at)
                 return WAIT
-            # Acknowledgement alone is not a successful transition.
+            if self.memory is not None:
+                self.memory.failed_step(self.pending, "no_progress")
             self.pending = None
             self.review_source = "model"
         elif self.pending and self.completed and any(self.vector):
             # Returning to a previous screen erases the detour from the learned path.
             for i, step in enumerate(self.completed):
                 if step.vector == self.vector:
+                    if self.memory is not None:
+                        for detour in [*self.completed[i:], self.pending]:
+                            self.memory.failed_step(detour, "loop")
                     del self.completed[i:]
                     self.pending = None
                     self.review_source = "model"
@@ -223,23 +203,30 @@ class MenuSession:
             self.key += f":{event['title']}:{event['until']}"
             self.expires_at = datetime.fromisoformat(event["until"])
         self.landmark = None
-        self.landmarks = _landmarks(rows)
+        self.landmarks = {}
         self.learned = None
+        self.replay = None
         self.hint = ""
         if memory is not None:
+            self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
             step = memory.recommend(self.key, self.vector, self.landmarks)
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""
             if self.hint:
                 self._local("rescan", "proposed", "memory_hit")
-            if (isinstance(step, tuple) and (step[0] == "tap" or step[0] == "download" and "download" in options)
-                    and step[2] in self.landmarks
-                    and self.review_source != "model" and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
-                self.landmark = step[2]
-                x, y, w, h = self.landmarks[self.landmark]
-                point = (round((x + w / 2) / .54), round((y + h / 2) / 1.2))
-                self.learned = RecoveryDecision("tap", None, None, None, points=point)
-                return Decision("unknown", 0, 0, None)
+            if (isinstance(step, tuple) and self.review_source != "model"
+                    and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
+                action, _, label, points, key = step
+                if action == "download" and "download" in options:
+                    action = "tap"
+                if action == "tap" and label in self.landmarks:
+                    self.landmark = label
+                    x, y, w, h = self.landmarks[label]
+                    points = (round((x + w / 2) / .54), round((y + h / 2) / 1.2))
+                if action == "back" or action in ("tap", "swipe") and points:
+                    self.replay = key
+                    self.learned = RecoveryDecision(action, None, None, None, points=points)
+                    return Decision("unknown", 0, 0, None)
         if self.review_source == "model" or self.misses and self.duplicates:
             return self._handoff(image)
         decision = reader(image, goal=goal, options=options, last_action=self.last_action,
@@ -248,9 +235,6 @@ class MenuSession:
         self._remaining()
         choice = decision.choice
         if choice == "stop":
-            # A primary model's abstention is not independent evidence of a purchase.
-            if any(CHARGE.search(clean(r["text"])) for r in rows):
-                raise UnsafeMenu("畫面涉及消耗，需要持有人核對。")
             return self._handoff(image)
         if choice == "wait":
             if self.duplicates and at - self.frames[-1].first_at >= MENU_MAX_AGE:
@@ -288,19 +272,18 @@ class MenuSession:
             self.memory.record(step.source, step.action, cue)
             return True
         # Learn only paths that reached an independently observed destination.
-        for prior in [*self.completed, step]:
+        path = [*self.completed, step]
+        for i, prior in enumerate(path):
             if self.memory is not None:
                 self.memory.learn(prior.source, prior.vector, prior.action, cue,
-                                  expires_at=prior.expires_at, landmark=prior.landmark)
+                                  expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
+                                  after=path[i + 1].vector if i + 1 < len(path) else None)
             self._local(prior.action, "verified")
         self.completed.clear()
         self.before = None
         self.last_input = None
         self.review_source = None
         self.retry = False
-        self.until = self.clock() + STEP_LIMIT
-        if self.deadline is not None:
-            self.until = min(self.until, self.deadline)
         if self.log is not None:
             self.log.known()
         return True
@@ -316,8 +299,6 @@ class MenuSession:
     def accept(self, decision):
         """Apply the answer on the owning loop only, after discarding any cancelled request."""
         if decision.choice == "rescan":
-            if self.retry:
-                raise NavigationIncomplete("模型未能提供可執行的操作，沒有送出。")
             self.retry = True
             return WAIT
         self.retry = False
@@ -325,7 +306,7 @@ class MenuSession:
         if decision.choice == "finish":
             self.review_source = None
             self.discard_frames()
-            return WAIT
+            return decision
         if decision.choice in ("wait", "screenshot"):
             self.paused_until = min(self.until, self.clock() + getattr(decision, "ms", 0) / 1000)
             return WAIT
@@ -338,10 +319,7 @@ class MenuSession:
         if deadline is not None:
             self.until = min(self.until, deadline)
         frames = tuple(self.frames)
-        remaining = min(self._remaining(), frames[-1].at + MENU_MAX_AGE - self.clock()) - 1
-        if remaining <= 0:
-            self._local("rescan", "rejected", "stale")
-            raise NavigationIncomplete("沒有足夠時間重新核對選單，沒有操作。")
+        remaining = self._remaining()
         if os.getenv("DRAPO_MENU_RECOVERY") == "off":
             raise NavigationIncomplete("選單恢復已停用，沒有操作。")
         if self.learned:
@@ -357,22 +335,20 @@ class MenuSession:
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
                        hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining)
 
-    def ground(self, decision, image, *, seq, at, rows=None, allow_download=False):
+    def ground(self, decision, image, *, seq, at, rows=None):
         """Apply the requested point on the same foreground. Never move it to a named button."""
         self._remaining()
         prior = self.frames[-1]
         now = self.clock()
-        if seq <= prior.seq or not prior.at <= at <= now or now - prior.at > MENU_MAX_AGE:
+        if seq <= prior.seq or not prior.at <= at <= now or now - at > MENU_MAX_AGE:
             self._local(decision.choice, "rejected", "stale")
             return None
-        if rows is None:
-            rows = recognize(image)
-        safe = _masked(image, rows, allow_download=allow_download)
+        safe = menu_image(image)
         if not _still(prior.image, safe, decision.box):
             self._local(decision.choice, "rejected", "menu_changed")
             return None
         self._remaining()
-        if self.clock() - prior.at > MENU_MAX_AGE:
+        if self.clock() - at > MENU_MAX_AGE:
             self._local(decision.choice, "rejected", "stale")
             return None
         if isinstance(decision, RecoveryDecision):
@@ -386,16 +362,12 @@ class MenuSession:
             if np.abs(prior.image[region].astype(float) - safe[region]).mean() >= 9:
                 self._local(decision.choice, "rejected", "menu_changed")
                 return None
-            for row in rows:
-                if CHARGE.search(clean(row["text"])) and ("x" not in row or _under(
-                        (row["x"], row["y"], row["w"], row["h"]), x, y)):
-                    raise UnsafeMenu("操作涉及消耗，需要持有人核對。")
             expected = self.landmark
             matches = [key for key, box in self.landmarks.items() if _under(box, x, y)]
             self.landmark = matches[0] if len(matches) == 1 else None
-            if self.learned:
-                current = _landmarks(rows).get(expected)
-                if not current or not _under(current, x, y):
+            if self.learned and expected:
+                current = _landmarks(menu_rows(image) if rows is None else rows).get(expected)
+                if current and not _under(current, x, y):
                     self.review_source = "model"
                     return None
         return action
@@ -413,5 +385,6 @@ class MenuSession:
         if self.pending and self.pending.vector is not None:
             self.completed.append(self.pending)
         self.before = self.frames[-1]
-        self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark)
+        points = tuple(self.last_input[k] for k in ("x", "y", "x2", "y2") if gesture and k in self.last_input)
+        self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay)
         self.discard_frames()

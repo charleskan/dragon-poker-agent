@@ -11,7 +11,7 @@ from drapo.stream import SessionGuard, require_foreground
 from .cloud_vision import current, event_key, inspect, scene
 from .game import active_tab, deck_data, deck_offset, header, sp_data, stamp
 from .identity import Identity, NAME, tag
-from .menus import Labels, UnsafeMenu
+from .menus import UnsafeMenu, cloud_labels
 from .sync import Visit
 
 
@@ -138,7 +138,7 @@ class CloudVisit(Visit):
 
     def screen(self):
         frame = self.capture()
-        return frame, Labels(frame.image, recognize(frame.image))
+        return frame, cloud_labels(frame.image, recognize(frame.image))
 
     def _scan_failure(self, reason):
         if log := getattr(getattr(self, "runner", None), "screen_log", None):

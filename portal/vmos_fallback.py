@@ -1,4 +1,4 @@
-"""Screen public login frames locally. Only the calling state machine can authorize input."""
+"""Locate the transfer link before sign-in. Delegate subsequent login navigation to MenuSession."""
 from dataclasses import dataclass
 import re
 from time import monotonic
@@ -8,11 +8,11 @@ import numpy as np
 from drapo import vision_agent
 from drapo.device import PACKAGE
 from drapo.jev import Box, Decision, JevError
-from drapo.jev_engine import model_image
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize
-from .jev_menu import point as menu_point, read_menu
-from .menus import CHARGE, UNSAFE, protected_game
+from .jev_menu import menu_image, point as menu_point, read_menu
+from .menu_session import menu_rows
+from .menus import UNSAFE
 from .transfer_screen import CONTEXT, DENIED, TITLE, UNSAFE as ACCOUNT, rectangles
 from .vmos_panels import download_point
 
@@ -73,37 +73,36 @@ def _inspect(visit, frame, before):
     visit.check()
     im = frame.image
     _require(frame.package == PACKAGE and frame.seq == visit.sequence and im.shape == (1200, 540, 3)
-             and im.dtype == np.uint8 and not rectangles(im))
+             and im.dtype == np.uint8, "blocked")
     lease = visit.rental.lease
     _require(lease.get("restored") is True and not lease.get("imported")
              and not visit.runner.current.get("transferStep"), "blocked")
     if before:
-        _require(visit.runner.vmos_transfer is True and not lease.get("transfer_sent")
-                 and not lease.get("transfer_confirmed"))
-    else:
-        _require(lease.get("transfer_sent") is True and lease.get("transfer_confirmed") is True, "blocked")
+        from .vmos_unknown import keyboard_hidden
 
-    try:
-        rows = recognize(im)
-    except Unrecognized:
-        raise _Blocked("ocr_unavailable") from None
-    if not rows and (before or np.all(im == im[0, 0])):
-        return None, rows
-    if before:
+        _require(not rectangles(im) and visit.runner.vmos_transfer is True and not lease.get("transfer_sent")
+                 and not lease.get("transfer_confirmed"))
+        try:
+            rows = recognize(im)
+        except Unrecognized:
+            raise _Blocked("ocr_unavailable") from None
+        if not rows:
+            return None, rows
         labels = [clean(r["text"]) for r in rows]
         body = "".join(s for s in labels if not TITLE.fullmatch(s))
         _require(not any(p.search(body) for p in (UNSAFE, ACCOUNT, CONTEXT, DENIED)))
         _require(_START.search(body) and sum(bool(TITLE.fullmatch(s)) for s in labels) == 1)
+        _require(keyboard_hidden(visit.phone), "keyboard")
         actions = {"transfer"}
     else:
-        _require(not protected_game(rows))
+        _require(lease.get("transfer_sent") is True and lease.get("transfer_confirmed") is True, "blocked")
+        # After dispatch, text about the download can belong to the next dialog.
+        # Only the original download button can identify a repeat. Memory reads
+        # its own labels on demand.
+        rows = None if lease.get("download_sent") else menu_rows(im)
         actions = {"tap", "home"}
         if visit.runner.vmos_download is True and not lease.get("download_sent"):
             actions.add("download")
-    visit.phone.check_game()
-    shown = re.findall(rb"\bmInputShown=(\S+)", visit.phone.cmd("shell", "dumpsys", "input_method"))
-    _require(shown, "keyboard_unavailable")
-    _require(all(v == b"false" for v in shown), "keyboard")
     visit.check()
     _require(0 <= monotonic() - frame.captured <= 8, "stale")
     return actions, rows
@@ -120,11 +119,8 @@ def _download(image, rows, point):
     known = download_point(image)
     if known and all(abs(a-b) <= 12 for a, b in zip(known, point)):
         return True
-    body = "".join(clean(r["text"]) for r in rows)
-    if "ダウンロード" in body and "データ" in body and _label(rows, _YES, point):
-        _require(not CHARGE.search(body), "invalid_target")
-        return True
-    return False
+    body = "".join(clean(r["text"]) for r in rows or ())
+    return "ダウンロード" in body and "データ" in body and _label(rows, _YES, point)
 
 
 _GOAL = (
@@ -143,8 +139,7 @@ _PUBLIC = {
 
 def _title(frame, allowed, log):
     """The public transfer link is the only pre-transfer model target."""
-    safe = model_image(frame.image)
-    safe[-24:] = 0
+    safe = menu_image(frame.image)
     if log is not None:
         log.unknown("transfer", image=None)
     try:
@@ -199,11 +194,11 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
             _require(result.choice == "transfer", "invalid")
             point = menu_point(result)
             _require(_label(rows, TITLE, point), "invalid_target")
-        elif result.choice == "home":
+        elif result.choice in ("home", "finish"):
             return Proposal("home", frame, source=source)
 
         fresh = visit.capture()
-        _require(fresh.seq == frame.seq + 1)
+        _require(fresh.seq == frame.seq + 1, "stale")
         current, targets = _inspect(visit, fresh, before_transfer)
         _require(current == allowed, "menu_changed")
         if before_transfer:
@@ -212,35 +207,23 @@ def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
             _require(_label(targets, TITLE, point), "invalid_target")
             return Proposal("transfer", fresh, point, source)
 
-        gesture = session.ground(result, fresh.image, seq=fresh.seq, at=fresh.captured, rows=targets,
-                                 allow_download="download" in current)
+        gesture = session.ground(result, fresh.image, seq=fresh.seq, at=fresh.captured, rows=targets)
         if not gesture:
             return Proposal("wait")
         kind = gesture["op"]
         point = None
         if kind == "tap":
             point = gesture["x"], gesture["y"]
-            download = _download(frame.image, rows, point)
-            _require(download == _download(fresh.image, targets, point), "menu_changed")
+            download = _download(fresh.image, targets, point)
+            if (download and "download" not in current or
+                    result.choice == "download" and not (download and _download(frame.image, rows, point))):
+                session.review_source = "model"
+                return Proposal("wait")
             if download:
-                _require("download" in current, "blocked")
                 kind = "download"
-            elif result.choice == "download":
-                raise _Blocked("invalid_target")
         return Proposal(kind, fresh, point, source, gesture)
     except _Blocked as exc:
-        # A slow capture or an OCR outage grants no input and cannot establish a risk.
-        if not before_transfer and exc.reason == "invalid_target":
-            # Re-locate from a fresh frame before any input when a proposed control misses.
-            session.review_source = "model"
-            if log is not None:
-                log.unknown(stage, image=None)
-                log.decision(model="local", action=result.choice, called=False, outcome="rejected", reason=exc.reason)
-            return Proposal("wait")
-        waiting = not before_transfer and (
-            exc.reason in ("stale", "menu_changed")
-            or visit.rental.lease.get("download_sent") is True and exc.reason in ("ocr_unavailable", "keyboard_unavailable")
-        )
+        waiting = not before_transfer and exc.reason in ("stale", "menu_changed")
         if log is not None:
             if not waiting:
                 log.unknown(stage, image=None)

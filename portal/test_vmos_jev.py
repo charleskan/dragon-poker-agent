@@ -67,14 +67,16 @@ class SharedV08Controller(SimpleTestCase):
         self.assertIs(args.calibrated.screen_log, runner.screen_log)
         self.assertIs(runner.screen_log.counts, runner.router.counts)
         self.assertIsInstance(args.snapshot, V08Snapshot)
-        prepare.assert_called_once_with(self.phone, runner.update, runner.stop, snapshot=args.snapshot)
+        prepare.assert_called_once_with(self.phone, runner.update, runner.stop, snapshot=args.snapshot,
+                                        deadline=args.vmos_until)
 
     def test_one_round_sp_off_warms_policy_and_prepares_once_before_stream(self):
         self.tenant.signature = memoryview(self.tenant.signature)
         self.assertEqual(self.execute(), 1)
         self.assertEqual(self.warm.call_args_list, [call(self.args.team), call("cpu")])
         self.args.calibrated.prepare.assert_called_once_with(
-            self.phone, self.runner.update, self.runner.stop, snapshot=self.args.snapshot)
+            self.phone, self.runner.update, self.runner.stop, snapshot=self.args.snapshot,
+            deadline=self.args.vmos_until)
         self.assertFalse(self.args.launch)
         self.assertEqual((self.args.runs, self.args.sp), (1, "off"))
         self.stream.assert_awaited_once_with(self.phone, self.args, self.runner.stop)

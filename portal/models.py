@@ -244,7 +244,7 @@ class Dispatch(models.Model):
 
 
 class VisualTransition(models.Model):
-    """Confirmed menu transitions. Never store thumbnails or executable commands here."""
+    """Menu observations with visual features and optional normalized gesture points."""
 
     MAX_FAILURES = 2
     FRESH_FOR = timedelta(days=30)
@@ -263,21 +263,21 @@ class VisualTransition(models.Model):
     expires_at = models.DateTimeField(null=True)
 
     @classmethod
-    def active(cls, tenant, now=None, *, version=None):
+    def active(cls, tenant, now=None, *, version=None, shared=False):
         from .game_memory import game_version
 
         now = now or timezone.now()
         if tenant is None:
             if not version or not version.strip():
                 return cls.objects.none()
-            rows = cls.objects.filter(tenant__enabled=True, tenant__provider="vmos",
-                                      scope="vmos-menu", vector=b"")
+            rows = cls.objects.filter(tenant__enabled=True, tenant__provider="vmos")
+            rows = rows.filter(scope__startswith="g:") if shared else rows.filter(scope="vmos-menu", vector=b"")
         else:
             rows = tenant.transitions
         return rows.filter(
             models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=now),
             game_version=game_version(tenant) if version is None else version,
-            verified__gt=now - cls.FRESH_FOR, consecutive_failures__lt=cls.MAX_FAILURES,
+            success_count__gt=0, verified__gt=now - cls.FRESH_FOR, consecutive_failures__lt=cls.MAX_FAILURES,
         )
 
     class Meta:

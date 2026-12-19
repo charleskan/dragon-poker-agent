@@ -14,7 +14,7 @@ from drapo.vision_agent import GESTURES
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .jev_menu import point, read_menu
-from .menu_session import MenuSession, STEP_LIMIT, WAIT, _masked, device_action
+from .menu_session import MenuSession, WAIT, device_action
 from .menus import Labels, UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
@@ -23,7 +23,6 @@ from .vmos_tiers import detail_rows, difficulty_rows, without_prices
 from .vmos_panels import BUTTONS, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
-from .vmos_unknown import keyboard_hidden
 from .vmos_update import check_prompt, UpdateRequired
 
 
@@ -39,19 +38,12 @@ _RETURN = {
 }
 
 
-def _no_fields(image):
-    if rectangles(image):
-        raise UnsafeMenu("仍有遊戲輸入欄，請直接在原機處理。")
-
-
 def _blocked(image):
-    _no_fields(image)
     return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414"))
 
 
 def _event_labels(image, rows, cue):
     """Anchor the independent reads to the current labels, never a saved row number."""
-    _no_fields(image)
     labels = Labels(image, rows)
     if cue == "difficulty":
         rows = without_prices(rows)
@@ -163,26 +155,19 @@ class VmosVisit(CloudVisit):
     def login_state(self, frame, unknown, deadline, *, before_transfer=False):
         """Only the pre-transfer title needs to settle before model inspection."""
         im = frame.image
-        if rectangles(im):
-            raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
-        if not before_transfer:
+        if before_transfer:
+            if rectangles(im):
+                raise Unrecognized("仍有遊戲輸入欄，請直接在原機處理。")
+            if unknown is None or not _still(unknown.image, im, None):
+                return frame, UNKNOWN
+            check_prompt(self.phone, self.rental, im)
+        else:
             lease = self.rental.lease
-            public = lease.get("transfer_confirmed") and lease.get("restored") and not lease.get("imported")
-            if seen(im, "download"):
-                if not public or not self.runner.vmos_download or lease.get("download_sent"):
-                    if log := getattr(self.runner, "screen_log", None):
-                        log.known()
-                    raise Unrecognized("無法確認新的下載授權，沒有重送。")
-            elif seen(im, "home") and not _blocked(im):
-                return frame, Page("home")
-            elif seen(im, "title") or transfer_title(im):
-                return frame, Page("title", BUTTONS["title"])
-        elif unknown is None or not _still(unknown.image, im, None):
-            return frame, UNKNOWN
-
-        check_prompt(self.phone, self.rental, im)
-        if not before_transfer and not public:
-            return frame, Page("wait")
+            if not (lease.get("transfer_confirmed") and lease.get("restored") and not lease.get("imported")):
+                if seen(im, "title") or transfer_title(im):
+                    return frame, Page("title", BUTTONS["title"])
+                check_prompt(self.phone, self.rental, im)
+                return frame, Page("wait")
         from .vmos_fallback import decide
         self.check()
         if time.monotonic() >= deadline:
@@ -234,8 +219,7 @@ class VmosVisit(CloudVisit):
                 self._authorize_prompt(page.kind, sent)
             outcome = "failed"
             if gesture := getattr(page, "gesture", None):
-                original = self.menu_session.frames[-1]
-                self._act(frame, device_action(gesture), MENU_MAX_AGE - (frame.captured - original.at))
+                self._act(frame, device_action(gesture), MENU_MAX_AGE)
                 self.pause(1.3)
             else:
                 self.tap(frame, page.target)
@@ -252,18 +236,18 @@ class VmosVisit(CloudVisit):
     def advance(self, first=None):
         """Deduplicate local prompts by kind and model observations by their masked image."""
         sent = set()
-        end = min(self.args.vmos_until, time.monotonic() + 1200)
+        deadline = self.navigation_deadline
         session = self.menu_session
         session.reset()
         previous = None
-        lease = self.rental.lease
-        resuming_download = lease.get("download_sent") and not lease.get("verified") and not self.identity
-        unknown_since = time.monotonic()
-        while time.monotonic() < end:
-            deadline = min(end, unknown_since + (420 if resuming_download or "download" in sent else 55))
+        while time.monotonic() < deadline:
             frame, first = first if first is not None else self.capture(), None
-            if self.enrol is None and self.identity and self.identity.owns(frame.image) and not _blocked(frame.image):
-                return frame
+            # The lobby can be visible behind a dialog. Once control passes to the
+            # agent, let it finish before the caller verifies the destination.
+            if session.review_source != "model":
+                owned = self.enrol is None and self.identity and self.identity.owns(frame.image)
+                if (owned or seen(frame.image, "home")) and not _blocked(frame.image):
+                    return frame
             frame, page = self.login_state(frame, None, deadline)
             if page.kind == "wait":
                 if time.monotonic() >= deadline:
@@ -289,7 +273,6 @@ class VmosVisit(CloudVisit):
             else:
                 session.reset()
             previous = None
-            unknown_since = time.monotonic()
         raise Unrecognized("VMOS 遊戲載入已達等候上限。")
 
     def confirm_tag(self, tag):
@@ -337,9 +320,7 @@ class VmosVisit(CloudVisit):
                 raise Unrecognized("遊戲首頁仍有其他前景，未完成綁定。")
             if not seen(f.image, "home"):
                 # A changed lobby layout can still be verified independently of the agent.
-                if not keyboard_hidden(self.phone):
-                    raise UnsafeMenu("未能確認鍵盤已關閉。")
-                result = read_menu(_masked(f.image), goal="Verify the unobstructed home lobby.",
+                result = read_menu(f.image, goal="Verify the unobstructed home lobby.",
                                    options={"home": _LOBBY}, screen_log=getattr(self.runner, "screen_log", None))
                 if result.choice != "home":
                     raise Unrecognized("未能確認遊戲首頁，未完成綁定。")
@@ -442,6 +423,13 @@ class VmosVisit(CloudVisit):
         if first:
             self.update("已核對 VMOS 專屬角色首頁。", phase="login")
 
+    @property
+    def navigation_deadline(self):
+        lease = getattr(getattr(self, "args", None), "vmos_until", float("inf"))
+        if isinstance(getattr(self, "guard", None), SessionGuard):
+            return min(lease, self.guard.begin + self.guard.seconds)
+        return lease
+
     def _check_menu(self, frame):
         self.check()
         if frame.seq != self.sequence:
@@ -449,16 +437,13 @@ class VmosVisit(CloudVisit):
         if not self.identity or not self.identity.owns(frame.image):
             self.menu_session.reset()
             raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
-        if not keyboard_hidden(self.phone):
-            self.menu_session.reset()
-            raise UnsafeMenu("未能確認鍵盤已關閉，沒有傳送畫面。")
 
     def menu(self, frame, *, goal, options, phase="sync", rows=None, event=None):
         """A recovered action only requests another observation from the same caller."""
         self._check_menu(frame)
         log = getattr(getattr(self, "runner", None), "screen_log", None)
         session = self.menu_session
-        deadline = self.guard.begin + self.guard.seconds if isinstance(self.guard, SessionGuard) else None
+        deadline = self.navigation_deadline
         decision = session.read(frame.image, goal=goal, options=options, seq=frame.seq, at=frame.captured,
                                 phase=phase, last_action=self.last_action, memory=getattr(self, "memory", None),
                                 screen_log=log, reader=read_menu, deadline=deadline, rows=rows, event=event)
@@ -466,13 +451,12 @@ class VmosVisit(CloudVisit):
         if decision.choice == "unknown":
             advice = session.review()
             self.check()
-            if advice.choice != "wait":
+            if advice.choice not in ("wait", "finish"):
                 fresh = self.capture()
                 self._check_menu(fresh)
                 action = session.ground(advice, fresh.image, seq=fresh.seq, at=fresh.captured)
                 if action:
-                    age = self.menu_max_age - (fresh.captured - frame.captured)
-                    self._act(fresh, device_action(action), age, session.expires_at)
+                    self._act(fresh, device_action(action), self.menu_max_age, session.expires_at)
                     session.acknowledge(advice)
                     self.last_action = advice.choice
             return WAIT
@@ -490,13 +474,12 @@ class VmosVisit(CloudVisit):
     def _tap_menu(self, frame, decision):
         fresh = self.capture()
         self._check_menu(fresh)
-        _masked(fresh.image)
         if not _still(frame.image, fresh.image, decision.box):
             raise NavigationIncomplete("選單已變更，沒有繼續操作。")
         self.tap(fresh, point(decision), max_age=self.menu_max_age - (fresh.captured - frame.captured))
 
     def _ready(self, frame, goal, options, *, phase, timeout):
-        deadline = time.monotonic() + STEP_LIMIT
+        deadline = self.navigation_deadline
         while time.monotonic() < deadline:
             if frame is None or time.monotonic() - frame.captured > self.menu_max_age:
                 frame = self.capture()

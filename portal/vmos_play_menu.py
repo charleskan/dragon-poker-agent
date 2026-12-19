@@ -9,10 +9,10 @@ import cv2 as cv
 from drapo.device import PACKAGE
 from drapo.discovery import listing
 from drapo.jev_prompts import _CONDITIONS
-from drapo.registration import JST, recognize, title
+from drapo.registration import JST, title
 from .cloud_vision import scene
-from .menu_session import navigation_enabled
-from .menus import OK, Menu, UnsafeMenu, label_box, normalize, protected_game
+from .menu_session import menu_rows, navigation_enabled
+from .menus import OK, Labels, Menu, UnsafeMenu, label_box, normalize
 from .visual_memory import Evidence, embedding, scope_for
 
 
@@ -136,7 +136,7 @@ def _selected_menu(route, image, rows, name, target, cancelled):
             return replace(menu, target=target)
         return None
 
-    labels = route.labels(image, rows)
+    labels = Labels(image, rows)
     if name == "difficulty" and not labels.period_matches(quest, route.selected_event):
         return None
     if name == "depart":
@@ -167,8 +167,8 @@ def _selected_menu(route, image, rows, name, target, cancelled):
     if not labels.stage_headings(quest) and any(r["text"].startswith("STP最大") for r in labels.clear):
         gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
         contrast = cv.createCLAHE(clipLimit=2).apply(gray)
-        rows = recognize(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR))
-        labels = route.labels(image, rows)
+        rows = menu_rows(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR))
+        labels = Labels(image, rows)
     menu = labels.stage(quest, dispute, tier_reader=tier_price)
     if menu and _contains(menu.boxes[0], target):
         return replace(menu, target=target)
@@ -203,7 +203,7 @@ def probe(route, frame, runs, victory, verify, cancelled):
         goal = (f"Find the list showing 「{quest.jp}」 {quest.difficulty}, {quest.stp} STP. "
                 "Finish with the row visible. Do not select a stage or depart.")
     query = dict(goal=goal, options=options, last_action=route.last_action, screen_log=route.screen_log)
-    rows = recognize(image)
+    rows = menu_rows(image)
     if cancelled():
         return
     active_menu = owned and not (runs.in_battle or runs.permit or runs.returning)
@@ -214,8 +214,6 @@ def probe(route, frame, runs, victory, verify, cancelled):
             phase="menu" if runs.home_verified else "home", memory=route.memory, reader=read_menu,
             deadline=getattr(route, "menu_deadline", None))
     else:
-        if protected_game(rows):
-            raise UnsafeMenu("畫面涉及私人資料，沒有傳送畫面。")
         decision = read_menu(image, **query)
     name = decision.choice
     if name == "stop":

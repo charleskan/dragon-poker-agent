@@ -211,11 +211,11 @@ def _worker_key():
 
 
 def _history_timeout(timeout):
-    total = min(timeout, 30.)
+    total = timeout
     if total <= 0:
         raise VisionError("timeout", called=False)
     connect = min(2., total / 2)
-    return connect, total - connect
+    return connect, None if total == float("inf") else total - connect
 
 
 class OpenRouterAgent:
@@ -249,7 +249,7 @@ class OpenRouterAgent:
                 response = session.post(API, json=body, headers={"Authorization": "Bearer " + key},
                                         timeout=timeout, allow_redirects=False)
             elapsed = monotonic() - start
-            if elapsed >= sum(timeout) or response.status_code in (408, 504, 524):
+            if (timeout[1] is not None and elapsed >= sum(timeout)) or response.status_code in (408, 504, 524):
                 reason = "timeout"
             elif response.status_code == 200:
                 return _parse(response.json(object_pairs_hook=_unique), body, round(1000 * elapsed))

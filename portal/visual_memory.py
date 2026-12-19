@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import os
 from time import monotonic
+import struct
 
 import cv2 as cv
 import numpy as np
@@ -22,6 +23,9 @@ from .models import Tenant, VisualTransition
 from .vmos_observer import _ACTIONS
 
 LIMIT = 128
+# Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
+_SCREEN = 4 * 256
+_SHARED_PHASES = {"home", "menu", "return_home", "event_list", "collab", "difficulty"}
 # A hard ceiling on distinct, billable classifications within one session.
 MAX_REQUESTS = 24
 PAGES = {
@@ -122,7 +126,7 @@ class _History:
 
     def rank(self):
         # A single success should not outrank a long, consistently verified route.
-        return (self.successes + 1) / (self.successes + self.failures + 2), self.verified
+        return (self.successes + 1) / (self.successes + self.failures + 2)
 
 
 def purge_expired(now=None):
@@ -152,6 +156,8 @@ class Memory:
         self.version = version
         self.confirmed = {}
         self.history = {}
+        self.points = {}
+        self.borrowed = {}
         self.outcomes = {}
         self.pending = None
         self.changes = {}
@@ -165,27 +171,40 @@ class Memory:
             self.game = GameMemory(self)
             if not version:
                 return
-        rows = VisualTransition.active(self.tenant, version=version).order_by("-verified")[:LIMIT]
-        for row in rows:
+        personal = VisualTransition.active(self.tenant, version=version)
+        self._load(personal)
+        if self.game:
+            shared = VisualTransition.active(None, version=version, shared=True)
+            self._load(shared.exclude(tenant=self.tenant), shared=True)
+
+    def _load(self, rows, shared=False):
+        for row in rows.order_by("-verified")[:LIMIT]:
             key = (row.scope, row.cue, row.action, row.successor)
-            self.confirmed[key] = bytes(row.vector)
+            if key in self.confirmed:
+                continue
+            if shared:
+                self.borrowed[key] = row.pk
+            data = bytes(row.vector)
+            if len(data) in (_SCREEN + 4, _SCREEN + 8):
+                self.points[key] = struct.unpack(">2H" if len(data) == _SCREEN + 4 else ">4H", data[_SCREEN:])
+                data = data[:_SCREEN]
+            self.confirmed[key] = data
             self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
                                          row.verified, row.expires_at)
 
     def _context(self, goal, image):
-        # The existing unique key includes scope and cue. Give each build and
-        # objective a private scope, and each distinct source screen its own cue.
         stage = stage_key(self.quest) if self.quest and goal != "login" else ""
-        scope = sha256(f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
-                       + bytes(self.signature or b"")).hexdigest()
+        context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
+        private = sha256(context + bytes(self.signature or b"")).hexdigest()
+        scope = private
+        if self.game and goal.partition(":")[0] in _SHARED_PHASES:
+            scope = "g:" + sha256(context).hexdigest()[:62]
         vector = image if isinstance(image, bytes) else menu_vector(image)
         now = timezone.now()
         keys = []
         for key, saved in self.confirmed.items():
-            if key[0] != scope:
+            if key[0] not in (scope, private):
                 continue
-            # A missing OCR label can still yield a hint for the same visual.
-            # Replaying a tap separately requires its unique, visible label.
             if vector != saved and not similar(vector, saved):
                 continue
             entry = self.history[key]
@@ -193,15 +212,23 @@ class Memory:
                 keys.append(key)
         return scope, vector, keys
 
+    def _result(self, key):
+        # Intermediate frames vary even when the same gesture reached the verified goal.
+        if key[3].startswith("#"):
+            return key[2], self.points.get(key, ())
+        return key[3]
+
     def recommend(self, goal, image, landmarks=()):
-        """Return the action, observed destination and optional label digest. Never a position."""
+        """Prefer a live landmark and fall back to the verified screen-relative gesture."""
         if not self.version or not self.confirmed or not hints_enabled():
             return None
         _, _, keys = self._context(goal, image)
-        if len({key[3] for key in keys}) != 1:
+        if len({self._result(key) for key in keys}) != 1:
             return None
-        best = max(keys, key=lambda key: (key[1] in landmarks, self.history[key].rank()))
-        return best[2], best[3], best[1] if best[1].startswith("@") else None
+        best = max(keys, key=lambda key: (self.history[key].rank(), key[1] in landmarks,
+                                         key not in self.borrowed, self.history[key].verified))
+        result = (best[2], best[3], best[1] if best[1].startswith("@") else None)
+        return (*result, self.points.get(best, ()), best)
 
     def hint_for(self, goal, image, last_action=None):
         return self.hint(self.recommend(goal, image), last_action)
@@ -210,9 +237,10 @@ class Memory:
         if not step:
             return self.game.hint(last_action) if self.game and last_action else ""
         self.counts["memory"] = self.counts.get("memory", 0) + 1
-        return f"Similar verified menu: {step[0]} -> {step[1]}."
+        target = "next screen" if step[1].startswith("#") else step[1]
+        return f"Similar verified menu: {step[0]} -> {target}."
 
-    def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None):
+    def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None):
         """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
@@ -223,16 +251,33 @@ class Memory:
         scope, vector, keys = self._context(goal, image)
         if not any(vector):
             return
-        cue = landmark or next((k[1] for k in keys if not k[1].startswith("@")),
-                               sha256(vector).hexdigest()[:24])
+        if after is not None:
+            successor = "#" + sha256(after).hexdigest()[:23]
+        cue = landmark or sha256(vector + str(points).encode()).hexdigest()[:24]
         key = (scope, cue, action, successor)
         # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
+            self.points[key] = points
             for prior in keys:
-                if prior[2] == action and prior[3] != successor:
+                if prior[2] == action and self._result(prior) != self._result(key):
                     self._contradict(prior)
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
+
+    def failed_step(self, step, outcome):
+        """A stalled input or a loop is evidence against this particular gesture."""
+        if step.replay is not None:
+            if step.replay in self.confirmed:
+                self._contradict(step.replay)
+            return
+        if not self.version or not any(step.vector):
+            return
+        scope, vector, _ = self._context(step.source, step.vector)
+        cue = step.landmark or sha256(vector + str(step.points).encode()).hexdigest()[:24]
+        key = (scope, cue, step.action, outcome)
+        self.points[key] = step.points
+        self.history[key] = _History(expires_at=step.expires_at)
+        self.changes[key] = _Update(failures=1, vector=vector)
 
     def contradict(self, goal, image, action, successor):
         """A stable, different destination disproved the expected successor."""
@@ -351,19 +396,25 @@ class Memory:
                 entry = self.history[key]
                 lookup = dict(scope=scope, cue=cue, action=action, successor=nxt)
                 failures = F("failure_count") + change.failures
-                if change.successes:
-                    data = dict(vector=change.vector, expires_at=entry.expires_at, game_version=self.version,
-                                consecutive_failures=entry.streak)
+                if change.successes or change.vector:
+                    vector = change.vector + b"".join(struct.pack(">H", n) for n in self.points.get(key, ()))
+                    data = dict(vector=vector, expires_at=entry.expires_at, game_version=self.version,
+                                consecutive_failures=entry.streak if change.successes else change.failures)
+                    defaults = dict(data, success_count=F("success_count") + change.successes, failure_count=failures)
+                    if not change.successes:
+                        defaults["consecutive_failures"] = F("consecutive_failures") + change.failures
                     tenant.transitions.update_or_create(
                         **lookup,
-                        defaults=dict(data, success_count=F("success_count") + change.successes,
-                                      failure_count=failures),
+                        defaults=defaults,
                         create_defaults=dict(data, success_count=change.successes, failure_count=change.failures),
                     )
                 else:
                     # update() leaves auto_now untouched on failed observations.
-                    tenant.transitions.filter(**lookup, game_version=self.version).update(
-                        failure_count=failures, consecutive_failures=entry.streak)
+                    rows = tenant.transitions
+                    if key in self.borrowed:
+                        rows = VisualTransition.objects.filter(pk=self.borrowed[key], scope__startswith="g:")
+                    rows.filter(**lookup, game_version=self.version).update(
+                        failure_count=failures, consecutive_failures=F("consecutive_failures") + change.failures)
             old = list(tenant.transitions.order_by("-verified").values_list("pk", flat=True)[LIMIT:])
             if old:
                 tenant.transitions.filter(pk__in=old).delete()

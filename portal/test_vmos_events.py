@@ -7,7 +7,6 @@ import numpy as np
 
 from drapo.discovery import detail_controls, entry_point, listing, snapshot
 from drapo.registration import JST, Unrecognized, extract_open
-from .menus import UnsafeMenu
 from .test_event_scan import banner, text
 from .vmos_events import banner_rows
 from .vmos_visit import _event_labels
@@ -39,7 +38,7 @@ class EventReader(SimpleTestCase):
             item, = listing(banner_rows(self.image), self.now)
         self.assertEqual(item["status"], "special")
 
-    def test_icon_noise_cannot_suppress_a_visible_list_or_bypass_an_account_prompt(self):
+    def test_unrelated_text_neither_suppresses_nor_establishes_an_event_list(self):
         for icon in ("@", "@o", "x)@&", "p@", "@abc", "購入", "支払い", "メール", "竜石", "ショップ",
                      "スキルチャージ", "無課金", "ログインボーナス"):
             labels = _event_labels(self.image, [text(icon, 74, 64), *banner("夏祭り")], "event_list")
@@ -47,13 +46,13 @@ class EventReader(SimpleTestCase):
         shop = _event_labels(self.image, [text("ショップ", 74, 673), *banner("夏祭り")], "event_list")
         self.assertFalse(shop.event_page("event_list", ""))
         for message in ("パスワード", "ログインID", "機種変更", "引き継ぎ", "name@example.org"):
-            with self.assertRaises(UnsafeMenu):
-                _event_labels(self.image, [text(message, 85, 320)], "event_list")
+            labels = _event_labels(self.image, [text(message, 85, 320)], "event_list")
+            self.assertFalse(labels.event_page("event_list", ""))
         rows = [text("@", 53, 720), dict(text("購入", 10, 500), confidence=.1)]
         self.assertEqual(_event_labels(self.image, rows, "event_list").clear, rows[:1])
         for words in (("パス", "ワード"), ("機種", "変更")):
-            with self.assertRaises(UnsafeMenu):
-                _event_labels(self.image, [dict(text(word, 85, 320), confidence=.1) for word in words], "event_list")
+            rows = [dict(text(word, 85, 320), confidence=.1) for word in words]
+            self.assertFalse(_event_labels(self.image, rows, "event_list").clear)
 
     def test_raw_full_screen_cost_cannot_unlock_a_tier_even_if_plausible(self):
         raw = [text("夏祭り【上級】", 277, 399), text("STP最大50消費全3戦", 280, 448)]

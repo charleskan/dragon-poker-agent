@@ -371,10 +371,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
     def verify_probe():
         require_foreground(phone, screen_log)
-        if jev_menus:
-            from portal.vmos_unknown import keyboard_hidden
-            if not keyboard_hidden(phone):
-                raise RuntimeError('Cannot verify a closed keyboard')
 
     def idle_menu():
         return (screen_log is not None and not runs.permit
@@ -442,7 +438,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if finished():
                 event(device=phone.name,stopped='finish_round',results=runs.finished)
                 break
-            if time.monotonic()-last_progress>=args.idle:
+            if time.monotonic()-last_progress>=args.idle and not (jev_menus and idle_menu()):
                 fail('no_recognized_action' if runs.home_verified else 'home_unverified')
                 break
             if time.monotonic()-checked>3:
@@ -505,7 +501,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if jev_menus:
                 # Video numbers advance independently of the device input sequence.
                 frame.number, frame.captured = number, at
-                learning.menu_deadline = min(deadline, last_progress + args.idle)
+                learning.menu_deadline = deadline if jev_menus and idle_menu() else min(deadline, last_progress + args.idle)
                 if marker >= .58 or cue == 'hand':
                     learning.menu_session.reset()
                 if menu_step:

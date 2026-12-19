@@ -28,6 +28,7 @@ class FallbackTests(TestCase):
         self.post = self.enterContext(patch("drapo.vision_agent.recover"))
         self.log = Mock()
         self.ocr = self.enterContext(patch("portal.vmos_fallback.recognize", return_value=labels("お知らせ", "閉じる")))
+        self.enterContext(patch("portal.menu_session.recognize", self.ocr))
         self.im = np.zeros((1200, 540, 3), np.uint8)
         self.im[:70, :120] = 218
         self.im[720:746, 100:170:3] = 230
@@ -64,7 +65,7 @@ class FallbackTests(TestCase):
         self.post.assert_called_once()
         (observation,), = self.post.call_args.args
         image = observation.image
-        self.assertLessEqual(self.post.call_args.kwargs["timeout"], 19)
+        self.assertGreater(self.post.call_args.kwargs["timeout"], 55)
         self.assertNotIn("options", self.post.call_args.kwargs)
         self.log.unknown.assert_called_once_with("login", image=None)
         self.log.decision.assert_called_once_with(model=MODEL, action="tap", outcome="proposed", reason="",
@@ -97,24 +98,22 @@ class FallbackTests(TestCase):
         self.assertEqual((proposal.kind, proposal.source, proposal.target), ("tap", "jev", (135, 732)))
         self.assertIs(proposal.frame, self.next)
         self.assertEqual(set(self.primary.call_args.kwargs["options"]), {"tap", "home"})
-        self.assertEqual(self.ocr.call_count, 2)
+        self.ocr.assert_called_once_with(self.im)
         self.post.assert_not_called()
         self.visit.tap.assert_not_called()
 
-    def test_interrupted_download_ocr_clears_history_without_tapping_or_uploading(self):
+    def test_failed_ocr_does_not_discard_the_agent_history_or_gesture(self):
         self.visit.rental.lease["download_sent"] = True
         session = self.visit.menu_session
-        session.frames.observe(np.zeros_like(self.im), 6, self.frame.captured - 1)
-        session.misses = 1
+        session.frames.observe(np.full_like(self.im, 150), 6, self.frame.captured - 1)
+        session.frames[-1].image[:71] = 0
+        session.frames[-1].image[-24:] = 0
+        session.review_source = "model"
         self.ocr.side_effect = Unrecognized("local OCR failure")
         result = decide(self.visit, self.frame, deadline=monotonic() + 60)
-        self.assertEqual(result.kind, "wait")
-        self.assertFalse(session.frames or session.misses)
-        self.log.decision.assert_called_once_with(model="local", action="wait", called=False,
-                                                  outcome="waiting", reason="ocr_unavailable")
+        self.assertEqual(result.gesture, dict(op="tap", x=135, y=732))
+        self.assertEqual([frame.seq for frame in self.post.call_args.args[0]], [6, 7])
         self.primary.assert_not_called()
-        self.post.assert_not_called()
-        self.visit.capture.assert_not_called()
         self.visit.tap.assert_not_called()
 
     @patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="fake")
@@ -150,17 +149,25 @@ class FallbackTests(TestCase):
         self.assertEqual((entry["outcome"], entry["frame_ids"], entry["frame_ages_ms"]),
                          ("proposed", [6, 7], [1000, 0]))
 
-    def test_game_data_without_size_and_no_repeat(self):
+    def test_download_completion_text_does_not_block_the_next_ok(self):
+        self.ocr.return_value = labels("データのダウンロードが完了しました", "OK")
+        self.visit.rental.lease["download_sent"] = True
+        self.visit.runner.vmos_download = False
+        self.assertEqual(self.login().gesture, dict(op="tap", x=135, y=732))
+        self.ocr.assert_called_once_with(self.im)
+        self.post.assert_called_once()
+
+    def test_spent_download_permission_returns_control_to_agent_without_repeating_input(self):
         self.ocr.return_value = labels("Now Loading", "ゲームデータのダウンロード", "キャンセル", "OK")
         self.visit.rental.lease["download_sent"] = True
-        with self.assertRaises(Unrecognized):
-            self.login()
+        with patch("portal.vmos_fallback.download_point", return_value=(135, 732)):
+            self.assertEqual(self.login().kind, "wait")
+        self.assertEqual(self.visit.menu_session.review_source, "model")
         self.assertIn("Do not initiate another download", self.post.call_args.kwargs["goal"])
         self.visit.sequence = self.frame.seq
         self.visit.rental.lease["download_sent"] = False
         self.visit.runner.vmos_download = False
-        with self.assertRaises(Unrecognized):
-            self.login()
+        self.assertEqual(self.login().kind, "wait")
         self.visit.sequence = self.frame.seq
         self.visit.runner.vmos_download = True
         self.assertEqual(self.login().kind, "download")
@@ -205,8 +212,7 @@ class FallbackTests(TestCase):
     def test_no_old_game_tool_can_authorize_a_download(self):
         self.ocr.return_value = labels("データのダウンロード", "OK")
         self.reply("download")
-        with self.assertRaises(Unrecognized):
-            self.login()
+        self.assertEqual(self.login().kind, "wait")
         self.assertEqual(self.log.decision.call_args.kwargs["reason"], "invalid")
         self.visit.capture.assert_not_called()
         self.visit.tap.assert_not_called()
@@ -223,42 +229,39 @@ class FallbackTests(TestCase):
         self.assertEqual(self.login().target, (135, 732))
         self.assertEqual(self.ocr.call_count, 2)
 
-    def test_no_upload_of_credentials_or_unknown_transfer_screens(self):
-        for risk in ("認証コード", "パスキー", "password", "引き継ぎキー", "引繼碼", "example@example.com"):
-            self.ocr.return_value = labels("お知らせ", risk, "閉じる")
-            with self.subTest(risk=risk), self.assertRaises(Unrecognized):
-                self.login()
-            self.assertEqual(self.log.decision.call_args.kwargs["reason"], "protected")
-        self.ocr.return_value = labels("unknown")
+    def test_unconfirmed_transfer_and_active_form_stay_out_of_navigation(self):
         self.visit.rental.lease = dict(restored=True)
+        for rows in (labels("unknown"), labels("TOUCH START", "機種変更はこちら", "パスワード")):
+            self.ocr.return_value = rows
+            with self.assertRaises(Unrecognized):
+                decide(self.visit, self.frame, before_transfer=True)
+        self.ocr.return_value = labels("TOUCH START", "機種変更はこちら")
+        self.im[512:542, 95:441] = 255
         with self.assertRaises(Unrecognized):
             decide(self.visit, self.frame, before_transfer=True)
+        self.im[512:542, 95:441] = 0
+        for state in (b"mInputShown=true", b"", b"mInputShown=false mInputShown=true"):
+            self.visit.phone.cmd.return_value = state
+            with self.assertRaises(Unrecognized):
+                decide(self.visit, self.frame, before_transfer=True)
         self.single.assert_not_called()
         self.primary.assert_not_called()
         self.post.assert_not_called()
         self.assertTrue(all(x.kwargs["image"] is None for x in self.log.unknown.call_args_list))
 
-    def test_model_cannot_confirm_a_purchase_as_a_download(self):
-        self.ocr.return_value = labels("データダウンロード", "竜石を購入", "OK")
-        with self.assertRaisesRegex(Unrecognized, "消耗"):
-            self.login()
+    def test_agent_can_back_out_when_jev_abstains_on_purchase(self):
+        self.ocr.return_value = labels("竜石を購入", "OK")
+        self.primary.return_value = Decision("stop", .9, 0, None)
+        self.post.return_value = RecoveryDecision("back", None, None, None)
+        self.assertEqual(self.login().gesture, {"op": "back"})
         self.post.assert_called_once()
         self.visit.tap.assert_not_called()
 
-    def test_no_upload_of_form_keyboard_or_unauthorized_state(self):
-        self.im[512:542, 95:441] = 255
+    def test_no_upload_when_transfer_state_is_not_confirmed(self):
+        self.visit.runner.current["transferStep"] = "submitted"
         with self.assertRaises(Unrecognized):
             self.login()
-        self.ocr.assert_not_called()
-        self.log.unknown.assert_called_once_with("login", image=None)
-        self.assertFalse(self.log.decision.call_args.kwargs["called"])
-        self.im[512:542, 95:441] = 0
-        for state in (b"mInputShown=true", b"", b"mInputShown=false mInputShown=true"):
-            self.visit.phone.cmd.return_value = state
-            with self.assertRaises(Unrecognized):
-                self.login()
-            self.assertEqual(self.log.decision.call_args.kwargs["reason"], "keyboard" if state else "keyboard_unavailable")
-        self.visit.phone.cmd.return_value = b"mInputShown=false"
+        self.visit.runner.current.clear()
         for flag in ("transfer_sent", "transfer_confirmed", "restored"):
             with patch.dict(self.visit.rental.lease, {flag: False}), self.assertRaises(Unrecognized):
                 self.login()
@@ -271,11 +274,11 @@ class FallbackTests(TestCase):
     def test_wait_loading_or_stop_never_captures_for_input(self):
         self.visit.rental.lease["download_sent"] = True
         self.ocr.return_value = []
+        self.reply(winner="wait")
         with patch.object(self.frame, "image", np.zeros_like(self.im)):
             self.assertEqual(self.login().kind, "wait")
-        self.post.assert_not_called()
-        self.log.unknown.assert_not_called()
-        self.log.decision.assert_not_called()
+        self.post.assert_called_once()
+        self.assertFalse(self.post.call_args.args[0][-1].image.any())
         self.ocr.return_value = labels("データダウンロード中")
         self.reply(winner="wait")
         self.assertEqual(self.login().kind, "wait")
@@ -300,31 +303,33 @@ class FallbackTests(TestCase):
         self.assertTrue(self.log.decision.call_args.kwargs["called"])
         self.assertEqual(self.log.decision.call_args.kwargs["reason"], "invalid")
         self.post.return_value = Decision("tap", .99, 1, None)
-        with self.assertRaises(Unrecognized):
-            self.login()
+        self.assertEqual(self.login().kind, "wait")
         self.visit.capture.assert_not_called()
 
     def test_device_tool_does_not_require_secondary_model_scores(self):
         self.reply(gate=0.)
         self.assertEqual(self.login().target, (135, 732))
 
-    def test_one_malformed_call_reobserves_but_never_dispatches_or_loops(self):
-        self.post.side_effect = VisionError("tool_args", called=True)
-        self.assertEqual(self.login().kind, "wait")
-        self.visit.sequence = self.next.seq
-        with self.assertRaises(Unrecognized):
-            decide(self.visit, self.next, deadline=monotonic()+60)
-        self.assertEqual(self.post.call_count, 2)
+    def test_agent_can_correct_malformed_calls_within_the_same_task_budget(self):
+        self.post.side_effect = [VisionError("tool_args", called=True), VisionError("invalid", called=True),
+                                 RecoveryDecision("finish", None, None, None)]
+        deadline = monotonic() + 60
+        self.visit.menu_session.misses = 1
+        for seq, expected in enumerate(("wait", "wait", "home"), start=7):
+            self.visit.sequence = seq
+            frame = Frame(self.im.copy(), PACKAGE, 1080, 2400, seq, monotonic())
+            self.assertEqual(decide(self.visit, frame, deadline=deadline).kind, expected)
+        self.assertEqual(self.visit.menu_session.until, deadline)
+        self.assertIn("malformed", self.post.call_args.kwargs["goal"])
         self.primary.assert_called_once()
         self.visit.capture.assert_not_called()
 
-    def test_changed_target_and_fresh_credentials_prevent_input(self):
+    def test_only_changed_pixels_invalidate_a_gesture_not_an_ocr_label(self):
         self.next.image[720:746, 100:170] = 0
         self.assertEqual(self.login().kind, "wait")
         self.assertEqual(self.log.decision.call_args.kwargs["reason"], "menu_changed")
         self.next.image[:] = self.im
         self.visit.sequence = self.frame.seq
         self.ocr.side_effect = [labels("お知らせ", "閉じる"), labels("パスキー", "閉じる")]
-        with self.assertRaises(Unrecognized):
-            self.login()
+        self.assertEqual(self.login().gesture, dict(op="tap", x=135, y=732))
         self.visit.tap.assert_not_called()

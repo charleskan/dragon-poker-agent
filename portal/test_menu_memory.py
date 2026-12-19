@@ -1,15 +1,18 @@
-"""VMOS hints come from verified outcomes on matching screens, never a stored tap."""
+"""Replay verified navigation across jobs, roles and versions without a live model."""
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import TestCase
 from django.utils import timezone
 import numpy as np
 
+from drapo.jev import Decision
 from drapo.quests import Quest
+from drapo.vision_agent import RecoveryDecision
+from .menu_session import MenuSession
 from .game_memory import finish_memory
 from .models import Tenant
 from .visual_memory import LIMIT, Memory, purge_expired
@@ -26,6 +29,81 @@ class MenuMemoryTests(TestCase):
         self.modal = self.screen.copy()
         self.modal[420:780, 65:475] = 30
 
+    def observe(self, session, memory, image, seq, phase="menu"):
+        return session.read(image, goal=self.goal, options={}, phase=phase, seq=seq, at=seq,
+                            memory=memory, rows=[], reader=Mock(return_value=Decision("stop", 1, 0, None)))
+
+    def test_another_account_replays_two_icon_gestures_and_learns_the_actual_next_screen(self):
+        other = Tenant.objects.create(name="B", signature=b"other", provider="vmos", handover=self.t.handover)
+        gestures = [RecoveryDecision("tap", None, None, None, points=(500, 500)),
+                    RecoveryDecision("swipe", None, None, None, points=(900, 500, 100, 500))]
+        for tenant in (self.t, other):
+            memory = Memory(tenant, {})
+            session = MenuSession(clock=lambda: 6.)
+            with (patch("drapo.vision_agent.recover", side_effect=gestures) as model,
+                  self.assertNumQueries(0)):
+                for seq, image, expected in zip((1, 3), (self.screen, self.modal), gestures):
+                    self.observe(session, memory, image, seq)
+                    step = session.review()
+                    self.assertEqual(session.ground(step, image, seq=seq+1, at=seq+1, rows=[]), expected.gesture())
+                    session.acknowledge(step)
+                self.assertEqual(model.call_count, 2 if tenant == self.t else 0)
+                self.assertFalse(memory.changes)
+                session.observed("event_list")
+            memory.flush()
+            self.assertTrue(tenant.transitions.get(action="tap").successor.startswith("#"))
+            self.assertEqual(tenant.transitions.get(action="swipe").successor, "event_list")
+        other.handover = {"vmos": {"installed_code": 43}}
+        self.assertFalse(Memory(other, {}).recommend("menu:" + self.goal, self.screen))
+
+    def test_same_verified_gesture_with_different_intermediate_frames_stays_reusable(self):
+        goal = "menu:" + self.goal
+        for after in (b"frame A", b"frame B"):
+            memory = Memory(self.t, {})
+            memory.learn(goal, self.screen, "tap", "home", points=(500, 500), after=after)
+            memory.flush()
+        self.assertEqual(self.t.transitions.filter(failure_count=0).count(), 2)
+        self.assertEqual(Memory(self.t, {}).recommend(goal, self.screen)[3], (500, 500))
+
+    def test_login_and_equipment_never_cross_accounts_even_with_the_same_image(self):
+        other = Tenant.objects.create(name="B", signature=self.t.signature, provider="vmos", handover=self.t.handover)
+        for goal in ("login", "sync:" + self.goal):
+            self.memory.learn(goal, self.screen, "tap", "home", points=(321, 456))
+        self.memory.flush()
+        own, foreign = Memory(self.t, {}), Memory(other, {})
+        for goal in ("login", "sync:" + self.goal):
+            self.assertEqual(own.recommend(goal, self.screen)[3], (321, 456))
+            self.assertIsNone(foreign.recommend(goal, self.screen))
+
+    def test_new_failed_gesture_is_recorded_but_never_replayed(self):
+        session = MenuSession(clock=lambda: 5.)
+        self.observe(session, self.memory, self.screen, 1)
+        session.review_source = "model"
+        session.acknowledge(RecoveryDecision("tap", None, None, None, points=(200, 500)))
+        self.observe(session, self.memory, self.screen, 2)
+        self.memory.flush()
+        row = self.t.transitions.get()
+        self.assertEqual((row.successor, row.failure_count, row.success_count), ("no_progress", 1, 0))
+        self.assertIsNone(Memory(self.t, {}).recommend("menu:" + self.goal, self.screen))
+
+    def test_unchanged_replayed_tap_yields_to_agent_and_retires_after_two_jobs(self):
+        goal = "menu:" + self.goal
+        self.memory.learn(goal, self.screen, "tap", "home", points=(300, 400))
+        self.memory.flush()
+        for failure in (1, 2):
+            memory = Memory(self.t, {})
+            session = MenuSession(clock=lambda: 5.)
+            self.observe(session, memory, self.screen, 1)
+            session.acknowledge(session.review())
+            self.observe(session, memory, self.screen, 2)
+            self.observe(session, memory, self.screen, 3)
+            with patch("drapo.vision_agent.recover", return_value=Decision("wait", 1, 0, None)) as model:
+                session.review()
+                model.assert_called_once()
+            memory.flush()
+            self.assertEqual(self.t.transitions.get().failure_count, failure)
+        self.assertIsNone(Memory(self.t, {}).recommend(goal, self.screen))
+
     def test_reuse_after_restart_is_scoped_and_needs_the_same_screen(self):
         with self.assertNumQueries(0):
             self.assertIsNone(self.memory.recommend(self.goal, self.screen))
@@ -35,7 +113,7 @@ class MenuMemoryTests(TestCase):
         fresh = Memory(self.t, {})
         with self.assertNumQueries(0):
             self.assertIn("category -> event_list", fresh.hint_for(self.goal, self.screen))
-            self.assertEqual(fresh.recommend(self.goal, self.screen), ("category", "event_list", None))
+            self.assertEqual(fresh.recommend(self.goal, self.screen)[:3], ("category", "event_list", None))
             self.assertIn("notice -> menu", fresh.hint_for(self.goal, self.modal))
             self.assertFalse(fresh.hint_for("another activity", self.screen))
             moved = self.screen.copy()
@@ -90,9 +168,9 @@ class MenuMemoryTests(TestCase):
         self.memory.flush()
         fresh = Memory(self.t, {})
         fresh.learn(*probe, "home", "home")
-        self.assertEqual(fresh.recommend(*probe), ("home", "home", None))
+        self.assertEqual(fresh.recommend(*probe)[:3], ("home", "home", None))
         fresh.contradict(*probe, "home", "home")
-        self.assertEqual(fresh.recommend(*probe), ("back", "home", None))
+        self.assertEqual(fresh.recommend(*probe)[:3], ("back", "home", None))
         fresh.learn(*probe, "back", "cards")
         self.assertFalse(fresh.hint_for(*probe))
 
@@ -107,9 +185,9 @@ class MenuMemoryTests(TestCase):
             job.flush()
             fresh = Memory(self.t, {})
             with self.assertNumQueries(0):
-                self.assertEqual(fresh.recommend(self.goal, self.screen),
-                                 None if count == 1 else ("category", "difficulty", None))
-                self.assertEqual(fresh.recommend(self.goal, self.modal), ("category", "event_list", None))
+                step = fresh.recommend(self.goal, self.screen)
+                self.assertEqual(step and step[:3], None if count == 1 else ("category", "difficulty", None))
+                self.assertEqual(fresh.recommend(self.goal, self.modal)[:3], ("category", "event_list", None))
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get(successor="difficulty").success_count, 2)
 
@@ -121,7 +199,8 @@ class MenuMemoryTests(TestCase):
             job = Memory(self.t, {})
             job.learn(self.goal, self.screen, "tap", "home")
             job.flush()
-            self.assertEqual(Memory(self.t, {}).recommend(self.goal, self.screen, [marker]), expected)
+            step = Memory(self.t, {}).recommend(self.goal, self.screen, [marker])
+            self.assertEqual(step and step[:3], expected)
         self.assertEqual(purge_expired(), 1)
         self.assertEqual(self.t.transitions.get().successor, "home")
 
@@ -136,7 +215,7 @@ class MenuMemoryTests(TestCase):
                 memory.flush()
             self.assertEqual(memory.counts["verified"], 1)
             self.assertEqual(self.t.transitions.get().success_count, n)
-            self.assertEqual(memory.recommend(self.goal, sparse), ("notice", "menu", None))
+            self.assertEqual(memory.recommend(self.goal, sparse)[:3], ("notice", "menu", None))
 
     def test_expiry_is_checked_inside_running_job_and_at_restart(self):
         until = timezone.now() + timedelta(seconds=5)

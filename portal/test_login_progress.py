@@ -17,6 +17,7 @@ from .vmos_visit import VmosVisit
 
 
 WAIT = Decision("wait", .99, 0, None)
+FINISH = Decision("finish", 1, 0, None)
 
 
 class LoginProgressTests(SimpleTestCase):
@@ -26,17 +27,17 @@ class LoginProgressTests(SimpleTestCase):
         self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
         self.enterContext(patch("portal.vmos_visit.seen", side_effect=lambda im, key:
                                 key == "home" and im[0, 0, 0] == 255))
-        self.ocr = self.enterContext(patch("portal.vmos_fallback.recognize", return_value=[]))
+        self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
         client = self.enterContext(patch("portal.jev_menu.JevClient")).return_value
         client.request_attempted = True
         self.jev = client.decide
         self.jev.return_value = WAIT
-        self.gemini = self.enterContext(patch("drapo.vision_agent.recover", return_value=WAIT))
+        self.gemini = self.enterContext(patch("drapo.vision_agent.recover", side_effect=self.observe))
         tenant = SimpleNamespace(pool={"bound": False, "saved": True})
         lease = dict(restored=True, transfer_sent=True, transfer_confirmed=True, download_sent=True)
         self.v = v = VmosVisit(None, Mock(), enrol=Event())
         v.runner = SimpleNamespace(tenant=tenant, current={"phase": "download"}, screen_log=Mock(),
-                                   vmos_download=False, vmos_transfer=True)
+                                   vmos_download=False, vmos_transfer=True, memory=Mock())
         v.rental = SimpleNamespace(t=tenant, lease=lease, update=Mock(side_effect=lease.update))
         v.args = SimpleNamespace(vmos_until=time.monotonic() + 300)
         v.guard, v.pause, v.sequence = Event(), Mock(), 0
@@ -45,6 +46,9 @@ class LoginProgressTests(SimpleTestCase):
         v.phone.cmd = Mock(return_value=b"mInputShown=false")
         v.phone.act = Mock(side_effect=AssertionError("unexpected input"))
         v.phone.observe = Mock(side_effect=self.frames())
+
+    def observe(self, frames, **kwargs):
+        return FINISH if frames[-1].seq == 9 else WAIT
 
     def frames(self):
         # The changing backdrop defeats a stability gate. A lower strip marks progress.
@@ -88,7 +92,7 @@ class LoginProgressTests(SimpleTestCase):
             self.assert_masked(frame.image)
         self.v.phone.act.assert_not_called()
 
-    def test_failed_ocr_after_gemini_wait_never_exports_the_frame_or_ends_download(self):
+    def test_ocr_failure_does_not_interrupt_agent_observations(self):
         skipped = []
 
         def read(image):
@@ -101,13 +105,9 @@ class LoginProgressTests(SimpleTestCase):
         self.ocr.side_effect = read
         self.assertEqual(self.v.advance().seq, 9)
         self.assertEqual(len(skipped), 1)
-        for call in self.jev.call_args_list:
-            for image in (call.args[0], call.kwargs.get("previous")):
-                if image is not None:
-                    self.assertNotEqual(image[500, 270, 0], skipped[0])
-        for call in self.gemini.call_args_list:
-            for frame in call.args[0]:
-                self.assertNotEqual(frame.image[500, 270, 0], skipped[0])
+        self.assertEqual(self.jev.call_count, 2)
+        self.assertEqual([call.args[0][-1].seq for call in self.gemini.call_args_list], list(range(2, 10)))
+        self.assertEqual(self.gemini.call_args_list[1].args[0][-1].image[500, 270, 0], skipped[0])
         self.v.phone.act.assert_not_called()
 
     def test_jev_can_wait_on_item_tips_during_download(self):
@@ -117,31 +117,28 @@ class LoginProgressTests(SimpleTestCase):
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 
-    def test_cached_wait_never_skips_credentials(self):
+    def test_cached_wait_tracks_image_changes_despite_ocr_noise(self):
         frames = list(self.frames())
         for frame in frames[1:-1]:
             frame.image[:] = frames[0].image
         self.v.phone.observe.side_effect = frames
-        self.ocr.side_effect = [[]] * 5 + [[dict(text="パスキー", confidence=.99)]]
-        with self.assertRaises(Unrecognized):
-            self.v.advance()
+        self.ocr.side_effect = [[]] * 5 + [[dict(text="パスキー", confidence=.99)]] * 3
+        self.assertEqual(self.v.advance().seq, 9)
         self.jev.assert_called_once()
-        self.assertEqual(self.ocr.call_count, 6)
         self.gemini.assert_not_called()
         self.v.phone.act.assert_not_called()
 
-    def test_purchase_dialog_reaches_jev_and_stop_does_not_tap(self):
+    def test_jev_abstention_with_purchase_text_hands_control_to_agent(self):
         self.ocr.return_value = [dict(text="竜石を購入", confidence=.99)]
         self.jev.return_value = Decision("stop", .99, 0, None)
-        with self.assertRaises(Unrecognized):
-            self.v.advance()
+        self.assertEqual(self.v.advance().seq, 9)
         self.jev.assert_called_once()
-        self.gemini.assert_not_called()
+        self.gemini.assert_called()
         self.v.phone.act.assert_not_called()
 
     def test_download_survives_gemini_timeout_without_input(self):
         self.jev.return_value = Decision("unknown", .99, 0, None)
-        self.gemini.side_effect = VisionError("timeout", called=True)
+        self.gemini.side_effect = [VisionError("timeout", called=True)] * 7 + [FINISH]
         self.assertEqual(self.v.advance().seq, 9)
         self.gemini.assert_called()
         self.v.phone.act.assert_not_called()
@@ -164,28 +161,23 @@ class LoginProgressTests(SimpleTestCase):
         self.assertEqual([f.seq for f in self.gemini.call_args_list[0].args[0]], [1, 2])
         self.v.phone.act.assert_not_called()
 
-    def test_initial_wait_does_not_override_a_later_session_conflict(self):
+    def test_login_message_is_observed_after_wait(self):
         conflict = [dict(text="別の端末でログイン", confidence=.99)]
         self.ocr.side_effect = lambda image: conflict if self.jev.called else []
         self.jev.side_effect = [WAIT, Decision("stop", .99, 0, None)]
-        with self.assertRaises(Unrecognized):
-            self.v.advance()
-        self.assertEqual(self.jev.call_count, 1)
-        self.gemini.assert_not_called()
+        self.assertEqual(self.v.advance().seq, 9)
+        self.assertEqual(self.jev.call_count, 2)
+        self.assertEqual(self.gemini.call_args_list[0].args[0][-1].seq, 2)
         self.v.phone.act.assert_not_called()
 
-    def test_password_and_keyboard_stop_before_either_model(self):
-        for text, keyboard in (("パスワード", False), ("引き継ぎコード", False), ("", True)):
-            with self.subTest(text=text, keyboard=keyboard):
-                self.v.sequence = 0
-                self.v.phone.observe.side_effect = self.frames()
-                self.v.phone.cmd.return_value = b"mInputShown=true" if keyboard else b"mInputShown=false"
-                self.ocr.return_value = [{"text": text, "confidence": .99}] if text else []
-                with self.assertRaises(Unrecognized):
-                    self.v.advance()
-                self.jev.assert_not_called()
-                self.gemini.assert_not_called()
-                self.v.phone.act.assert_not_called()
+    def test_after_transfer_labels_and_keyboard_do_not_classify_a_form(self):
+        self.v.phone.cmd.return_value = b"mInputShown=true"
+        self.ocr.return_value = [dict(text="パスワード・引き継ぎコードのお知らせ", confidence=.99)]
+        self.jev.return_value = Decision("unknown", .99, 0, None)
+        self.assertEqual(self.v.advance().seq, 9)
+        self.gemini.assert_called()
+        self.v.phone.cmd.assert_not_called()
+        self.v.phone.act.assert_not_called()
 
     def slow_download(self):
         # Ten seconds between captures, without aging any individual frame.
@@ -204,14 +196,15 @@ class LoginProgressTests(SimpleTestCase):
         self.assertGreater(time.monotonic() - started, 55)
         self.v.phone.act.assert_not_called()
 
-    def test_slow_inspection_discards_expired_frame_and_resumes_with_fresh_evidence(self):
-        def read(image):
-            if self.v.sequence == 1:
-                self.v.pause(10)
-            return []
+    def test_slow_capture_discards_expired_frame_and_resumes_with_fresh_evidence(self):
+        def frames():
+            for frame in self.frames():
+                if frame.seq == 1:
+                    self.v.pause(10)
+                yield frame
 
         self.slow_download()
-        self.ocr.side_effect = read
+        self.v.phone.observe.side_effect = frames()
         self.assertEqual(self.v.advance().seq, 9)
         self.jev.assert_called()
         first = self.jev.call_args_list[0]

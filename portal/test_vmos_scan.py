@@ -122,7 +122,8 @@ class Scan(SimpleTestCase):
 
     def test_loading_has_a_deadline_and_cannot_record_a_transition(self):
         v = self.visit([[]], [decision("wait")])
-        with patch("portal.vmos_scan.monotonic", side_effect=[0, 1, 61]), self.assertRaises(Unrecognized):
+        v.args = Mock(vmos_until=150)
+        with patch("portal.vmos_scan.monotonic", side_effect=[1, 151]), self.assertRaises(Unrecognized):
             scan(v)
         self.assertFalse(v.phone.actions)
         self.assertIsNone(v.activities)
@@ -277,7 +278,7 @@ class Scan(SimpleTestCase):
     def test_stale_first_observation_preserves_old_scan_and_never_sends_input(self):
         v = self.visit([self.items], [OPEN])
         v.activities = old = {"keys": ["old"], "events": {"old": {}}}
-        with patch("portal.vmos_scan.monotonic", side_effect=[0, 1, 2, 25]), \
+        with patch("portal.vmos_scan.monotonic", side_effect=[1, 2, 25]), \
                 patch("portal.sync.time.monotonic", return_value=1), self.assertRaises(Unrecognized):
             scan(v)
         self.assertIs(v.activities, old)
@@ -411,8 +412,8 @@ class RepeatScan(TestCase):
             v.sequence, v.guard = None, Event()
             v.pause, v.runner, v.rental, v.memory = Mock(), Mock(), Mock(), Memory(role, {})
             v.identity.owns.return_value = True
-            rows = [*[notice_rows] * (2 if initial else 1), category_rows,
-                    *[list(banner(NAME, y))] * (3 if initial else 2), [], []]
+            rows = [*[notice_rows] * (2 if initial else 1), *[category_rows] * int(not initial),
+                    *[list(banner(NAME, y))] * 2, [], []]
             jev = [decision("home"), decision("wait"), decision("special", (259, 963)),
                    *[decision("unknown")] * int(initial), decision("collab", (259, y-75)), HOME, decision("home")]
             with (patch("portal.vmos_visit.read_menu", side_effect=jev),
@@ -429,5 +430,5 @@ class RepeatScan(TestCase):
             v.memory.flush()
             self.assertFalse(role.transitions.filter(action="special").exists())
             learned = role.transitions.filter(action="tap")
-            self.assertCountEqual(learned.values_list("action", "successor", "success_count"),
-                                  [("tap", "event_list", number)] * 2)
+            self.assertEqual(learned.get(successor__startswith="#").success_count, number)
+            self.assertEqual(learned.get(successor="event_list").success_count, number)

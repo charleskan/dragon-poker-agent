@@ -8,9 +8,7 @@ from drapo.jev import Decision, JevClient, JevError, MODEL
 from drapo.jev_engine import model_image
 from drapo.jev_screen import _gesture
 from drapo.registration import Unrecognized
-from .transfer_screen import rectangles
 from .vmos_observer import _ACTIONS, _masked
-from .vmos_panels import seen
 
 
 _VIEW = Frame(None, PACKAGE, 540, 1200)
@@ -104,23 +102,24 @@ def record_decision(screen_log, model, result, outcome, reason, elapsed, called,
                         **(frame_evidence(frames) if called else {}))
 
 
-def _protected(image):
-    return image.shape != (1200, 540, 3) or rectangles(image) or seen(image, "title")
+def menu_image(image):
+    safe = model_image(image)
+    safe[-24:] = 0
+    return safe
 
 
 def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
               last_action=None, screen_log=None, history=(), hint="", timeout=4.0) -> Decision:
-    """The caller screens each distinct frame, including the latest, before submission."""
+    """Use the latest observation and, when available, the previous masked frame."""
     frames = tuple(history)[-2:]
     previous = frames[0].image if len(frames) == 2 else None
-    if _protected(image) or len(frames) == 2 and (not _masked(previous) or _protected(previous)):
+    if image.shape != (1200, 540, 3) or previous is not None and not _masked(previous):
         if screen_log is not None:
             screen_log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)
         return Decision("stop", 0, 0, None)
     if os.getenv("DRAPO_COMPONENT") != "worker":
         return _UNKNOWN
-    safe = model_image(image)
-    safe[-24:] = 0
+    safe = menu_image(image)
     query = _questions(goal, options, last_action, screen_log, hint)
     evidence = frame_evidence(frames)
     if previous is not None:

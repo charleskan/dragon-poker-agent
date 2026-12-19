@@ -122,6 +122,7 @@ class InventoryTest(SimpleTestCase):
         visit = self.visit(screen())
         self.read.side_effect = [decision("cards", (234, 1138))] + [decision("wait")] * 3
         now = start = monotonic()
+        visit.args = Mock(vmos_until=start + 60)
 
         def pause(_):
             nonlocal now

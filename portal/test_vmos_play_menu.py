@@ -17,6 +17,7 @@ from drapo.registration import active_period
 from drapo.semantic import Journey, Router
 from drapo.stream import process
 from drapo.vision import Board
+from drapo.vision_agent import RecoveryDecision
 from .menus import UnsafeMenu
 from .test_cloud import label
 from .test_event_scan import banner, detail
@@ -27,7 +28,7 @@ from .vmos_route import NavigationIncomplete, V08Route
 class PlayMenus(SimpleTestCase):
     def setUp(self):
         self.jev = self.enterContext(patch("portal.jev_menu.read_menu"))
-        self.ocr = self.enterContext(patch("portal.vmos_play_menu.recognize", return_value=[]))
+        self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
         self.memory = Mock()
         self.identity = Mock(raw=b"role")
         self.identity.owns.return_value = True
@@ -81,8 +82,7 @@ class PlayMenus(SimpleTestCase):
         self.assertIsNone(self.probe("special", (100, 963)))
         self.assertIsNone(self.probe("depart", (410, 668)))
         self.ocr.return_value = [label("竜石を購入", 200, 320)]
-        with self.assertRaises(UnsafeMenu):
-            self.probe("stop")
+        self.assertIsNone(self.probe("stop"))
         self.assertIsNone(self.route.candidate)
         self.memory.acknowledge.assert_called_once_with(None)
         self.memory.learn.assert_not_called()
@@ -247,7 +247,6 @@ class PlayMenus(SimpleTestCase):
         self.route.menu_session.clock = clock.monotonic
         with (patch("drapo.stream.as_frame", side_effect=lambda image, w, h, seq: Frame(image, PACKAGE, w, h, seq)),
               patch("drapo.semantic.Journey", return_value=self.runs), patch("drapo.stream.time", clock),
-              patch("portal.menu_session.recognize", self.ocr),
               patch("drapo.vision.Reader", return_value=reader)):
             return await process(self.phone, self, self.frame, args, stop or Event(), reopen=reopen)
 
@@ -289,11 +288,14 @@ class PlayMenus(SimpleTestCase):
         self.assertLess(recover.call_args.kwargs["timeout"], 25)
         self.phone.act.assert_not_called()
 
-    async def test_foreground_keyboard_check_precedes_jev(self):
-        with patch("portal.vmos_unknown.keyboard_hidden", return_value=False), self.assertRaises(RuntimeError):
+    async def test_agent_can_back_out_of_an_overlay_without_a_keyboard_probe(self):
+        self.jev.return_value = decision("stop")
+        self.ocr.return_value = [label("竜石を購入", 200, 320)]
+        with patch("drapo.vision_agent.recover", return_value=RecoveryDecision("back", None, None, None)) as agent:
             await self.run_stream()
-        self.jev.assert_not_called()
-        self.phone.act.assert_not_called()
+        agent.assert_called_once()
+        self.phone.cmd.assert_not_called()
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="back"))
 
     async def test_rejected_jev_location_yields_navigation_control_without_authorizing_departure(self):
         proposal = self.notice()
@@ -307,7 +309,6 @@ class PlayMenus(SimpleTestCase):
         self.assertFalse(self.runs.permit)
 
     def notice(self):
-        from drapo.vision_agent import RecoveryDecision
 
         self.frame.image[300:710, 70:470] = 50
         self.frame.image[700:725:2, 246:294] = 210
@@ -346,8 +347,7 @@ class PlayMenus(SimpleTestCase):
     async def test_legacy_category_is_never_a_valid_agent_tool(self):
         self.runs = Journey(1, require_home=True, steps=self.route.quest.steps)
         proposal = replace(self.notice(), choice="category")
-        with (patch("drapo.vision_agent.recover", return_value=proposal) as provider,
-              self.assertRaises(NavigationIncomplete)):
+        with patch("drapo.vision_agent.recover", return_value=proposal) as provider:
             await self.run_stream()
         self.assertNotIn("options", provider.call_args.kwargs)
         self.assertFalse(self.runs.home_verified)
@@ -408,14 +408,12 @@ class PlayMenus(SimpleTestCase):
         self.assertFalse(self.route.menu_session.frames)
         self.phone.act.assert_not_called()
 
-    async def test_recognized_button_already_stale_on_return_is_never_used(self):
+    async def test_recent_matching_video_allows_a_slow_agent_response(self):
         proposal = self.notice()
         with (patch("portal.vmos_unknown.recover", return_value=proposal),
-              patch("portal.menu_session.MENU_MAX_AGE", .25),
-              self.assertRaises(NavigationIncomplete)):
+              patch("portal.menu_session.MENU_MAX_AGE", .25)):
             await self.run_stream()
-        self.assertIn("stale", [c.kwargs["reason"] for c in self.log.decision.call_args_list])
-        self.phone.act.assert_not_called()
+        self.phone.act.assert_called_once()
 
     async def test_a_dialog_visible_for_just_one_frame_invalidates_the_request(self):
         proposal = self.notice()

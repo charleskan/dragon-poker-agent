@@ -239,7 +239,7 @@ class Contracts(TestCase):
         rows = [label("冒険をはじマローン!", 153, 150), label("キャンセル", 82, 646),
                 label("デッキ", 222, 646), label("OK", 384, 646, 48)]
         with patch("portal.jev_menu.read_menu", return_value=decision) as jev, \
-                patch("portal.vmos_play_menu.recognize", return_value=rows):
+                patch("portal.menu_session.recognize", return_value=rows):
             route.probe(frame, runs, False, lambda: None, lambda: False)
             self.assertEqual(set(jev.call_args.kwargs["options"]), {"depart"})
             self.assertEqual(route.match(frame), ("depart", dict(op="tap", x=816, y=1308)))

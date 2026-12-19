@@ -7,7 +7,7 @@ from drapo.registration import Unrecognized
 from .cloud_visit import live_markers
 from .game import active_tab
 from .jev_menu import point
-from .menu_session import STEP_LIMIT, _masked, navigation_enabled
+from .menu_session import navigation_enabled
 
 
 _SLOTS = frozenset(range(13))
@@ -51,7 +51,6 @@ def _confirm(visit, frame, decision, page, slots):
     """Only a fresh, unchanged player screen can confirm the target and equipment."""
     fresh = visit.capture()
     visit._check_menu(fresh)
-    _masked(fresh.image)
     if not _still(frame.image, fresh.image, decision.box):
         raise Unrecognized("裝備畫面已變更，沒有操作。")
     if page and active_tab(frame.image, sp=page == "sp") != active_tab(fresh.image, sp=page == "sp"):
@@ -76,7 +75,7 @@ def inventory(visit):
     visit.seen_slots = set()
     frame, visit._home_frame = visit._home_frame, None
     sent = set()
-    deadline = monotonic() + STEP_LIMIT
+    deadline = visit.navigation_deadline
     while monotonic() < deadline:
         if frame is None or monotonic() - frame.captured > visit.menu_max_age:
             frame = visit.capture()
@@ -117,8 +116,7 @@ def inventory(visit):
             visit.sp = frame.image
             sent.clear()
 
-        if visit.menu_session.observed(cue):
-            deadline = monotonic() + STEP_LIMIT
+        visit.menu_session.observed(cue)
         if action == "done":
             visit.remember(frame)
             return

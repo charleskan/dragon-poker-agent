@@ -3,7 +3,7 @@ import asyncio
 
 import cv2 as cv
 
-from portal.menu_session import MENU_MAX_AGE, device_action
+from portal.menu_session import device_action
 
 from .jev_screen import _still
 
@@ -33,6 +33,8 @@ class MenuStep:
             return
         if self.decision is None:
             self.decision = session.accept(self.task.result())
+            if self.decision.choice == "finish":
+                return "wait"
             if self.decision.choice in ("stop", "wait", "unknown"):
                 return self.decision.choice
             await asyncio.to_thread(verify)
@@ -42,7 +44,7 @@ class MenuStep:
             return
         if self.action is None:
             self.reference = frame.image.copy()
-            self.deadline = min(self.deadline, session.frames[-1].at + MENU_MAX_AGE, frame.captured + 2.6)
+            self.deadline = min(self.deadline, frame.captured + 2.6)
             gesture = await asyncio.to_thread(session.ground, self.decision, self.reference,
                                               seq=frame.number, at=frame.captured)
             if not gesture:

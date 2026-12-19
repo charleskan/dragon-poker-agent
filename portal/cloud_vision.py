@@ -12,7 +12,7 @@ from drapo.registration import Unrecognized, recognize, valid_level
 from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
-from .menus import SESSION_CONFLICT, Labels, normalize, patch
+from .menus import SESSION_CONFLICT, Labels, cloud_labels, normalize, patch
 from .models import VisualTransition
 from .visual_memory import Memory, scope_for
 
@@ -138,8 +138,6 @@ class CloudRoute:
         value, self.outcome_label = self.outcome_label, None
         return value
 
-    labels = Labels
-
     def probe(self, frame, runs, victory, verify, cancelled):
         self.candidate = None
         if (frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400)
@@ -157,7 +155,7 @@ class CloudRoute:
                 from .vmos_route import NavigationIncomplete
                 raise NavigationIncomplete("關卡體力消耗與記錄不符，沒有出發。")
 
-        labels = self.labels(im, recognize(im))
+        labels = cloud_labels(im, recognize(im))
         menu = labels.play(self.quest, runs, victory, on_cost_change=dispute)
         if not menu and not runs.in_battle and not runs.permit and self.identity.owns(im):
             regions = labels.fragments(self.quest)
@@ -173,7 +171,7 @@ class CloudRoute:
                     return
                 gray = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
                 contrast = cv.createCLAHE(clipLimit=2).apply(gray)
-                reread = self.labels(im, recognize(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR)))
+                reread = cloud_labels(im, recognize(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR)))
                 menu = reread.play(self.quest, runs, victory, on_cost_change=dispute)
                 if not menu or menu.cue != guess or menu.boxes != regions:
                     return

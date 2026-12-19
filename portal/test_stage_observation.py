@@ -22,7 +22,7 @@ class StageObservation(SimpleTestCase):
         self.frame = screen(self.identity)
         self.memory = Mock()
         self.ocr = self.enterContext(patch("portal.cloud_vision.recognize"))
-        self.enterContext(patch("portal.vmos_play_menu.recognize", self.ocr))
+        self.enterContext(patch("portal.menu_session.recognize", self.ocr))
         self.jev = self.enterContext(patch("portal.jev_menu.read_menu"))
         self.quest = CATALOGUE["grass"]
         self.heading = label("冒険をはじマローン!", 274, 265)

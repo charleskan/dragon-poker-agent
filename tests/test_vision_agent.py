@@ -89,7 +89,7 @@ class VisionAgentTests(TestCase):
         result = self.recover(tool("tap", x=310, y=690), timeout=44)
         self.assertEqual((result.choice, result.points), ("tap", (310, 690)))
         request, = self.send.call_args.args
-        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 30)
+        self.assertEqual(sum(self.send.call_args.kwargs["timeout"]), 44)
         body = json.loads(request.body)
         self.assertIn("latest foreground", body["messages"][0]["content"])
         text, *parts = body["messages"][1]["content"]

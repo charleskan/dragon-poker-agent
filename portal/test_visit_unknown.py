@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from django.test import SimpleTestCase, TestCase
 
 from drapo.vision_agent import RecoveryDecision, VisionError
-from .menu_session import STEP_LIMIT
+from types import SimpleNamespace
 from .menus import UnsafeMenu
 from .models import Tenant
 from .test_vmos_navigation import Phone, decision, screen
@@ -79,7 +79,7 @@ class VisitUnknown(SimpleTestCase):
     def test_unresolved_step_never_retries_the_same_request(self):
         self.read.return_value = UNKNOWN
         self.recover.return_value = decision("wait")
-        self.v.pause.side_effect = lambda delay: setattr(self.v.menu_session, "until", 0) if self.recover.called else None
+        self.v.pause.side_effect = lambda delay: setattr(self.v, "args", SimpleNamespace(vmos_until=0)) if self.recover.called else None
         with self.assertRaises(NavigationIncomplete):
             self.v.login()
         self.recover.assert_called_once()
@@ -102,12 +102,11 @@ class VisitUnknown(SimpleTestCase):
         self.assertEqual(self.v.runner.screen_log.decision.call_args.kwargs["reason"], "model_timeout")
         self.assertFalse(self.v.phone.actions)
 
-    def test_unauthorized_purchase_does_not_get_another_opinion(self):
+    def test_jev_can_abstain_on_a_shop_notice_and_the_agent_can_return_control(self):
         self.ocr.return_value = [{"text": "購入"}]
-        self.read.side_effect = [decision("wait"), decision("stop")]
-        with self.assertRaises(UnsafeMenu):
-            self.v.login()
-        self.recover.assert_not_called()
+        self.read.side_effect = [decision("wait"), decision("stop"), HOME]
+        self.v.login()
+        self.recover.assert_called_once()
         self.assertFalse(self.v.phone.actions)
 
     def test_stop_without_payment_evidence_is_incomplete(self):
@@ -118,14 +117,13 @@ class VisitUnknown(SimpleTestCase):
         self.recover.assert_called_once()
         self.assertFalse(self.v.phone.actions)
 
-    def test_sensitive_frame_aborts_before_it_can_join_the_window(self):
-        self.read.return_value = UNKNOWN
-        self.ocr.side_effect = [[], [dict(text="パスワード")]]
-        with self.assertRaises(UnsafeMenu):
-            self.v.login()
-        self.assertEqual(self.read.call_count, 1)
-        self.assertFalse(self.v.menu_session.frames)
-        self.recover.assert_not_called()
+    def test_second_frame_with_account_notice_joins_the_agent_history(self):
+        self.read.side_effect = [UNKNOWN, UNKNOWN, HOME]
+        self.ocr.side_effect = [[], [dict(text="パスワード")], []]
+        self.v.login()
+        self.recover.assert_called_once()
+        self.assertEqual([f.seq for f in self.recover.call_args.args[0]], [1, 2])
+        self.assertFalse(self.v.phone.actions)
 
     def test_no_action_for_changed_role_or_unacknowledged_close(self):
         self.read.return_value = UNKNOWN
@@ -155,7 +153,7 @@ class VisitUnknown(SimpleTestCase):
 
         def queued(action, *, frame, before_input):
             nonlocal now
-            now += 3
+            now += 21
             before_input()
             self.fail("queued input outlived the original proposal")
 
@@ -168,16 +166,17 @@ class VisitUnknown(SimpleTestCase):
         v.phone.act.assert_called_once()
         v.memory.learn.assert_not_called()
 
-    def test_deadline_reserves_time_for_fresh_input_check(self):
+    def test_agent_receives_remaining_lease_time(self):
         now = 0
         v = self.v
         v.menu_session.clock = lambda: now
         self.read.return_value = UNKNOWN
         v.menu(v.capture(), goal="Read the menu.", options={"home": ("Home", None)})
-        now = STEP_LIMIT - 2
+        v.args = SimpleNamespace(vmos_until=120)
+        now = 118
         v.menu(v.capture(), goal="Read the menu.", options={"home": ("Home", None)})
         self.assertEqual(self.read.call_args.kwargs["timeout"], 2)
-        self.assertEqual(self.recover.call_args.kwargs["timeout"], 1)
+        self.assertEqual(self.recover.call_args.kwargs["timeout"], 2)
         self.assertFalse(v.phone.actions)
 
 

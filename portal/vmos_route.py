@@ -11,7 +11,7 @@ from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
 from .menus import normalize
-from .menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete, _masked, device_action
+from .menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete, device_action
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, grass_rewards, header_image, left_stp, name_strip, seen
@@ -100,14 +100,12 @@ class V08Route(CloudRoute):
         super().acknowledge(page)
         self.menu_session.progress()
 
-    def prepare(self, phone, report, stop, *, snapshot=None):
+    def prepare(self, phone, report, stop, *, snapshot=None, deadline=float("inf")):
         from drapo.jev_prompts import _CONDITIONS
         from drapo.jev_screen import _gesture
         from .jev_menu import point, read_menu
         from .menus import UnsafeMenu
-        from .vmos_unknown import keyboard_hidden
 
-        deadline = time.monotonic() + 100
         goal = "Reach the ordinary dungeon's 旅立ちエリア stage list for はじまりの草原 without selecting a stage."
         options = {key: _CONDITIONS[key] for key in ("dungeon", "everyone", "area", "scroll")}
         # Only recognize the list here. The stream verifies STP and controls departure.
@@ -138,8 +136,6 @@ class V08Route(CloudRoute):
             im = normalize(frame.image)
             if not self.identity or not self.identity.owns(im):
                 raise Unrecognized("VMOS 角色不符或未到首頁，沒有出發。")
-            if not keyboard_hidden(phone):
-                raise UnsafeMenu("未能確認鍵盤已關閉，沒有傳送畫面。")
             check_frame(start)
             return frame, im, start
 
@@ -171,11 +167,11 @@ class V08Route(CloudRoute):
                 advice = session.review()
                 if stop.is_set():
                     raise Unrecognized("已停止普通地下城導航，沒有出發。")
-                if advice.choice != "wait":
+                if advice.choice not in ("wait", "finish"):
                     fresh, image, at = observe()
                     action = session.ground(advice, image, seq=seq, at=at)
                     if action:
-                        send(device_action(action), fresh, start)
+                        send(device_action(action), fresh, at)
                         session.acknowledge(advice)
                         last_action = last_cue = None
                 stop.wait(1)
@@ -219,7 +215,6 @@ class V08Route(CloudRoute):
                 x, y = point(decision)
                 action = dict(op="tap", x=2*x, y=2*y)
             fresh, latest, _ = observe()
-            _masked(latest)
             if not _still(im, latest, decision.box):
                 raise NavigationIncomplete("普通地下城選單已變更，沒有點擊舊位置。")
             # Use the new control sequence but measure age from the original decision frame.

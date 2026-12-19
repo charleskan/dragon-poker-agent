@@ -909,7 +909,7 @@ class PoolTest(TestCase):
         self.assertTrue(self.t.pool["paused"])
 
     def test_jev_home_with_disabled_special_keeps_the_verified_phone_and_prior_events(self):
-        from .menu_session import STEP_LIMIT
+        from types import SimpleNamespace
         from threading import Event
         from .test_vmos_navigation import Phone, decision, screen
 
@@ -925,11 +925,12 @@ class PoolTest(TestCase):
             visit.identity.owns.return_value = True
             visit.read = Mock(return_value={})
             now = time.monotonic()
+            visit.args = SimpleNamespace(vmos_until=now + 125)
 
             def pause(seconds):
                 nonlocal now
                 if seconds == 1:
-                    now += STEP_LIMIT
+                    now += 125
 
             visit.pause = pause
             with (patch("portal.vmos_visit.time", monotonic=lambda: now),

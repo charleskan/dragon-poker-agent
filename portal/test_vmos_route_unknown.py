@@ -64,7 +64,7 @@ class V08PreNavigationTests(SimpleTestCase):
         return frames
 
     def prepare(self):
-        self.route.prepare(self.phone, Mock(), self.stop)
+        self.route.prepare(self.phone, Mock(), self.stop, deadline=getattr(self, "deadline", float("inf")))
 
     @staticmethod
     def acknowledge(action, *, frame, before_input):
@@ -106,6 +106,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_single_bounded_wait_cannot_extend_on_a_persistent_unknown(self):
+        self.deadline = self.clock + 60
         self.screens(UNKNOWN, None, None)
         self.stop.wait.side_effect = lambda delay: setattr(self, "clock", self.clock + (60 if self.recover.called else delay))
         with self.assertRaises(Unrecognized):
@@ -118,6 +119,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_ordinary_quest_hands_over_navigation_goal_and_masked_frames(self):
+        self.deadline = 180
         self.recover.return_value = menu("finish")
         frames = self.screens(UNKNOWN, UNKNOWN, STAGE)
         for n, f in enumerate(frames[:2]):
@@ -134,7 +136,7 @@ class V08PreNavigationTests(SimpleTestCase):
         for f in history:
             self.assertFalse(f.image[:71, :137].any())
         self.assertEqual(self.recover.call_args.kwargs["phase"], "menu")
-        self.assertEqual(self.recover.call_args.kwargs["timeout"], MENU_MAX_AGE-1)
+        self.assertGreater(self.recover.call_args.kwargs["timeout"], 150)
         self.log.unknown.assert_called_once()
         self.assertEqual(self.log.unknown.call_args.args, ("menu",))
         saved = self.log.unknown.call_args.kwargs["image"]
@@ -168,7 +170,7 @@ class V08PreNavigationTests(SimpleTestCase):
         frames = self.notice()
         self.route.memory.hint.return_value = "tap -> stage"
         self.route.memory.recommend.side_effect = lambda key, image, labels: (
-            ("tap", "stage", list(labels)[-1]) if self.phone.observe.call_count == 2 else None)
+            ("tap", "stage", list(labels)[-1], (), None) if self.phone.observe.call_count == 2 else None)
         self.prepare()
         self.recover.assert_not_called()
         self.phone.act.assert_called_once_with(dict(op="tap", x=540, y=1488), frame=frames[2], before_input=ANY)
@@ -181,27 +183,33 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
         self.route.memory.learn.assert_not_called()
 
-    def test_model_wait_budget_cannot_extend_input_freshness(self):
+    def test_slow_agent_can_act_after_comparing_a_fresh_frame(self):
         self.notice()
+        self.deadline = self.clock + 250
 
         def late_reply(*args, **kwargs):
             if self.recover.call_count > 1:
                 return menu("finish")
-            self.clock += MENU_MAX_AGE + 1
+            self.clock += 125
             return self.recover.return_value
 
         self.recover.side_effect = late_reply
         self.prepare()
-        self.assertIn("stale", [c.kwargs["reason"] for c in self.log.decision.call_args_list])
-        self.phone.act.assert_not_called()
-        self.route.memory.learn.assert_not_called()
+        self.phone.act.assert_called_once()
+        self.route.memory.learn.assert_called_once()
 
-    def test_stop_and_unoffered_actions_never_get_a_second_opinion(self):
-        for choice in ("stop", "depart"):
-            with (self.subTest(choice=choice), self.assertRaises(UnsafeMenu),
-                  patch("portal.menu_session.recognize", return_value=[{"text": "竜石を購入"}])):
-                self.screens(menu(choice))
-                self.prepare()
+    def test_jev_stop_on_shop_text_yields_to_gemini(self):
+        self.screens(menu("stop"), STAGE)
+        self.recover.return_value = menu("finish")
+        with patch("portal.menu_session.recognize", return_value=[{"text": "竜石を購入"}]):
+            self.prepare()
+        self.recover.assert_called_once()
+        self.phone.act.assert_not_called()
+
+    def test_unoffered_departure_is_not_a_navigation_action(self):
+        self.screens(menu("depart"))
+        with self.assertRaises(UnsafeMenu):
+            self.prepare()
         self.recover.assert_not_called()
         self.phone.act.assert_not_called()
 
@@ -218,26 +226,20 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
         self.assertEqual(self.phone.observe.call_count, 2)
 
-    def test_stop_or_unexpected_advice_cannot_authorize_input(self):
-        for advice in ("stop", "tap"):
-            with self.subTest(advice=advice), self.assertRaises(Unrecognized):
-                self.recover.return_value = menu(advice)
-                self.screens(UNKNOWN, UNKNOWN)
-                self.prepare()
+    def test_unusable_tap_requests_another_frame_then_honors_agent_stop(self):
+        self.screens(UNKNOWN, UNKNOWN, None)
+        self.recover.side_effect = [menu("tap"), menu("stop")]
+        with self.assertRaises(NavigationIncomplete):
+            self.prepare()
         self.assertEqual(self.recover.call_count, 2)
+        self.assertIn("malformed", self.recover.call_args.kwargs["goal"])
         self.phone.act.assert_not_called()
 
-    def test_no_model_without_current_identity_and_hidden_keyboard(self):
+    def test_no_model_without_current_identity(self):
         self.identity.owns.return_value = False
         self.screens(UNKNOWN)
         with self.assertRaises(Unrecognized):
             self.prepare()
-        self.identity.owns.return_value = True
-        for ime in (b"mInputShown=true", b""):
-            with self.subTest(ime=ime), self.assertRaises(UnsafeMenu):
-                self.phone.cmd.return_value = ime
-                self.screens(HOME)
-                self.prepare()
         self.read.assert_not_called()
         self.recover.assert_not_called()
         self.phone.act.assert_not_called()
@@ -270,7 +272,8 @@ class V08PreNavigationTests(SimpleTestCase):
                         self.prepare()
                     self.phone.act.assert_not_called()
 
-    def test_same_step_without_progress_stops_at_sixty_seconds(self):
+    def test_same_step_respects_the_lease_deadline(self):
+        self.deadline = self.clock + 70
         for i, frame in enumerate(self.screens(*([WAIT] * 4))):
             frame.image[500:900] = 50 * i  # Ongoing animation, no repeated static frame.
 
@@ -285,6 +288,7 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_not_called()
 
     def test_total_navigation_deadline_still_applies_to_a_fresh_frame(self):
+        self.deadline = self.clock + 100
         pages = (WAIT, WAIT, HOME, None, WAIT, WAIT, WAIT, EVERYONE, None)
         for i, (page, frame) in enumerate(zip(pages, self.screens(*pages))):
             if page == WAIT:
@@ -388,9 +392,9 @@ class V08PreNavigationTests(SimpleTestCase):
         self.phone.act.assert_called_once()
         self.route.memory.record.assert_not_called()
 
-    def test_safe_unknown_and_unconfirmed_input_do_not_share_an_outcome(self):
+    def test_agent_stop_and_unconfirmed_input_do_not_share_an_outcome(self):
         self.screens(UNKNOWN, UNKNOWN)
-        self.recover.return_value = UNKNOWN
+        self.recover.return_value = menu("stop")
         with self.assertRaises(NavigationIncomplete):
             self.prepare()
         self.screens(HOME, None)

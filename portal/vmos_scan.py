@@ -9,7 +9,7 @@ from drapo.jev_screen import _still
 from drapo.registration import DATE, Unrecognized, active_period, recognize, title
 from .cloud_vision import event_key
 from .jev_menu import point
-from .menu_session import STEP_LIMIT, navigation_enabled
+from .menu_session import navigation_enabled
 from .vmos_tiers import open_tiers, scroll_region
 
 
@@ -88,14 +88,14 @@ def _options(page, target, more):
 
 
 def _next(visit, item, catalogue, discovering, seen):
-    deadline = monotonic() + STEP_LIMIT
+    deadline = visit.navigation_deadline
     while monotonic() < deadline:
         frame = visit.capture()
-        raw = recognize(frame.image)
         # Interpret the catalogue only after the agent yields. Intermediate
         # pages can legitimately contain unrelated event names and dates.
         agent = visit.menu_session.review_source == "model"
-        page = _Page(frame, "", raw) if agent else _read(frame, raw, item)
+        raw = None if agent else recognize(frame.image)
+        page = _Page(frame, "", []) if agent else _read(frame, raw, item)
         if page.cue:
             visit.scan_stage = page.cue
         if page.cue == "collab" and visit.last_action == "difficulty":

@@ -85,12 +85,18 @@ class Menu:
         return {"op": "tap", "x": round(x*2), "y": round(y*2)}
 
 
+def cloud_labels(image, rows):
+    """The legacy cloud reader screens unmasked menus before classification."""
+    if protected_game(rows):
+        raise UnsafeMenu("畫面涉及私人資料，已停止辨認。")
+    return Labels(image, rows)
+
+
 class Labels:
     def __init__(self, image, rows, *, transfer=False):
         self.image = image
         self.rows = rows
-        blocked = any(UNSAFE.search(clean(r["text"])) for r in rows) if transfer else protected_game(rows)
-        if blocked:
+        if transfer and any(UNSAFE.search(clean(r["text"])) for r in rows):
             raise UnsafeMenu("畫面涉及私人資料，已停止辨認。")
         self.clear = [r for r in rows if r["confidence"] >= .5]
         self.ambiguous = False

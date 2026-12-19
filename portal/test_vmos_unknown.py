@@ -161,7 +161,7 @@ class MenuRecovery(SimpleTestCase):
     def test_mismatched_goal_late_or_timeout_withhold_operations(self):
         for action, confidence, reason in (("depart", .99, "invalid"), ("entrance", .99, "invalid")):
             self.agent.return_value = RecoveryDecision(action, confidence, 1, None)
-            self.assertEqual(self.ask().choice, "unknown")
+            self.assertEqual(self.ask().choice, "rescan")
             self.assertEqual(self.log.decision.call_args.kwargs["reason"], reason)
         self.agent.return_value = self.close
         with patch("portal.vmos_unknown.monotonic", side_effect=[5., 16., 16.]):
@@ -179,7 +179,7 @@ class MenuRecovery(SimpleTestCase):
     def session(self, rows=(), step=None):
         session = MenuSession(clock=lambda: 4.)
         memory = Mock()
-        memory.recommend.return_value = step
+        memory.recommend.return_value = (*step, (), None) if step else None
         session.read(self.image, goal="Explore", options={}, seq=1, at=1, memory=memory, rows=rows,
                      reader=Mock(return_value=Decision("unknown", 0, 0, None)))
         return session
@@ -207,7 +207,8 @@ class MenuRecovery(SimpleTestCase):
         session = self.session([row], step)
         tap = session.review()
         self.assertEqual(tap.gesture(), dict(op="tap", x=269, y=574))
-        self.assertIsNone(session.ground(tap, self.image, seq=2, at=4, rows=[dict(row, y=900)]))
+        self.assertEqual(session.ground(tap, self.image, seq=2, at=4, rows=[]), tap.gesture())
+        self.assertIsNone(session.ground(tap, self.image, seq=3, at=4, rows=[dict(row, y=900)]))
         self.agent.assert_not_called()
 
     def test_loop_in_learned_taps_hands_over_instead_of_replaying_again(self):

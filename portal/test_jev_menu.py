@@ -106,12 +106,9 @@ class MenuTests(TestCase):
         self.assertEqual((row["frame_ids"], row["frame_ages_ms"]), ([11, 12], [1000, 0]))
         self.assertEqual((row["duplicates"], row["span_ms"]), (1, 2000))
 
-    def test_unmasked_or_sensitive_previous_is_never_sent(self):
+    def test_unmasked_previous_is_never_sent(self):
         frames = [self.observation(1, 1, 90), self.observation(2, 2, 120)]
         frames[0].image[50, 70] = 200
-        self.assertEqual(self.read("cards", history=frames).choice, "stop")
-        frames[0].image[50, 70] = 0
-        frames[0].image[512:542, 95:441] = 255
         self.assertEqual(self.read("cards", history=frames).choice, "stop")
         self.send.assert_not_called()
         self.assertFalse(self.log.decision.call_args.kwargs["called"])
@@ -218,11 +215,10 @@ class MenuTests(TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.log.counts, {"jev": 2})
 
-    def test_title_and_input_fields_never_sent(self):
-        with patch("portal.jev_menu.seen", return_value=True):
-            self.assertEqual(self.read("cards").choice, "stop")
+    def test_rectangular_controls_do_not_suppress_a_menu_observation(self):
+        frames = [self.observation(1, 1, 90), self.observation(2, 2, 120)]
+        frames[0].image[512:542, 95:441] = 255
         self.image[512:542, 95:441] = 255
         self.image[519:529, 120:221] = 0
-        self.assertEqual(self.read("cards").choice, "stop")
-        self.encode.assert_not_called()
-        self.send.assert_not_called()
+        self.assertEqual(self.read("cards", history=frames).choice, "cards")
+        self.send.assert_called_once()

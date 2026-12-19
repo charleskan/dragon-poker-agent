@@ -592,7 +592,8 @@ class VMOS:
         try:
             if args.quest_entry.key == "grass":
                 runner.update("正在核對初始草原入口。", phase="navigate")
-                args.calibrated.prepare(phone, runner.update, stop, snapshot=getattr(args, "snapshot", None))
+                args.calibrated.prepare(phone, runner.update, stop, snapshot=getattr(args, "snapshot", None),
+                                        deadline=args.vmos_until)
                 args.launch = False
             return asyncio.run(run_live(phone, args, stop))
         finally:

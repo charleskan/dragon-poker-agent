@@ -77,9 +77,9 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
         called, outcome = exc.called, "failed"
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames)
-    if phase == "login" and reason in ("model_timeout", "unavailable"):
+    if phase == "login" and reason in ("model_timeout", "unavailable", "late"):
         return WAIT
-    if outcome == "failed" and reason in ("invalid", "tool_count", "tool_args"):
+    if reason in ("invalid", "tool_count", "tool_args", "tool_forbidden"):
         return RecoveryDecision("rescan", 0, 0, None)
     return RecoveryDecision("unknown", 0, 0, None) if outcome == "rejected" else result
 

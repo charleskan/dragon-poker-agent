@@ -9,7 +9,7 @@ import numpy as np
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Box, Decision
 from drapo.registration import Unrecognized
-from .menu_session import STEP_LIMIT
+from types import SimpleNamespace
 from .menus import UnsafeMenu
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete
 from .vmos_visit import VmosVisit
@@ -64,7 +64,6 @@ class V08Navigation(SimpleTestCase):
 
     def pause(self, seconds):
         self.now += seconds
-        self.assertLessEqual(self.now, STEP_LIMIT + 2)
 
     def visit(self, *frames):
         visit = VmosVisit(Mock(), Mock(), events_only=True)
@@ -181,11 +180,12 @@ class V08Navigation(SimpleTestCase):
         visit.phone.frames = repeat(screen())
         self.read.return_value = decision("wait")
         start = self.now
+        visit.args = SimpleNamespace(vmos_until=start + 135)
         with (patch("drapo.vision_agent.recover", return_value=decision("wait")) as agent,
               self.assertRaisesRegex(NavigationIncomplete, "特別地下城按鈕仍未就緒，沒有點擊。")):
             visit.open_special()
         agent.assert_called()
-        self.assertAlmostEqual(self.now - start, STEP_LIMIT)
+        self.assertAlmostEqual(self.now - start, 135)
         self.assertFalse(visit.phone.actions)
         visit.memory.record.assert_not_called()
 
@@ -199,21 +199,16 @@ class V08Navigation(SimpleTestCase):
         self.assertFalse(visit.phone.actions)
         visit.memory.record.assert_not_called()
 
-    def test_keyboard_and_input_fields_block_navigation(self):
-        from .jev_menu import read_menu
-        self.read.side_effect = read_menu
-        for keyboard in (False, True):
-            with self.subTest(keyboard=keyboard):
-                image = screen()
-                visit = self.visit(image)
-                if keyboard:
-                    visit.phone.cmd.return_value = b"mInputShown=true"
-                else:
-                    image[450:480, 100:430] = 255
-                with self.assertRaises(UnsafeMenu):
-                    visit.login()
-                self.assertFalse(visit.phone.actions)
-                visit.memory.record.assert_not_called()
+    def test_keyboard_and_rectangular_controls_do_not_veto_a_menu_read(self):
+        image = screen()
+        image[450:480, 100:430] = 255
+        visit = self.visit(image)
+        visit.phone.cmd.return_value = b"mInputShown=true"
+        self.read.return_value = decision("home")
+        visit.login()
+        self.read.assert_called_once()
+        visit.phone.cmd.assert_not_called()
+        self.assertFalse(visit.phone.actions)
 
     def test_stop_during_return_does_not_register_success(self):
         visit = self.visit(screen(), screen(), screen())
@@ -237,7 +232,8 @@ class V08Navigation(SimpleTestCase):
         visit = self.visit(screen(), screen(), screen())
         self.read.side_effect = [decision("home"), decision("wait"), decision("special", (300, 988))]
         visit.login()
-        visit.pause = lambda _: self.pause(STEP_LIMIT - 2)
+        visit.args = SimpleNamespace(vmos_until=self.now + 105)
+        visit.pause = lambda _: self.pause(103)
 
         def queued(action, *, frame, before_input):
             self.pause(2)

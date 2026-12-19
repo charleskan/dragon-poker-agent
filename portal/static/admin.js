@@ -567,8 +567,8 @@ function advanced(){
   const g=current()
   if(usesVmos(g))return popup('雲端辨認',`<b>共用遊戲控制器</b>
     <p>同步、活動掃描和刷關共用同一套畫面辨認流程。刷關會依照選定的關卡、輪數和 SP 策略執行。</p>
-    ${hint('Drapo 先自行辨認遊戲畫面。需要協助時，可透過 OpenRouter 把近期畫面交給 Jev 或 Gemini 判讀。傳送前會遮蓋狀態列和角色名牌，畫面仍可能包含隊友名稱。')}
-    <p>偵測到引繼輸入欄或鍵盤時會攔截畫面。未完成的任務可到「紀錄」查看原因。</p>`)
+    ${hint('引繼表單由系統在本機處理。遊戲確認引繼後，Jev 可判讀選單，Gemini 可接手操作並查看每一步的結果。')}
+    <p>畫面經 OpenRouter 傳送，會遮蓋狀態列、角色名牌和底部系統列。其他位置的遊戲 ID、訊息和隊友名稱仍可能出現在畫面中。</p>`)
   if(store.cloud)return popup('雲端辨認',`
     <b>角色視覺記憶</b>
     <p>這個角色有 ${number(g.router.verified)} 個已核對步驟。首次遇到新選單時，Worker 會將裁剪後的選單標籤交給 Gemini 全球端點判讀，可能產生費用。每次工作最多呼叫 24 次。</p>
