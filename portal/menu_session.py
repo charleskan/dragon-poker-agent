@@ -227,7 +227,7 @@ class MenuSession:
                     self.replay = key
                     self.learned = RecoveryDecision(action, None, None, None, points=points)
                     return Decision("unknown", 0, 0, None)
-        if self.review_source == "model" or self.misses and self.duplicates:
+        if reader is None or self.review_source == "model" or self.misses and self.duplicates:
             return self._handoff(image)
         decision = reader(image, goal=goal, options=options, last_action=self.last_action,
                           screen_log=screen_log, history=tuple(self.frames), hint=self.hint,
@@ -355,7 +355,7 @@ class MenuSession:
             action = decision.gesture()
         else:
             action = _gesture(_VIEW, decision.box, "scroll" if decision.choice == "scroll" else "tap")
-        if action["op"] == "tap":
+        if action["op"] in ("tap", "select_level", "confirm_departure"):
             x, y = action["x"], action["y"]
             # A small changed control can be invisible in a whole-frame average.
             region = np.s_[max(0, y-12):y+12, max(0, x-18):x+18]

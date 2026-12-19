@@ -13,11 +13,11 @@ IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
-PHASES = frozenset(("home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
+PHASES = frozenset(("event_run", "loadout", "home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
                     "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
-ACTIONS = frozenset(("tap", "swipe", "screenshot", "finish", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
+ACTIONS = frozenset(("record_event", "select_level", "confirm_departure", "tap", "swipe", "screenshot", "finish", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
                      "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
                      "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
                      "stage", "depart", "confirm", "results", "teammates", "returned", "observe",

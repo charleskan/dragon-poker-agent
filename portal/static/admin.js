@@ -574,7 +574,7 @@ function advanced(){
     <p>這個角色有 ${number(g.router.verified)} 個已核對步驟。首次遇到新選單時，Worker 會將裁剪後的選單標籤交給 Gemini 全球端點判讀，可能產生費用。每次工作最多呼叫 24 次。</p>
     <p>Worker 會重新核對角色、按鈕和目標關卡。收到操作確認並觀察到預期畫面後，才會將視覺特徵及結果寫入資料庫。</p>
     <b>OpenCV + Poker Engine</b><p>即時出牌和 SP 在 Worker 內處理。Google Play 登入、遊戲更新等舊裝置提示由管理員處理。</p>`)
-  popup('進階工具',`<p>一般同步會自動讀取首頁數值、主卡組、SP 裝備和活動。在無法讀取遊戲時，也可選用以下備用方式。</p>
+  popup('進階工具',`<p>VMOS 同步只更新首頁數值。活動可在刷關頁另行掃描。在無法讀取遊戲時，也可選用以下備用方式。</p>
     <div class="actions">${button('profile-import','匯入角色截圖','upload') }${button('event-import','匯入活動截圖','upload')}</div>
     <div class="divider"></div><b>OpenCV + Poker Engine</b>
     <p>出牌與 SP 在本機判斷，會核對最近 1.35 秒內的連續畫面。活動名稱及體力等文字也在本機讀取。</p>

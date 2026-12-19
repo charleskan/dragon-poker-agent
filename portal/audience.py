@@ -71,7 +71,7 @@ def player_error(request, message):
 def player_job(data):
     # Explicitly select only UI state, never commands, diagnostics or encrypted payloads.
     reply = {k: data[k] for k in (
-        "id", "count", "sp", "started", "done", "sent", "verified", "seconds", "victories",
+        "id", "count", "sp", "deckGroup", "spGroup", "started", "done", "sent", "verified", "seconds", "victories",
         "job", "action", "active", "result", "stopping", "updated", "transferStep",
     ) if k in data}
     target = data.get("target")

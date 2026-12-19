@@ -85,18 +85,22 @@ class V08Route(CloudRoute):
     """Only pre-navigate a verified, owned lobby. Spending stays in the guarded stream."""
 
     screen_log = None
+    loadout = None
 
     def reset(self):
         super().reset()
         self.menu_session = MenuSession()
-        self.selected_event = False
+
+    def agent_menu(self, runs):
+        if runs.in_battle or runs.returning or not runs.home_verified:
+            return False
+        if runs.permit:
+            return bool(self.quest.event or self.loadout)
+        return self.quest.event and (runs.entered_menu or self.menu_session.review_source == "model")
 
     def acknowledge(self, page):
-        if page and self.candidate and self.candidate[2] == page:
-            if page[0] in ("event_list", "collab"):
-                self.selected_event = True
-            elif page[0] == "special":
-                self.selected_event = False
+        if page and self.candidate and self.candidate[2] == page and page[0] in ("difficulty", "depart"):
+            self.menu_session.observed(page[0])
         super().acknowledge(page)
         self.menu_session.progress()
 

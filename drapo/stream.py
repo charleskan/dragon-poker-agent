@@ -373,7 +373,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         require_foreground(phone, screen_log)
 
     def idle_menu():
-        return (screen_log is not None and not runs.permit
+        return (screen_log is not None and (not runs.permit or learning.agent_menu(runs))
                 and not (runs.in_battle or runs.returning or pending or watching)
                 and (runs.home_verified or learning.menu_session.phase == "home")
                 and not stop.is_set() and not finished())
@@ -510,7 +510,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             or time.monotonic() >= menu_step.deadline):
                         menu_step.cancel()
                         menu_step = None
-                    elif not identity.owns(frame.image):
+                    elif not learning.agent_menu(runs) and not identity.owns(frame.image):
                         learning.menu_session.reset()
                         fail('unknown_screen')
                         break
@@ -523,12 +523,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             raise NavigationIncomplete("未能核對遊戲選單，沒有繼續操作。")
                         if result == 'stop':
                             raise NavigationIncomplete("Agent 未找到可繼續的操作，未完成目前目標。")
+                        if result == 'proposal':
+                            from portal.vmos_play_menu import propose
+                            propose(learning, frame, runs, menu_step.decision)
                         if result == 'ready':
                             verify_menu_input()
                             seq = await guarded_input(phone, menu_step.action, frame, before_input=verify_menu_input)
                             learning.last_action = menu_step.decision.choice
-                            if menu_step.decision.choice in ("tap", "back"):
-                                learning.selected_event = False
                             await asyncio.to_thread(learning.menu_session.acknowledge, menu_step.decision)
                             count += 1
                             event(device=phone.name, recovery=menu_step.decision.choice, sent=True)
@@ -609,7 +610,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 answer = 'unknown'
                             if not cancelled_probe() and (
                                     answer == 'unknown' or getattr(answer, 'choice', None) == 'scroll'):
-                                if not idle_menu() or not identity.owns(frame.image):
+                                if not idle_menu() or not learning.agent_menu(runs) and not identity.owns(frame.image):
                                     fail('unknown_screen')
                                     break
                                 # A Jev scroll and a recovered button need the same new evidence.

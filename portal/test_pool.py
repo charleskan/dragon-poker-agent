@@ -60,9 +60,10 @@ class PoolTest(TestCase):
         self.assertEqual(response.json(), {"id": str(t.pk), "saved": True})
         t.refresh_from_db()
 
-    def launch(self, t, action="sync", count=1):
+    def launch(self, t, action="sync", count=1, **selection):
         t.refresh_from_db()
         body = launch_data(t, action, count=count, confirmed=True)
+        body.update(selection)
         response = send(self.client, url(t, "launch"), body)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["job"], send(self.client, url(t, "launch"), body).json()["job"])
@@ -908,7 +909,7 @@ class PoolTest(TestCase):
         self.assertIn(reason, job.detail["message"])
         self.assertTrue(self.t.pool["paused"])
 
-    def test_jev_home_with_disabled_special_keeps_the_verified_phone_and_prior_events(self):
+    def test_agent_scan_timeout_keeps_the_verified_phone_and_prior_events(self):
         from types import SimpleNamespace
         from threading import Event
         from .test_vmos_navigation import Phone, decision, screen
@@ -920,7 +921,7 @@ class PoolTest(TestCase):
 
         def scan(args):
             visit = args.inspect_account
-            visit.guard, visit.sequence, visit.phone = Event(), None, Phone(screen())
+            visit.guard, visit.sequence, visit.phone = Event(), None, Phone(screen(), screen())
             visit.identity = Mock()
             visit.identity.owns.return_value = True
             visit.read = Mock(return_value={})
@@ -935,17 +936,19 @@ class PoolTest(TestCase):
             visit.pause = pause
             with (patch("portal.vmos_visit.time", monotonic=lambda: now),
                   patch("portal.menu_session.recognize", return_value=[]),
-                  patch("portal.vmos_visit.read_menu", side_effect=[decision("home"), decision("wait")])):
+                  patch("portal.vmos_scan.monotonic", side_effect=lambda: now),
+                  patch("portal.vmos_visit.read_menu", return_value=decision("home")),
+                  patch("drapo.vision_agent.recover", return_value=decision("wait"))):
                 result = visit.session()
             self.assertFalse(visit.phone.actions)
             return result
 
         job = self.offline_task("events", scan)
         self.assertEqual(job.result, "incomplete")
-        self.assertIn("特別地下城按鈕仍未就緒，沒有點擊。", job.detail["message"])
+        self.assertIn("活動掃描已達工作時限。", job.detail["message"])
         self.assertEqual(self.t.activities, previous)
         self.assertFalse(self.t.pool["paused"])
-        self.assertEqual(job.screen_incidents.get().decisions[0]["reason"], "timeout")
+        self.assertEqual(job.screen_incidents.latest("pk").decisions[-1]["reason"], "timeout")
 
     def test_clean_menu_failure_ends_only_the_task_and_next_request_reuses_phone(self):
         from .vmos_route import NavigationIncomplete
@@ -1098,6 +1101,14 @@ class PoolTest(TestCase):
                 dispatch._launch(job)
             thread.return_value.start.assert_called_once()
             prepare.assert_called_once()
+
+    def test_both_equipment_groups_survive_initial_link_and_requeue(self):
+        self.launch(self.t, "run", deckGroup=4, spGroup=7)
+        job, rental = self.claim()
+        rental.prepare()
+        self.complete(job, rental)
+        nxt, _ = self.claim()
+        self.assertEqual((nxt.action, nxt.detail["deckGroup"], nxt.detail["spGroup"]), ("run", 4, 7))
 
     def test_initial_run_verifies_first_and_preserves_nonce(self):
         original = self.launch(self.t, "run", 3)

@@ -1,7 +1,6 @@
 """Exercise the streamed VMOS route with synthetic frames and no external services."""
 import asyncio
 from dataclasses import replace
-from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,7 +19,7 @@ from drapo.vision import Board
 from drapo.vision_agent import RecoveryDecision
 from .menus import UnsafeMenu
 from .test_cloud import label
-from .test_event_scan import banner, detail
+from .test_event_scan import banner
 from .test_vmos_navigation import decision
 from .vmos_route import NavigationIncomplete, V08Route
 
@@ -55,14 +54,14 @@ class PlayMenus(SimpleTestCase):
         page = self.probe("special", (256, 956))
         self.assertEqual(page, ("special", dict(op="tap", x=512, y=1912)))
         self.verify.assert_called_once()
-        self.assertIn("event_list", self.jev.call_args.kwargs["options"])
+        self.assertIn("special", self.jev.call_args.kwargs["options"])
         self.assertNotIn("depart", self.jev.call_args.kwargs["options"])
         for _ in range(8):
             self.assertEqual(self.route.match(self.frame), page)
         self.frame.image[940:965, 220:290] = 255
         self.assertIsNone(self.route.match(self.frame))
         self.jev.assert_called_once()
-        self.ocr.assert_called_once()  # One local preflight, shared with validation.
+        self.ocr.assert_not_called()
         self.memory.inspect.assert_not_called()
         self.memory.classify_menu.assert_not_called()
 
@@ -79,7 +78,6 @@ class PlayMenus(SimpleTestCase):
 
     def test_wait_stop_wrong_control_and_unpermitted_departure_never_propose_input(self):
         self.assertIsNone(self.probe("wait"))
-        self.assertIsNone(self.probe("special", (100, 963)))
         self.assertIsNone(self.probe("depart", (410, 668)))
         self.ocr.return_value = [label("竜石を購入", 200, 320)]
         self.assertIsNone(self.probe("stop"))
@@ -87,129 +85,24 @@ class PlayMenus(SimpleTestCase):
         self.memory.acknowledge.assert_called_once_with(None)
         self.memory.learn.assert_not_called()
 
-    def test_event_banner_and_detail_require_the_selected_event(self):
-        with patch("portal.vmos_visit.banner_rows", return_value=self.rows):
-            self.assertIsNone(self.probe("event_list", (270, 482)))
-            self.assertEqual(self.probe("event_list", (270, 674))[0], "event_list")
-            self.select(replace(self.route.quest, jp="別の祭"))
-            self.assertIsNone(self.probe("event_list", (270, 674)))
-        with patch("portal.vmos_visit.banner_rows", return_value=list(banner("別の祭"))):
-            self.route.acknowledge(self.probe("event_list", (270, 674)))
-        page = detail("別の祭")
-        self.frame.image = page.image
-        self.ocr.return_value = page.rows
-        with patch("portal.vmos_visit.detail_rows", return_value=[]):
-            self.assertEqual(self.probe("collab", (270, 360))[0], "collab")
-            page.rows[0]["text"] = "新別の祭"
-            self.assertIsNone(self.probe("collab", (270, 360)))
-
-    def test_resume_on_dated_detail_carries_period_only_after_entrance_ack(self):
-        page = detail("魔法祭")
-        self.frame.image = page.image
-        self.ocr.return_value = [*page.rows, self.rows[1]]
-        with patch("portal.vmos_visit.detail_rows", return_value=[]):
-            with patch("portal.vmos_play_menu.navigation_enabled", return_value=False):
-                self.assertIsNone(self.probe("collab", (270, 360)))
-                self.assertNotIn("scroll", self.jev.call_args.kwargs["options"])
-            entrance = self.probe("collab", (270, 360))
-        self.assertEqual(entrance[0], "collab")
-        self.assertFalse(self.route.selected_event)
-        self.route.acknowledge(entrance)
-        self.assertTrue(self.route.selected_event)
-
     def test_relocated_control_and_normal_stage_are_verified_by_current_labels(self):
         self.ocr.return_value = [label("スペシャル", 328, 731)]
-        self.assertIsNone(self.probe("special", (256, 956)))
         self.assertEqual(self.probe("special", (355, 748)), ("special", dict(op="tap", x=710, y=1496)))
-        self.ocr.return_value.append(label("スペシャル", 108, 255))
-        self.assertIsNone(self.probe("special", (355, 748)))
+        self.ocr.assert_not_called()
         self.select(CATALOGUE["grass"])
         self.ocr.return_value = [label("冒険をはじマローン!", 120, 637), label("STP最大9消費全3戦", 144, 688)]
         self.assertIsNone(self.probe("stage", (322, 276)))
         self.assertEqual(self.probe("stage", (154, 646)), ("stage", dict(op="tap", x=308, y=1292)))
 
-    def test_direct_tier_needs_a_verified_date_and_locks_the_relocated_cost(self):
-        heading = label("魔法祭【初級】", 174, 535, 209)
-        self.ocr.return_value = [heading]
-        self.frame.image[582:602, 177:381, 2] = 230
-        ocr = self.enterContext(patch("portal.vmos_tiers.single_line"))
-        self.assertIsNone(self.probe("difficulty", (276, 548)))
-        ocr.assert_not_called()
-
-        self.ocr.return_value = self.rows
-        banner_page = self.probe("event_list", (270, 674))
-        self.assertEqual(banner_page[0], "event_list")
-        self.route.acknowledge(banner_page)
-        self.runs.commit(banner_page)
-        self.ocr.return_value = [heading]
-        ocr.side_effect = [("STP最大24消費全3戦", .95), ("24", .99)]
-        page = self.probe("difficulty", (276, 548))
-        self.assertEqual(page, ("difficulty", dict(op="tap", x=552, y=1096)))
-        self.assertTrue(self.route.cost_ok(page, self.frame, (24, 80)))
-        self.frame.image[586:598, 261:277] = 255
-        self.assertFalse(self.route.cost_ok(page, self.frame, (24, 80)))
-        self.route.reset()
-        self.assertIsNone(self.probe("difficulty", (276, 548)))
-
-    def test_same_name_and_wrong_date_cannot_replace_the_selected_dungeon(self):
-        self.select(replace(self.route.quest, until=self.route.quest.until + timedelta(days=1)))
-        self.ocr.return_value = self.rows
-        self.assertIsNone(self.probe("event_list", (270, 674)))
-        self.ocr.return_value = [label("魔法祭【初級】", 274, 284), self.rows[1]]
-        with patch("portal.vmos_tiers.read_tier") as price:
-            self.assertIsNone(self.probe("difficulty", (335, 297)))
-        price.assert_not_called()
-
-    def test_current_dated_tier_can_resume_but_overlapping_rows_cannot_borrow_a_price(self):
-        self.ocr.return_value = [self.rows[1], label("魔法祭【初級】", 274, 540)]
-        self.frame.image[587:607, 277:481, 2] = 235
-        reads = [("STP最大24消費全3戦", .95), ("24", .99)]
-        with patch("portal.vmos_tiers.single_line", side_effect=reads * 2):
-            self.assertEqual(self.probe("difficulty", (335, 554))[0], "difficulty")
-            self.ocr.return_value.append(label("魔法祭【上級】", 274, 562))
-            self.assertIsNone(self.probe("difficulty", (335, 554)))
-        self.memory.game.dispute.assert_not_called()
-
-    def test_scroll_is_navigation_only_and_requires_the_target_is_not_visible(self):
-        scroll = Decision("scroll", .98, .99, Box(.22, .13, .78, .86, .98))
-        self.jev.return_value = scroll
-
-        def propose(rows):
-            self.ocr.return_value = rows
-            self.frame.seq += 1
-            return self.route.probe(self.frame, self.runs, False, self.verify, lambda: False)
-
-        self.assertEqual(propose(list(banner("別の祭"))), scroll)
-        self.assertEqual(propose(self.rows), "mismatch")
-        self.route.selected_event = True
-        self.assertEqual(propose([label("魔法祭【上級】", 244, 445)]), scroll)
-        self.assertEqual(propose([label("魔法祭【初級】", 244, 445)]), "mismatch")
-        self.assertFalse(self.runs.permit)
-        self.assertIsNone(self.route.candidate)
-
-    def test_event_confirmation_needs_correct_tier_and_ok(self):
-        self.runs.commit(("difficulty", {}))
-        self.ocr.return_value = [label("魔法祭【上級】", 155, 151), label("キャンセル", 82, 646),
-                                 label("デッキ", 222, 646), label("OK", 384, 646, 48)]
-        self.assertIsNone(self.probe("depart", (410, 656)))
-        self.ocr.return_value[0]["text"] = "魔法祭【初級】"
-        self.assertIsNone(self.probe("depart", (260, 656)))
-        # OCR places OK at (408, 656). The verified Jev target drives the tap.
-        self.assertEqual(self.probe("depart", (417, 663)), ("depart", dict(op="tap", x=834, y=1326)))
-        self.ocr.return_value.append(label("竜石 × 1", 52, 84))
-        self.ocr.return_value.append(label("STP最大24消費", 200, 475))
-        self.assertEqual(self.probe("depart", (417, 663))[0], "depart")
-        self.frame.image[476:493, 231:249] = 220
-        self.assertIsNone(self.route.match(self.frame))
-        self.ocr.return_value[-1]["text"] = "STP最大60消費"
-        self.assertIsNone(self.probe("depart", (417, 663)))
-        self.ocr.return_value[-1]["text"] = "STP最大24消費"
-        self.ocr.return_value.append(label("竜石で回復", 239, 500))
-        self.jev.reset_mock()
-        with self.assertRaises(UnsafeMenu):
-            self.probe("depart", (417, 663))
-        self.jev.assert_called_once()
-        self.assertIsNone(self.route.candidate)
+    def test_event_navigation_uses_agent_instead_of_ocr_and_keeps_goal(self):
+        self.runs.commit(("special", {}))
+        self.frame.number, self.frame.captured = 9, 1.
+        self.assertEqual(self.route.probe(self.frame, self.runs, False, self.verify, lambda: False), "unknown")
+        self.assertEqual(self.route.menu_session.phase, "event_run")
+        self.assertIn("魔法祭", self.route.menu_session.goal)
+        self.assertIn("初級", self.route.menu_session.goal)
+        self.ocr.assert_not_called()
+        self.jev.assert_not_called()
 
     def test_only_funded_unchanged_stage_qualifies(self):
         self.select(CATALOGUE["grass"])
@@ -299,7 +192,8 @@ class PlayMenus(SimpleTestCase):
 
     async def test_rejected_jev_location_yields_navigation_control_without_authorizing_departure(self):
         proposal = self.notice()
-        self.jev.return_value = decision("special", (90, 965))
+        self.select(CATALOGUE["grass"])
+        self.jev.return_value = decision("dungeon", (450, 965))
         with patch("drapo.vision_agent.recover", return_value=proposal) as agent:
             self.assertEqual(await self.run_stream(), 0)
         self.jev.assert_called_once()
@@ -438,24 +332,14 @@ class PlayMenus(SimpleTestCase):
             await self.run_stream()
         self.phone.act.assert_not_called()
 
-    async def test_scroll_two_screens_without_creating_a_departure_permit(self):
-        self.frame.image[360:790:2] = 90
-        self.jev.return_value = Decision("scroll", .98, .99, Box(.22, .13, .78, .86, .98))
-        self.ocr.return_value = list(banner("別の祭"))
-
-        def scroll(action, *, frame, before_input):
-            before_input()
-            self.assertEqual(action["op"], "swipe")
-            self.assertGreater(action["y"], action["y2"])
-            self.frame.image[360:790:2] += 50
-            self.ocr.return_value = list(banner("新しい祭"))
-            return {"seq": frame.seq + 1}
-
-        with patch("portal.vmos_unknown.recover") as recover:
-            await self.run_stream(limit=2, act=scroll)
-        recover.assert_not_called()
-        self.assertEqual(self.phone.act.call_count, 2)
-        self.assertEqual((self.runs.next_step, self.runs.started, self.runs.permit), (0, 0, False))
+    async def test_agent_scroll_never_grants_a_departure_permit(self):
+        self.runs.commit(("special", {}))
+        swipe = RecoveryDecision("swipe", None, None, None, points=(500, 700, 500, 200))
+        with patch("drapo.vision_agent.recover", return_value=swipe):
+            await self.run_stream()
+        self.assertEqual(self.phone.act.call_args.args[0]["op"], "swipe")
+        self.assertFalse(self.runs.permit)
+        self.ocr.assert_not_called()
 
     async def test_cancel_under_input_lock_does_not_acknowledge_or_retry(self):
         proposal = self.notice()
@@ -480,8 +364,40 @@ class PlayMenus(SimpleTestCase):
         self.assertIsNone(self.route.menu_session.pending)
         self.memory.learn.assert_not_called()
 
-    async def test_departure_permit_never_invokes_menu_recovery(self):
+    async def test_public_tier_flows_from_special_through_stamina_and_departure(self):
+        self.select(replace(self.route.quest, jp="新天地 ✨", difficulty="EX+", stp=120, scanned=True))
+        self.jev.return_value = decision("special", (260, 965))
+        self.route.balance = Mock(return_value=(200, 250))
+        self.route.balance_stable = Mock(return_value=True)
+        self.route.loadout = {"deckGroup": 3, "spGroup": 7}
+        proposal = RecoveryDecision("select_level", None, None, None, points=(400, 420), stp=120)
+        confirm = RecoveryDecision("confirm_departure", None, None, None, points=(700, 600))
+        def act(action, *, frame, before_input):
+            before_input()
+            self.frame.image[200:750] += 64
+            return {"seq": frame.seq + 1}
+        with patch("drapo.vision_agent.recover", side_effect=[proposal, confirm]) as agent:
+            await self.run_stream(limit=3, act=act)
+        self.assertEqual([c.kwargs["phase"] for c in agent.call_args_list], ["event_run", "loadout"])
+        self.assertEqual([c.args[0]["x"] for c in self.phone.act.call_args_list], [520, 432, 756])
+        self.route.balance.assert_called()
+        self.assertEqual(self.runs.started, 1)
+
+    async def test_popup_selects_deck_and_sp_separately_before_departure(self):
+        self.route.loadout = {"deckGroup": 3, "spGroup": 7}
         self.runs.commit(("difficulty", {}))
+        first = RecoveryDecision("tap", None, None, None, points=(300, 400))
+        last = RecoveryDecision("confirm_departure", None, None, None, points=(700, 600))
+        with patch("drapo.vision_agent.recover", side_effect=[first, replace(first, points=(400, 500)), last]) as agent:
+            await self.run_stream(limit=3)
+        self.assertIn("main deck group 3", agent.call_args.kwargs["goal"])
+        self.assertIn("SP equipment group 7", agent.call_args.kwargs["goal"])
+        self.assertEqual([c.args[0]["x"] for c in self.phone.act.call_args_list], [324, 432, 756])
+        self.assertEqual(self.runs.started, 1)
+
+    async def test_blank_groups_keep_normal_departure(self):
+        self.select(CATALOGUE["grass"])
+        self.runs.commit(("stage", {}))
         self.jev.return_value = decision("unknown")
         with patch("portal.vmos_unknown.recover") as recover:
             await self.run_stream()

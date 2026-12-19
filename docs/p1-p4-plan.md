@@ -80,11 +80,11 @@ P1 先定義全程共用的紀錄格式，P2 和 P3 從第一個操作起就產�
 
 | 任務 | 主要改動 | 完成條件 |
 | --- | --- | --- |
-| 同步角色及裝備 | [卡組同步](../portal/vmos_inventory.py) 按缺少的資料選下一步，捲動須出現新卡位 | 已確認同一角色、主卡組、SP 裝備並返回首頁。Special 未亮不阻擋同步 |
+| 同步角色及裝備 | 舊版卡組同步（已移除） 按缺少的資料選下一步，捲動須出現新卡位 | 已確認同一角色、主卡組、SP 裝備並返回首頁。Special 未亮不阻擋同步 |
 | 掃活動 | [掃描](../portal/vmos_scan.py) 解除清單、詳情、難度固定順序，按活動名稱和期限追蹤，動態尋找入口 | 核實可讀的活動、期限、難度、鎖定狀態及 STP，確認返回首頁。掃描不選關、不出發，部分成功保留已核實資料 |
 | 刷指定關卡 | [普通關](../portal/vmos_route.py)及[活動關](../portal/vmos_play_menu.py)共用目標判斷，保留 [Journey](../drapo/semantic.py) 的單次出發授權 | 核對角色、關卡、難度、期限、費用和餘額。確認出發、戰鬥、結算並返回選單後才計一輪，達指定輪數即停 |
 
-**位置改動也要改驗證器。** [活動資料讀取](../drapo/registration.py)、[難度讀取](../portal/vmos_tiers.py)和[選單核對](../portal/menus.py)仍有固定列距或區域限制。以新畫面中的文字、按鈕及同列數值重新建立關聯，使用不同幀核實。缺少活動詳情頁時要有等效的名稱、期限和難度證據。資料衝突時標為待核實，禁止用舊列號、另一行的價格或模型猜測補值。
+**位置改動也要改驗證器。** [活動資料讀取](../drapo/registration.py)、舊版難度讀取（已移除）和[選單核對](../portal/menus.py)仍有固定列距或區域限制。以新畫面中的文字、按鈕及同列數值重新建立關聯，使用不同幀核實。缺少活動詳情頁時要有等效的名稱、期限和難度證據。資料衝突時標為待核實，禁止用舊列號、另一行的價格或模型猜測補值。
 
 **驗收**用同一份任務回放原版、入口移位、加一層分類、直接到難度頁、換期重排及已在目標頁。再測同名不同期限、難度鎖定、STP 改價、餘額不足、取消、斷線及兩輪上限。不得選錯活動、跳過費用核對或多算一輪。
 
@@ -106,7 +106,7 @@ P1 先定義全程共用的紀錄格式，P2 和 P3 從第一個操作起就產�
 | --- | --- |
 | P1 | [Jev 請求](../tests/test_jev.py)、[選單判斷](../portal/test_jev_menu.py)、[雙幀觀察](../portal/test_vmos_observer.py)、[MCP 診斷](../portal/test_mcp_diagnostics.py) |
 | P2 | [模型介面](../tests/test_vision_agent.py)、[同步復原](../portal/test_visit_unknown.py)、[普通關復原](../portal/test_vmos_route_unknown.py)、[敏感畫面](../portal/test_vmos_unknown.py) |
-| P3 | [選單導航](../portal/test_vmos_navigation.py)、[活動掃描](../portal/test_vmos_scan.py)、[難度及費用](../portal/test_vmos_tiers.py)、[串流選單](../portal/test_vmos_play_menu.py) |
+| P3 | [選單導航](../portal/test_vmos_navigation.py)、[活動掃描](../portal/test_vmos_scan.py)、[難度及費用](../portal/test_stage_observation.py)、[串流選單](../portal/test_vmos_play_menu.py) |
 | P4 | [角色經驗](../portal/test_visual_experience.py)、[遊戲知識](../portal/test_game_memory.py)、[關卡觀察](../portal/test_stage_observation.py) |
 
 1. 每階段各自提交及回歸。P3 依同步、活動掃描、刷關拆開驗收。先用模擬手機、可控時鐘及遮罩樣本執行，涵蓋 `tests/`、`portal/`、`scripts/` 和現有 CI。保存任務結果、操作次數、誤按及重送次數、模型請求數、耗時和費用供各階段比較。未提供費用時標為未知。

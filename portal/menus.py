@@ -227,28 +227,21 @@ class Labels:
         return [r for r in self.clear if 106 <= r["y"] <= 1060 and
                 (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
 
-    def stage(self, quest, on_cost_change=None, *, tier_reader=None):
+    def stage(self, quest, on_cost_change=None):
         """Use the current title to locate its price. A scanned row is never a VMOS locator."""
         matches = self.stage_headings(quest)
         if len(matches) != 1:
             return None
         row = matches[0]
-        if quest.event and tier_reader:
-            price = tier_reader(self, row)
-            if not price:
-                return None
-            observed = price["cost"]
-            boxes = (label_box(price), price["digits"])
-        else:
-            if quest.event and abs(row["y"] - (264 + quest.row * 115 + self.tier_offset)) > 9:
-                return None
-            line = sorted((r for r in self.clear if r["x"] >= row["x"] - 12
-                           and abs(r["y"] - row["y"] - 52) <= 8), key=lambda r: r["x"])
-            match = re.fullmatch(r"STP最大([1-9][0-9]?)消費全3戦", "".join(r["text"] for r in line), re.I)
-            if not match:
-                return None
-            observed = int(match[1])
-            boxes = tuple(label_box(r) for r in line)
+        if quest.event and abs(row["y"] - (264 + quest.row * 115 + self.tier_offset)) > 9:
+            return None
+        line = sorted((r for r in self.clear if r["x"] >= row["x"] - 12
+                       and abs(r["y"] - row["y"] - 52) <= 8), key=lambda r: r["x"])
+        match = re.fullmatch(r"STP最大([1-9][0-9]?)消費全3戦", "".join(r["text"] for r in line), re.I)
+        if not match:
+            return None
+        observed = int(match[1])
+        boxes = tuple(label_box(r) for r in line)
         if observed != quest.stp:
             if on_cost_change:
                 on_cost_change(observed)

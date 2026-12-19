@@ -1,17 +1,15 @@
-"""Jev proposes one VMOS menu control. Only the stream can commit a gesture."""
+"""Jev and Gemini propose VMOS controls. The stream commits each input."""
 from dataclasses import replace
-from datetime import datetime, timezone
 import re
 from time import monotonic
 
 import cv2 as cv
 
 from drapo.device import PACKAGE
-from drapo.discovery import listing
 from drapo.jev_prompts import _CONDITIONS
-from drapo.registration import JST, title
+from drapo.registration import JST
 from .cloud_vision import scene
-from .menu_session import menu_rows, navigation_enabled
+from .menu_session import NavigationIncomplete, menu_rows
 from .menus import OK, Labels, Menu, UnsafeMenu, label_box, normalize
 from .visual_memory import Evidence, embedding, scope_for
 
@@ -31,23 +29,12 @@ def _options(quest, runs):
     if quest.event:
         choices["special"] = ("Game lobby with an enabled Special dungeon button.",
                               "The Special Dungeon button. Wait while grey or loading.")
-        if runs.home_verified:
-            until = quest.until.astimezone(JST).strftime("%m/%d %H:%M")
-            choices["event_list"] = (f"Event list with 「{quest.jp}」 ending {until} fully visible.",
-                                     f"The active dungeon banner for 「{quest.jp}」 ending {until}.")
-            choices["collab"] = (f"Event details for 「{quest.jp}」.", "The red ダンジョンへ entrance.")
-            if not runs.returning and navigation_enabled():
-                choices["scroll"] = (
-                    f"Event list without 「{quest.jp}」 ending {until}, or its tier list without {quest.difficulty}. "
-                    "The desired row is below the viewport and more entries follow.",
-                    "Only the scrolling viewport of the event or tier list.",
-                )
     else:
         choices["dungeon"] = _CONDITIONS["dungeon"]
         if runs.home_verified:
             choices["everyone"] = _CONDITIONS["everyone"]
             choices["area"] = _CONDITIONS["area"]
-    if runs.home_verified:
+    if runs.home_verified and not quest.event:
         choices[quest.steps[-2]] = (f"The unlocked {target} row at {quest.stp} STP is fully visible.",
                                     f"The title of the unlocked {target} row, expected cost {quest.stp} STP.")
     return choices
@@ -59,14 +46,20 @@ def _contains(region, target):
 
 
 _CONTROLS = {
-    "special": r"スペシャル(?:ダンジョン)?|スペダン|Special",
     "dungeon": r"(?:ノーマル|通常)?ダンジョン|ノーマル",
     "everyone": r"みんなと冒険開始!?",
     "area": r"旅立ちエリア",
 }
 
 
+def _around(target):
+    x, y = target
+    return (min(max(x-60, 0), 420), min(max(y-30, 96), 1090), 120, 60)
+
+
 def _navigation(name, target, quest, owned, rows):
+    if name == "special":
+        return Menu("home", name, target, (_around(target),), ("event_list",), quest.key, owned)
     # These regions constrain the proposal and are rechecked on fresh frames.
     # They cannot independently identify a screen or create a candidate.
     if name in ("results", "teammates"):
@@ -75,7 +68,7 @@ def _navigation(name, target, quest, owned, rows):
         action = "next"
     else:
         region = {
-            "special": (175, 902, 193, 95), "dungeon": (4, 902, 167, 95),
+            "dungeon": (4, 902, 167, 95),
             "everyone": (72, 253, 396, 104), "area": (264, max(240, min(target[1]-40, 1000)), 265, 80),
         }[name]
         # A moved button needs a unique local label at its current location.
@@ -93,52 +86,9 @@ def _navigation(name, target, quest, owned, rows):
         return Menu(name, action, target, (region,), expected, quest.key, owned)
 
 
-def _scroll(route, image, rows, decision):
-    """Scrolling must not count as picking an event or selecting a difficulty."""
-    from .vmos_tiers import scroll_region
-    from .vmos_visit import _event_labels
-
-    quest = route.quest
-    labels = _event_labels(image, rows, "event_list")
-    events = listing(labels.clear, datetime.now(timezone.utc))
-    if events and not any(title(r) for r in labels.clear):
-        if any(e["title"] == quest.jp and e["until"] == quest.until.isoformat() for e in events):
-            return "mismatch"
-        cue = "event_list"
-    else:
-        cue = "difficulty"
-        labels = _event_labels(image, rows, cue)
-        if (not labels.event_page(cue, quest.jp) or not labels.period_matches(quest, route.selected_event)
-                or any(title(r) == (quest.jp, quest.difficulty) for r in labels.clear)):
-            return "mismatch"
-    if not scroll_region(cue, labels.clear, decision.box):
-        return "mismatch"
-    route.menu_session.phase = cue
-    route.menu_session.observed(cue)
-    return decision
-
-
 def _selected_menu(route, image, rows, name, target, cancelled):
-    """Check the requested event, tier and charge independently of the prediction."""
-    from .vmos_tiers import open_tiers, read_tier
-
     quest = route.quest
-    if name in ("collab", "difficulty") and not route.selected_event and not navigation_enabled():
-        return None
-    if name in ("event_list", "collab"):
-        from .vmos_visit import _event_labels
-
-        labels = _event_labels(image, rows, name)
-        if name == "collab" and not labels.period_matches(quest, route.selected_event):
-            return None
-        menu = labels.event(quest.jp, quest.until.isoformat(), quest.key)
-        if menu and menu.cue == name and _contains(menu.boxes[0 if name == "event_list" else 1], target):
-            return replace(menu, target=target)
-        return None
-
     labels = Labels(image, rows)
-    if name == "difficulty" and not labels.period_matches(quest, route.selected_event):
-        return None
     if name == "depart":
         menu = labels.departure(quest)
         if (menu and _contains(OK, target)
@@ -147,31 +97,64 @@ def _selected_menu(route, image, rows, name, target, cancelled):
         return None
 
     def dispute(observed):
-        from .vmos_route import NavigationIncomplete
-
         game = getattr(route.memory, "game", None)
         if game is not None and not quest.expired() and not cancelled():
             game.dispute(quest, observed)
         raise NavigationIncomplete("關卡體力消耗與記錄不符，沒有出發。")
-
-    def tier_price(page, heading):
-        # Only the selected row is priced. Apply the same ambiguity rules as
-        # discovery, excluding every price read from the full-screen OCR.
-        price = read_tier(page.image, heading)
-        if price:
-            evidence = [r for r in page.clear if title(r)] + [price]
-            tiers = open_tiers(evidence, {"title": quest.jp, "until": quest.until.isoformat()})
-            if any(t["level"] == quest.difficulty for t in tiers):
-                return price
 
     if not labels.stage_headings(quest) and any(r["text"].startswith("STP最大") for r in labels.clear):
         gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
         contrast = cv.createCLAHE(clipLimit=2).apply(gray)
         rows = menu_rows(cv.cvtColor(contrast, cv.COLOR_GRAY2BGR))
         labels = Labels(image, rows)
-    menu = labels.stage(quest, dispute, tier_reader=tier_price)
+    menu = labels.stage(quest, dispute)
     if menu and _contains(menu.boxes[0], target):
         return replace(menu, target=target)
+
+
+def _agent(route, frame, runs, image):
+    quest = route.quest
+    phase = "loadout" if runs.permit else "event_run"
+    goal = f"Selected dungeon {quest.jp!r}, difficulty {quest.difficulty!r}, {quest.stp} STP. "
+    if quest.event:
+        goal += f"Event ends {quest.until.astimezone(JST).isoformat()}. "
+    if runs.permit:
+        groups = route.loadout or {}
+        goal += (f"On the departure popup use main deck group {groups.get('deckGroup', 'unchanged')} "
+                 f"and SP equipment group {groups.get('spGroup', 'unchanged')}. "
+                 "Use the group selectors as needed, never edit individual cards or skills. "
+                 "Once the target and requested groups match, call confirm_departure on its OK. "
+                 "If unavailable, stop. Do not tap OK directly.")
+    else:
+        goal += ("Find this event and difficulty. Call select_level with the unlocked row's position "
+                 "and actual displayed STP. Never tap a difficulty directly. Stop if locked or unavailable.")
+    session = route.menu_session
+    decision = session.read(image, goal=goal, options={}, seq=getattr(frame, "number", frame.seq),
+                            at=frame.captured, phase=phase, rows=[], reader=None, memory=route.memory,
+                            screen_log=route.screen_log, deadline=getattr(route, "menu_deadline", None))
+    return decision.choice
+
+
+def propose(route, frame, runs, decision):
+    """Pass the agent's selection to the same stream transaction as any other stage or departure."""
+    quest = route.quest
+    stage = decision.choice == "select_level"
+    name = quest.steps[-2] if stage else "depart"
+    if not route.agent_menu(runs) or stage == runs.permit or not runs.allowed((name, {})) or quest.expired():
+        return
+    if stage and decision.stp != quest.stp:
+        if route.memory.game:
+            route.memory.game.dispute(quest, decision.stp)
+        raise NavigationIncomplete("關卡體力消耗與記錄不符，沒有出發。")
+    action = decision.gesture()
+    x, y = action["x"], action["y"]
+    menu = Menu(name, "depart" if stage else "confirm", (x, y), (_around((x, y)),),
+                ("depart",) if stage else ("hand",), quest.key, owns=False)
+    image = normalize(frame.image)
+    crops = menu.crops(image)
+    proof = Evidence(scope_for(route.identity, quest.key), name, menu.action, menu.expected,
+                     embedding(crops), quest.until)
+    route.candidate = menu, crops, (name, menu.tap(frame)), proof, monotonic(), scene(image)
 
 
 def probe(route, frame, runs, victory, verify, cancelled):
@@ -182,6 +165,11 @@ def probe(route, frame, runs, victory, verify, cancelled):
             or not route.identity or cancelled() or runs.in_battle and not victory):
         return
     image = normalize(frame.image)
+    if route.agent_menu(runs):
+        verify()
+        if not cancelled():
+            return _agent(route, frame, runs, image)
+        return
     owned = route.identity.owns(image)
     options = _options(route.quest, runs)
     if not owned:
@@ -203,7 +191,7 @@ def probe(route, frame, runs, victory, verify, cancelled):
         goal = (f"Find the list showing 「{quest.jp}」 {quest.difficulty}, {quest.stp} STP. "
                 "Finish with the row visible. Do not select a stage or depart.")
     query = dict(goal=goal, options=options, last_action=route.last_action, screen_log=route.screen_log)
-    rows = menu_rows(image)
+    rows = [] if quest.event else menu_rows(image)
     if cancelled():
         return
     active_menu = owned and not (runs.in_battle or runs.permit or runs.returning)
@@ -220,12 +208,10 @@ def probe(route, frame, runs, victory, verify, cancelled):
         raise UnsafeMenu("遊戲選單需要持有人核對，沒有操作。")
     if cancelled() or name not in options:
         return name
-    if name == "scroll":
-        return _scroll(route, image, rows, decision) if not quest.expired() else "mismatch"
     if not route.open_for(name) or not runs.allowed((name, {})):
         return
     target = point(decision)
-    if name in ("stage", "difficulty", "depart", "event_list", "collab"):
+    if name in ("stage", "depart"):
         menu = _selected_menu(route, image, rows, name, target, cancelled)
     else:
         menu = _navigation(name, target, quest, owned, rows)

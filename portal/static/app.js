@@ -16,7 +16,7 @@ const groups={accounts:['帳號','grid'],farm:['刷關','run'],overview:['角色
 const sources={device:'遊戲同步',record:'遊戲紀錄',import:'截圖辨認',manual:'手動紀錄'}
 const actions={credentials:'保存引繼資料',preview:'試跑',run:'刷關',sync:'同步遊戲',refresh:'狀態更新',link:'角色綁定',events:'掃描活動'}
 const results={success:'完成',error:'失敗',incomplete:'未完成',stopped:'已停止',running:'執行中',pending:'準備中'}
-const phases={saved:'已保存',queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',navigate:'選擇關卡',battle:'戰鬥中',
+const phases={saved:'已保存',queued:'已排隊',waiting:'等候空位',migrating:'換機續跑',paused:'已暫停管理',check:'準備中',login:'登入遊戲',download:'下載資源',inventory:'讀取卡組',events:'掃描活動',navigate:'選擇關卡',battle:'戰鬥中',
   results:'結算中',returned:'回到選單',preview:'檢查路線',role:'核對角色名牌',transfer:'遊戲引繼',discover:'掃描活動'}
 const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:null,cloud:false,updateRequired:false,tab:null,choice:null,filter:'normal',invite:'',logFilter:'all'}
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
@@ -189,8 +189,8 @@ function setDetail(g,opts={}){
   if(!prefs.id)prefs.id=g.catalogue.find(q=>!q.event&&!q.unlock&&!ended(q))?.id||null
   if(switched||!store.choice||!opts.keep||!entry(store.choice.id)||ended(chosen()))store.choice=prefs
   if(g.active&&['run','preview'].includes(g.active.action)&&entry(g.active.id)){
-    const {id,count,sp}=g.active
-    store.choice={id,count,sp}
+    const {id,count,sp,deckGroup,spGroup}=g.active
+    store.choice={id,count,sp,deckGroup,spGroup}
   }
   if(opts.stage&&entry(opts.stage))store.choice.id=opts.stage
   store.choice.count=Math.min(g.limit,Math.max(1,store.choice.count||1))
@@ -912,7 +912,7 @@ function updatePrefs(){
   const g=current()
   const warning=$('#warning')
   if(warning)warning.innerHTML=countPrompt(chosen())
-  const changed=['count','sp','id'].some(k=>g.prefs[k]!==store.choice[k])
+  const changed=['count','sp','id','deckGroup','spGroup'].some(k=>g.prefs[k]!==store.choice[k])
   const save=$('[data-act="prefs"]'),restore=$('[data-act="restore"]')
   if(save)save.disabled=!changed
   if(restore)restore.hidden=!changed
@@ -1050,7 +1050,7 @@ async function handle(b){
       g.prefs=data.prefs
       g.revision=data.revision
       updatePrefs()
-      showToast('已儲存 '+g.character+' 的關卡、輪數和 SP 策略。')
+      showToast('已儲存 '+g.character+' 的刷關設定。')
       return
     }
     case 'restore':setDetail(g);return paintStages()
@@ -1128,6 +1128,12 @@ document.addEventListener('change',ev=>{
   }else if(isAdmin())adminChange(el)
 })
 document.addEventListener('input',ev=>{
+  if(['deckGroup','spGroup'].includes(ev.target.id)){
+    const el=ev.target
+    if(el.value==='')delete store.choice[el.id]
+    else store.choice[el.id]=el.valueAsNumber
+    updatePrefs()
+  }
   if(ev.target.id==='runs')setCount(Number(ev.target.value),true)
 })
 document.addEventListener('focusout',ev=>{

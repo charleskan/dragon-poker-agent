@@ -200,11 +200,15 @@ function stageGrid(){
     ${g.canOperate&&g.linked?button('events','掃描活動','refresh','text-btn',taskAttrs(g)):''}</div>
     <div class="event-list">${rows.map(row=>{
       const done=ended(row),ok=row.items.some(q=>!q.unlock&&!ended(q))
-      const tag=done?'已截止':ok?'開放中':'待核對'
+      const report=scan.observations?.find(x=>x.title===row.title&&x.until===row.until)
+      const shared=q=>usesVmos(g)&&!scan.keys?.includes(q.id)
+      const tag=done?'已截止':ok?row.items.every(shared)?'共用活動':'開放中':'待核對'
       return `<article class="mission">
         <div class="mission-head">${emblem()}<div class="col"><h3>${e(row.title)}</h3><small>${row.until?date(row.until)+' 截止':'時限未確認'}</small></div>${badge(tag,ok?'mint':done?'':'amber')}</div>
         ${row.items.length?`<div class="difficulties">${row.items.map(q=>`<button type="button" class="difficulty" data-act="stage" data-id="${e(q.id)}" aria-pressed="${store.choice.id===q.id}" ${dis(q.unlock||done||ended(q))}>
-          <b>${e(q.level)}</b><small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+number(q.stp)+' STP'}</small></button>`).join('')}</div>`:''}
+          <b>${e(q.level)}</b>${shared(q)?'<small>解鎖狀態待確認</small>':''}<small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+number(q.stp)+' STP'}</small></button>`).join('')}</div>`:''}
+        ${(report?.levels||[]).filter(t=>t.access!=='open'||!t.stp).map(t=>
+          `<p class="fine">${e(t.name)} · ${t.access==='locked'?'未解鎖':'待確認'}${t.stp?' · '+number(t.stp)+' STP':''}</p>`).join('')}
         ${row.locked?.length?`<div class="gates">${ico('lock',14)}<span>未解鎖</span>${row.locked.map(n=>`<span>★ ${number(n)}</span>`).join('')}</div>`:''}
         ${!ok&&!done?'<p class="fine">尚未確認可用難度，請稍後重新掃描。</p>':''}
       </article>`
@@ -268,7 +272,7 @@ function choicePanel(){
       ${store.filter==='event'?button('category','回到普通關卡','back','wide',pick('value','normal')):''}
       </div>`
   const locked=!g.canOperate||g.active
-  const changed=['id','sp','count'].some(k=>c[k]!==g.prefs[k])
+  const changed=['id','sp','count','deckGroup','spGroup'].some(k=>c[k]!==g.prefs[k])
   const saved=entry(g.prefs.id)
   const skill=g.strategies.find(s=>s.id===c.sp)
   return `${questBanner(q)}
@@ -284,6 +288,8 @@ function choicePanel(){
         </div>
         ${!locked&&g.limit>1?`<div class="presets">${presets(g)}</div>`:''}
       </div>
+      ${usesVmos(g)?`<div class="inputgrid">${[['deckGroup','主卡組編號'],['spGroup','SP 裝備組別']].map(([id,label])=>
+        `<label>${label}<input id="${id}" type="number" min="1" step="1" inputmode="numeric" placeholder="沿用目前設定" value="${e(c[id]??'')}" ${dis(locked)}></label>`).join('')}</div>`:''}
       <div class="strategy">
         <label for="strategy">SP 策略</label>
         <select id="strategy" ${dis(locked)}>${g.strategies.map(s=>`<option value="${e(s.id)}" ${sel(s.id,c.sp)} ${dis(!s.enabled)}>${e(s.label)}${s.enabled?'':' · 未解鎖'}</option>`).join('')}</select>
@@ -299,7 +305,7 @@ function choicePanel(){
 function syncStatus(g){
   const last=g.history.find(item=>item.action==='sync')
   if(!last||last.result==='success'||g.active)return ''
-  if(['stp','stones','deck','sp'].every(k=>Date.parse(g.profile[k]?.at)>=Date.parse(last.started)))return ''
+  if((usesVmos(g)?['stp','stones']:['stp','stones','deck','sp']).every(k=>Date.parse(g.profile[k]?.at)>=Date.parse(last.started)))return ''
   return `<div class="banner snapshot" role="status">${ico('info',17)}<span>上次同步未完成，顯示先前的紀錄。</span>
     ${button('log','查看詳情','next','text-btn',pick('job',last.job))}</div>`
 }
@@ -359,7 +365,7 @@ function deck(){
   const review=slots?.filter(c=>c.review).length||0
   const policy=store.choice.sp
   const tools=(store.cloud?button('sources','資料來源','clock'):'')+equipmentActions()
-  return `${header('主卡組與 SP',g.character+' · 已裝備的遊戲資料',tools)}
+  return `${header('主卡組與 SP',g.character+(usesVmos(g)?' · 歷史紀錄，出發組別請到刷關頁設定':' · 已裝備的遊戲資料'),tools)}
   <div class="loadout-grid"><section class="panel">
     ${cardHead('主卡組'+(slots?' '+value('deck').index:''),badge(slots?slots.filter(i=>i.name).length+' / 13 張'+(review?' · '+review+' 待覆核':''):'待更新',review?'amber':''))}
     ${slots?`<div class="cardsgrid">${names.map((name,index)=>{

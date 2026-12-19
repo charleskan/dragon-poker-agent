@@ -25,7 +25,7 @@ from .vmos_observer import _ACTIONS
 LIMIT = 128
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
-_SHARED_PHASES = {"home", "menu", "return_home", "event_list", "collab", "difficulty"}
+_SHARED_PHASES = {"event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
 # A hard ceiling on distinct, billable classifications within one session.
 MAX_REQUESTS = 24
 PAGES = {
@@ -48,7 +48,7 @@ PAGES = {
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
 _MENU_ACTIONS = _ACTIONS | GESTURES.keys() | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
-_DESTINATIONS = frozenset(("home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
+_DESTINATIONS = frozenset(("depart", "home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
                            "areas", "stage", "menu", "category", "notice", "download", "results", "teammates"))
 
 

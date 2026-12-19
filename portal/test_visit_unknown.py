@@ -64,17 +64,14 @@ class VisitUnknown(SimpleTestCase):
         self.recover.assert_not_called()
         self.assertFalse(v.phone.actions)
 
-    def test_wait_needs_fresh_special_target(self):
-        self.read.side_effect = [HOME, UNKNOWN, UNKNOWN, decision("special", (314, 949))]
+    def test_scan_gets_its_own_history_after_a_home_recovery(self):
+        self.read.side_effect = [UNKNOWN, UNKNOWN, HOME]
         self.v.login()
-        self.v.open_special()
-        self.recover.assert_called_once()
-        frames, = self.recover.call_args.args
-        self.assertEqual([f.seq for f in frames], [1, 2])
-        self.assertNotIn("options", self.recover.call_args.kwargs)
-        self.assertEqual(self.recover.call_args.kwargs["phase"], "home")
-        self.assertEqual(self.v.phone.actions, [(4, dict(op="tap", x=628, y=1898))])
-        self.v.memory.record.assert_not_called()
+        self.v.scan()
+        self.assertEqual(self.recover.call_count, 2)
+        self.assertEqual([[f.seq for f in c.args[0]] for c in self.recover.call_args_list], [[1, 2], [4]])
+        self.assertEqual(self.recover.call_args.kwargs["phase"], "events")
+        self.assertFalse(self.v.phone.actions)
 
     def test_unresolved_step_never_retries_the_same_request(self):
         self.read.return_value = UNKNOWN
@@ -84,15 +81,6 @@ class VisitUnknown(SimpleTestCase):
             self.v.login()
         self.recover.assert_called_once()
         self.assertFalse(self.v.phone.actions)
-
-    def test_each_verified_step_has_a_separate_recovery_budget(self):
-        v = visit(*(screen(banner=x) for x in (20, 40, 60, 80, 100, 100)))
-        self.read.side_effect = [UNKNOWN, UNKNOWN, HOME, UNKNOWN, UNKNOWN, decision("special", (288, 960))]
-        v.login()
-        v.open_special()
-        self.assertEqual(self.recover.call_count, 2)
-        self.assertEqual([[f.seq for f in c.args[0]] for c in self.recover.call_args_list], [[1, 2], [3, 4]])
-        self.assertEqual(v.phone.actions, [(6, dict(op="tap", x=576, y=1920))])
 
     def test_provider_timeout_is_not_a_click_or_credential_risk(self):
         self.read.return_value = UNKNOWN

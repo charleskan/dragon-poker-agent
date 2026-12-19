@@ -1,254 +1,116 @@
-"""Read the current Special catalogue. A scan can never select a tier or depart."""
-from dataclasses import dataclass
+"""The navigation agent records what it sees while exploring Special."""
 from datetime import datetime, timezone
+import json
 from time import monotonic
 
-from drapo.device import Frame
-from drapo.discovery import ENTRANCE, candidate, detail_controls, listing, locked, snapshot
-from drapo.jev_screen import _still
-from drapo.registration import DATE, Unrecognized, active_period, recognize, title
+from drapo.discovery import snapshot
+from drapo.registration import Unrecognized
 from .cloud_vision import event_key
-from .jev_menu import point
-from .menu_session import navigation_enabled
-from .vmos_tiers import open_tiers, scroll_region
+from .menu_session import device_action
 
 
-_PAGES = {
-    "event_list": "The Special dungeon event list with visible event banners.",
-    "collab": "The selected event's detail page.",
-    "difficulty": "The selected dungeon's list of difficulty levels.",
-}
-_PARTIAL = "部分活動的難度仍待核對。"
-_HOME = "the ホーム button in the bottom navigation bar"
+_GOAL = (
+    "Explore the Special event catalogue. Navigate freely, scroll for more and inspect each event's "
+    "difficulty list. Never select a level or depart. Use record_event for each event visible, then "
+    "append visible levels to that same title and end time as you explore. Read exact game titles, "
+    "difficulty names, STP cost and whether this account can enter. Use null for unreadable data. "
+    "Record only game catalogue data, never player text. Dates are Japan time. "
+    "Do not repeat saved observations. When exploration is complete return home and finish."
+)
 
 
-def _key(item):
-    return item["title"], item["until"]
+def record(catalogue, report):
+    title = report["title"].strip()
+    until = report["until"]
+    if until:
+        end = datetime.fromisoformat(until)
+        if end.tzinfo is None:
+            raise ValueError
+        if end <= datetime.now(timezone.utc):
+            return
+        until = end.astimezone(timezone.utc).isoformat()
+    matches = [key for key in catalogue if key[0] == title]
+    if not until and len(matches) == 1:
+        until = matches[0][1]
+    if until and (title, None) in catalogue:
+        catalogue[title, until] = catalogue.pop((title, None))
+    levels = catalogue.setdefault((title, until), {})
+    for entry in report["levels"]:
+        name = entry["name"].strip()
+        levels[name] = dict(name=name, stp=entry["stp"], access=entry["access"])
 
 
-@dataclass
-class _Page:
-    frame: Frame
-    cue: str
-    rows: list
-    banners: tuple = ()
-    entrance: dict | None = None
-
-    def contents(self):
-        """Overlapping scrolls or reordering do not create new events or tiers."""
-        if self.cue == "event_list":
-            return frozenset(map(_key, self.banners))
-        return frozenset(t for row in self.rows if (t := title(row))) | set(locked(self.rows))
-
-
-def _read(frame, raw, item):
-    from .vmos_visit import _event_labels
-
-    now = datetime.now(timezone.utc)
-    if item is None:
-        rows = _event_labels(frame.image, raw, "event_list").clear
-        banners = listing(rows, now)
-        return _Page(frame, "event_list" if banners else "", rows, tuple(banners))
-
-    # A dated banner may lead straight to the tier list. Never substitute a
-    # similarly named dungeon or a different edition of this event.
-    if (datetime.fromisoformat(item["until"]) <= now or
-            any(active_period(r["text"], now).isoformat() != item["until"]
-                for r in raw if r["confidence"] >= .5 and DATE.search(r["text"]))):
-        raise Unrecognized("活動日期已變更或已截止。")
-    detail = _event_labels(frame.image, raw, "collab")
-    if any(ENTRANCE.fullmatch(r["text"]) for r in detail.clear):
-        _, button = detail_controls(frame.image, detail.clear, item["title"])
-        return _Page(frame, "collab", detail.clear, entrance=button)
-    tiers = _event_labels(frame.image, raw, "difficulty")
-    if tiers.event_page("difficulty", item["title"]):
-        return _Page(frame, "difficulty", tiers.clear)
-    if detail.event_page("collab", item["title"]):
-        return _Page(frame, "difficulty" if locked(tiers.clear) else "collab", tiers.clear)
-    return _Page(frame, "", tiers.clear)
-
-
-def _options(page, target, more):
-    if not page.cue:
-        return {}
-    description = _PAGES[page.cue]
-    choices = {}
-    if more and navigation_enabled() and page.cue in ("event_list", "difficulty"):
-        choices["scroll"] = (description + " More rows are visible below the fold or a scrollbar indicates more.",
-                             "the scrollable viewport of this list, excluding the fixed navigation bars")
-        description += " The list ends here, with no evidence of more rows below."
-    if target:
-        label = f"the event banner directly above the date at {round(target['y']/12)}% screen height"
-        choices["collab"] = (description, label)
-    elif page.entrance:
-        choices["difficulty"] = (description, "the red ダンジョンへ entrance")
-    else:
-        choices["home"] = (description, _HOME)
-    return choices
-
-
-def _next(visit, item, catalogue, discovering, seen):
-    deadline = visit.navigation_deadline
-    while monotonic() < deadline:
-        frame = visit.capture()
-        # Interpret the catalogue only after the agent yields. Intermediate
-        # pages can legitimately contain unrelated event names and dates.
-        agent = visit.menu_session.review_source == "model"
-        raw = None if agent else recognize(frame.image)
-        page = _Page(frame, "", []) if agent else _read(frame, raw, item)
-        if page.cue:
-            visit.scan_stage = page.cue
-        if page.cue == "collab" and visit.last_action == "difficulty":
-            # The previous entrance press was acknowledged. Never repeat it.
-            visit.pause(1)
-            continue
-        if page.cue == "difficulty" and not navigation_enabled() and visit.last_action != "difficulty":
-            raise Unrecognized("未能核對活動詳情頁。")
-
-        target = next((b for b in page.banners if candidate(page.banners, b) and
-                       (discovering or _key(b) in catalogue and catalogue[_key(b)]["status"] == "pending")), None)
-        more = bool(page.contents() - seen) and (discovering or target is None)
-        options = _options(page, target, more)
-        goal = ("Reach the selected event's difficulty list." if item else "Reach the dated Special event list.")
-        decision = visit.menu(frame, phase=visit.scan_stage, rows=raw, options=options, event=item or target,
-                              goal=goal + " Finish when visible. Never select a level or depart.")
-        if decision.choice == "wait":
-            visit.pause(min(1 + visit.menu_session.duplicates // 3, 3))
-            continue
-        if not page.cue or decision.choice not in options:
-            raise Unrecognized("未能核對活動選單或首頁按鈕。")
-
-        # Re-read the same page after the response. Only this new frame can
-        # authorize the gesture. Its prices also supply an independent reading.
-        fresh = visit.capture()
-        visit._check_menu(fresh)
-        verified = _read(fresh, recognize(fresh.image), item)
-        if (monotonic() >= deadline or monotonic() - frame.captured > visit.menu_max_age or
-                verified.cue != page.cue or verified.contents() != page.contents() or
-                not _still(frame.image, fresh.image, decision.box)):
-            raise Unrecognized("選單已變更，沒有繼續操作。")
-        return page, verified, target, decision
-    raise Unrecognized("等候活動選單逾時。")
-
-
-def _levels(visit, item, first, latest, events):
-    """Merge overlapping windows by difficulty, not by a row number or price."""
-    left = {d["level"]: d for d in open_tiers(first.rows, item)}
-    right = {d["level"]: d for d in open_tiers(latest.rows, item)}
-    known = {events[k]["level"]: k for k in item["levels"]}
-    for level in dict.fromkeys(t[1] for row in latest.rows if (t := title(row)) and t[0] == item["title"]):
-        previous = known.get(level)
-        costs = {d[level]["cost"] for d in (left, right) if level in d}
-        if previous:
-            costs.add(events[previous]["cost"])
-        if len(costs) > 1:
-            item.setdefault("conflicts", set()).add(level)
-            if previous:
-                item["levels"].remove(previous)
-                events.pop(previous)
-        if level in item.get("conflicts", ()) or level not in left or level not in right:
-            visit.scan_error = _PARTIAL
-            visit._scan_failure("incomplete_tiers")
-        elif not previous:
-            key = event_key(right[level])
-            events[key] = right[level]
-            item["levels"].append(key)
-    item["locked"] = sorted(set(item["locked"]) | set(locked(first.rows)).intersection(locked(latest.rows)))
-    item["status"] = "ready" if item["levels"] else "unverified"
-
-
-def _matches(page, decision, item):
-    """A scan may tap only an identified banner, its entrance or Home."""
-    if decision.choice == "scroll":
-        return scroll_region(page.cue, page.rows, decision.box)
-    x, y = point(decision)
-
-    def inside(row):
-        return row["x"] <= x < row["x"] + row["w"] and row["y"] <= y < row["y"] + row["h"]
-
-    if decision.choice == "home":
-        labels = [row for row in page.rows if row["text"] in ("ホーム", "HOME")]
-        if labels:
-            return len(labels) == 1 and inside(labels[0])
-        return y >= 1060 and all(y > row["y"] + 78 for row in page.rows if title(row))
-    if decision.choice == "collab":
-        for banner in page.banners:
-            if _key(banner) == _key(item) and candidate(page.banners, banner):
-                left, top, right, bottom = banner["bounds"]
-                return left <= x < right and top <= y < bottom
-        return False
-    return page.entrance and inside(page.entrance)
-
-
-def _move(visit, first, latest, item, decision):
-    cue, action = latest.cue, decision.choice
-    if not all(_matches(page, decision, item) for page in (first, latest)):
-        raise Unrecognized("模型與本地選單核對結果不一致，沒有送出操作。")
-    # A fresh veto frame does not extend the lifetime of Jev's point.
-    age = visit.menu_max_age - (latest.frame.captured - first.frame.captured)
-    expires = datetime.fromisoformat(item["until"]) if item and action != "home" else None
-    if action == "scroll":
-        visit.drag(latest.frame, decision, max_age=age, until=expires)
-    else:
-        if action == "home":
-            visit.scan_stage = "return_home"
-        visit.tap(latest.frame, point(decision), max_age=age, until=expires)
-    visit.menu_session.sent(cue, action)
-    visit.last_action = action
-    if action == "home":
-        visit.confirm_return()
-        visit.scan_home = True
+def activity_snapshot(catalogue, version):
+    rows, events, public = [], {}, {}
+    for (title, until), levels in catalogue.items():
+        keys = []
+        for i, tier in enumerate(levels.values()):
+            if not until or not tier["stp"]:
+                continue
+            data = dict(jp=title, level=tier["name"], row=i, cost=tier["stp"], until=until)
+            key = event_key(data)
+            public[key] = data
+            if tier["access"] == "open":
+                events[key] = data
+                keys.append(key)
+        rows.append(dict(title=title, until=until, levels=keys, locked=[], status="ready" if keys else "unverified"))
+    return dict(snapshot(rows), events=events, build=version, public=dict(keys=list(public), events=public),
+                observations=[dict(title=t, until=u, levels=list(levels.values()))
+                              for (t, u), levels in catalogue.items()])
 
 
 def scan(visit):
-    visit.scan_error, visit.scan_stage, visit.scan_home = "", "home", False
-    visit.update("正在核對活動清單", phase="inventory")
-    catalogue, events = {}, {}
-    while not catalogue or any(b["status"] == "pending" for b in catalogue.values()):
-        visit.scan_stage, visit.scan_home = "home", False
-        visit.open_special()
-        visit.scan_stage = "event_list"
-        discovering, item, seen = not catalogue, None, set()
-        while not visit.scan_home:
-            first, page, target, decision = _next(visit, item, catalogue, discovering, seen)
-            if visit.last_action == "scroll" and not page.contents() - seen:
-                # An unchanged list is not evidence that a swipe succeeded.
-                visit.menu_session.reset()
-                visit.scan_error = _PARTIAL
-                visit._scan_failure("no_progress")
-            else:
-                visit.menu_session.observed(page.cue)
-            seen.update(page.contents())
-
-            if page.cue == "event_list":
-                if discovering:
-                    for banner in page.banners:
-                        if banner["status"] == "pending" and not candidate(page.banners, banner):
-                            banner["status"] = "unverified"
-                        catalogue.setdefault(_key(banner), banner)
-                    visit.update(f"已讀取 {len(catalogue)} 個活動。")
-                if decision.choice == "collab":
-                    item = catalogue[_key(target)]
-                    seen.clear()
-                elif decision.choice == "home" and not discovering:
-                    # Reaching the end without a match must not replace a
-                    # missing target with a new banner in the same position.
-                    for b in catalogue.values():
-                        if b["status"] == "pending":
-                            b["status"] = "unverified"
-            elif page.cue == "difficulty":
-                _levels(visit, item, first, page, events)
-            elif decision.choice == "home":
-                item["status"] = "unverified"
-
-            # Persist verified observations before attempting a gesture, even
-            # when the return to the lobby or a later observation fails.
-            visit.activities = {**snapshot(catalogue.values()), "events": events.copy()}
-            if item and item["status"] == "unverified":
-                visit._scan_failure("incomplete_tiers")
-            _move(visit, first, page, item, decision)
-            if decision.choice in ("collab", "difficulty"):
-                visit.scan_stage = decision.choice
-    visit.scan_stage = "done"
-    if any(b["status"] == "unverified" for b in catalogue.values()):
-        visit.scan_error = _PARTIAL
+    visit.scan_error, visit.scan_stage, visit.scan_home = "", "event_list", False
+    visit.update("正在探索活動和難度", phase="events")
+    session = visit.menu_session
+    session.reset()
+    catalogue = {}
+    deadline = visit.navigation_deadline
+    log = getattr(visit.runner, "screen_log", None)
+    goal = _GOAL + " Current time: " + datetime.now(timezone.utc).isoformat()
+    feedback = ""
+    while monotonic() < deadline:
+        frame = visit.capture()
+        saved = visit.activities["observations"] if visit.activities else []
+        state = json.dumps(saved, ensure_ascii=False, separators=(",", ":"))
+        step = session.read(frame.image, goal=f"{goal} {feedback} Saved observations: {state}", options={},
+                            seq=frame.seq, at=frame.captured, phase="events", memory=None, reader=None,
+                            screen_log=log, deadline=deadline, rows=[])
+        if step.choice == "wait":
+            visit.pause(1)
+            continue
+        decision = session.review()
+        visit.check()
+        if decision.choice == "record_event":
+            try:
+                record(catalogue, decision.event)
+            except ValueError:
+                feedback = "Invalid end time. Provide ISO 8601 with timezone or null."
+                continue
+            feedback = ""
+            if not catalogue:
+                feedback = "That event has already ended. Continue with current events."
+                continue
+            visit.activities = activity_snapshot(catalogue, visit.memory.version)
+            visit.update(f"已記錄 {len(catalogue)} 個活動、{sum(map(len, catalogue.values()))} 個難度。")
+        elif decision.choice == "finish":
+            visit.scan_home = True
+            visit.scan_stage = "done"
+            if not catalogue:
+                visit.scan_error = "未讀到活動資料。"
+            elif any(not end or not tiers or any(t["access"] == "unknown" or
+                     t["access"] == "open" and not t["stp"] for t in tiers.values())
+                     for (_, end), tiers in catalogue.items()):
+                visit.scan_error = "部分活動的難度仍待核對。"
+            return
+        elif decision.choice == "wait":
+            visit.pause(1)
+        else:
+            fresh = visit.capture()
+            visit._check_menu(fresh)
+            action = session.ground(decision, fresh.image, seq=fresh.seq, at=fresh.captured, rows=[])
+            if action:
+                visit._act(fresh, device_action(action), visit.menu_max_age)
+                session.acknowledge(decision)
+                visit.pause(1)
+    raise Unrecognized("活動掃描已達工作時限。")

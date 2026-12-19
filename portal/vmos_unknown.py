@@ -66,6 +66,9 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
             outcome, reason = "stopped", "no_action"
         elif result.choice in ("screenshot", "wait", "finish"):
             outcome, reason = "waiting", "not_ready" if result.choice == "wait" else ""
+        elif (phase, result.choice) in (("events", "record_event"), ("event_run", "select_level"),
+                                         ("loadout", "confirm_departure")):
+            outcome, reason = "proposed", ""
         elif result.choice not in GESTURES or not isinstance(result, RecoveryDecision):
             outcome, reason = "rejected", "invalid"
         elif monotonic() - began >= timeout:

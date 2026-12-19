@@ -228,6 +228,7 @@ def preferences(t):
         id=prefs.get("id", "grass"),
         count=max(1, min(t.limit, prefs.get("count", 1))),
         sp=prefs.get("sp") if prefs.get("sp") in choices else "off",
+        **{k: prefs[k] for k in ("deckGroup", "spGroup") if k in prefs and t.provider == "vmos"},
     )
 
 

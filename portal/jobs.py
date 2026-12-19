@@ -78,8 +78,9 @@ RECOVERY_STATUS = {
 def catalogue_for(t):
     quests = {k: q for k, q in CATALOGUE.items() if not q.event}
     if settings.CLOUD:
-        from .cloud_vision import event_quests
-        quests.update((q.key, q) for q in event_quests(t.activities))
+        from .cloud_vision import event_quests, vmos_quests
+        entries = vmos_quests(t) if t.provider == "vmos" else event_quests(t.activities)
+        quests.update((q.key, q) for q in entries)
         return quests
     checked = list(available(t.folder / "scans", t.activities))
     quests.update({q.key: q for q in checked})
@@ -126,6 +127,8 @@ def job_info(job, admin):
         "id",
         "count",
         "sp",
+        "deckGroup",
+        "spGroup",
         "started",
         "phase",
         "done",
@@ -183,7 +186,15 @@ def validate_choice(t, data, *, live):
         raise Problem(f"輪數需介乎 1 至 {t.limit}。")
     if sp not in modes(t.profile):
         raise Problem("這個角色未確認裝備所需 SP，請先同步角色或選擇只出牌。")
-    return dict(id=q.key, count=count, sp=sp)
+    choice = dict(id=q.key, count=count, sp=sp)
+    if t.provider == "vmos":
+        for name in ("deckGroup", "spGroup"):
+            number = data.get(name)
+            if number is not None:
+                if type(number) != int or number < 1:
+                    raise Problem("主卡組及 SP 裝備組別請填正整數或留空。")
+                choice[name] = number
+    return choice
 
 
 class Runner(Panel):
@@ -299,6 +310,7 @@ class Runner(Panel):
             # Menu classification can increment counters after the last route
             # callback. Snapshot them here with the rest of the live state.
             summary = msg.get("current") or msg["summary"]
+            summary.update(getattr(self, "loadout", {}))
             if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
                 # Include failures raised after provider.run(), before the job is marked inactive.
                 if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
@@ -435,6 +447,7 @@ class Runner(Panel):
                 self.screen_log.counts = self.router.counts
                 if self.current is not None:
                     self.current["routes"] = self.router.counts
+            args.loadout = getattr(self, "loadout", {})
             args.phone_label = t.label
             args.quest = key
             args.quest_entry = self.quests[key]
@@ -445,7 +458,8 @@ class Runner(Panel):
             args.finish_round = self.finish
             args.limit = 10 + count * 38
             args.seconds = 150 + count * (480 if args.quest_entry.event else 360)
-            args.equipped = [s.get("id") for s in (value(self.profile, "sp") or {}).get("slots", [])]
+            args.equipped = [] if "spGroup" in args.loadout else [
+                s.get("id") for s in (value(self.profile, "sp") or {}).get("slots", [])]
             visit_type = Visit
             if settings.CLOUD:
                 from .cloud_visit import CloudVisit
@@ -554,6 +568,8 @@ class Runner(Panel):
                     return "incomplete", (warning or "未能核對活動清單。") + "保留上次活動紀錄。"
                 note = "已綁定角色，" if self.new_identity else ""
                 note += "已同步角色首頁" if readings is not None else "未能讀取首頁數值，保留上次角色資料"
+                if t.provider == "vmos" and self.action != "events":
+                    return "success", note
                 if visit.incomplete:
                     note += "，部分裝備未能讀取，請重新同步"
                 elif self.action != "events":
@@ -695,7 +711,8 @@ def persist(job, runner, kind, detail, device, profile):
                 if fresh.provider == "vmos":
                     lease = fresh.handover["vmos"]
                     handover["vmos"] = {key: lease[key] for key in
-                                        ("imported", "expires", "order", "assigned", "restored", "batch", "template")
+                                        ("imported", "expires", "order", "assigned", "restored", "batch", "template",
+                                         "installed_code", "version_code")
                                         if key in lease}
                 values.update(
                     signature=new.raw,
@@ -720,6 +737,7 @@ def persist(job, runner, kind, detail, device, profile):
 
 def execute(job, runner, choice):
     close_old_connections()
+    runner.loadout = {k: job.detail[k] for k in ("deckGroup", "spGroup") if k in job.detail}
 
     def play():
         try:
@@ -808,6 +826,8 @@ def launch(request, tid):
         "id",
         "count",
         "sp",
+        "deckGroup",
+        "spGroup",
         "confirmed",
         "revision",
         "nonce",

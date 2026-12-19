@@ -7,19 +7,17 @@ import time
 
 from django.db import connections, transaction
 
-from drapo.jev_screen import _gesture, _still
-from drapo.registration import Unrecognized, clean, title
+from drapo.jev_screen import _still
+from drapo.registration import Unrecognized, clean
 from drapo.stream import SessionGuard
 from drapo.vision_agent import GESTURES
 from .cloud_visit import CloudVisit
 from .game import read_rows, stamp
 from .jev_menu import point, read_menu
 from .menu_session import MenuSession, WAIT, device_action
-from .menus import Labels, UnsafeMenu
+from .menus import UnsafeMenu
 from .models import Job
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_events import banner_rows
-from .vmos_tiers import detail_rows, difficulty_rows, without_prices
 from .vmos_panels import BUTTONS, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, identify, readings
 from .vmos_transfer import Transfer, transfer_title
@@ -42,28 +40,6 @@ def _blocked(image):
     return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414"))
 
 
-def _event_labels(image, rows, cue):
-    """Anchor the independent reads to the current labels, never a saved row number."""
-    labels = Labels(image, rows)
-    if cue == "difficulty":
-        rows = without_prices(rows)
-        labels = Labels(image, rows)
-        extra = difficulty_rows(image, labels.clear)
-        for line in extra:
-            if title(line) and any(title(r) and title(r) != title(line) and abs(r["y"] - line["y"]) < 12
-                                   for r in labels.clear):
-                raise Unrecognized("難度名稱與局部讀數不符，沒有選擇關卡。")
-    else:
-        extra = (banner_rows if cue == "event_list" else detail_rows)(image)
-    if not extra:
-        return labels
-    # Whole-page OCR can split the same label into several fragments. Keep
-    # unrelated rows (including restrictions) and replace just the read lines.
-    others = [r for r in rows if not any(abs(r["y"] - e["y"]) < 12 and
-              r["x"] < e["x"] + e["w"] and r["x"] + r["w"] > e["x"] for e in extra)]
-    return Labels(image, others + extra)
-
-
 class StaleTap(Unrecognized):
     """The current frame expired before the tap was sent."""
 
@@ -74,7 +50,6 @@ class StaleTap(Unrecognized):
 
 class VmosVisit(CloudVisit):
     menu_max_age = MENU_MAX_AGE
-    _home_frame = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -85,17 +60,10 @@ class VmosVisit(CloudVisit):
         self.guard = SessionGuard(stop, budget)
         self.cancel, self.phone, self.args = stop, phone, args
         self.sequence = None
-        self.deck, self.sp = [], None
         return await asyncio.to_thread(self._run)
 
     def _run(self):
         try:
-            if self.enrol is not None and getattr(self.runner, "run_after_link", False):
-                # A queued departure needs the confirmed lobby, not a detour
-                # through deck or event menus that may leave the home screen.
-                self.bind()
-                self.incomplete = True
-                return 1
             return self.session()
         finally:
             connections.close_all()
@@ -123,10 +91,6 @@ class VmosVisit(CloudVisit):
         if type(seq) is not int or seq != frame.seq + 1:
             raise UnsafeMenu("未收到 VMOS 操作確認，沒有重送。")
         self.sequence = seq
-
-    def drag(self, frame, decision, *, max_age=MENU_MAX_AGE, until=None):
-        self._act(frame, _gesture(frame, decision.box, "scroll"), max_age, until)
-        self.pause(1.3)
 
     def tap(self, frame, point, *, max_age=8, until=None):
         if not point or not (0 <= point[0] < 540 and 0 <= point[1] < 1200):
@@ -416,7 +380,6 @@ class VmosVisit(CloudVisit):
         first = not self.images
         self.menu_session.observed("home")
         self.menu_session.progress()
-        self._home_frame = frame
         self.images = [frame.image]
         self.at = stamp()
         self.window.reset(time.monotonic())
@@ -519,25 +482,30 @@ class VmosVisit(CloudVisit):
                                phase="return_home", timeout="仍在返回遊戲首頁，沒有重送點擊。")
         self.remember(frame)
 
-    def open_special(self):
-        frame, self._home_frame = self._home_frame, None
-        if frame is None:
-            raise NavigationIncomplete("未能確認角色首頁，沒有開啟活動。")
-        frame, decision = self._ready(
-            frame, "Reach the lobby with Special enabled. Return control before pressing it.",
-            {"special": ("The home lobby with the Special dungeon button enabled.", "the Special dungeon button")},
-            phase="home", timeout="特別地下城按鈕仍未就緒，沒有點擊。")
-        self._tap_menu(frame, decision)
-        self.last_action = "special"
-        self.menu_session.sent("home", "special")
-
-    def inventory(self):
-        from .vmos_inventory import inventory
-        inventory(self)
+    def session(self):
+        if self.enrol is not None:
+            self.bind()
+        else:
+            self.login()
+        if self.events_only:
+            try:
+                self.scan()
+            except UnsafeMenu:
+                self._scan_failure("unconfirmed_input")
+                raise
+            except Unrecognized:
+                timed_out = time.monotonic() >= self.navigation_deadline
+                self._scan_failure("timeout" if timed_out else "menu_unverified")
+                self.scan_error = "活動掃描已達工作時限。" if timed_out else "未完成活動探索。"
+            if self.scan_error:
+                self.update(self.scan_error, tone="warn")
+        return 1
 
     def scan(self):
         from .vmos_scan import scan
         scan(self)
 
-    def read_home(self, image):
-        return readings(image)
+    def read(self):
+        if not self.images:
+            raise Unrecognized("未確認角色首頁。")
+        return readings(self.images[0])

@@ -78,6 +78,18 @@ class VisionAgentTests(TestCase):
                 self.recover(tool("back"), frames=frames)
         self.send.assert_not_called()
 
+    def test_agent_catalogue_and_departure_tools_are_scoped_to_the_task(self):
+        event = dict(title="New ✨ Festival", until=None, levels=[dict(name="EX", stp=110, access="open")])
+        report = tool("record_event", **event)
+        self.assertEqual(self.recover(report, phase="events").event, event)
+        stage = tool("select_level", x=540, y=300, stp=110)
+        self.assertEqual(self.recover(stage, phase="event_run").stp, 110)
+        depart = tool("confirm_departure", x=550, y=812)
+        self.assertEqual(self.recover(depart, phase="loadout").points, (550, 812))
+        for phase, call in (("events", depart), ("login", report), ("events", stage), ("loadout", stage)):
+            with self.assertRaises(VisionError):
+                self.recover(call, phase=phase)
+
     def test_agent_gestures_use_whole_image_normalized_coordinates(self):
         self.assertEqual(self.recover(tool("tap", x=1000, y=0)).gesture(), dict(op="tap", x=539, y=0))
         swipe = self.recover(tool("swipe", x1=800, y1=400, x2=100, y2=850))

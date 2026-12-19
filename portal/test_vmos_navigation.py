@@ -1,5 +1,4 @@
 """Bound VMOS navigation through Jev decisions, with no handset or network."""
-from itertools import repeat
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -8,6 +7,7 @@ import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Box, Decision
+from drapo.vision_agent import RecoveryDecision
 from drapo.registration import Unrecognized
 from types import SimpleNamespace
 from .menus import UnsafeMenu
@@ -140,63 +140,24 @@ class V08Navigation(SimpleTestCase):
             "return_home", "stale", elapsed_ms=(MENU_MAX_AGE + 1) * 1000)
         visit.memory.record.assert_not_called()
 
-    def test_special_uses_the_current_home_then_waits_for_a_new_target(self):
-        visit = self.visit(screen(), screen(banner=124), screen(banner=124))
-        self.read.side_effect = [decision("home"), decision("wait"), decision("special", (301, 931))]
-        visit.login()
-        visit.open_special()
-        self.assertIs(self.read.call_args_list[1].args[0], visit.images[0])
-        self.assertEqual(set(self.read.call_args.kwargs["options"]), {"special"})
-        self.assertEqual(self.read.call_args.args[0][600, 0, 0], 124)
-        self.assertEqual(visit.phone.actions, [(3, dict(op="tap", x=602, y=1862))])
-        visit.memory.record.assert_not_called()
-        with self.assertRaises(Unrecognized):
-            visit.open_special()
-        self.assertEqual(len(visit.phone.actions), 1)
-
-    def test_expired_home_is_replaced_before_asking_about_special(self):
-        visit = self.visit(screen(), screen(banner=108), screen(banner=108))
-        self.read.side_effect = [decision("home"), decision("special", (247, 972))]
-        visit.login()
-        self.pause(MENU_MAX_AGE + 1)
-        visit.open_special()
-        self.assertEqual(self.read.call_args.args[0][600, 0, 0], 108)
-        self.assertEqual(visit.phone.actions, [(3, dict(op="tap", x=494, y=1944))])
-
-    def test_popup_over_special_after_jev_blocks_the_tap(self):
-        popup = screen()
-        popup[900:960, 235:315] = 0
-        visit = self.visit(screen(), popup)
-        self.read.side_effect = [decision("home"), decision("special", (270, 940))]
-        visit.login()
-        with self.assertRaises(NavigationIncomplete):
-            visit.open_special()
-        self.assertFalse(visit.phone.actions)
-
-    def test_special_timeout_is_read_only(self):
-        visit = self.visit(screen())
+    def test_agent_observes_dim_transition_and_uses_a_fresh_position(self):
+        visit = self.visit(screen(), screen() // 5, screen(banner=90), screen(banner=90), screen())
         self.read.return_value = decision("home")
         visit.login()
-        visit.phone.frames = repeat(screen())
-        self.read.return_value = decision("wait")
-        start = self.now
-        visit.args = SimpleNamespace(vmos_until=start + 135)
-        with (patch("drapo.vision_agent.recover", return_value=decision("wait")) as agent,
-              self.assertRaisesRegex(NavigationIncomplete, "特別地下城按鈕仍未就緒，沒有點擊。")):
-            visit.open_special()
-        agent.assert_called()
-        self.assertAlmostEqual(self.now - start, 135)
-        self.assertFalse(visit.phone.actions)
-        visit.memory.record.assert_not_called()
-
-    def test_dimmed_transition_after_login_reaches_jev(self):
-        visit = self.visit(screen(), screen() // 5, screen(banner=90), screen(banner=90))
-        self.read.side_effect = [decision("home"), decision("wait"), decision("wait"),
-                                 decision("special", (301, 931))]
-        visit.login()
-        visit.open_special()
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 480))
+        with patch("drapo.vision_agent.recover", side_effect=[decision("wait"), tap, decision("finish")]) as agent:
+            visit.scan()
+        self.assertEqual(agent.call_count, 3)
         visit.identity.owns.assert_called_once()
-        self.assertEqual(len(visit.phone.actions), 1)
+        self.assertEqual(visit.phone.actions, [(4, dict(op="tap", x=540, y=1152))])
+
+    def test_changed_screen_discards_the_gesture_and_reobserves(self):
+        visit = self.visit(screen(banner=20), screen(banner=180), screen())
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 500))
+        with patch("drapo.vision_agent.recover", side_effect=[tap, decision("finish")]) as model:
+            visit.scan()
+        self.assertEqual(model.call_count, 2)
+        self.assertFalse(visit.phone.actions)
 
     def test_keyboard_and_rectangular_controls_do_not_veto_a_menu_read(self):
         image = screen()
@@ -228,8 +189,9 @@ class V08Navigation(SimpleTestCase):
 
     def test_fresh_target_cannot_extend_the_step_in_the_input_queue(self):
         visit = self.visit(screen(), screen(), screen())
-        self.read.side_effect = [decision("home"), decision("wait"), decision("special", (300, 988))]
-        visit.login()
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 600))
+        self.enterContext(patch("drapo.vision_agent.recover", side_effect=[decision("wait"), tap]))
+        self.enterContext(patch("portal.vmos_scan.monotonic", side_effect=lambda: self.now))
         visit.args = SimpleNamespace(vmos_until=self.now + 105)
         visit.pause = lambda _: self.pause(103)
 
@@ -240,7 +202,7 @@ class V08Navigation(SimpleTestCase):
 
         visit.phone.act = Mock(side_effect=queued)
         with self.assertRaises(NavigationIncomplete):
-            visit.open_special()
+            visit.scan()
         visit.phone.act.assert_called_once()
         self.assertFalse(visit.phone.actions)
 
@@ -248,8 +210,8 @@ class V08Navigation(SimpleTestCase):
         for expired in (False, True):
             with self.subTest(expired=expired):
                 visit = self.visit(screen(), screen())
-                self.read.side_effect = [decision("home"), decision("special", (300, 988))]
-                visit.login()
+                tap = RecoveryDecision("tap", None, None, None, points=(500, 600))
+                self.enterContext(patch("drapo.vision_agent.recover", return_value=tap))
 
                 def queued(action, *, frame, before_input):
                     if expired:
@@ -261,6 +223,6 @@ class V08Navigation(SimpleTestCase):
 
                 visit.phone.act = Mock(side_effect=queued)
                 with self.assertRaises(Unrecognized):
-                    visit.open_special()
+                    visit.scan()
                 visit.phone.act.assert_called_once()
                 visit.memory.record.assert_not_called()

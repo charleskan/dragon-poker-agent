@@ -397,7 +397,7 @@ def _launch(job):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
         if job.action in ("run", "preview"):
-            validate_choice(job.tenant, choice, live=job.action == "run")
+            choice = validate_choice(job.tenant, job.detail, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
         runner.actor_id = job.actor_id

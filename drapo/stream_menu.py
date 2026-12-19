@@ -49,6 +49,8 @@ class MenuStep:
                                               seq=frame.number, at=frame.captured)
             if not gesture:
                 return "changed"
+            if self.decision.choice in ("select_level", "confirm_departure"):
+                return "proposal"
             self.action = device_action(gesture)
             await asyncio.to_thread(verify)
             window.reset(clock())

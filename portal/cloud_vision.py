@@ -2,13 +2,12 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import re
 from time import monotonic
 
 import cv2 as cv
 from drapo.device import PACKAGE
 from drapo.quests import Quest, QuestRoute
-from drapo.registration import Unrecognized, recognize, valid_level
+from drapo.registration import Unrecognized, recognize
 from drapo.stamina import reader_available
 from .http import Problem
 from .identity import Identity
@@ -42,13 +41,40 @@ def event_quests(activities):
         try:
             jp, level, row, cost = (data[k] for k in ("jp", "level", "row", "cost"))
             until = datetime.fromisoformat(data["until"])
-            if (until.tzinfo is None or not valid_level(level) or type(row) != int or not 0 <= row < 64
-                    or type(cost) != int or not 10 <= cost <= 99
-                    or not re.fullmatch(r"[一-龥々ァ-ヶぁ-んー0-9A-Za-z・!！?？〜~＆&½/]{2,23}", jp)):
+            if (until.tzinfo is None or type(row) != int or row < 0 or type(cost) != int or cost <= 0
+                    or not all(isinstance(v, str) and v.strip() for v in (jp, level))):
                 continue
         except (TypeError, ValueError):
             continue
         yield Quest(key, jp, jp, row, cost, level, until.astimezone(timezone.utc), scanned=True)
+
+
+def vmos_quests(tenant):
+    """Share only dated stage facts. Access comes exclusively from the requesting account."""
+    from .game_memory import game_version
+    from .models import Tenant
+
+    version = game_version(tenant)
+    own = tenant.activities
+    if version and own.get("build") and own["build"] != version:
+        own = {}
+    local = [q for q in event_quests(own) if not q.expired()]
+    yield from local
+    if not version:
+        return
+    # A local report takes precedence, even if this account cannot enter the stage.
+    seen = {(q.jp, q.until.isoformat(), q.difficulty) for q in local}
+    if own.get("build") == version:
+        seen.update((event["title"], event["until"], level["name"])
+                    for event in own["observations"] for level in event["levels"])
+    reports = Tenant.objects.filter(provider="vmos", enabled=True, activities__build=version).exclude(
+        pk=tenant.pk).order_by("-activities__at").values_list("activities__public", flat=True)
+    for report in reports:
+        for q in event_quests(report):
+            key = (q.jp, q.until.isoformat(), q.difficulty)
+            if key not in seen and not q.expired():
+                seen.add(key)
+                yield q
 
 
 def preview(tenant, quest):
@@ -234,6 +260,7 @@ def connect(runner, args, visit):
         route = V08Route
     args.visual_route = args.calibrated = route(memory, args.identity, args.quest_entry)
     if runner.tenant.provider == "vmos":
+        args.visual_route.loadout = getattr(args, "loadout", {})
         args.visual_route.screen_log = getattr(args, "screen_log", None)
         if args.visual_route.screen_log:
             args.visual_route.screen_log.game = getattr(memory, "game", None)
