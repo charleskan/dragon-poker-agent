@@ -122,9 +122,10 @@ function reset(){
   Object.assign(store,{u:null,mcpEndpoint:'',g:null,games:[],choice:null,admin:null,billing:null,invite:'',tab:null,logFilter:'all',updateRequired:false})
   root.replaceChildren()
 }
-async function api(url,body,{privateSave=false,signal}={}){
+async function api(url,body,{privateSave=false,signal,jpeg=false}={}){
   const sessionKey=sessionId
   const opts={method:body===undefined?'GET':'POST',cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}}
+  if(jpeg)opts.headers.Accept='image/jpeg'
   if(signal)opts.signal=signal
   if(signal||privateSave)opts.redirect='error'
   if(privateSave){
@@ -140,7 +141,7 @@ async function api(url,body,{privateSave=false,signal}={}){
   try{r=await fetch(url,opts)}catch{
     throw new Error('無法連接 Drapo。請檢查網絡，再重新整理查看進度。')
   }
-  const d=await r.json().catch(()=>({}))
+  const d=jpeg&&r.ok?(r.status===204?null:await r.blob()):await r.json().catch(()=>({}))
   if(sessionKey!==sessionId||signal?.aborted)throw new DOMException('','AbortError')
   if(!r.ok){
     if(r.status===401&&store.u){
@@ -301,8 +302,9 @@ function paintConnection(){
     },1000)
   }
 }
-function disconnect(){
-  closeLiveScreen()
+function disconnect(keepPreview=false){
+  if(keepPreview&&liveScreen)pauseLiveScreen(liveScreen)
+  else closeLiveScreen()
   clearTimeout(reconnectTimer)
   if(stream)stream.close()
   stream=null
@@ -314,8 +316,8 @@ function revoke(){
   // The session that signed the old CSRF token is no longer valid.
   api('/api/console').then(d=>{if(!store.u)store.csrf=d.csrf}).catch(()=>{})
 }
-function connect(){
-  disconnect()
+function connect(keepPreview=false){
+  disconnect(keepPreview)
   if(!store.u||document.hidden||store.invite||changingAccount)return
   const game=current()?.id
   const source=stream=new EventSource('/api/events'+(game?'?game='+encodeURIComponent(game):''))
@@ -407,10 +409,10 @@ async function applySnapshot(data,source){
   // job still marked as the latest. It cannot represent this job finishing.
   if(before&&!j&&!access&&!edited&&info.last===(g.history[0]?.job||null)&&info.revision<=g.revision)return
   // Do not leave the old frame or its control visible while detail reloads.
-  if(switched||edited||info.revision!==g.revision||!canViewScreen(info)){
+  if(switched||edited||!canViewScreen(info)){
     closeLiveScreen()
     $('#live .screen-panel')?.replaceChildren()
-  }
+  }else if(liveScreen&&info.revision!==g.revision)pauseLiveScreen(liveScreen)
   if(access||edited||switched||j?.stopping||j?.phase==='role'){
     clearTransfer()
     if(access&&!(waitingForEdit&&info.poolOwner)||edited||(switched||j?.stopping)&&modal.querySelector('[data-form="role"]'))dismiss()
@@ -461,24 +463,22 @@ async function applySnapshot(data,source){
 window.addEventListener('pagehide',()=>{disconnect();clearTransfer();dismiss()})
 window.addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()})
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden)disconnect()
-  else connect()
+  if(document.hidden)disconnect(true)
+  else{
+    connect(true)
+    scheduleLiveScreen()
+  }
 })
 
 // A preview belongs to one mounted panel and one job. Requests never overlap.
-let liveScreen=null,nextScreenRead=0
-const screenWait='等候戰鬥或結算畫面…',screenExpired='畫面已過期，等候更新…'
+let liveScreen=null
 function canViewScreen(g){
-  const j=g?.active
-  return store.cloud&&g?.canWatch===true&&g.canOperate&&!g.removing&&
-    j?.action==='run'&&j.result==='running'&&!j.stopping
+  return store.cloud&&g?.canWatch===true&&!!g.active&&!g.removing
 }
-function clearScreenFrame(view,message=screenWait){
-  clearTimeout(view.expiry)
-  view.after=null
+function clearScreenFrame(view,message){
   view.img.hidden=true
   view.img.removeAttribute('src')
-  view.status.textContent=message
+  view.status.textContent=message||workPhase(view.g.active)
 }
 function pauseLiveScreen(view){
   clearTimeout(view.timer)
@@ -499,7 +499,7 @@ function toggleLiveScreen(button){
   if(liveScreen)return closeLiveScreen()
   const g=current(),box=$('#live-screen')
   if(!canViewScreen(g)||!box||!button.isConnected||document.hidden)return
-  liveScreen={g,job:g.active.job,box,button,after:null,img:box.querySelector('img'),status:box.querySelector('[data-screen-status]')}
+  liveScreen={g,job:g.active.job,box,button,next:0,img:box.querySelector('img'),status:box.querySelector('[data-screen-status]')}
   box.hidden=false
   button.setAttribute('aria-expanded','true')
   clearScreenFrame(liveScreen)
@@ -512,37 +512,37 @@ function scheduleLiveScreen(){
   const g=current()
   if(!view.box.isConnected||document.hidden||store.tab!=='farm'||g!==view.g||!canViewScreen(g)||
       g.active.job!==view.job)return closeLiveScreen()
-  if(!['battle','results'].includes(g.active.phase))return pauseLiveScreen(view)
-  if(!view.request&&!view.timer)view.timer=setTimeout(()=>readLiveScreen(view),Math.ceil(nextScreenRead-performance.now()))
+  if(!view.request&&!view.timer)view.timer=setTimeout(()=>readLiveScreen(view),Math.ceil(view.next-performance.now()))
+}
+function screenDataURL(file){
+  // Keep preview media in this document only. CSP allows data images.
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader()
+    reader.onload=()=>resolve(reader.result)
+    reader.onerror=reject
+    reader.readAsDataURL(file)
+  })
 }
 async function readLiveScreen(view){
   if(view!==liveScreen)return
   view.timer=null
   const request=view.request=new AbortController()
-  const started=performance.now(),deadline=setTimeout(()=>request.abort(),10000)
-  nextScreenRead=started+2500
+  const deadline=setTimeout(()=>request.abort(),5000)
+  view.next=performance.now()+1000
   try{
-    const {capturedAt,ageMs,jpeg}=await api(path(view.g.id,'live-screen'),
-      {job:view.job,after:view.after},{signal:request.signal})
-    if(view!==liveScreen||view.request!==request)return
-    if(!capturedAt)return clearScreenFrame(view)
-    // Deduct the full round trip and use the server's age, independent of the player's clock.
-    const remaining=10000-ageMs-(performance.now()-started)
-    if(!Number.isSafeInteger(ageMs)||ageMs<0||remaining<=0)return clearScreenFrame(view,screenExpired)
-    if(capturedAt===view.after)return
-    const stamp=new Date(capturedAt)
-    if(isNaN(stamp)||typeof jpeg!=='string'||!/^\/9j\/[A-Za-z0-9+/=]+$/.test(jpeg))return clearScreenFrame(view)
-    clearTimeout(view.expiry)
-    view.expiry=setTimeout(()=>clearScreenFrame(view,screenExpired),remaining)
-    view.after=capturedAt
-    view.img.src='data:image/jpeg;base64,'+jpeg
+    const file=await api(path(view.g.id,'live-screen'),{job:view.job},{signal:request.signal,jpeg:true})
+    if(view.request!==request)return
+    if(!file||file.type!=='image/jpeg')return clearScreenFrame(view)
+    const src=await screenDataURL(file)
+    if(view.request!==request)return
+    const stamp=new Date()
+    view.img.src=src
     view.img.hidden=false
-    view.status.textContent=`擷取於 ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}:${pad(stamp.getSeconds())} · 最快每 2.5 秒更新`
-  }catch{
-    if(view===liveScreen&&view.request===request){
-      closeLiveScreen()
-      showToast('暫時無法查看即時畫面，請稍後再試。',true)
-    }
+    view.status.textContent=`更新於 ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}:${pad(stamp.getSeconds())} · 最快每秒更新`
+  }catch(error){
+    if(view.request!==request)return
+    if([403,404].includes(error.status))return closeLiveScreen()
+    clearScreenFrame(view,'暫時未能取得畫面，正在重試…')
   }finally{
     clearTimeout(deadline)
     if(view===liveScreen&&view.request===request){

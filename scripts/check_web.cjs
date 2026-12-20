@@ -600,27 +600,27 @@ async function liveScreen(p,admin,viewer,id,logs){
   assert.ok(!logs.includes(url))
   const {active,canWatch}=(await call(p,game))[1]
   assert.equal(canWatch,true)
-  const payload={job:active.job,after:null}
+  const payload={job:active.job}
   const poll=()=>p.waitForResponse(r=>r.url()===base+url)
   const pending=poll()
   await toggle.click()
   const first=await pending
-  assert.equal(first.status(),200)
+  assert.equal(first.status(),204)
   assert.ok(first.request().headers()['x-csrftoken'])
   assert.deepEqual(first.request().postDataJSON(),payload)
-  assert.deepEqual(await first.json(),{ageMs:null,capturedAt:null,jpeg:null})
   assert.equal(await toggle.getAttribute('aria-expanded'),'true')
   assert.ok(await panel.isVisible())
   assert.ok(await image.isHidden())
+  assert.match(await read(p,'#live-screen .screen-window span'),/等候手機畫面/)
   const frame=await poll()
   assert.match(frame.headers()['cache-control'],/no-store/)
-  const {capturedAt,ageMs,jpeg}=await frame.json()
-  assert.ok(Number.isFinite(Date.parse(capturedAt))&&ageMs>=0&&ageMs<10000)
+  assert.equal(frame.status(),200)
+  assert.equal(frame.headers()['content-type'],'image/jpeg')
+  const jpeg=(await frame.body()).toString('base64')
   assert.match(jpeg,/^\/9j\//)
-  const next=poll()
   await image.waitFor()
-  assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight]}),[360,560])
-  assert.match(await read(p,'[data-screen-status]'),/擷取.*\d{1,2}:\d{2}:\d{2}/)
+  assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight]}),[360,800])
+  assert.match(await read(p,'[data-screen-status]'),/更新於.*\d{1,2}:\d{2}:\d{2}/)
   assert.ok(await button(p,'stop').isEnabled())
   for(const other of [admin,viewer]){
     const [status,error]=await call(other,url,payload)
@@ -632,11 +632,9 @@ async function liveScreen(p,admin,viewer,id,logs){
     assert.ok(!JSON.stringify(data).includes(jpeg))
   }
   assert.ok(!await p.evaluate(v=>JSON.stringify([localStorage,sessionStorage]).includes(v),jpeg))
-  const unchanged=await next
-  assert.deepEqual(unchanged.request().postDataJSON(),{job:active.job,after:capturedAt})
-  const same=await unchanged.json()
-  assert.equal(same.capturedAt,capturedAt)
-  assert.equal(same.jpeg,null)
+  const refreshed=await poll()
+  assert.deepEqual(refreshed.request().postDataJSON(),payload)
+  assert.equal(refreshed.status(),200)
   assert.ok(await image.isVisible())
   await preview(p,'personal-screen')
   const viewport=p.viewportSize()
@@ -655,7 +653,7 @@ async function liveScreen(p,admin,viewer,id,logs){
   await tab(p,'accounts')
   assert.equal(await panel.count(),0)
   await p.setViewportSize(viewport)
-  console.log('On-demand live screen, role isolation, conditional refresh, capture time and clearing on close or navigation passed.')
+  console.log('On-demand live screen, role isolation, native image refresh, display time and clearing on close or navigation passed.')
   return active.job
 }
 async function cloud(owner,p,viewer,id,logs,inviteURL){
@@ -711,7 +709,9 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.waitForSelector('#live')
   await clean(p)
   await p.waitForSelector('[data-act=role-check]')
-  assert.equal(await p.locator('[data-act=live-screen],#live-screen').count(),0)
+  await click(p,'live-screen')
+  await p.locator('#live-screen img').waitFor()
+  await click(p,'live-screen')
   await click(p,'role-check')
   await p.waitForSelector('.vm-tag')
   assert.equal(sent.filter(([url])=>url.endsWith('/transfer/submit')).length,1)
@@ -766,7 +766,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await viewer.waitForSelector('#live')
   assert.equal(await viewer.locator('[data-act=live-screen],#live-screen').count(),0)
   const {active}=(await call(viewer,path))[1]
-  assert.equal((await call(viewer,path+'/live-screen',{job:active.job,after:null}))[0],403)
+  assert.equal((await call(viewer,path+'/live-screen',{job:active.job}))[0],403)
   const face=await p.locator('.live-poster .mascot').evaluate(async img=>{await img.decode();return img.currentSrc})
   assert.match(face,/\/assets\/hero-playing\.webp\?v=[0-9a-f]{16}$/)
   await preview(p,'player-run')
@@ -949,7 +949,7 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await edit.locator('.tick input').check()
   const url='/api/games/'+owned.id
   const {revision}=(await call(p,url))[1]
-  assert.equal((await call(p,url+'/live-screen',{job:watched,after:null}))[0],403)
+  assert.equal((await call(p,url+'/live-screen',{job:watched}))[0],403)
   const editStart=sent.length
   const result=await directSave(p,edit,url+'/pool',{action:'save',revision,code:personalValues[0],password:'offline-input-changed'})
   assert.deepEqual(result,{id:owned.id,saved:true})

@@ -335,9 +335,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     identity = getattr(args, 'identity', None)
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
-    live_frame = (getattr(args, 'live_frame', None)
-                  if learning and args.execute and identity is not None else None)
-    owned_departure = False
     first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
@@ -450,7 +447,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 past_drops+=latest.dropped
                 latest=renewed
                 number=last_frame=0
-                owned_departure = False
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     if menu_step:
@@ -501,7 +497,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     gate = Gate()
                     sp_lock_until = 0.
                     runs.started += 1
-                    runs.in_battle = owned_departure = True
+                    runs.in_battle = True
                     event(device=phone.name, page='depart', started=runs.started)
                 if runs.in_battle and session.phase and (board or not session.waiting):
                     session.progress()
@@ -735,7 +731,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     await asyncio.to_thread(session.observed, 'menu')
                     session.progress()
                     event(device=phone.name, victory=runs.started)
-                    runs.in_battle = owned_departure = False
+                    runs.in_battle = False
                     pending = watching = None
                     runs.finished += 1
                     event(device=phone.name, returned='menu', results=runs.finished)
@@ -761,11 +757,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq = await guarded_input(phone, menu_step.action(decision), frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
-                    if runs.in_battle and live_frame is not None:
-                        try:
-                            live_frame(frame.image, at, 'results')
-                        except Exception:
-                            live_frame = None
                     navigation_actions += 1
                     event(device=phone.name, navigation=decision.choice, sent=True)
                 menu_step = None
@@ -989,22 +980,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
                 seq=await guarded_input(phone,info['action'],frame)
-                # Reuse only the final confirmed frame after the input acknowledgement.
-                # A live hand preview requires this stream's verified departure.
-                if live_frame is not None and runs.steps and not stop.is_set():
-                    try:
-                        if page and page[0] == runs.confirm:
-                            owned_departure = runs.home_verified and identity.owns(frame.image)
-                        elif (owned_departure and runs.home_verified and runs.in_battle
-                              and runs.started == runs.finished + 1 and not runs.returning):
-                            if board and not victory and len(board.enabled) == 4:
-                                live_frame(frame.image, last_frame, 'battle')
-                            elif page and page[0] == 'results' and victory and identity.owns(frame.image):
-                                live_frame(frame.image, last_frame, 'results')
-                    except Exception:
-                        # Preview failure must not interrupt or replay an acknowledged gesture.
-                        owned_departure = False
-                        live_frame = None
                 if learning and page:
                     learning.acknowledge(page)
                 window.reset(time.monotonic())

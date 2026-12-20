@@ -22,6 +22,8 @@ class JPEG(bytes):
 
 
 def reply(data, status=200):
+    if isinstance(data, JPEG) and not data:
+        return HttpResponse(status=204)
     if isinstance(data, JPEG):
         return HttpResponse(data, status=status, content_type="image/jpeg")
     return JsonResponse(data, status=status, json_dumps_params={"ensure_ascii": False})

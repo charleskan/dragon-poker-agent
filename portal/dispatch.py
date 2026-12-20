@@ -10,13 +10,13 @@ import signal
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from django.db import close_old_connections, connection, connections, transaction
+from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
 from . import pool
 from .accounts import allowed
 from .http import Problem
-from .models import Dispatch, Job, LivePreview, MasterImage, Tenant
+from .models import Dispatch, Job, MasterImage, Tenant
 from .vmos_access import authorized
 
 
@@ -92,11 +92,6 @@ def fail_nonpool(pk, execution, message, *, phone_state=None):
         t.save(update_fields=["phone_state"])
 
 
-def _previews_ready():
-    # The Cloud Run job may be upgraded before the new web revision runs migrate.
-    return LivePreview._meta.db_table in connection.introspection.table_names()
-
-
 def _interrupted(row):
     if _master_work().exists():
         _interrupt_master(row, row.execution)
@@ -112,9 +107,6 @@ def _interrupted(row):
     jobs.update(active=False, result="error", options={}, updated=timezone.now(),
                 detail={"message": "雲端工作中斷，沒有重送。請核對原機的電源及連線狀態。"})
     pool.finalize_removals()
-    # Keep the same Tenant -> Job -> LivePreview lock order as frame requests.
-    if _previews_ready():
-        LivePreview.objects.all().delete()
     row.execution = ""
     if row.inventory_pending:
         row.inventory = None
@@ -400,7 +392,6 @@ def _launch(job):
             choice = validate_choice(job.tenant, job.detail, live=job.action == "run")
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
-        runner.actor_id = job.actor_id
         runner.execution = job.execution
         runner.same_slot = opts.get("sameSlot")
         runner.upgrade = opts.get("upgrade") is True
@@ -421,26 +412,23 @@ def _launch(job):
         return None
 
 
-def _commands(active, execution, *, previews=True):
+def _commands(active, execution):
     # Only the coordinator polls PostgreSQL. No database round trip on the frame path.
     rows = Job.objects.filter(pk__in=active, execution=execution, active=True)
     blocked = MasterImage.blocked()
-    now = timezone.now()
-    extra = ("livepreview__scope", "livepreview__until") if previews else ()
-    for pk, stop_request, command, action, provider, *viewer in rows.values_list(
-            "pk", "stop", "command", "action", "tenant__provider", *extra):
+    for pk, stop_request, command, action, provider, requested in rows.values_list(
+            "pk", "stop", "command", "action", "tenant__provider", "options__preview__requested"):
         runner, _ = active[pk]
         if stop_request == "stop":
             runner.stop.set()
         elif stop_request == "finish" or (blocked and provider == "vmos" and action == "run"):
             runner.finish.set()
-        if previews:
-            scope, until = viewer
-            feed = getattr(runner, "live_feed", None)
-            if feed is not None:
-                feed.watch(None if stop_request else scope, until)
-            if until and (until <= now or stop_request):
-                LivePreview.objects.filter(job_id=pk, until=until).delete()
+        if requested and provider == "vmos" and stop_request != "stop":
+            from .vmos_preview import issue
+            signer = getattr(runner, "preview_signer", None)
+            if signer is None or not signer.is_alive():
+                runner.preview_signer = Thread(target=issue, args=(pk, execution), daemon=True)
+                runner.preview_signer.start()
         if command and not stop_request and rows.filter(pk=pk, command=command, stop="").update(command=""):
             {"home": runner.ready, "store": runner.store_requested, "resume": runner.play_resume}[command].set()
 
@@ -505,16 +493,11 @@ def serve(execution, shutdown, *, pause=1):
         screen_log.purge_expired()
         if game_memory.ready():
             game_memory.purge_expired(timezone.now())
-        previews = _previews_ready()
-        if previews:
-            LivePreview.objects.filter(until__lte=timezone.now()).delete()
         while not shutdown.is_set() and monotonic() < until:
             close_old_connections()
             for pk, (_, thread) in list(active.items()):
                 if not thread.is_alive():
                     del active[pk]
-                    if previews:
-                        LivePreview.objects.filter(job_id=pk).delete()
                     # A runner may fail outside normal error handling. Never reclaim its work.
                     leftover = Job.objects.filter(pk=pk, active=True, execution=execution).first()
                     if not leftover:
@@ -552,8 +535,6 @@ def serve(execution, shutdown, *, pause=1):
                 if row.updated < timezone.now() - timedelta(seconds=10):
                     row.updated = timezone.now()
                     row.save(update_fields=["updated"])
-                    if not previews:
-                        previews = _previews_ready()
             if start_update and not shutdown.is_set():
                 update_stop = Event()
                 try:
@@ -569,7 +550,7 @@ def serve(execution, shutdown, *, pause=1):
                 if entry:
                     active[job.pk] = entry
             if active:
-                _commands(active, execution, previews=previews)
+                _commands(active, execution)
             if vmos and (catalogue is None or not catalogue.is_alive()):
                 # Slow inventory HTTP calls must not delay job cancellation or heartbeats.
                 catalogue = Thread(target=read_vmos, args=(execution,), name="VMOS inventory")

@@ -51,7 +51,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.args = SimpleNamespace(
             execute=True, launch=False, runs=2, idle=40, seconds=15, limit=10, team="mixed",
             screen_log=self.log, identity=self.identity, visual_route=self.route, calibrated=self.route,
-            router=Router(), report=lambda **event: self.events.append(event), pool_guard=True, live_frame=Mock(),
+            router=Router(), report=lambda **event: self.events.append(event), pool_guard=True,
         )
 
     async def play(self, reader=None, reopen=None):
@@ -66,7 +66,7 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
             initial = decode(self.live.image, 1080, 2400, 81)
             return await process(self.phone, self.live, initial, self.args, Event(), reopen=reopen)
 
-    async def preview_round(self, *, reconnect=False, bad_ack=False):
+    async def play_round(self, *, reconnect=False, bad_ack=False):
         # Start immediately after the verified difficulty selection.
         self.journey.commit(("stage", {}))
         self.journey.limit = 1
@@ -100,38 +100,13 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.phone.act.call_count, 3)
         self.phone.observe.assert_not_called()
 
-    async def test_preview_reuses_only_the_two_acknowledged_combat_frames(self):
-        sent = []
-        self.args.live_frame.side_effect = lambda image, at, phase: sent.append(
-            (image is self.live.image, at == self.live.now, phase, self.phone.act.call_count))
-        await self.preview_round()
-        self.assertEqual(sent, [(True, True, "battle", 2), (True, True, "results", 3)])
-
-    async def test_no_preview_for_unverified_departure(self):
-        self.identity.owns.return_value = False
-        await self.preview_round()
-        self.args.live_frame.assert_not_called()
-
-    async def test_preview_ends_on_stream_loss(self):
-        await self.preview_round(reconnect=True)
+    async def test_reconnect_resets_route_and_completes_the_round(self):
+        await self.play_round(reconnect=True)
         self.route.reset.assert_called_once()
-        self.args.live_frame.assert_not_called()
 
-    async def test_results_must_match_role(self):
-        self.identity.owns.side_effect = [True, False]
-        await self.preview_round()
-        self.args.live_frame.assert_called_once()
-        self.assertEqual(self.args.live_frame.call_args.args[2], "battle")
-
-    async def test_no_preview_on_lost_swipe_ack(self):
+    async def test_lost_swipe_ack_aborts_the_round(self):
         with self.assertRaisesRegex(RuntimeError, "sequence"):
-            await self.preview_round(bad_ack=True)
-        self.args.live_frame.assert_not_called()
-
-    async def test_preview_error_does_not_interrupt_or_repeat_actions(self):
-        self.args.live_frame.side_effect = RuntimeError("preview unavailable")
-        await self.preview_round()
-        self.args.live_frame.assert_called_once()
+            await self.play_round(bad_ack=True)
 
     async def test_one_passive_wait_only_after_local_misses_discards_buffered_frames(self):
         observed = []
@@ -221,7 +196,6 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(consult.call_args.kwargs, {"phase": "battle"})
         self.assertIn("unknown_screen", [event.get("stopped") for event in self.events])
         self.phone.act.assert_not_called()
-        self.args.live_frame.assert_not_called()
 
     async def test_local_clear_takes_priority_and_unrecognized_rewards_are_results(self):
         self.journey.in_battle = True

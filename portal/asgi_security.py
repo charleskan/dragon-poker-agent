@@ -123,7 +123,10 @@ def execute(scope, operation, fields, params, upload=None):
                 operation.authorize(request)
                 request.data = fields
                 data = operation.call(request, **params)
-                response = Response(data, media_type="image/jpeg") if isinstance(data, JPEG) else json_response(data)
+                if isinstance(data, JPEG):
+                    response = Response(data, media_type="image/jpeg") if data else Response(status_code=204)
+                else:
+                    response = json_response(data)
             except Problem as exc:
                 response = json_response({"error": player_error(request, exc.message)}, exc.status)
             except (RequestDataTooBig, TooManyFilesSent):

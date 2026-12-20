@@ -31,9 +31,9 @@ def player_worker(cloud):
     from django.conf import settings
     from django.db import connections, transaction
     from django.utils import timezone
-    from portal import dispatch, jobs, live_preview
+    from portal import dispatch, jobs
     from portal.game import record
-    from portal.models import Dispatch, Job, LivePreview
+    from portal.models import Dispatch, Job
     from portal.tests import synthetic_identity
     from portal.vmos_delivery import Delivery
     from portal.vmos_runtime import Rental
@@ -62,15 +62,9 @@ def player_worker(cloud):
             update(phase="transfer", transferStep="input")
 
         def wait_until_stopped():
-            demand = LivePreview.objects.filter(job=job, captured_at__isnull=True)
-            scope = live_preview.scope_for(t, job.pk, job.execution, job.actor_id)
             for _ in range(300):
                 if rows.exclude(stop="").exists():
                     return
-                # Use the real worker-side scope, expiry and access checks.
-                if demand.exists():
-                    with patch.object(settings, "COMPONENT", "worker"):
-                        assert live_preview.publish(job.pk, scope, timezone.now(), portrait(360, 560))
                 time.sleep(.1)
             raise AssertionError("User stop not received")
 
@@ -131,7 +125,6 @@ def player_worker(cloud):
         jobs.persist(job, who, "end", dict(job.detail, result=result, phase="results",
                                            done=int(job.action == "run"), message="已綁定角色。" if job.action == "link" else "已停止。"),
                      {"state": "leased"}, profile)
-        LivePreview.objects.filter(job=job).delete()
         Dispatch.objects.update(execution="")
     finally:
         connections.close_all()
@@ -211,6 +204,18 @@ def run(tmp, mode):
             return post(name, **data)
 
         cloud.post = delayed
+        # Only the provider image is synthetic. The real web handler checks
+        # assignment, active job and operator access, even during linking.
+        seen = set()
+
+        def current_image(tenant, job):
+            assert tenant.device and job.tenant_id == tenant.pk
+            if job.action == "run" and job.pk not in seen:
+                seen.add(job.pk)
+                return None
+            return portrait(360, 800)
+
+        stack.enter_context(patch("portal.live_preview.current_image", side_effect=current_image))
         port = int(settings.ORIGIN_HOST.split(":")[-1])
         server = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=port, ws="none",
                                                log_level="warning", access_log=False, timeout_graceful_shutdown=2))

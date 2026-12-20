@@ -640,8 +640,8 @@ function liveScreenPanel(){
     <figure id="live-screen" hidden>
       <figcaption data-screen-status></figcaption>
       <div class="screen-window">
-        <img alt="刷關即時畫面" draggable="false" hidden>
-        <span>${ico('shield',34)}登入及引繼時會隱藏畫面</span>
+        <img alt="手機即時畫面" draggable="false" hidden>
+        <span>${ico('clock',34)}等候手機畫面…</span>
       </div>
     </figure>`
 }

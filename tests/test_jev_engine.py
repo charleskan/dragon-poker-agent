@@ -66,10 +66,10 @@ class Replay:
             self.pixels[43:63, 18:126] = 40
         return {"seq": self.seq} if self.ack else None
 
-    def run(self, screen_log=None, *, live_frame=None, snapshot=None):
+    def run(self, screen_log=None, *, snapshot=None):
         return run_round(self, self, identity=self.identity, stop=self.stop, finish=self.finish,
                          deadline=monotonic() + 360, report=lambda **data: self.events.append(data),
-                         screen_log=screen_log, live_frame=live_frame, snapshot=snapshot)
+                         screen_log=screen_log, snapshot=snapshot)
 
     def values(self, key):
         return [event[key] for event in self.events if event.get(key)]
@@ -299,11 +299,10 @@ class JevEngineTests(TestCase):
             replay.run()
         self.assertEqual(replay.actions, [("stage", "tap"), ("depart", "tap"), ("play", "swipe")])
 
-    def test_live_view_rejects_unverified_and_unacknowledged_play(self):
+    def test_rejects_unverified_and_unacknowledged_play(self):
         for reason in ("keyboard", "form", "overlay", "uncertain", "ack"):
             with self.subTest(reason=reason):
                 replay = Replay("stage", "depart", answer("play", valid=.2 if reason == "uncertain" else .99))
-                preview = Mock()
                 if reason == "keyboard":
                     replay.cmd.side_effect = [b"mInputShown=false", b"mInputShown=false", b"mInputShown=true"]
 
@@ -319,15 +318,12 @@ class JevEngineTests(TestCase):
 
                 replay.after_decision = change
                 with self.assertRaises(Unrecognized):
-                    replay.run(live_frame=preview)
-                preview.assert_not_called()
+                    replay.run()
                 self.assertEqual(len(replay.actions), 3 if reason == "ack" else 2)
 
-    def test_live_view_does_not_interrupt_a_round_or_advance_the_adb_sequence(self):
+    def test_round_advances_the_adb_sequence_for_each_action_and_query(self):
         replay = Replay("stage", "depart", "play", "clear", "results", "returned")
-        preview = Mock(side_effect=RuntimeError)
-        self.assertEqual(replay.run(live_frame=preview), 1)
-        self.assertEqual([item.args[2] for item in preview.call_args_list], ["battle", "results"])
+        self.assertEqual(replay.run(), 1)
         self.assertEqual(replay.seq, len(replay.queries) + 2 * len(replay.actions) + 1)
 
     def test_invalid_or_absent_target_never_tapped(self):
@@ -420,10 +416,8 @@ class JevEngineTests(TestCase):
                 replay.pixels[43:63, 18:126] = 40
 
         replay.after_decision = change_owner
-        preview = Mock()
         with self.assertRaises(Unrecognized):
-            replay.run(live_frame=preview)
-        self.assertEqual([item.args[2] for item in preview.call_args_list], ["battle"])
+            replay.run()
         self.assertEqual(replay.actions[-1][0], "play")
         self.assertFalse(replay.values("victory"))
 

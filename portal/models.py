@@ -210,16 +210,6 @@ class Job(models.Model):
         indexes = [models.Index(fields=["tenant", "-created"])]
 
 
-class LivePreview(models.Model):
-    """One short-lived viewer request and latest masked JPEG per active game job."""
-    job = models.OneToOneField(Job, primary_key=True, on_delete=models.CASCADE)
-    scope = models.CharField(max_length=64)
-    since = models.DateTimeField(default=timezone.now)
-    until = models.DateTimeField()
-    captured_at = models.DateTimeField(null=True)
-    jpeg = models.BinaryField(null=True)
-
-
 class Audit(models.Model):
     who = models.CharField(max_length=150)
     event = models.CharField(max_length=60)

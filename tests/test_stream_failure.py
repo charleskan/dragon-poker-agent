@@ -4,13 +4,25 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
 from drapo.semantic import Journey, Router
 from drapo.stream import VideoLost, process
 from portal import vmos_unknown
-from portal.test_preview_image import hand
+from drapo.vision import HAND_X, Reader
+
+
+def hand():
+    # Draw a Drag cue and four distinct rank glyphs in the reader's 640-wide space.
+    reader = Reader()
+    image = np.zeros((1422, 640, 3), np.uint8)
+    y = 989
+    image[y-15:y+15, 270:370][reader.marker > 100] = (0, 220, 240)
+    for x, template in zip(HAND_X, reader.templates):
+        image[y+169:y+201, x-22:x+22] = (template / 1.55 + 90).astype(np.uint8)[:, :, None]
+    return cv.resize(image, (540, 1200), interpolation=cv.INTER_AREA)
 
 
 class FailureStreamTests(IsolatedAsyncioTestCase):
@@ -40,7 +52,7 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.args = SimpleNamespace(
             seconds=20, idle=6, runs=1, limit=10, team="mixed", execute=True, launch=False,
             visual_route=self.route, calibrated=self.route, screen_log=self.log,
-            identity=self.role, pool_guard=True, router=Router(), live_frame=Mock(),
+            identity=self.role, pool_guard=True, router=Router(),
             report=lambda **data: self.events.append(data),
         )
         self.ocr = self.enterContext(patch.object(vmos_unknown, "recognize", return_value=[]))
@@ -145,8 +157,7 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.assertIs(self.evidence("results", "clear_unverified"), self.latest)
         self.phone.act.assert_not_called()
 
-    async def test_owned_hand_keeps_full_frame_even_with_live_preview_off(self):
-        self.args.live_frame = None
+    async def test_owned_hand_keeps_full_frame(self):
         self.runs.commit(("stage", {}))
         self.page = "depart"
         self.args.idle = 2
@@ -167,7 +178,7 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         np.testing.assert_array_equal(image[-10, 200], battle[-10, 200])
         self.assertEqual(self.phone.act.call_count, 2)
 
-    async def test_battle_without_owned_departure_keeps_admin_evidence_but_no_preview(self):
+    async def test_battle_without_owned_departure_keeps_admin_evidence(self):
         self.image = hand()
         self.page = None
         self.runs.in_battle, self.runs.started = True, 1
@@ -175,7 +186,6 @@ class FailureStreamTests(IsolatedAsyncioTestCase):
         self.phone.act.side_effect = lambda action, *, frame: {"seq": frame.seq + 1}
         self.assertEqual(await self.run_stream(), ["no_recognized_action"])
         self.assertIs(self.evidence("battle", "no_recognized_action"), self.latest)
-        self.args.live_frame.assert_not_called()
 
     async def test_unknown_and_login_use_current_frame_for_local_screening(self):
         self.page = None

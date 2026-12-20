@@ -337,7 +337,7 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .screen-panel button[aria-expanded=true] b .icon{transform:rotate(180deg)}
 #live-screen{background:var(--ink);color:var(--paper);text-align:center;border-radius:0 0 13px 13px;padding:0 14px 15px}
 #live-screen figcaption{font-size:13px;padding:12px 0}
-.screen-window{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;aspect-ratio:9/14;width:min(100%,42svh,360px);margin:auto;overflow:hidden;border-radius:9px;background:radial-gradient(#3c3556,#252139)}
+.screen-window{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;aspect-ratio:9/20;width:min(100%,32svh,360px);margin:auto;overflow:hidden;border-radius:9px;background:radial-gradient(#3c3556,#252139)}
 .screen-window img{display:block;width:100%}
 .screen-window span{display:grid;justify-items:center;gap:12px;font-size:13px;padding:12px}
 .screen-window .icon{color:var(--lime)}

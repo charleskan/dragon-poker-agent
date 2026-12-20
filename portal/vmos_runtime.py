@@ -581,19 +581,6 @@ class VMOS:
             inspect.rental = rental
             return asyncio.run(inspect(phone, args, stop))
 
-        # Only bind a feed after assignment, restore and any required transfer.
-        # A later leg can reuse the job and execution on a different device.
-        feed = None
-        if runner.action == "run" and getattr(runner, "actor_id", None) and args.identity:
-            from .live_feed import Feed
-            from .live_preview import scope_for
-            scope = scope_for(self.t, runner.job_id, runner.execution, runner.actor_id)
-            runner.live_feed = args.live_frame = feed = Feed(runner.job_id, scope)
-        try:
-            # session() has already brought the game to the foreground.
-            args.launch = False
-            return asyncio.run(run_live(phone, args, stop))
-        finally:
-            if feed is not None:
-                runner.live_feed = args.live_frame = None
-                feed.close()
+        # session() has already brought the game to the foreground.
+        args.launch = False
+        return asyncio.run(run_live(phone, args, stop))
