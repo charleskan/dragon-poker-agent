@@ -506,6 +506,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     sp_lock_until = 0.
                     runs.started += 1
                     runs.in_battle = True
+                    learning.battle_seen = True
                     event(device=phone.name, page='depart', started=runs.started)
                 if runs.in_battle and session.phase and (board or not (session.waiting or session.battle_wait)):
                     session.progress()
@@ -716,7 +717,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
-                    if not observer.ready(window.items[-1], session, learning.memory, battle=in_round):
+                    if not await observer.review(window.items[-1], frame.image, session, learning.memory,
+                                                 battle=in_round):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
@@ -744,6 +746,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     session.progress()
                     event(device=phone.name, victory=runs.started)
                     runs.in_battle = False
+                    learning.battle_seen = False
                     pending = watching = None
                     runs.finished += 1
                     event(device=phone.name, returned='menu', results=runs.finished)

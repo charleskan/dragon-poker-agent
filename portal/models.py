@@ -375,6 +375,7 @@ class Knowledge(models.Model):
     bound = models.CharField(max_length=64, blank=True)
     example = models.CharField(max_length=64, blank=True)
     template = models.BinaryField(default=bytes)
+    variation = models.BinaryField(null=True)
     offset = models.JSONField(default=list)
     duration_ms = models.PositiveIntegerField(default=0)
 

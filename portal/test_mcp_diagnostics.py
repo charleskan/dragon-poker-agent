@@ -132,6 +132,21 @@ class MCPDiagnostics(TransactionTestCase):
         self.assertEqual(log["usage_total"]["nav_miss_ambiguous"], 3)
         self.assertEqual(log["usage_total"]["nav_miss_wait_expired"], 4)
 
+    def test_prediction_and_result_rates_use_totals_and_exclude_waits(self):
+        self.job.detail["usage"] = {
+            "1": dict(graph_predictions=3, graph_hits=1, adaptive_hits=1, result_replays=1, outcome=2),
+            "2": dict(graph_predictions=1, graph_hits=1, adaptive_hits=1, result_replays=2, wait=10),
+        }
+        self.job.save()
+        log = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(log["usage"]["1"]["result_replays"], 1)
+        self.assertEqual(log["usage_total"]["graph_hit_percent"], 50)
+        self.assertEqual(log["usage_total"]["adaptive_hits"], 2)
+        self.assertEqual(log["usage_total"]["result_replay_percent"], 60)
+        self.job.detail["usage"]["1"] = dict(outcome=2)
+        self.job.save()
+        self.assertIsNone(self.read("get_job_log", job_id=self.job_id)["usage_total"]["result_replay_percent"])
+
     def test_navigation_and_battle_ratios_are_weighted_and_unavailable_for_legacy_jobs(self):
         usage = {"1": dict(navigation=6, nav_replays=0, battle_ms=1000, local_observe_ms=1000),
                  "2": dict(navigation=2, nav_replays=4, battle_ms=3000, local_observe_ms=1000,

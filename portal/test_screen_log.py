@@ -54,6 +54,18 @@ class ScreenLogTests(TestCase):
         self.assertEqual((first["micro_usd"], first["unpriced"], first["memory"], first["replay_success"]), (21, 1, 1, 1))
         self.assertEqual((second["memory"], second["replayed"], second["local_waits"], second["wait_success"]), (0, 0, 2, 1))
 
+    def test_prediction_counts_are_per_round_and_snapshots_are_idempotent(self):
+        log = self.log
+        log.start_round(1)
+        log.counts.update(graph_predictions=3, graph_hits=2, adaptive_hits=1, result_replays=1)
+        first = log.snapshot()["1"]
+        log.start_round(2)
+        log.counts.update(graph_predictions=4, graph_hits=3, adaptive_hits=2, result_replays=3)
+        rows = log.snapshot()
+        self.assertEqual(rows["1"], first)
+        self.assertEqual([rows["2"][k] for k in ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays")],
+                         [1, 1, 1, 2])
+
     def test_battle_intervals_exclude_reconnects_and_round_boundaries(self):
         log = self.log
         log.start_round(1)

@@ -29,7 +29,7 @@ from .mcp_access import authenticate
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, normalize_phase, recent_decisions
+from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
@@ -127,7 +127,7 @@ def _log(job):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
                   "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
-                  "nav_replays", "battle_ms", "local_observe_ms", *NAV_MISS_KEYS)
+                  "nav_replays", "battle_ms", "local_observe_ms", *REPLAY_KEYS, *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
@@ -137,6 +137,14 @@ def _log(job):
         measured = all("nav_replays" in row for row in result["usage"].values() if row.get("navigation"))
         navigation = totals["nav_replays"] + totals["navigation"]
         totals["navigation_replay_percent"] = percent(totals["nav_replays"], navigation) if measured else None
+        rows = result["usage"].values()
+        if all("graph_hits" in r for r in rows if r.get("graph_predictions")):
+            totals["graph_hit_percent"] = percent(totals["graph_hits"], totals["graph_predictions"])
+        else:
+            totals["graph_hit_percent"] = None
+        results = totals["result_replays"] + totals["outcome"]
+        measured = all("result_replays" in r for r in rows if r.get("outcome"))
+        totals["result_replay_percent"] = percent(totals["result_replays"], results) if measured else None
         totals["local_observe_percent"] = percent(totals["local_observe_ms"], totals["battle_ms"])
         totals["replay_success_percent"] = percent(totals["replay_success"], totals["replayed"])
         totals["repeated_image_percent"] = percent(totals["images_repeated"], totals["images_sent"])
@@ -147,7 +155,7 @@ def _log(job):
                                            if totals["new_tiers"] and not totals["unpriced"] else None)
     result["routes"] = _counts(data.get("routes"), (
         "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified",
-        "local_waits", "wait_success", "public_hits", "new_tiers"))
+        "local_waits", "wait_success", "public_hits", "new_tiers", *REPLAY_KEYS))
     return result
 
 
@@ -236,6 +244,8 @@ def tools():
         10 recent decisions per incident. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
         usage_total counts reported Gemini prompt tokens and images (repeated frame IDs include resends).
         Navigation share excludes waits and results. Battle share measures observed time without a model call.
+        Graph hit rate uses predictions as denominator. Result replay share excludes waits and
+        divides local result replays by those plus Gemini outcome calls. Adaptive hits may overlap graph hits.
         Legacy system1_percent counts replays and local waits out of those plus Gemini calls.
         Cost per NEW tier is null without NEW tiers or when pricing is incomplete.
         Null messages were withheld. Use has_image to find retained images."""

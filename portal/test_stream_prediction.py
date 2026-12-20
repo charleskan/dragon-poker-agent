@@ -1,0 +1,124 @@
+"""The next target can appear before the rest of the menu settles."""
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+from django.test import SimpleTestCase
+
+from drapo.stream_menu import ScreenObserver
+from drapo.vision import Board
+from drapo.vision_agent import RecoveryDecision
+from .menu_session import MenuSession, Step
+from .targets import describe
+from .test_semantic_memory import menu
+from .test_vmos_play_menu import OfflineStream, tool
+
+
+class PredictionObserver(SimpleTestCase):
+    def setUp(self):
+        self.memory = Mock(edges={"prior": {"duration_ms": 12000}})
+        self.session = MenuSession(clock=lambda: 2.)
+        self.session.predictions = ("next",)
+        self.session.predict = Mock(return_value=False)
+        self.session.pending = Step("goal", "tap", replay="prior", sent_at=0)
+        self.session.wait_until = 20
+        self.observer = ScreenObserver()
+
+    async def review(self, at, value, battle=False):
+        image = np.full((193, 108, 3), value, np.uint8)
+        frame = SimpleNamespace(at=at, pixels=image)
+        return await self.observer.review(frame, image, self.session, self.memory, battle=battle)
+
+    async def test_target_interrupts_animation_and_wait_before_learned_duration(self):
+        self.session.predict.side_effect = lambda image: image[0, 0, 0] == 150
+        self.assertFalse(await self.review(0, 0))
+        self.assertFalse(await self.review(.1, 70))
+        self.assertTrue(await self.review(.25, 150))
+        self.assertEqual(self.session.predict.call_count, 2)
+        self.assertIsNone(self.session.wait_until)
+        self.assertEqual(self.observer.reviewed[0, 0, 0], 150)
+        self.memory.nav_miss.assert_not_called()
+
+    async def test_no_prediction_skips_probes_and_stable_view_falls_back(self):
+        self.session.predictions = ()
+        self.assertFalse(await self.review(0, 0))
+        self.assertTrue(await self.review(.75, 0))
+        self.session.predict.assert_not_called()
+
+    async def test_misses_do_not_postpone_normal_review(self):
+        self.assertFalse(await self.review(0, 0))
+        self.assertFalse(await self.review(4, 100))
+        self.assertTrue(await self.review(20, 200))
+        self.memory.nav_miss.assert_called_once_with("wait_expired")
+        self.assertEqual(self.session.predict.call_count, 2)
+
+    async def test_settlement_target_ends_motion_wait(self):
+        self.memory.wait_for.return_value = None
+        self.assertFalse(await self.review(0, 0, battle=True))
+        self.session.predict.return_value = True
+        self.assertTrue(await self.review(.3, 100, battle=True))
+        self.assertFalse(self.observer.motion)
+        self.assertIsNone(self.session.battle_wait)
+        self.memory.wait_result.assert_called_once()
+
+
+class AnimatedNavigation(OfflineStream, SimpleTestCase):
+    def prepare(self):
+        start = RecoveryDecision("tap", None, None, None, points=(400, 400),
+                                 state="home", target="open", intent="open list")
+        next_tap = RecoveryDecision("tap", None, None, None, points=(500, 300),
+                                    state="list", target="row", intent="choose",
+                                    target_box=(200, 250, 800, 350))
+        key = ("scope", "cue", "tap", "battle")
+        self.memory.edges = {key: describe(next_tap, menu("ROW"))}
+        self.memory.recommend.return_value = None
+        self.memory.wait_for.return_value = None
+        self.memory.predict.return_value = ("goal", {key})
+        self.memory.match_prediction.return_value = ("tap", "battle", None, next_tap.points, key)
+        return start
+
+    async def test_prepared_target_executes_in_motion_without_another_model_call(self):
+        start = self.prepare()
+        stop = Event()
+        initial_get = self.get
+        times = []
+
+        async def animate(*args):
+            if times:
+                self.frame.image = menu("ROW")
+                self.frame.image[500:900] = 100 * (1 + self.number % 2)
+            return await initial_get(*args)
+
+        def act(action, *, frame, before_input):
+            before_input()
+            times.append(self.now)
+            if len(times) == 2:
+                stop.set()
+            return {"seq": frame.seq + 1}
+
+        self.get = animate
+        with patch("drapo.vision_agent.recover", return_value=start) as model:
+            await self.run_stream(act=act, stop=stop)
+        model.assert_called_once()
+        self.assertEqual(len(times), 2)
+        self.assertLess(times[1] - times[0], ScreenObserver.NAV_REVIEW)
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=720))
+
+    async def test_hand_supersedes_matched_target_before_input(self):
+        start = self.prepare()
+        reader = Mock(detail={})
+        reader.played.return_value = False
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+
+        def read(_):
+            playing = self.memory.match_prediction.called and self.phone.act.call_count == 1
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        reader.read.side_effect = read
+        self.frame.image = menu("ROW")
+        with patch("drapo.vision_agent.recover", side_effect=[start, tool("victory")]):
+            self.assertEqual(await self.run_stream(reader=reader, limit=8), 1)
+        self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe"])
+        self.memory.replayed.assert_not_called()

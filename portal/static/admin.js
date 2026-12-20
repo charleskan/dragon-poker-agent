@@ -135,12 +135,19 @@ function roundUsage(j){
       .map(([key,label])=>label+' '+number(r['nav_miss_'+key]))
     return items.length?'<br>導航診斷 · '+items.join(' · '):''
   }
+  const predictions=r=>r.graph_predictions==null?'':`<br>Graph 預測 ${number(r.graph_predictions)} 次
+    · 命中 ${number(r.graph_hits)} 次（${percent(r.graph_hits,r.graph_predictions)}）
+    · 動態特徵命中 ${number(r.adaptive_hits)} 次
+    · 戰況與結算接管率 ${percent(r.result_replays,r.result_replays+(r.outcome||0))}`
   const rates=r=>`導航記憶接管率 ${percent(r.nav_replays,r.nav_replays+(r.navigation||0))}
     · 戰鬥本機觀察時間佔比 ${percent(r.local_observe_ms,r.battle_ms)}
-    · 重播成功率 ${percent(r.replay_success,r.replayed)}`
+    · 重播成功率 ${percent(r.replay_success,r.replayed)}${predictions(r)}`
   const total=Object.fromEntries(['calls','unpriced','micro_usd','navigation','wait','images_sent','images_repeated',
+    'graph_predictions','graph_hits','adaptive_hits','result_replays','outcome',
     'nav_replays','replayed','replay_success','local_observe_ms','battle_ms'].map(k=>[k,sum(k)]))
   // Jobs may span releases. A missing counter is unknown for any contributing round.
+  if(!rows.some(([,r])=>r.graph_predictions!=null))total.graph_predictions=null
+  if(rows.some(([,r])=>r.outcome&&r.result_replays==null))total.result_replays=null
   if(rows.some(([,r])=>r.navigation&&r.nav_replays==null))total.nav_replays=null
   if(rows.some(([,r])=>r.battle_ms&&r.local_observe_ms==null))total.battle_ms=null
   if(rows.some(([,r])=>r.replayed&&r.replay_success==null))total.replay_success=null

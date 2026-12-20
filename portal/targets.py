@@ -45,6 +45,29 @@ def _detail(image):
     return cv.subtract(image, cv.blur(image, (9, 9)), dtype=cv.CV_16S)
 
 
+def _decode(data):
+    return cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_GRAYSCALE)
+
+
+def variation(gray, info, points):
+    """Prepare an aligned deviation map. Commit only after the gesture succeeds."""
+    crop = _decode(info["template"])
+    h, w = crop.shape
+    dx, dy = info["offset"]
+    x = round(points[0]*.54 - w*dx)
+    y = round(points[1]*1.2 - h*dy)
+    # Vertical coordinates are rounded to thousandths at the device boundary.
+    top = max(y-1, 96)
+    strip = gray[top:min(y+h+1, 1176), x:x+w]
+    y = top + cv.minMaxLoc(cv.matchTemplate(strip, crop, cv.TM_CCOEFF_NORMED))[3][1]
+    delta = cv.blur(cv.absdiff(gray[y:y+h, x:x+w], crop), (9, 9))
+    if info.get("variation"):
+        delta = cv.addWeighted(_decode(info["variation"]), .75, delta, .25, 0)
+    if not np.ptp(delta):
+        return b""
+    return cv.imencode(".png", delta)[1].tobytes()
+
+
 def locate(gray, info):
     """Return the demonstrated tap only when exactly one candidate matches the label."""
     return match_target(gray, info)[0]
@@ -52,23 +75,42 @@ def locate(gray, info):
 
 def match_target(gray, info):
     """Distinguish absent labels from multiple equally valid locations."""
-    crop = cv.imdecode(np.frombuffer(info["template"], np.uint8), cv.IMREAD_GRAYSCALE)
+    crop = _decode(info["template"])
     h, w = crop.shape
-    scores = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
+    base = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
+    scores = base
     detail = _detail(crop)
+    if info.get("variation") and min(h, w) > 8:
+        # Soft weights suppress animation. The unweighted stroke check below
+        # still compares every digit. Consider both sets of peaks for ambiguity.
+        # Find candidate locations cheaply via strokes, then apply the more
+        # expensive weighted correlation just to those aligned patches. The
+        # four-pixel border has different neighbours in the 9x9 detail filter.
+        strokes = cv.matchTemplate(_detail(gray[96:1176])[4:-4, 4:-4].astype(np.float32),
+                                   detail[4:-4, 4:-4].astype(np.float32), cv.TM_CCORR_NORMED)
+        scores = cv.max(base, strokes)
+    source = ""
     match = None
     # A single digit can change the meaning of a row without changing its overall score.
     # Check all plausible rows for that local difference before deciding ambiguity.
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
         if score < .94:
-            return (match, "") if match else (None, "target_missing")
+            return (match, source) if match else (None, "target_missing")
+        adaptive = base[y, x] < .94
         scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = -1
         y += 96
-        error = cv.absdiff(_detail(gray[y:y+h, x:x+w]), detail)
+        patch = gray[y:y+h, x:x+w]
+        if adaptive:
+            weights = 1 / (1 + _decode(info["variation"]).astype(np.float32) / 10)
+            weighted = cv.matchTemplate(patch, crop, cv.TM_CCOEFF_NORMED, mask=weights)[0, 0]
+            if not np.isfinite(weighted) or weighted < .94:
+                continue
+        error = cv.absdiff(_detail(patch), detail)
         if cv.blur(error, (6, 6)).max() > 20:
             continue
         if match is not None:
             return None, "ambiguous"
+        source = "adaptive" if adaptive else ""
         dx, dy = info["offset"]
         match = (round((x+w*dx)/.54), round((y+h*dy)/1.2))

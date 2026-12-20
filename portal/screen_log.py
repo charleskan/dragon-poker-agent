@@ -14,6 +14,7 @@ IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
+REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays")
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",
@@ -168,7 +169,7 @@ class ScreenLog:
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})
         for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success",
-                    "public_hits", "new_tiers", "nav_replays", *NAV_MISS_KEYS):
+                    "public_hits", "new_tiers", "nav_replays", *REPLAY_KEYS, *NAV_MISS_KEYS):
             row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
         return {k: v.copy() for k, v in self.usage.items()}
 

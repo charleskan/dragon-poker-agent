@@ -196,3 +196,34 @@ class SemanticMemory(TestCase):
         memory.learn("events", image, "swipe", "event_list", points=(500, 700, 500, 200))
         memory.learn("events", image, "tap", "event_list", points=(100, 200))
         self.assertIsNone(memory.recommend("events", image, screen=image))
+
+    def test_new_job_probes_expected_label_once_per_action_even_during_wait(self):
+        self.demonstrate("A", [
+            (menu("OPEN"), replace(self.tap, state="home", intent="open", target="OPEN")),
+            (menu("ROW"), self.tap),
+        ])
+        route = self.route("A")
+        session = route.menu_session
+        counts = route.memory.counts
+        with patch("drapo.vision_agent.recover") as model:
+            session.acknowledge(read(route, menu("OPEN")))
+            self.assertEqual(counts["graph_predictions"], 1)
+            session.wait_until = 20
+            for y in (200, 400, 600):
+                self.assertFalse(session.predict(menu("ANIM", y)))
+            self.assertNotIn("graph_hits", counts)
+            view = menu("ROW", 700)
+            self.assertTrue(session.predict(view))
+            with patch.object(route.memory, "recommend", side_effect=AssertionError("duplicate lookup")):
+                tap = read(route, view, 2)
+            self.assertEqual(tap.points, (500, 700))
+            self.assertIsNone(session.live_tap(tap, menu("OTHER")))
+            self.assertNotIn("graph_hits", counts)
+            tap = session.live_tap(tap, menu("ROW", 600))
+            session.acknowledge(tap)
+            self.assertEqual(counts["graph_hits"], 1)
+            self.assertEqual(counts["graph_predictions"], 1)
+            session.observed("battle")
+            self.assertEqual(counts["replay_success"], 2)
+            self.assertFalse(session.predictions)
+            model.assert_not_called()

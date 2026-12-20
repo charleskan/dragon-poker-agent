@@ -21,7 +21,10 @@ def ready():
     # The worker revision may start before the web revision migrates the database.
     global _migrated
     if not _migrated:
-        _migrated = Knowledge._meta.db_table in connection.introspection.table_names()
+        table = Knowledge._meta.db_table
+        if table in connection.introspection.table_names():
+            with connection.cursor() as cursor:
+                _migrated = any(c.name == "variation" for c in connection.introspection.get_table_description(cursor, table))
     return _migrated
 
 

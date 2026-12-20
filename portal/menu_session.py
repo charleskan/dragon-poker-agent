@@ -65,6 +65,7 @@ class Step:
     sent_at: float = 0.
     wait: PassiveWait | None = None
     catalogue_screen: str | None = None
+    win_box: tuple = ()
 
 
 def _landmarks(rows):
@@ -149,11 +150,26 @@ class MenuSession:
     def discard_frames(self, *, preserve_wait=False):
         """A transient capture failure does not undo an acknowledged input."""
         self.frames.clear()
+        self.predictions = {}
+        self.predicted = None
+        self.replay_variation = None
         self.wait_until = self.battle_wait = None
         self.motion = None
         if not preserve_wait:
             self.waiting = self.wait_origin = None
         self.misses = 0
+
+    def predict(self, image):
+        """Probe expected labels only. A miss leaves the observer and the session untouched."""
+        from .menus import normalize
+
+        safe = menu_image(normalize(image))
+        for scope, prepared in self.predictions.items():
+            step = self.memory.match_prediction(prepared, safe)
+            if step and step[-1] != self.pending.replay:
+                self.predicted = scope, step
+                return True
+        return False
 
     def _begin_wait(self, replay=None):
         frame = self.frames[-1]
@@ -227,7 +243,9 @@ class MenuSession:
             self._local("rescan", "rejected", "duplicate")
             return WAIT
         safe = menu_image(image)
-        active = self.frames and self.wait_until and self.clock() < self.wait_until
+        predicted, self.predicted = self.predicted, None
+        self.replay_variation = None
+        active = not predicted and self.frames and self.wait_until and self.clock() < self.wait_until
         if active and same_menu(self.frames[-1].image, safe):
             self.motion = None
             return WAIT
@@ -266,6 +284,7 @@ class MenuSession:
                         self.memory.failed_step(self.pending, "loop")
                     del self.completed[i:]
                     self.pending = None
+                    self.predictions.clear()
                     revisit = True
                     break
                 if similar(step.vector, self.vector):
@@ -303,17 +322,19 @@ class MenuSession:
             if self.before and self._unchanged(safe, catalogue_screen):
                 self.goal += " The view is unchanged since the previous gesture. Check for unread data or move on."
         if memory is not None:
+            self.scopes = tuple(k for k in (self.key, shared_key) if k)
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
             replay_key = self.key
             view = safe if phase in ("events", "event_run", "results") else None
             step = None
-            if not revisit:
-                previous = self.pending.edge if phase == "event_run" and self.pending else None
+            if predicted and not revisit:
+                replay_key, step = predicted
+            elif not revisit:
+                previous = self.pending.edge if phase in ("event_run", "results") and self.pending else None
                 misses = []
-                for scope in (self.key, shared_key):
-                    if not scope:
-                        continue
-                    step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous)
+                for scope in self.scopes:
+                    step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
+                                            prepared=self.predictions.get(scope))
                     if step:
                         replay_key = scope
                         break
@@ -329,7 +350,7 @@ class MenuSession:
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""
             if not step and view is not None:
-                notes = [memory.context_hint(k) for k in (self.key, shared_key) if k]
+                notes = [memory.context_hint(k) for k in self.scopes]
                 self.hint = " | ".join([self.hint, *[n for n in notes if isinstance(n, str) and n]]).strip(" |")
             if isinstance(step, tuple) and self.hint:
                 self._local("rescan", "proposed", "memory_hit")
@@ -405,6 +426,8 @@ class MenuSession:
         if self.phase == "events" and self.pending and self._unchanged(self.frames[-1].image, self.catalogue_screen):
             return False
         self.finish_wait(cue)
+        self.predictions.clear()
+        self.predicted = None
         step, self.pending = self.pending, None
         if step and step.vector is None:
             if step.source == cue and step.action != "scroll":
@@ -434,9 +457,12 @@ class MenuSession:
                         dest = following.edge["subject"]
                     end = following.seen_at if following else self.clock()
                     edge = dict(prior.edge, object=dest, duration_ms=max(0, round(1000*(end-prior.sent_at))))
-                self.memory.learn(prior.source, prior.vector, prior.action, cue,
-                                  expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
-                                  after=after, edge=edge, replay=prior.replay)
+                learned = self.memory.learn(prior.source, prior.vector, prior.action, cue,
+                                            expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
+                                            after=after, edge=edge, replay=prior.replay)
+                if after is None and prior.win_box and cue == "menu" and learned:
+                    from .settlement import remember_return
+                    remember_return(self, learned, prior)
             self._local(prior.action, "verified")
         self.completed.clear()
         self.before = None
@@ -466,6 +492,8 @@ class MenuSession:
         self.retry = False
         self.misses = 0
         if decision.choice in ("finish", "victory"):
+            if decision.choice == "victory" and self.review_source == "local":
+                self.memory.count("result_replays")
             self.review_source = None
             self.discard_frames(preserve_wait=True)
             return decision
@@ -547,17 +575,19 @@ class MenuSession:
     def live_tap(self, decision, image):
         """The stream may have scrolled since local retrieval. Resolve the label at send time."""
         from .menus import normalize
-        from .targets import locate
+        from .targets import locate, variation
         import cv2 as cv
 
         edge = self.memory.edges.get(self.replay)
         if not edge or not edge.get("template"):
             return decision
         safe = menu_image(normalize(image))
-        points = locate(cv.cvtColor(safe, cv.COLOR_BGR2GRAY), edge)
+        gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
+        points = locate(gray, edge)
         if not points:
             self._nav_miss("stale_frame")
             return None
+        self.replay_variation = variation(gray, edge, points)
         return replace(decision, points=points)
 
     def acknowledge(self, decision):
@@ -567,6 +597,8 @@ class MenuSession:
         if self.phase == "events" or (self.phase in ("event_run", "results") and decision.choice == "tap"):
             if self.replay is not None:
                 edge = self.memory.edges.get(self.replay)
+                if self.replay_variation:
+                    edge = dict(edge, variation=self.replay_variation)
             elif isinstance(decision, RecoveryDecision):
                 edge = describe(decision, self.frames[-1].image)
         if (self.replay is None and self.shared_key and getattr(decision, "shared", False)
@@ -575,12 +607,16 @@ class MenuSession:
             self.key = self.shared_key
         self._local(decision.choice, "acknowledged")
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
-                    edge=edge)
+                    edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else ())
 
-    def expect(self, action, gesture=None, *, edge=None):
+    def expect(self, action, gesture=None, *, edge=None, win_box=()):
         """Called only after the device accepted the input."""
         if self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
+            if self.phase == "results":
+                self.memory.count("result_replays")
+            if any(self.replay in keys for _, keys in self.predictions.values()):
+                self.memory.count("graph_hits")
         self.last_input = action
         if gesture:
             self.last_input = {k: round(v * 1000 / (540 if k.startswith("x") else 1200))
@@ -608,5 +644,12 @@ class MenuSession:
             wait = None
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
-                            sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen)
+                            sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box)
         self.discard_frames()
+        if edge and self.memory is not None and self.phase in ("event_run", "results"):
+            for scope in self.scopes:
+                prediction = self.memory.predict(scope, edge)
+                if isinstance(prediction, tuple):
+                    self.predictions[scope] = prediction
+            if self.predictions:
+                self.memory.count("graph_predictions")

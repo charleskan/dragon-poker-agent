@@ -24,6 +24,7 @@ class RecoveryDecision(Decision):
     state: str = ""
     intent: str = ""
     events: tuple[dict, ...] = ()  # Multi-call replies only. Single reports use event.
+    win_box: tuple = ()
 
     def gesture(self):
         """Translate tool arguments to the same viewport as a Jev gesture."""

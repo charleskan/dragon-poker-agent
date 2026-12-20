@@ -8,6 +8,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
+from .settlement import RETURN_GOAL, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -66,6 +67,7 @@ class V08Route(CloudRoute):
     def reset(self):
         super().reset()
         self.menu_session = MenuSession()
+        self.battle_seen = False
 
     agent_navigation = True
 
@@ -78,7 +80,7 @@ class V08Route(CloudRoute):
 
     @classmethod
     def goals(cls, groups):
-        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key)
+        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL)
 
     def checkpoint(self, stop):
         if self.screen_log is None:
@@ -118,4 +120,7 @@ class V08Route(CloudRoute):
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
                             memory=self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
+            if in_battle and self.battle_seen and verified_return(session):
+                from drapo.vision_agent import RecoveryDecision
+                session.learned = RecoveryDecision("victory", None, None, None)
             return session.recovery()

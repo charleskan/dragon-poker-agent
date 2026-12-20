@@ -1,4 +1,5 @@
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 from django.test import TestCase
@@ -81,3 +82,49 @@ class GraphReplay(TestCase):
         self.assertEqual(self.memory.last_miss, "visual_mismatch")
         self.memory.nav_miss(self.memory.last_miss)
         self.assertEqual(self.memory.counts["nav_miss_visual_mismatch"], 1)
+
+    def test_prediction_is_prepared_once_and_only_probes_the_expected_label(self):
+        self.learn("home", "OPEN", "list")
+        self.learn("list", "ROW", "detail")
+        self.learn("detail", "NEXT", "battle")
+        self.memory.flush()
+        memory = Memory(self.tenant, {})
+        previous = dict(subject="home", relation="choose", target="OPEN")
+        with self.assertNumQueries(0), patch.object(memory, "_next_steps", wraps=memory._next_steps) as walk:
+            prepared = memory.predict(self.goal, previous)
+            other = menu("NEXT", 700)
+            with patch.object(memory, "_context", side_effect=AssertionError("full lookup on moving frame")):
+                self.assertIsNone(memory.match_prediction(prepared, other))
+                for level in (64, 128):
+                    screen = np.maximum(menu("ROW", 450), other)
+                    screen[100:410] = level
+                    step = memory.match_prediction(prepared, screen)
+                    self.assertEqual(step[3], (500, 450))
+            # Ordinary review can still find a different target if the prediction missed.
+            fallback = memory.recommend(self.goal, other, screen=other, previous=previous, prepared=prepared)
+            self.assertEqual(fallback[3], (500, 700))
+            walk.assert_called_once()
+
+    def test_prepared_prediction_respects_scope_and_new_contradictions(self):
+        self.learn("list", "ROW", "detail")
+        previous = dict(object="list")
+        self.assertIsNone(self.memory.predict("loadout:1:1:goal-v2", previous))
+        prepared = self.memory.predict(self.goal, previous)
+        row = menu("ROW")
+        self.assertIsNone(self.memory.match_prediction(prepared, np.maximum(row, menu("ROW", 600))))
+        key = self.memory.match_prediction(prepared, row)[-1]
+        self.memory._contradict(key)
+        self.assertIsNone(self.memory.match_prediction(prepared, row))
+        self.assertIsNone(self.memory.predict(self.goal, previous))
+
+    def test_adaptive_hits_count_consumed_proposals_only(self):
+        self.learn("list", "ROW", "detail")
+        prepared = self.memory.predict(self.goal, dict(object="list"))
+        with patch("portal.visual_memory.match_target", return_value=((500, 600), "adaptive")):
+            for _ in range(3):
+                step = self.memory.match_prediction(prepared, menu("ROW", 600))
+            self.assertNotIn("adaptive_hits", self.memory.counts)
+            self.memory.hint(step, None)
+            self.assertEqual(self.memory.counts["adaptive_hits"], 1)
+        self.memory.hint(self.lookup(menu("ROW", 600)), None)
+        self.assertEqual(self.memory.counts["adaptive_hits"], 1)

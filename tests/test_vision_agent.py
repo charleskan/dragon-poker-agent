@@ -106,6 +106,13 @@ class VisionAgentTests(TestCase):
                 self.recover(call, phase=phase)
             self.assertEqual(caught.exception.reason, "tool_args")
 
+    def test_win_annotation_is_optional_and_scoped_to_results(self):
+        tap = tool("tap", x=150, y=300, win_box=[100, 400, 800, 500])
+        self.assertEqual(self.recover(tap, phase="results").win_box, (100, 400, 800, 500))
+        self.assertEqual(self.recover(tool("tap", x=150, y=300, win_box=[0]), phase="results").win_box, ())
+        with self.assertRaises(VisionError):
+            self.recover(tap, phase="event_run")
+
     def test_grounded_tap_annotations_are_optional_and_never_change_the_input(self):
         for phase in ("events", "event_run", "results"):
             tap = self.recover(tool("tap", x=150, y=300, state="List", target="$difficulty",

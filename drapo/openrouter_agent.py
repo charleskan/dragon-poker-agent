@@ -88,6 +88,11 @@ def _tool(name, *, single=False, phase=None):
             intent=dict(type="string", maxLength=80, description="Reusable purpose of this tap, without specific names or numbers."),
             target=dict(type="string", maxLength=80, description="Use $event, $difficulty, $deck or $sp for a task "
                                                                "parameter, otherwise the stable public control label."))
+    if phase == "results" and name == "tap":
+        props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
+            description="Optional tight [left,top,right,bottom] around explicit victory text or earned "
+                        "reward heading proving this win. Never the tap button, player data or a counter. "
+                        "Omit if uncertain or also visible after a loss.")
     parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
@@ -261,11 +266,12 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                     annotations[name] = value.strip()
             if annotations.get("target") in ("$deck", "$sp"):
                 shared = False
-            crop = args.pop("target_box", None)
-            if (isinstance(crop, list) and len(crop) == 4
-                    and all(type(v) is int and 0 <= v <= 1000 for v in crop)
-                    and crop[0] < crop[2] and crop[1] < crop[3]):
-                annotations["target_box"] = tuple(crop)
+            for name in ("target_box", "win_box"):
+                crop = args.pop(name, None)
+                if (isinstance(crop, list) and len(crop) == 4
+                        and all(type(v) is int and 0 <= v <= 1000 for v in crop)
+                        and crop[0] < crop[2] and crop[1] < crop[3]):
+                    annotations[name] = tuple(crop)
         box = None
         if action == "record_event":
             if not isinstance(args["title"], str) or not args["title"].strip() or not isinstance(args["levels"], list):

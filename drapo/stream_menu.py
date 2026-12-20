@@ -26,12 +26,30 @@ class ScreenObserver:
     REVIEW = 30.
     # Interactive menus can have perpetual background motion.
     NAV_REVIEW = 3.
+    PROBE_INTERVAL = .25
 
     def __init__(self, previous=None):
         self.anchor = None
         self.reviewed = previous
         self.motion = False
         self.expected = 0
+        self.next_probe = 0
+
+    async def review(self, frame, image, session, memory, *, battle):
+        """Probe only prepared targets while the full-screen observer is waiting."""
+        if self.ready(frame, session, memory, battle=battle):
+            return True
+        if not session.predictions or frame.at < self.next_probe:
+            return False
+        self.next_probe = frame.at + self.PROBE_INTERVAL
+        if not await asyncio.to_thread(session.predict, image):
+            return False
+        if self.motion:
+            session.finish_wait("results")
+            self.motion = False
+        session.wait_until = None
+        self.reviewed = frame.pixels
+        return True
 
     def ready(self, frame, session, memory, *, battle=True):
         at = frame.at
