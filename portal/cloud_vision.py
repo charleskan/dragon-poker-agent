@@ -34,8 +34,10 @@ def event_quests(activities):
     """Reconstruct only verified, typed event metadata. No file or coordinate input."""
     if not isinstance(activities, dict) or not isinstance(activities.get("events"), dict):
         return
-    for key, data in activities["events"].items():
-        if (key not in activities.get("keys", []) or not isinstance(data, dict)
+    # PostgreSQL JSONB objects have no insertion order. The keys array follows the scan.
+    for key in dict.fromkeys(k for k in activities.get("keys", []) if isinstance(k, str)):
+        data = activities["events"].get(key)
+        if (not isinstance(data, dict)
                 or set(data) != {"jp", "level", "row", "cost", "until"} or event_key(data) != key):
             continue
         try:

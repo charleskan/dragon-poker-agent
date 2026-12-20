@@ -75,6 +75,14 @@ class AgentScan(TestCase):
         self.b.handover["vmos"]["installed_code"] = 13
         self.assertFalse(any(q.event for q in catalogue_for(self.b).values()))
 
+    def test_difficulty_order_survives_reordered_json_object(self):
+        data = {}
+        record(data, self.report(tier("EX+", 120), tier("初", 5), until=self.until).event)
+        scan = activity_snapshot(data, "12")
+        scan["events"] = dict(reversed(scan["events"].items()))
+        self.a.activities = scan
+        self.assertEqual([q.difficulty for q in catalogue_for(self.a).values() if q.event], ["EX+", "初"])
+
     def test_interrupted_scan_saves_before_next_decision_and_rejects_replaced_worker(self):
         self.agent.side_effect = [self.report(tier("EX", 30), until=self.until), UnsafeMenu("stop")]
         with self.assertRaises(UnsafeMenu):
