@@ -53,7 +53,7 @@ class VisionAgentTests(TestCase):
 
     def history(self):
         return [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
-            (12., 60), (12.5, 120), (13.25, 180))]
+            (12.5, 120), (13.25, 180))]
 
     def recover(self, *calls, timeout=30, frames=None, phase="event_list"):
         self.response._content = json.dumps(answer(*calls)).encode()
@@ -184,9 +184,9 @@ class VisionAgentTests(TestCase):
         context = json.loads(text["text"])
         self.assertEqual(context, dict(
             goal="Find an activity.", phase="event_list", last_action="special",
-            verified_hint="tap -> event_list", frame_ages_ms=[1250, 750, 0], span_ms=1500, duplicates=3))
-        self.assertEqual(len(parts), 3)
-        for n, part in zip((60, 120, 180), parts):
+            verified_hint="tap -> event_list", frame_ages_ms=[750, 0], span_ms=1000, duplicates=2))
+        self.assertEqual(len(parts), 2)
+        for n, part in zip((120, 180), parts):
             data = part["image_url"]["url"].split(",")[1]
             image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_COLOR)
             self.assertEqual(image[500, 200, 0], n)

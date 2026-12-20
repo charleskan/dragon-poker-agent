@@ -126,13 +126,23 @@ def _log(job):
     if isinstance(data.get("usage"), dict):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
                   "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
-                  "memory", "replayed", "replay_success", "local_waits", "wait_success")
+                  "memory", "replayed", "replay_success", "local_waits", "wait_success",
+                  "nav_replays", "battle_ms", "local_observe_ms")
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
+        def percent(part, total):
+            return round(part * 100 / total, 1) if total else None
+
+        measured = all("nav_replays" in row for row in result["usage"].values() if row.get("navigation"))
+        navigation = totals["nav_replays"] + totals["navigation"]
+        totals["navigation_replay_percent"] = percent(totals["nav_replays"], navigation) if measured else None
+        totals["local_observe_percent"] = percent(totals["local_observe_ms"], totals["battle_ms"])
+        totals["replay_success_percent"] = percent(totals["replay_success"], totals["replayed"])
+        totals["repeated_image_percent"] = percent(totals["images_repeated"], totals["images_sent"])
         local = totals["replayed"] + totals["local_waits"]
         attempts = local + totals["calls"]
-        totals["system1_percent"] = round(local * 100 / attempts, 1) if attempts else None
+        totals["system1_percent"] = percent(local, attempts)
         totals["micro_usd_per_new_tier"] = (totals["micro_usd"] / totals["new_tiers"]
                                            if totals["new_tiers"] and not totals["unpriced"] else None)
     result["routes"] = _counts(data.get("routes"), (
@@ -225,7 +235,8 @@ def tools():
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
         10 recent decisions per incident. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
         usage_total counts reported Gemini prompt tokens and images (repeated frame IDs include resends).
-        System 1 share counts replays and local waits out of those plus Gemini calls.
+        Navigation share excludes waits and results. Battle share measures observed time without a model call.
+        Legacy system1_percent counts replays and local waits out of those plus Gemini calls.
         Cost per NEW tier is null without NEW tiers or when pricing is incomplete.
         Null messages were withheld. Use has_image to find retained images."""
         close_old_connections()

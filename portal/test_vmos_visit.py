@@ -251,7 +251,7 @@ class VisitTests(TestCase):
             self.assertEqual(self.v.advance().seq, 8)
         jev.assert_called_once()
         self.v.runner.memory.learn.assert_not_called()
-        self.assertEqual([[f.seq for f in c.args[0]] for c in agent.call_args_list], [[2], [2, 5], [5, 8]])
+        self.assertEqual([[f.seq for f in c.args[0]] for c in agent.call_args_list], [[2], [5], [8]])
         self.assertEqual(agent.call_args_list[1].kwargs["last_action"], dict(op="tap", x=250, y=610))
         self.assertEqual(self.inputs, [(3, dict(op="tap", x=270, y=1464)), (6, dict(op="tap", x=540, y=1464))])
         self.assertEqual([c.kwargs["outcome"] for c in self.v.runner.screen_log.decision.call_args_list],
@@ -277,7 +277,7 @@ class VisitTests(TestCase):
             self.v.advance()
         self.assertEqual(model.call_count, 3)
         self.assertEqual(model.call_args.kwargs["last_action"], dict(op="tap", x=250, y=610))
-        self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [2, 5], [5, 8]])
+        self.assertEqual([[f.seq for f in call.args[0]] for call in model.call_args_list], [[2], [5], [8]])
         self.assertIn("Do not initiate another download", model.call_args.kwargs["goal"])
         self.assertEqual(self.inputs, [(seq, dict(op="tap", x=270, y=1464)) for seq in (3, 6)])
         records = [call.kwargs for call in self.v.runner.screen_log.decision.call_args_list]
@@ -420,7 +420,7 @@ class VisitTests(TestCase):
             self.assertEqual(self.v.advance().seq, 15)
         jev.assert_called_once()
         self.assertEqual([[f.seq for f in c.args[0]] for c in agent.call_args_list],
-                         [[2], [3], [3, 6], [6, 9], [9, 12], [12, 15]])
+                         [[2], [3], [6], [9], [12], [15]])
         self.assertEqual(agent.call_args_list[-2].kwargs["last_action"], dict(op="back"))
         self.assertIn("free login rewards", agent.call_args.kwargs["goal"])
         self.assertEqual([c.args[2:] for c in phone.cmd.call_args_list if c.args[1] == "input"], [

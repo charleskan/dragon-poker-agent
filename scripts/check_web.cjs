@@ -300,21 +300,25 @@ async function screenIncidents(owner,player,viewer,id){
   const summary=await owner.evaluate(()=>{
     const g=store.g
     const j={routes:{jev:2,vision:2,memory:3,replayed:2,replay_success:1},action:'run',job:'test',active:true,
-      usage:{0:{calls:1,elapsed_ms:1400,micro_usd:50,navigation:1,input_tokens:800,images_sent:2,public_hits:1,new_tiers:2},
-        2:{calls:1,wait:1,unpriced:1,elapsed_ms:200,local_waits:3,wait_success:2,input_tokens:100,images_sent:2,images_repeated:1}},
+      usage:{0:{calls:1,elapsed_ms:1400,micro_usd:50,navigation:1,nav_replays:0,input_tokens:800,images_sent:2,images_repeated:0,public_hits:1,new_tiers:2},
+        2:{calls:1,wait:1,unpriced:1,elapsed_ms:200,nav_replays:2,replayed:2,replay_success:1,
+          battle_ms:20000,local_observe_ms:16000,local_waits:3,wait_success:2,input_tokens:100,images_sent:2,images_repeated:1}},
       phase:'battle',target:'Test',count:3,done:1,started:new Date().toISOString(),events:[{text:'第 2 / 3 輪 · 戰鬥中',t:1}]}
     try{
       store.g={...g,character:'Test',active:j,history:[]}
       const html=livePanel(j)
-      if(html.includes('Gemini')||html.includes('US$')||html.includes('記憶候選')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
+      if(html.includes('Gemini')||html.includes('US$')||html.includes('記憶候選')||html.includes('接管率')||html.includes('本機觀察')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
       const summary=diagnostics()
       j.usage[2].unpriced=0
       if(!roundUsage(j).includes('平均每個 NEW 難度 US$ 0.000025'))throw Error('NEW tier cost')
+      const old=roundUsage({usage:{1:{navigation:2,calls:2}}})
+      if(!old.includes('導航記憶接管率 —')||!old.includes('戰鬥本機觀察時間佔比 —')||!old.includes('重播成功率 —'))throw Error('legacy usage')
       return summary
     }finally{store.g=g}
   })
   for(const label of ['Jev 選單 2 次','Gemini 2 次','Gemini 累計 2 次 · 1.60 秒 · 已知 US$ 0.000050 · 1 次未報價',
-    'Gemini 已回報輸入 900 tokens','已送 4 張影像（重送 1 張）','System 1 接管率 60.0%','公共知識命中 1 次',
+    'Gemini 已回報輸入 900 tokens','已送 4 張影像（重送 1 張）','導航記憶接管率 66.7%','戰鬥本機觀察時間佔比 80.0%',
+    '重播成功率 50.0%','重送比例 25.0%','Gemini 等待 1 次','本機觀察 16.00 秒 / 20.00 秒','公共知識命中 1 次',
     '平均每個 NEW 難度 —','本地等待 3 · 自然轉換 2','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
   const viewport=owner.viewportSize(),images=[]
   const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}

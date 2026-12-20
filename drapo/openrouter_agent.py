@@ -130,7 +130,7 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     )
     completion = completion_tool(phase)
     system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
-    if not 1 <= len(history) <= 5:
+    if not 1 <= len(history) <= 2:
         raise ValueError
     if phase in ("events", "event_run", "results"):
         system += (" On taps include target_box, target, state and intent when clear to teach future runs. "

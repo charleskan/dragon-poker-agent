@@ -87,6 +87,63 @@ class PassiveWaitTests(TestCase):
         self.assertTrue(key[3].startswith("#"))
         self.assertEqual(self.memory.edges[key]["duration_ms"], 2000)
 
+    def test_motion_wait_learns_outcomes_without_a_static_image(self):
+        from .vmos_route import V08Route
+
+        self.assertIsNone(self.session.begin_battle_wait(self.memory, 1))
+        self.now = 5
+        self.session.finish_wait("battle")
+        self.memory.flush()
+        peer = Tenant.objects.create(name="B", signature=b"b", provider="vmos",
+                                     handover={"vmos": {"installed_code": 42}})
+        memory = Memory(peer, {}, goals=V08Route.goals({}))
+        with self.assertNumQueries(0):
+            self.assertIsNone(memory.wait_for(V08Route.results_key, b"x" * 1024))
+            self.assertEqual(self.session.begin_battle_wait(memory, 6), 4000)
+            self.now = 8
+            self.session.finish_wait("battle")
+            self.assertEqual(self.session.begin_battle_wait(memory, 9), 3000)
+            self.now = 10
+            self.session.finish_wait("results")
+            self.session.finish_wait("results")
+        self.assertEqual(memory.counts["local_waits"], 2)
+        self.assertEqual(memory.counts["wait_success"], 2)
+        self.assertEqual({k[3]: e["duration_ms"] for k, e in memory.edges.items()},
+                         {"hand": 3000, "stable": 1000})
+        self.assertIsNone(Memory(peer, {}, goals=("login",)).wait_for(V08Route.results_key, b""))
+
+    def test_motion_preserves_pending_static_wait_and_model_deadline(self):
+        self.see(1)
+        self.session.accept(self.wait)
+        origin = self.session.waiting
+        self.session.begin_battle_wait(self.memory, 2)
+        self.now = 3
+        self.session.finish_wait("results")
+        self.assertIs(self.session.waiting, origin)
+        self.assertEqual(self.session.wait_until, 6)
+        self.assertEqual(self.see(4), "wait")
+        self.now = 5
+        self.session.finish_wait("battle")
+        self.assertEqual({key[3]: data["duration_ms"] for key, data in self.memory.edges.items()},
+                         {"stable": 1000, "battle": 4000})
+
+    def test_motion_timeout_downweights_and_reconnect_discards(self):
+        self.session.begin_battle_wait(self.memory, 1)
+        self.now = 5
+        self.session.finish_wait("results")
+        self.memory.flush()
+        self.memory.refresh()
+        self.assertEqual(self.session.begin_battle_wait(self.memory, 6), 4000)
+        self.session.discard_frames()
+        self.session.finish_wait("battle")
+        self.assertFalse(self.memory.changes)
+        self.assertEqual(self.session.begin_battle_wait(self.memory, 7), 4000)
+        self.session.motion_timeout()
+        self.session.finish_wait("battle")
+        self.assertIsNone(self.session.begin_battle_wait(self.memory, 8))
+        self.assertNotIn("wait_success", self.memory.counts)
+        self.assertEqual(next(iter(self.memory.changes.values())).failures, 1)
+
     def test_unconfirmed_and_out_of_scope_pauses_do_not_train(self):
         for phase, decision in (("login", self.wait), ("results", tool("wait")), ("results", tool("screenshot"))):
             self.see(1, phase=phase)

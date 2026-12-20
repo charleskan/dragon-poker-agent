@@ -18,6 +18,7 @@ from .jev_menu import frame_evidence, menu_image, read_menu
 from .vmos_observer import same_menu
 
 MENU_MAX_AGE = 20
+RESULTS_GOAL = "results:goal-v2"
 WAIT = Decision("wait", 1, 0, None)
 _VIEW = Frame(None, PACKAGE, 540, 1200)
 
@@ -84,7 +85,7 @@ class FrameWindow(deque):
     """Distinct, already masked observations for one uninterrupted step."""
 
     def __init__(self):
-        super().__init__(maxlen=1 if os.getenv("DRAPO_MENU_FRAMES") == "off" else 5)
+        super().__init__(maxlen=1 if os.getenv("DRAPO_MENU_FRAMES") == "off" else 2)
 
     def observe(self, safe, seq, at):
         record = Observation(safe, seq, at, at)
@@ -147,7 +148,7 @@ class MenuSession:
     def discard_frames(self, *, preserve_wait=False):
         """A transient capture failure does not undo an acknowledged input."""
         self.frames.clear()
-        self.wait_until = None
+        self.wait_until = self.battle_wait = None
         self.motion = None
         if not preserve_wait:
             self.waiting = self.wait_origin = None
@@ -158,8 +159,29 @@ class MenuSession:
         self.waiting = PassiveWait(self.key, self.vector, frame.at, replay)
         self.wait_origin = frame.image
 
+    def begin_battle_wait(self, memory, at):
+        """Sustained motion has a known state but no representative still frame."""
+        self.memory = memory
+        match = memory.wait_for(RESULTS_GOAL, b"")
+        key, ms = match if isinstance(match, tuple) else (None, None)
+        self.battle_wait = PassiveWait(RESULTS_GOAL, b"", at, key)
+        if key is not None:
+            memory.wait_started()
+        return ms
+
+    def motion_timeout(self):
+        """No transition was observed in the learned interval."""
+        wait = self.battle_wait
+        if wait and wait.replay is not None:
+            self.memory.wait_miss(wait.replay)
+        self.battle_wait = self.wait_until = None
+
     def finish_wait(self, cue):
         """An observed hand or return confirms a transition with no intervening gesture."""
+        if self.battle_wait and cue in ("battle", "menu", "results"):
+            motion, self.battle_wait = self.battle_wait, None
+            ms = round(1000 * (self.clock() - motion.at))
+            self.memory.wait_result(motion.goal, motion.vector, ms, cue, None, motion.replay)
         wait = self.waiting
         if not wait or cue not in ("battle", "menu"):
             return
@@ -449,15 +471,14 @@ class MenuSession:
             self._local(proposal.choice, "proposed", "memory_hit")
             return lambda: proposal
         self.review_source = "model"
-        # Retain the pre-action view for comparison, without reusing it for input.
-        if self.phase == "events":
-            # Send a comparison only when the last gesture did not visibly advance.
-            frames = frames[-1:]
-            if self.before and self.frames.maxlen > 1 and same_menu(self.before.image, frames[0].image):
-                frames = (self.before, *frames)
-        elif self.before and len(frames) < self.frames.maxlen:
-            frames = (self.before, *frames)
-        goal = self.goal + (" The previous call was malformed. No input was sent." if self.retry else "")
+        # A second inconclusive local read can need a motion comparison. Once
+        # the agent takes over, report a stuck gesture without resending its image.
+        frames = frames[-2:] if self.misses >= 2 else frames[-1:]
+        goal = self.goal
+        if self.before and self.pending and self._unchanged(frames[-1].image, self.catalogue_screen):
+            goal += " The previous gesture left the screen unchanged."
+        if self.retry:
+            goal += " The previous call was malformed. No input was sent."
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
                        hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining)
 
@@ -530,7 +551,7 @@ class MenuSession:
     def expect(self, action, gesture=None, *, edge=None):
         """Called only after the device accepted the input."""
         if self.replay is not None:
-            self.memory.replayed()
+            self.memory.replayed(navigation=self.phase != 'results')
         self.last_input = action
         if gesture:
             self.last_input = {k: round(v * 1000 / (540 if k.startswith("x") else 1200))

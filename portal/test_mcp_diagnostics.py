@@ -123,6 +123,23 @@ class MCPDiagnostics(TransactionTestCase):
         self.job.save()
         self.assertIsNone(self.read("get_job_log", job_id=self.job_id)["usage_total"]["micro_usd_per_new_tier"])
 
+    def test_navigation_and_battle_ratios_are_weighted_and_unavailable_for_legacy_jobs(self):
+        usage = {"1": dict(navigation=6, nav_replays=0, battle_ms=1000, local_observe_ms=1000),
+                 "2": dict(navigation=2, nav_replays=4, battle_ms=3000, local_observe_ms=1000,
+                           replayed=5, replay_success=4, images_sent=10, images_repeated=1)}
+        self.job.detail["usage"] = usage
+        self.job.save()
+        totals = self.read("get_job_log", job_id=self.job_id)["usage_total"]
+        self.assertEqual(totals["navigation_replay_percent"], 33.3)
+        self.assertEqual(totals["local_observe_percent"], 50)
+        self.assertEqual(totals["replay_success_percent"], 80)
+        self.assertEqual(totals["repeated_image_percent"], 10)
+        self.job.detail["usage"] = {"1": dict(navigation=2, replayed=1)}
+        self.job.save()
+        totals = self.read("get_job_log", job_id=self.job_id)["usage_total"]
+        self.assertIsNone(totals["navigation_replay_percent"])
+        self.assertIsNone(totals["local_observe_percent"])
+
     def test_provider_diagnostics_are_sanitized_again_on_mcp_read(self):
         failed = dict(model="google/gemini-4-neon", action="unknown", outcome="failed", called=True)
         ScreenIncident.objects.filter(pk=self.incident.pk).update(decisions=[

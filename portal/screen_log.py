@@ -151,6 +151,7 @@ class ScreenLog:
         self.counts = {}
         self.usage = {}
         self._sent_frames = set()
+        self._battle_at = None
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -162,14 +163,27 @@ class ScreenLog:
 
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})
-        for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success", "public_hits", "new_tiers"):
+        for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success",
+                    "public_hits", "new_tiers", "nav_replays"):
             row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
         return {k: v.copy() for k, v in self.usage.items()}
 
     def start_round(self, number):
         self.snapshot()
+        self._battle_at = None
         self.round = str(number)
         self.baseline = self.counts.copy()
+
+    def battle_tick(self, at, *, local=True):
+        """Attribute each observed interval once. Reconnects break the timeline."""
+        previous = self._battle_at
+        self._battle_at = at
+        if at is None or previous is None:
+            return
+        ms = round(1000 * at) - round(1000 * previous)
+        row = self.usage.setdefault(self.round, {})
+        row["battle_ms"] = row.get("battle_ms", 0) + ms
+        row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
 
     def remember(self, image, phase=None):
         """Frames have their own buffers. No encoding, OCR or database work on the capture path."""

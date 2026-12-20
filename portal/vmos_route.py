@@ -7,7 +7,7 @@ from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
 from .menus import normalize
-from .menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
+from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -70,7 +70,7 @@ class V08Route(CloudRoute):
     agent_navigation = True
 
     shared_key = "event_run:shared-v1"
-    results_key = "results:goal-v2"
+    results_key = RESULTS_GOAL
 
     @staticmethod
     def loadout_key(groups):

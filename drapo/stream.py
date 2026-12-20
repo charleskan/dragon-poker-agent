@@ -325,8 +325,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     route=getattr(args,'calibrated',None) or Route(args.route)
     menu_step = discarded_request = None
     if navigating:
-        from .stream_menu import MenuStep
+        from .stream_menu import BattleObserver, MenuStep
         from portal.menu_session import MenuSession, NavigationIncomplete
+        observer = BattleObserver()
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
@@ -335,6 +336,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     identity = getattr(args, 'identity', None)
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
+    battle_tick = getattr(screen_log, 'battle_tick', None)
     first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
@@ -453,6 +455,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         discarded_request = menu_step.discard()
                         menu_step = None
                     if navigating:
+                        observer = BattleObserver()
+                        if battle_tick:
+                            battle_tick(None)
                         learning.menu_session.discard_frames()
                     else:
                         learning.reset()
@@ -483,13 +488,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
+                battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
             if navigating and (board or marker >= .58):
                 # The hand takes priority over an outstanding menu observation.
                 if menu_step:
                     discarded_request = menu_step.discard()
                     menu_step = None
                 session = learning.menu_session
-                if board and session.waiting:
+                if board:
+                    observer = BattleObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
                     await asyncio.to_thread((entry_session or session).observed, 'battle')
@@ -499,7 +507,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     runs.started += 1
                     runs.in_battle = True
                     event(device=phone.name, page='depart', started=runs.started)
-                if runs.in_battle and session.phase and (board or not session.waiting):
+                if runs.in_battle and session.phase and (board or not (session.waiting or session.battle_wait)):
                     session.progress()
             # A pooled account can still be open on the owner's phone. Never
             # press a title/reconnect action to compete with a manual login.
@@ -708,6 +716,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
+                    if in_round and not observer.ready(window.items[-1], session, learning.memory):
+                        continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
@@ -724,6 +734,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name, entered_battle=True)
                     learning.menu_session = MenuSession(clock=session.clock)
                 elif decision.choice == 'victory' and in_round:
+                    observer = BattleObserver()
                     if entry_session is not None:
                         await asyncio.to_thread(entry_session.observed, 'battle')
                         entry_session = None
@@ -757,6 +768,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq = await guarded_input(phone, menu_step.action(decision), frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
+                    observer = BattleObserver()
                     navigation_actions += 1
                     event(device=phone.name, navigation=decision.choice, sent=True)
                 menu_step = None

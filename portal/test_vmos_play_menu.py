@@ -267,3 +267,92 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertTrue(release.is_set())
         self.phone.act.assert_not_called()
         self.assertEqual(self.events[-1]["completed"], 0)
+
+
+class BattleObservationTests(OfflineStream, SimpleTestCase):
+    async def test_three_rounds_send_only_entry_and_settled_results(self):
+        from .screen_log import ScreenLog
+
+        meter = ScreenLog(None, "")
+        self.log.battle_tick.side_effect = meter.battle_tick
+        self.log.decision.side_effect = meter.decision
+        self.memory.wait_for.return_value = None
+        original = self.get
+        start = None
+
+        async def animate(*args):
+            nonlocal start
+            if (number := self.events[-1].get("round_start")) and str(number) != meter.round:
+                meter.start_round(number)
+                start = None
+            elif self.events[-1].get("entered_battle"):
+                if start is None:
+                    start = self.number
+                self.frame.image[450:800] = 180 if self.number - start >= 12 else (self.number % 2) * 80
+            return await original(*args)
+
+        self.get = animate
+        with patch("drapo.vision_agent.recover", side_effect=[tool("finish"), tool("victory")] * 3) as model:
+            self.assertEqual(await self.run_stream(runs=3), 3)
+        self.assertEqual(model.call_count, 6)
+        for n in ("1", "2", "3"):
+            row = meter.snapshot()[n]
+            self.assertEqual((row["navigation"], row["outcome"], row.get("wait", 0)), (1, 1, 0))
+            self.assertEqual((row["images_sent"], row["images_repeated"]), (2, 0))
+            self.assertGreaterEqual(row["local_observe_ms"], 3000)
+            self.assertGreater(row["battle_ms"], row["local_observe_ms"])
+
+    async def test_animated_wait_rechecks_only_when_new_control_settles(self):
+        # The agent asks for a long wait. Motion alone should never cancel
+        # this request, but a settled new screen should wake it immediately.
+        original = self.get
+        self.memory.wait_for.return_value = None
+        settled = []
+
+        async def animate(*args):
+            if model.call_count >= 2:
+                if self.now < 17:
+                    self.frame.image[500:700] = (self.number % 2) * 80
+                else:
+                    self.frame.image[500:700] = 220
+                    settled.append(self.number)
+            return await original(*args)
+
+        self.get = animate
+        answers = [tool("finish"), RecoveryDecision("wait", None, None, None, ms=60000), tool("victory")]
+        with patch("drapo.vision_agent.recover", side_effect=answers) as model:
+            self.assertEqual(await self.run_stream(), 1)
+        self.assertGreaterEqual(len(settled), 4)
+        self.assertEqual(model.call_count, 3)
+        self.assertLess(self.now, 21)
+        self.phone.act.assert_not_called()
+
+    def test_continuous_motion_and_stale_wait_have_a_review_without_a_busy_loop(self):
+        from drapo.stream_menu import BattleObserver
+
+        for animate in (True, False):
+            observer = BattleObserver()
+            session = self.route.menu_session
+            session.progress()
+            self.memory.wait_for.return_value = (("results", "motion", "wait", "hand"), 500)
+            reviews = []
+            for i in range(130):
+                at = i / 2
+                frame = SimpleNamespace(at=at, pixels=np.full((193, 108, 3), 220 if animate and i % 2 else 0, np.uint8))
+                if observer.ready(frame, session, self.memory):
+                    reviews.append(at)
+                    session.wait_until = at + 5
+            self.assertEqual(reviews, [30.5, 61] if animate else [1, 31, 61])
+
+    def test_learned_and_model_requested_duration_survive_continuous_motion(self):
+        from drapo.stream_menu import BattleObserver
+
+        for learned, requested in ((15000, 5), (500, 45)):
+            observer = BattleObserver()
+            session = self.route.menu_session
+            session.progress()
+            session.wait_until = requested
+            self.memory.wait_for.return_value = (("results", "motion", "wait", "hand"), learned)
+            for i in range(46):
+                frame = SimpleNamespace(at=i, pixels=np.full((193, 108, 3), 100 * (i % 2), np.uint8))
+                self.assertEqual(observer.ready(frame, session, self.memory), i == 45)

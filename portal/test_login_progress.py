@@ -85,8 +85,9 @@ class LoginProgressTests(SimpleTestCase):
         self.gemini.assert_called()
         history, = self.gemini.call_args_list[0].args
         self.assertNotIn("options", self.gemini.call_args.kwargs)
-        self.assertLessEqual(2, len(history))
-        self.assertLessEqual(len(history), 5)
+        self.assertEqual(len(history), 2)
+        for call in self.gemini.call_args_list[1:]:
+            self.assertEqual(len(call.args[0]), 1)
         self.assertEqual([f.seq for f in history], sorted({f.seq for f in history}))
         for frame in history:
             self.assert_masked(frame.image)

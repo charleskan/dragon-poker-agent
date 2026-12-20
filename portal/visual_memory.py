@@ -311,6 +311,20 @@ class Memory:
     def wait_result(self, goal, vector, elapsed_ms, cue, after, replay):
         if replay is not None:
             self.counts["wait_success"] = self.counts.get("wait_success", 0) + 1
+        if not vector:
+            # Motion is an observed state, independent of the particular animation.
+            # A new hand and a settled view are distinct outcomes of the same pause.
+            if self.version:
+                scope, _ = self._scopes(goal)
+                dest = {"battle": "hand", "results": "stable", "menu": "menu"}[cue]
+                key = (scope, "battle_motion", "wait", dest)
+                n = self.history[key].successes if key in self.edges else 0
+                duration = self.edges[key]["duration_ms"] if n else 0
+                self.edges[key] = dict(subject="battle", relation="wait", object=dest, target="",
+                                       duration_ms=max(1, round((duration * n + elapsed_ms) / (n + 1))))
+                self.outcomes[key] = True
+                self._record(key, b"", None)
+            return
         self.learn(goal, vector, "wait", cue, after=after, replay=replay,
                    edge=dict(subject="", relation="wait", object=cue, target="", duration_ms=max(1, elapsed_ms)))
 
@@ -414,7 +428,9 @@ class Memory:
         target = "next screen" if step[1].startswith("#") else step[1]
         return f"Similar verified menu: {step[0]} -> {target}."
 
-    def replayed(self, *, verified=False):
+    def replayed(self, *, verified=False, navigation=False):
+        if navigation:
+            self.counts["nav_replays"] = self.counts.get("nav_replays", 0) + 1
         name = "replay_success" if verified else "replayed"
         self.counts[name] = self.counts.get(name, 0) + 1
 

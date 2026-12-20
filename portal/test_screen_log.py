@@ -53,6 +53,23 @@ class ScreenLogTests(TestCase):
         self.assertEqual((first["micro_usd"], first["unpriced"], first["memory"], first["replay_success"]), (21, 1, 1, 1))
         self.assertEqual((second["memory"], second["replayed"], second["local_waits"], second["wait_success"]), (0, 0, 2, 1))
 
+    def test_battle_intervals_exclude_reconnects_and_round_boundaries(self):
+        log = self.log
+        log.start_round(1)
+        log.battle_tick(10)
+        log.battle_tick(11.25)
+        log.battle_tick(12, local=False)
+        log.battle_tick(None)
+        log.battle_tick(20)
+        log.battle_tick(21)
+        log.counts.update(nav_replays=2)
+        log.start_round(2)
+        log.battle_tick(55)
+        log.battle_tick(56, local=False)
+        first, second = (log.snapshot()[key] for key in ("1", "2"))
+        self.assertEqual((first["battle_ms"], first["local_observe_ms"], first["nav_replays"]), (3000, 2250, 2))
+        self.assertEqual((second["battle_ms"], second["local_observe_ms"], second["nav_replays"]), (1000, 0, 0))
+
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,

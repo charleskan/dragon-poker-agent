@@ -220,6 +220,7 @@ class AgentScan(TestCase):
         warm = run(self.b, frames, [finish])
         self.assertEqual(self.agent.call_count, 1)
         self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
+        self.assertEqual(warm["nav_replays"], 3)
         self.assertNotIn("locked", str(self.visit.activities["observations"]))
         changed = run(self.b, [30,30,90,90,210,210,30], [
             tool("back", shared=True, events=(self.report(tier("神", 20)).event,)), finish])

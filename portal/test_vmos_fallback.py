@@ -102,7 +102,7 @@ class FallbackTests(TestCase):
         self.post.assert_not_called()
         self.visit.tap.assert_not_called()
 
-    def test_failed_ocr_does_not_discard_the_agent_history_or_gesture(self):
+    def test_failed_ocr_keeps_the_latest_frame_and_gesture(self):
         self.visit.rental.lease["download_sent"] = True
         session = self.visit.menu_session
         session.frames.observe(np.full_like(self.im, 150), 6, self.frame.captured - 1)
@@ -112,7 +112,7 @@ class FallbackTests(TestCase):
         self.ocr.side_effect = Unrecognized("local OCR failure")
         result = decide(self.visit, self.frame, deadline=monotonic() + 60)
         self.assertEqual(result.gesture, dict(op="tap", x=135, y=732))
-        self.assertEqual([frame.seq for frame in self.post.call_args.args[0]], [6, 7])
+        self.assertEqual([frame.seq for frame in self.post.call_args.args[0]], [7])
         self.primary.assert_not_called()
         self.visit.tap.assert_not_called()
 
@@ -148,6 +148,27 @@ class FallbackTests(TestCase):
         entry = self.log.decision.call_args.kwargs
         self.assertEqual((entry["outcome"], entry["frame_ids"], entry["frame_ages_ms"]),
                          ("proposed", [6, 7], [1000, 0]))
+
+    @patch.dict(os.environ, DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="fake")
+    @patch("requests.adapters.HTTPAdapter.send")
+    def test_repeated_observation_only_uploads_and_logs_the_latest_frame(self, send):
+        self.post.side_effect = recover
+        response = send.return_value = Response()
+        response.status_code = 200
+        function = dict(name="screenshot", arguments="{}")
+        message = dict(role="assistant", tool_calls=[dict(type="function", function=function)])
+        response._content = json.dumps(dict(model=MODEL, choices=[dict(message=message, finish_reason="tool_calls")])).encode()
+        session = self.visit.menu_session
+        for seq in range(1, 7):
+            session.read(np.full_like(self.im, seq * 25), phase="results", goal="Observe", options={},
+                         seq=seq, at=seq, reader=None, screen_log=self.log, memory=None, deadline=monotonic()+30)
+            self.assertEqual(session.review().choice, "wait")
+            body = json.loads(send.call_args.args[0].body)
+            context, image = body["messages"][1]["content"]
+            self.assertEqual(image["type"], "image_url")
+            self.assertEqual(json.loads(context["text"])["frame_ages_ms"], [0])
+            entry = self.log.decision.call_args.kwargs
+            self.assertEqual((entry["frame_ids"], entry["frame_ages_ms"]), ([seq], [0]))
 
     def test_download_completion_text_does_not_block_the_next_ok(self):
         self.ocr.return_value = labels("データのダウンロードが完了しました", "OK")
