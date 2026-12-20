@@ -14,7 +14,7 @@ def completion_tool(phase):
 
 @dataclass(frozen=True)
 class RecoveryDecision(Decision):
-    """A single menu tool call. Coordinates are normalized to the whole frame."""
+    """One navigation choice with optional catalogue reports. Coordinates are normalized to the whole frame."""
     points: tuple[int, ...] = ()
     ms: int = 0
     event: dict | None = None
@@ -23,6 +23,7 @@ class RecoveryDecision(Decision):
     target: str = ""
     state: str = ""
     intent: str = ""
+    events: tuple[dict, ...] = ()  # Multi-call replies only. Single reports use event.
 
     def gesture(self):
         """Translate tool arguments to the same viewport as a Jev gesture."""
@@ -38,10 +39,11 @@ class RecoveryDecision(Decision):
 
 class VisionError(JevError):
     """Safe failure category and whether the model request left the worker."""
-    def __init__(self, reason, *, called):
+    def __init__(self, reason, *, called, diagnostics=None):
         super().__init__("Vision fallback unavailable")
         self.reason = reason
         self.called = called
+        self.diagnostics = diagnostics or {}
 
 
 @runtime_checkable

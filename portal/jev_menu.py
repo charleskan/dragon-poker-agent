@@ -87,7 +87,7 @@ def frame_evidence(frames):
                 span_ms=round(1000 * (latest.at - frames[0].first_at)))
 
 
-def record_decision(screen_log, model, result, outcome, reason, elapsed, called, frames, phase=None):
+def record_decision(screen_log, model, result, outcome, reason, elapsed, called, frames, phase=None, diagnostics=None):
     """Log provider measurements before rejected proposals become an unknown screen."""
     if screen_log is None:
         return
@@ -99,7 +99,7 @@ def record_decision(screen_log, model, result, outcome, reason, elapsed, called,
                         confidence=result.confidence if outcome != "failed" else None,
                         elapsed_ms=round(elapsed * 1000), called=called,
                         input_tokens=result.input_tokens, cost=result.cost, phase=phase,
-                        **(frame_evidence(frames) if called else {}))
+                        **(diagnostics or {}), **(frame_evidence(frames) if called else {}))
 
 
 def menu_image(image):
@@ -129,6 +129,7 @@ def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
                                   f" over {evidence['span_ms']} ms.")
 
     client = None
+    diagnostics = None
     began = monotonic()
     try:
         with closing(JevClient(os.getenv("OPENROUTER_API_KEY", ""), timeout=timeout)) as client:
@@ -136,12 +137,13 @@ def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
         outcome, reason = _classify(result, options, query["target"])
     except JevError as exc:
         result, outcome, reason = _UNKNOWN, "failed", exc.reason
+        diagnostics = exc.diagnostics
 
     elapsed = monotonic() - began
     if outcome == "proposed" and elapsed >= timeout:
         outcome, reason = "rejected", "late"
     called = client is not None and client.request_attempted
-    record_decision(screen_log, MODEL, result, outcome, reason, elapsed, called, frames)
+    record_decision(screen_log, MODEL, result, outcome, reason, elapsed, called, frames, diagnostics=diagnostics)
     return _UNKNOWN if outcome == "rejected" else result
 
 

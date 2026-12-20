@@ -83,6 +83,15 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.frame.image[y:y + 150] = 255
         return {"seq": frame.seq + 1}
 
+    async def test_unknown_stp_and_deadline_defer_to_game(self):
+        self.select(Quest("scan-test", "魔法祭", "魔法祭", 0, None, "初級", vmos_event=True))
+        with patch("drapo.vision_agent.recover", return_value=tool("stop")) as model, self.assertRaises(NavigationIncomplete):
+            await self.run_stream()
+        goal = model.call_args.kwargs["goal"]
+        self.assertIn("Check STP in the game", goal)
+        self.assertNotIn("None STP", goal)
+        self.phone.act.assert_not_called()
+
     async def test_agent_directly_selects_level_groups_and_departure_beyond_old_limits(self):
         self.route.loadout = {"deckGroup": 3, "spGroup": 7}
         actions = [tool("swipe", 300, 600, 300, 300), tool("back"),

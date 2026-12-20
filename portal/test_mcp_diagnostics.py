@@ -109,6 +109,32 @@ class MCPDiagnostics(TransactionTestCase):
         decision, = data["incidents"][0]["decisions"]
         self.assertEqual((decision["action"], decision["reason"]), ("stop", "invalid"))
 
+    def test_usage_rates_use_aggregate_counts_and_require_known_prices(self):
+        usage = {"0": dict(calls=1, input_tokens=840, images_sent=2, micro_usd=10, public_hits=2),
+                 "1": dict(calls=2, input_tokens=650, images_sent=3, images_repeated=1, micro_usd=15,
+                           replayed=1, local_waits=2, new_tiers=2, system1_percent="PRIVATE")}
+        self.job.detail["usage"] = usage
+        self.job.save()
+        totals = self.read("get_job_log", job_id=self.job_id)["usage_total"]
+        self.assertEqual((totals["input_tokens"], totals["images_sent"], totals["images_repeated"]), (1490, 5, 1))
+        self.assertEqual((totals["public_hits"], totals["system1_percent"], totals["micro_usd_per_new_tier"]),
+                         (2, 50, 12.5))
+        usage["0"]["unpriced"] = 1
+        self.job.save()
+        self.assertIsNone(self.read("get_job_log", job_id=self.job_id)["usage_total"]["micro_usd_per_new_tier"])
+
+    def test_provider_diagnostics_are_sanitized_again_on_mcp_read(self):
+        failed = dict(model="google/gemini-4-neon", action="unknown", outcome="failed", called=True)
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(decisions=[
+            dict(failed, http_status=402, provider_code=402, provider_message="可用額度不足"),
+            dict(failed, http_status=True, provider_code="PRIVATE", provider_message="PRIVATE"),
+        ])
+        first, second = self.read("get_job_log", job_id=self.job_id)["incidents"][0]["decisions"]
+        self.assertEqual((first["http_status"], first["provider_code"], first["provider_message"]),
+                         (402, 402, "可用額度不足"))
+        for key in ("http_status", "provider_code", "provider_message"):
+            self.assertNotIn(key, second)
+
     def test_scan_counts_distinguish_observed_and_runnable_levels(self):
         message = "已同步角色首頁。已記錄 6 個活動、13 個難度，其中 0 個可刷。未完成活動探索。"
         self.job.detail.update(message=message, tierCount=13, runnableTierCount=0,

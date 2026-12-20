@@ -25,12 +25,15 @@ def prepare(tenant):
         Identity(tenant.signature)
 
 
-def event_key(data):
+def event_key(data, *, vmos=False):
+    if vmos:
+        # Dates, prices and ordering can change as exploration fills in missing fields.
+        data = [data["jp"], data["level"]]
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "scan-" + sha256(raw.encode()).hexdigest()[:24]
 
 
-def event_quests(activities):
+def event_quests(activities, *, vmos=False):
     """Reconstruct only verified, typed event metadata. No file or coordinate input."""
     if not isinstance(activities, dict) or not isinstance(activities.get("events"), dict):
         return
@@ -38,21 +41,45 @@ def event_quests(activities):
     for key in dict.fromkeys(k for k in activities.get("keys", []) if isinstance(k, str)):
         data = activities["events"].get(key)
         if (not isinstance(data, dict)
-                or set(data) != {"jp", "level", "row", "cost", "until"} or event_key(data) != key):
+                or set(data) != {"jp", "level", "row", "cost", "until"}):
+            continue
+        # Older VMOS reports hashed the entire row.
+        if event_key(data, vmos=vmos) != key and not (vmos and event_key(data) == key):
             continue
         try:
             jp, level, row, cost = (data[k] for k in ("jp", "level", "row", "cost"))
-            until = datetime.fromisoformat(data["until"])
-            if (until.tzinfo is None or type(row) != int or row < 0 or type(cost) != int or cost <= 0
+            until = data["until"]
+            if until is not None or not vmos:
+                until = datetime.fromisoformat(until)
+                if until.tzinfo is None:
+                    continue
+                until = until.astimezone(timezone.utc)
+            if (cost is not None or not vmos) and (type(cost) != int or cost < (0 if vmos else 1)):
+                continue
+            if (type(row) != int or row < 0
                     or not all(isinstance(v, str) and v.strip() for v in (jp, level))):
                 continue
         except (TypeError, ValueError):
             continue
-        yield Quest(key, jp, jp, row, cost, level, until.astimezone(timezone.utc), scanned=True)
+        yield Quest(key, jp, jp, row, cost, level, until, scanned=True, vmos_event=vmos)
+
+
+def _local_events(report):
+    """Older snapshots kept locked and incomplete tiers only in private observations."""
+    yield from event_quests(report, vmos=True)
+    if "complete" in report:
+        return
+    events = {}
+    for event in report.get("observations", ()):
+        for i, level in enumerate(event["levels"]):
+            data = dict(jp=event["title"], level=level["name"], row=i, cost=level.get("stp"),
+                        until=event.get("until"))
+            events[event_key(data, vmos=True)] = data
+    yield from event_quests(dict(keys=list(events), events=events), vmos=True)
 
 
 def vmos_quests(tenant):
-    """Share only dated stage facts. Access comes exclusively from the requesting account."""
+    """Share only stage facts. Access comes exclusively from the requesting account."""
     from .game_memory import game_version
     from .models import Tenant
 
@@ -60,21 +87,23 @@ def vmos_quests(tenant):
     own = tenant.activities
     if version and own.get("build") and own["build"] != version:
         own = {}
-    local = [q for q in event_quests(own) if not q.expired()]
-    yield from local
+    # A date or cost correction does not make another playable difficulty.
+    seen = set()
+    for q in _local_events(own):
+        key = (q.jp, q.difficulty)
+        if key not in seen:
+            seen.add(key)
+            yield q
     if not version:
         return
-    # A local report takes precedence, even if this account cannot enter the stage.
-    seen = {(q.jp, q.until.isoformat(), q.difficulty) for q in local}
-    if own.get("build") == version:
-        seen.update((event["title"], event["until"], level["name"])
-                    for event in own.get("observations", ()) for level in event["levels"])
     reports = Tenant.objects.filter(provider="vmos", enabled=True, activities__build=version).exclude(
-        pk=tenant.pk).order_by("-activities__at").values_list("activities__public", flat=True)
-    for report in reports:
-        for q in event_quests(report):
-            key = (q.jp, q.until.isoformat(), q.difficulty)
-            if key not in seen and (q.jp, None, q.difficulty) not in seen and not q.expired():
+        pk=tenant.pk)
+    if own.get("complete") and own.get("at"):
+        reports = reports.filter(activities__at__gt=own["at"])
+    for report in reports.order_by("-activities__at").values_list("activities__public", flat=True):
+        for q in event_quests(report, vmos=True):
+            key = (q.jp, q.difficulty)
+            if key not in seen:
                 seen.add(key)
                 yield q
 

@@ -25,6 +25,7 @@ from .vmos_observer import _ACTIONS
 
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
+_CATALOGUE = ("events:catalogue:", "events:public:")
 _STAGE_INDEPENDENT = {"events", "login", "results", "home"}
 _SHARED_PHASES = {"results", "event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
 # A hard ceiling on distinct, billable classifications within one session.
@@ -92,13 +93,6 @@ def similar(left, right):
     a, b = [np.frombuffer(v, np.uint8).astype(np.float32).reshape(-1, 256) for v in (left, right)]
     cosine = (a * b).sum(1) / np.maximum(1, np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
     return bool(np.all(cosine >= .965))
-
-
-def _catalogue_step(key, edge):
-    destination = key[3]
-    if destination != "event_list" and not (destination.startswith("#") and edge.get("object")):
-        return False
-    return bool(edge.get("target")) and not edge["target"].startswith("$")
 
 
 def scope_for(identity, context):
@@ -270,7 +264,7 @@ class Memory:
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private
-        if self.game and (goal == "events:public" or goal.partition(":")[0] in _SHARED_PHASES):
+        if self.game and (goal.startswith("events:public:") or goal.partition(":")[0] in _SHARED_PHASES):
             scope = "g:" + sha256(context).hexdigest()[:62]
         return scope, private
 
@@ -282,7 +276,8 @@ class Memory:
         for key, saved in self.confirmed.items():
             if key[0] not in (scope, private):
                 continue
-            if vector != saved and not similar(vector, saved):
+            # The catalogue scope already binds the content, excluding the changing player HUD.
+            if not goal.startswith(_CATALOGUE) and vector != saved and not similar(vector, saved):
                 continue
             entry = self.history[key]
             if entry.verified > now - VisualTransition.FRESH_FOR and (not entry.expires_at or entry.expires_at > now):
@@ -343,21 +338,35 @@ class Memory:
         if not self.version or not self.confirmed or not hints_enabled():
             return None
         _, vector, keys = self._context(goal, image)
-        # Require a familiar source and unique live label on the route to the catalogue.
-        exploring = goal in ("events", "events:public")
-        if exploring and screen is None:
+        if goal in ("events", "events:public", "events:catalogue"):
+            # Legacy exploration records lack a content fingerprint.
             return None
-        if exploring:
-            candidates = ((k, self.edges[k]) for k in keys if k in self.edges and k[2] == "tap")
-            keys = []
-        else:
-            candidates = self.edges.items()
-            grounded = any(self.edges.get(k, {}).get("template") for k in keys)
-            keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
-                    and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
-            # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
-            if screen is not None:
-                keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
+        if goal.startswith(_CATALOGUE):
+            from .scan_cache import fingerprint
+
+            if screen is None or fingerprint(screen) != goal.split(":")[2]:
+                return None
+            # The scope includes the previously read content and visit number.
+            # A contradictory demonstration leaves the choice to the model.
+            keys = [k for k in keys if k[2] in GESTURES and self.outcomes.get(k) is not False
+                    and len(self.points.get(k, ())) == len(GESTURES[k[2]])]
+            if len({(k[2], self.points.get(k, ())) for k in keys}) != 1:
+                return None
+            best = max(keys, key=lambda k: self.history[k].rank())
+            edge = self.edges.get(best, {})
+            points = self.points.get(best, ())
+            if edge.get("template"):
+                points = locate(cv.cvtColor(screen, cv.COLOR_BGR2GRAY), edge)
+                if not points:
+                    return None
+            return best[2], best[3], None, points, best
+        candidates = self.edges.items()
+        grounded = any(self.edges.get(k, {}).get("template") for k in keys)
+        keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
+                and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
+        # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
+        if screen is not None:
+            keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
         if screen is not None:
             locations = {}
             now = timezone.now()
@@ -366,8 +375,6 @@ class Memory:
             for key, edge in candidates:
                 if (not edge.get("template") or key not in self.confirmed or self.outcomes.get(key) is False
                         or not self._eligible(goal, key, edge)):
-                    continue
-                if exploring and not _catalogue_step(key, edge):
                     continue
                 history = self.history[key]
                 if (history.verified <= now - VisualTransition.FRESH_FOR

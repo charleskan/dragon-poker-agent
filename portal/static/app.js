@@ -927,9 +927,8 @@ function setCount(n,editing=false){
   $('[data-act="less"]').disabled=count===1
   $('[data-act="more"]').disabled=count===g.limit
   for(const b of $$('.presets button'))b.setAttribute('aria-pressed',String(+b.dataset.n===count))
-  const q=chosen(),cost=count*q.stp
   $('.estimate span').textContent=count+' 輪'
-  $('.estimate strong').textContent='預計 '+number(cost)+' STP'
+  $('.estimate strong').textContent=estimate(chosen(),count)
   updatePrefs()
 }
 function chooseCategory(key){

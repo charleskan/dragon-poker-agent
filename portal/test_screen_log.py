@@ -53,20 +53,39 @@ class ScreenLogTests(TestCase):
         self.assertEqual((first["micro_usd"], first["unpriced"], first["memory"], first["replay_success"]), (21, 1, 1, 1))
         self.assertEqual((second["memory"], second["replayed"], second["local_waits"], second["wait_success"]), (0, 0, 2, 1))
 
+    def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
+        log = self.log
+        log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,
+                     frame_ids=[3, 5], frame_ages_ms=[150, 0], duplicates=1)
+        log.counts.update(public_hits=2, new_tiers=1)
+        log.start_round(1)
+        log.decision(model=MODEL, action="tap", outcome="proposed", input_tokens=900,
+                     frame_ids=[5, 6], frame_ages_ms=[100, 0])
+        log.decision(model=MODEL, action="tap", outcome="executed", called=False, input_tokens=900)
+        log.decision(model=MODEL, action="stop", outcome="failed", input_tokens=0)
+        setup, first = log.snapshot().values()
+        self.assertEqual((setup["input_tokens"], setup["images_sent"], setup["images_repeated"]), (800, 2, 0))
+        self.assertEqual((first["input_tokens"], first["images_sent"], first["images_repeated"]), (900, 3, 1))
+        self.assertEqual((setup["public_hits"], setup["new_tiers"], first["public_hits"], first["new_tiers"]),
+                         (2, 1, 0, 0))
+
     def test_pool_meter_merges_once_and_only_for_admin(self):
         from .jobs import job_info, persist_pool
 
+        earlier = dict(calls=1, micro_usd=9, input_tokens=100, images_sent=1, public_hits=1, new_tiers=1)
+        latest = dict(calls=1, micro_usd=7, input_tokens=200, images_sent=2, public_hits=2, new_tiers=2)
         self.job.detail = dict(started="now", count=3, done=1, routes=dict(vision=2),
-                               usage={"1": dict(calls=1), "2": dict(calls=1, micro_usd=9)})
+                               usage={"1": dict(calls=1), "2": earlier})
         self.job.save()
-        new = dict(routes=dict(vision=1), usage={"2": dict(calls=1, micro_usd=7)})
+        new = dict(routes=dict(vision=1), usage={"2": latest})
         for _ in range(2):
             persist_pool(self.job, None, "progress", new, {}, None)
         self.job.refresh_from_db()
         self.assertNotIn("usage", job_info(self.job, False))
         admin = job_info(self.job, True)
         self.assertEqual(admin["routes"]["vision"], 3)
-        self.assertEqual(admin["usage"], {"1": dict(calls=1), "2": dict(calls=2, micro_usd=16)})
+        merged = dict(calls=2, micro_usd=16, input_tokens=300, images_sent=3, public_hits=3, new_tiers=3)
+        self.assertEqual(admin["usage"], {"1": dict(calls=1), "2": merged})
 
     def test_partial_scan_saves_current_frame_without_rechecking_phone(self):
         from .vmos_visit import VmosVisit
@@ -229,6 +248,36 @@ class ScreenLogTests(TestCase):
                          [(JEV, "low_validity", [1]), (MODEL, "model_timeout", [2])])
         self.assertEqual(row.decisions[-1]["duplicates"], 1)
         self.assertNotIn("private", str(row.decisions))
+
+    @patch.dict("os.environ", DRAPO_COMPONENT="worker", OPENROUTER_API_KEY="offline")
+    @patch("requests.Session.post")
+    def test_login_stops_on_permanent_errors_and_retries_transient_failures(self, post):
+        from requests import ConnectionError
+        from .menu_session import MenuSession, NavigationIncomplete
+
+        self.log.unknown("login")
+        for i, (status, code, retry) in enumerate([
+            (401, 401, False), (402, "402", False), (403, "permission_denied", False),
+            (200, 402, False), (429, 429, True), (503, "unavailable", True), (None, None, True)
+        ], 1):
+            response = Mock(status_code=status)
+            response.json.return_value = {"error": {"code": code, "message": "PRIVATE requires more credits",
+                                                     "metadata": {"raw": "PRIVATE"}}}
+            post.side_effect = [response if status else ConnectionError("PRIVATE")]
+            session = MenuSession(clock=lambda: 5.)
+            session.read(self.public, goal="Login", phase="login", options={}, seq=i, at=4.,
+                         memory=None, rows=[], screen_log=self.log, reader=None)
+            if retry:
+                self.assertEqual(session.review().choice, "wait")
+            else:
+                with self.assertRaises(NavigationIncomplete):
+                    session.review()
+            self.assertEqual(post.call_count, i)
+            entry = self.job.screen_incidents.get().decisions[-1]
+            self.assertEqual(entry.get("http_status"), status)
+            self.assertEqual(entry.get("provider_code"), 402 if code == "402" else code)
+            self.assertEqual(entry["provider_message"], "本次請求所需額度不足" if status else "無法連線至供應商")
+            self.assertNotIn("PRIVATE", str(entry))
 
     def test_agent_tool_errors_and_handoff_are_distinct_without_raw_response(self):
         self.log.unknown("login")

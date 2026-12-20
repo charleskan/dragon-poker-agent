@@ -1,0 +1,42 @@
+"""Compact progress for Special catalogue navigation."""
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
+
+
+_JST = timezone(timedelta(hours=9))
+_GOAL = (
+    "Explore Special. Scroll through all events and difficulty lists. Never select a level or depart. "
+    "Report each new or rechecked visible title once, then add further levels under the same title. "
+    "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "
+    "Save partial rows with null for unread times or costs and unknown for unclear access. "
+    "Do not revisit for missing metadata. Skip duplicates. If stuck, change approach. Return home and finish after exploring."
+)
+
+
+def scan_goal(catalogue, seen, feedback, previous_title):
+    """Group titles by next task, keeping difficulty names local to the last event."""
+    counts = Counter(title for title, _ in catalogue)
+    if not previous_title and len(counts) == 1:
+        previous_title = next(iter(counts))
+    progress = {}
+    for key, levels in catalogue.items():
+        title, until = key
+        if key not in seen:
+            group = "recheck"
+        elif not seen[key]:
+            group = "incomplete"
+        else:
+            group = "reviewed"
+        entry = title
+        if title == previous_title or counts[title] > 1:
+            entry = dict(title=title, until=until)
+            if title == previous_title:
+                entry["levels"] = [name for name in levels if name in seen.get(key, ())]
+        progress.setdefault(group, []).append(entry)
+    parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
+    if feedback:
+        parts.append(feedback)
+    if progress:
+        parts.append(json.dumps(progress, ensure_ascii=False, separators=(",", ":")))
+    return " ".join(parts)

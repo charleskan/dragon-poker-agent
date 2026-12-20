@@ -153,7 +153,9 @@ def seed_incidents(tenant, actor):
                   frame_ids=[41, 43], frame_ages_ms=[625, 0], duplicates=1, span_ms=970,
                   input_tokens=1040, cost=.00004)
     ScreenIncident.objects.create(job=latest, phase="unknown", attempts=2,
-                                  decisions=[wait, notice], screenshot=portrait())
+                                  decisions=[dict(wait, action="unknown", reason="blocked", outcome="failed", http_status=402,
+                                                  provider_code=402, provider_message="可用額度不足"),
+                                             notice], screenshot=portrait())
 
 
 def run(tmp, mode):

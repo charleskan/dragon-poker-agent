@@ -71,6 +71,16 @@ class MenuTests(TestCase):
         self.assertEqual((entry["action"], entry["outcome"], entry["called"]), ("cards", "proposed", True))
         self.assertEqual((entry["input_tokens"], entry["cost"]), (42, None))
 
+    def test_rejected_menu_request_reports_only_safe_fields(self):
+        response = self.send.return_value
+        response.status_code = 403
+        response.json.return_value = {"error": {"code": 403, "message": "PRIVATE"}}
+        read_menu(self.image, goal="Read", options=self.options, screen_log=self.log)
+        entry = self.log.decision.call_args.kwargs
+        self.assertEqual((entry["http_status"], entry["provider_code"], entry["provider_message"]),
+                         (403, 403, "供應商拒絕存取"))
+        self.assertNotIn("PRIVATE", str(entry))
+
     def test_unchanged_window_sends_one_current_frame_and_keeps_elapsed_time(self):
         history = [self.observation(12, 3, 120, duplicates=3, span=1.5)]
         self.assertEqual(self.read("wait", history=history).choice, "wait")

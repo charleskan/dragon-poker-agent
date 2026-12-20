@@ -248,7 +248,7 @@ def _detail(t, user):
     result = dict(
         compact(t, user, active), profile=t.profile,
         modes=modes(t.profile), strategies=strategies(t.profile), prefs=prefs,
-        catalogue=catalogue(quests), activities=t.activities,
+        catalogue=catalogue(quests), activities={k: v for k, v in t.activities.items() if k != "scanCache"},
         active=job_info(active, admin), history=history,
     )
     if settings.CLOUD and t.pool.get("paused") and not active and result.get("poolOwner"):

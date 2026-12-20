@@ -65,12 +65,12 @@ SCAN_WARNING = (
     r"(?:未能確認已返回角色首頁。|已返回角色首頁。)?"
 )
 PROGRESS_LINE = re.compile(
-    r"已記錄 [0-9]+ 個活動、[0-9]+ 個難度。|正在探索活動和難度|未完成活動探索。|活動掃描已達工作時限。|"
+    r"已記錄 [0-9]+ 個活動、[0-9]+ 個難度。|正在探索活動和難度|部分活動尚未讀到難度。|未完成活動探索。|活動掃描已達工作時限。|"
     r"(?:已回到選單，完成第 |已完成 )[0-9]{1,5} 輪|已讀取 [0-9]{1,3} 個活動。|核對體力 [0-9]{1,4}/[0-9]{1,4} STP|"
     r"(?:已綁定角色，)?(?:已同步角色首頁|未能讀取首頁數值，保留上次角色資料)(?:、主卡組和 SP 裝備|，部分裝備未能讀取，請重新同步)?"
-    r"。(?:已記錄 [0-9]+ 個活動、[0-9]+ 個難度，其中 [0-9]+ 個可刷。|"
+    r"。(?:已記錄 [0-9]+ 個活動、[0-9]+ 個難度，其中 [0-9]+ 個可[刷選]。|"
     r"看到 [0-9]{1,3} 個活動，核對到 [0-9]{1,3} 個難度。|保留上次活動紀錄。)"
-    rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。|未完成活動探索。|活動掃描已達工作時限。)?|"
+    rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。|部分活動尚未讀到難度。|未完成活動探索。|活動掃描已達工作時限。)?|"
     rf"(?:{SCAN_WARNING}|未能完整核對活動，保留已確認的項目。)(?:保留上次活動紀錄。)?"
 )
 
@@ -125,13 +125,19 @@ def _log(job):
                                **_counts(route, ("frames", "span", "epoch", "dropped")))
     if isinstance(data.get("usage"), dict):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
+                  "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
                   "memory", "replayed", "replay_success", "local_waits", "wait_success")
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
-        result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
+        totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
+        local = totals["replayed"] + totals["local_waits"]
+        attempts = local + totals["calls"]
+        totals["system1_percent"] = round(local * 100 / attempts, 1) if attempts else None
+        totals["micro_usd_per_new_tier"] = (totals["micro_usd"] / totals["new_tiers"]
+                                           if totals["new_tiers"] and not totals["unpriced"] else None)
     result["routes"] = _counts(data.get("routes"), (
         "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified",
-        "local_waits", "wait_success"))
+        "local_waits", "wait_success", "public_hits", "new_tiers"))
     return result
 
 
@@ -218,6 +224,9 @@ def tools():
     def job_log(request: Request, job_id: UUID):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
         10 recent decisions per incident. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
+        usage_total counts reported Gemini prompt tokens and images (repeated frame IDs include resends).
+        System 1 share counts replays and local waits out of those plus Gemini calls.
+        Cost per NEW tier is null without NEW tiers or when pricing is incomplete.
         Null messages were withheld. Use has_image to find retained images."""
         close_old_connections()
         try:

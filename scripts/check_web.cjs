@@ -300,17 +300,22 @@ async function screenIncidents(owner,player,viewer,id){
   const summary=await owner.evaluate(()=>{
     const g=store.g
     const j={routes:{jev:2,vision:2,memory:3,replayed:2,replay_success:1},action:'run',job:'test',active:true,
-      usage:{0:{calls:1,elapsed_ms:1400,micro_usd:50,navigation:1},2:{calls:1,wait:1,unpriced:1,elapsed_ms:200,local_waits:3,wait_success:2}},
+      usage:{0:{calls:1,elapsed_ms:1400,micro_usd:50,navigation:1,input_tokens:800,images_sent:2,public_hits:1,new_tiers:2},
+        2:{calls:1,wait:1,unpriced:1,elapsed_ms:200,local_waits:3,wait_success:2,input_tokens:100,images_sent:2,images_repeated:1}},
       phase:'battle',target:'Test',count:3,done:1,started:new Date().toISOString(),events:[{text:'第 2 / 3 輪 · 戰鬥中',t:1}]}
     try{
       store.g={...g,character:'Test',active:j,history:[]}
       const html=livePanel(j)
       if(html.includes('Gemini')||html.includes('US$')||html.includes('記憶候選')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
-      return diagnostics()
+      const summary=diagnostics()
+      j.usage[2].unpriced=0
+      if(!roundUsage(j).includes('平均每個 NEW 難度 US$ 0.000025'))throw Error('NEW tier cost')
+      return summary
     }finally{store.g=g}
   })
   for(const label of ['Jev 選單 2 次','Gemini 2 次','Gemini 累計 2 次 · 1.60 秒 · 已知 US$ 0.000050 · 1 次未報價',
-    '本地等待 3 · 自然轉換 2','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
+    'Gemini 已回報輸入 900 tokens','已送 4 張影像（重送 1 張）','System 1 接管率 60.0%','公共知識命中 1 次',
+    '平均每個 NEW 難度 —','本地等待 3 · 自然轉換 2','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
   const viewport=owner.viewportSize(),images=[]
   const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}
   owner.on('request',trace)
@@ -339,7 +344,7 @@ async function screenIncidents(owner,player,viewer,id){
     assert.ok(text.includes(label),'Missing incident detail '+label)
   }
   await latest.locator('summary').click()
-  assert.match(await latest.innerText(),/信心不足/)
+  assert.match(await latest.innerText(),/HTTP 402 · 供應商代碼 402 · 可用額度不足/)
   await layout(owner)
   await owner.setViewportSize({width:390,height:844})
   await preview(owner,'admin-incidents')
@@ -486,15 +491,17 @@ async function copyLogId(p,expected){
 async function scanFeedback(p,game){
   // Simulate completed scans using the real snapshot listener and the detail response it reads.
   const url='/api/games/'+game,detail=(await call(p,url))[1],viewport=p.viewportSize()
-  const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',until:null,locked:[4],levels:[]}],keys:[],
-    observations:[{title:'活動 A',until:null,levels:[
-      {name:'初級',access:'open',stp:10},{name:'上級',access:'open',stp:null},
-      {name:'鬼級',access:'locked',stp:30},{name:'竜級',access:null,stp:40}
-    ]}]}
+  const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',until:null,locked:[],levels:[]}],keys:[]}
+  const levels=[{name:'初級',access:'open',stp:10},{name:'上級',access:'open',stp:null},
+    {name:'鬼級',access:'locked',stp:30},{name:'竜級',access:null,stp:40}]
+  const stage={event:true,title:'活動 A',jp:'活動 A',until:null,stp:null}
+  const events=levels.map(({name,stp},i)=>({...stage,id:'tier-'+i,level:name,stp}))
+  events.push({...stage,id:'shared',level:'EX',until:'2020-01-01T00:00:00Z'})
   const retained='掃描活動時未能確認難度，保留上次活動紀錄。'
-  const check=async(result,message,started,extra={})=>{
+  const check=async(result,message,started,extra={},entries=[])=>{
     const job={action:'events',job:randomUUID(),result,message,started,updated:'2026-01-01T12:02:00Z',seconds:1,...extra}
-    const data={...detail,activities:scan,catalogue:detail.catalogue.filter(q=>!q.event),history:[job]}
+    const activities=entries.length?{...scan,observations:[{title:stage.title,until:null,levels}]}:scan
+    const data={...detail,activities,catalogue:detail.catalogue.filter(q=>!q.event).concat(entries),history:[job]}
     await p.route(base+url,route=>route.fulfill({json:data}),{times:1})
     await p.evaluate(job=>{
       stream.close()
@@ -506,20 +513,31 @@ async function scanFeedback(p,game){
     },job)
     await p.waitForSelector('[data-act=log][data-job="'+job.job+'"]')
     assert.equal(await p.getAttribute('#stages [data-value=event]','aria-pressed'),'true')
-    assert.equal(await p.locator('[data-act=run]').count(),0)
+    if(!entries.length)assert.equal(await p.locator('[data-act=run]').count(),0)
     await layout(p)
     await clean(p)
     return job.job
   }
   const start='2026-01-01T12:00:00Z'
   await check('success','已掃描 1 個活動，核對到 0 個難度。',start,{scanPartial:false})
-  assert.match(await read(p,'.plan'),/掃描完成，目前未有可刷的活動難度/)
-  const levels=await p.locator('.event-list .mission .fine').allTextContents()
-  assert.ok(levels.includes('初級 · 時限未確認 · 10 STP'))
-  assert.ok(levels.includes('上級 · 時限未確認 · STP 待確認'))
-  assert.ok(levels.includes('鬼級 · 未解鎖 · 時限未確認 · 30 STP'))
-  assert.ok(levels.includes('竜級 · 解鎖狀態待確認 · 時限未確認 · 40 STP'))
-  assert.equal(await p.locator('.event-list [data-act=stage]').count(),0)
+  assert.match(await read(p,'.plan'),/掃描完成，目前未有可選的活動難度/)
+  await check('success','已記錄 1 個活動、4 個難度，其中 4 個可選。',start,{scanPartial:false},events)
+  assert.equal(await p.locator('.event-list [data-act=stage]').count(),5)
+  assert.equal(await p.locator('.event-list .mission .fine').count(),0)
+  assert.match(await read(p,'.event-list'),/時限未確認/)
+  for(const {id,stp} of events){
+    const item=p.locator('.event-list [data-id="'+id+'"]')
+    assert.ok(await item.isEnabled())
+    await item.click()
+    assert.ok(await button(p,'run').isEnabled())
+    if(id==='tier-2')assert.match(await item.textContent(),/掃描時未解鎖/)
+    if(id==='tier-3'||id==='shared')assert.match(await item.textContent(),/解鎖狀態待確認/)
+    if(stp==null){
+      await p.evaluate(()=>setCount(2))
+      assert.equal(await read(p,'.estimate strong'),'STP 待確認')
+    }
+    await layout(p)
+  }
   const partial='已讀取活動，另有 1 個難度需要重新掃描。'
   await check('success',partial,start,{scanPartial:true})
   assert.match(await read(p,'.plan'),/部分完成/)

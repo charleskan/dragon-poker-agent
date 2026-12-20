@@ -10,6 +10,8 @@ import cv2 as cv
 import numpy as np
 import requests
 
+from .provider_errors import response_error
+
 
 API = "https://openrouter.ai/api/v1/decisions"
 MODEL = "typesafe/jev-1.16"
@@ -18,6 +20,7 @@ MODEL = "typesafe/jev-1.16"
 class JevError(RuntimeError):
     """Safe to report without exposing a frame, request credentials or response text."""
     reason = "invalid"
+    diagnostics = None
 
 
 class JevUnavailable(JevError):
@@ -193,7 +196,9 @@ class JevClient:
             self.request_attempted = True
             response = self._session.post(API, json=body, timeout=self.timeout, allow_redirects=False)
             if response.status_code != 200:
-                raise _http_error(response)
+                failure = _http_error(response)
+                failure.diagnostics = response_error(response)
+                raise failure
             payload = response.json()
             return _parse(payload, criteria, target, round((monotonic() - start) * 1000), passive=passive)
         except cv.error:

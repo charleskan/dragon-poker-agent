@@ -168,6 +168,7 @@ function segment(key,items,selected){
   return `<div class="segment">${Object.entries(items).map(([value,title])=>`<button type="button" data-act="${key}" data-value="${value}" aria-pressed="${value===selected}">${e(title)}</button>`).join('')}</div>`
 }
 function ended(q){
+  if(usesVmos(current()))return false
   return !!(q?.expired||(q?.until&&Date.parse(q.until)<=Date.now()))
 }
 function stageRow(q){
@@ -178,11 +179,17 @@ function stageRow(q){
     <span class="stage-price">${ico('energy',16)}${number(q.stp)} <small>STP</small></span>
     <i>${ico('check',15)}</i></button>`
 }
+function stageCost(q){
+  return q.stp==null?'STP 待確認':number(q.stp)+' STP'
+}
+function estimate(q,count){
+  return q?.stp==null?'STP 待確認':'預計 '+number(q.stp*count)+' STP'
+}
 function observedLevel(level,until){
   const details=[level.name]
   if(level.access!=='open')details.push(level.access==='locked'?'未解鎖':'解鎖狀態待確認')
   if(!until)details.push('時限未確認')
-  details.push(level.stp?number(level.stp)+' STP':'STP 待確認')
+  details.push(stageCost(level))
   return `<p class="fine">${details.map(x=>e(x)).join(' · ')}</p>`
 }
 function stageGrid(){
@@ -212,18 +219,25 @@ function stageGrid(){
     ${g.canOperate&&g.linked?button('events','掃描活動','refresh','text-btn',taskAttrs(g)):''}</div>
     <div class="event-list">${rows.map(row=>{
       const done=ended(row),ok=row.items.some(q=>!q.unlock&&!ended(q))
-      const shared=q=>usesVmos(g)&&!scan.keys?.includes(q.id)
-      const tag=done?'已截止':ok?row.items.every(shared)?'共用活動':'開放中':'待核對'
+      const observed=q=>row.observed?.find(t=>t.name===q.level)
+      const shared=q=>usesVmos(g)&&!scan.keys?.includes(q.id)&&!observed(q)
+      const access=q=>{
+        if(!usesVmos(g))return ''
+        const state=observed(q)?.access
+        return state==='open'?'':state==='locked'?'<small>掃描時未解鎖</small>':'<small>解鎖狀態待確認</small>'
+      }
+      const deadline=!row.until?'時限未確認':usesVmos(g)?'掃描所見時限 '+date(row.until):date(row.until)+' 截止'
+      const tag=done?'已截止':!ok?'待核對':row.items.every(shared)?'共用活動':usesVmos(g)?'可選擇':'開放中'
       return `<article class="mission">
-        <div class="mission-head">${emblem()}<div class="col"><h3>${e(row.title)}</h3><small>${row.until?date(row.until)+' 截止':'時限未確認'}</small></div>${badge(tag,ok?'mint':done?'':'amber')}</div>
+        <div class="mission-head">${emblem()}<div class="col"><h3>${e(row.title)}</h3><small>${deadline}</small></div>${badge(tag,ok?'mint':done?'':'amber')}</div>
         ${row.items.length?`<div class="difficulties">${row.items.map(q=>`<button type="button" class="difficulty" data-act="stage" data-id="${e(q.id)}" aria-pressed="${store.choice.id===q.id}" ${dis(q.unlock||done||ended(q))}>
-          <b>${e(q.level)}</b>${shared(q)?'<small>解鎖狀態待確認</small>':''}<small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+number(q.stp)+' STP'}</small></button>`).join('')}</div>`:''}
+          <b>${e(q.level)}</b>${access(q)}<small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+stageCost(q)}</small></button>`).join('')}</div>`:''}
         ${(row.observed||[]).filter(t=>!row.items.some(q=>q.level===t.name&&!shared(q)))
           .map(t=>observedLevel(t,row.until)).join('')}
         ${row.locked?.length?`<div class="gates">${ico('lock',14)}<span>未解鎖</span>${row.locked.map(n=>`<span>★ ${number(n)}</span>`).join('')}</div>`:''}
         ${!ok&&!done?'<p class="fine">尚未確認可用難度，請稍後重新掃描。</p>':''}
       </article>`
-    }).join('')||emptyRow(scan.at?'沒有可顯示的活動。':'掃描活動，找出目前開放的關卡。')}</div>`
+    }).join('')||emptyRow(scan.at?'沒有可顯示的活動。':'掃描活動，找出可選的關卡。')}</div>`
 }
 function activityStatus(g){
   const scan=g.activities||{},last=g.history.find(j=>['events','sync','link'].includes(j.action))
@@ -237,7 +251,7 @@ function activityStatus(g){
   }
   if(!scan.at||g.catalogue.some(q=>q.event&&!q.unlock&&!ended(q)))return ''
   const scanned=last?.action==='events'&&last.result==='success'&&at>=start&&at<=end
-  return hint((scanned?'掃描完成，':'')+'目前未有可刷的活動難度。')
+  return hint((scanned?'掃描完成，':'')+'目前未有可選的活動難度。')
 }
 function questPanel(){
   return `<div class="section-head"><h2>選擇關卡</h2>
@@ -251,7 +265,7 @@ function questBanner(q,live=false){
     <h2>${e(q?stageName(q):'選擇關卡')}</h2>
     <div class="stage-options">
       ${!live?button('pick-stage',q?'更換關卡':'選擇關卡','switch','mobile-pick','aria-controls="stages" aria-expanded="false"'):''}
-      ${q?`<div class="stage-info">${ico('energy',16)}${number(q.stp)} STP / 輪</div>`:''}
+      ${q?`<div class="stage-info">${ico('energy',16)}${stageCost(q)} / 輪</div>`:''}
     </div>
   </div>`
 }
@@ -261,7 +275,7 @@ function presets(g){
   return options.map(n=>`<button type="button" data-act="count" data-n="${n}" aria-pressed="${n===store.choice.count}">${n} 輪</button>`).join('')
 }
 function countPrompt(q){
-  return value('stp')!=null&&value('stp')<q.stp*store.choice.count?
+  return q?.stp!=null&&value('stp')!=null&&value('stp')<q.stp*store.choice.count?
     hint('上次記錄的體力可能不足。體力不足時會停止，不會使用龍石。','warn'):''
 }
 function runActions(q){
@@ -272,13 +286,13 @@ function runActions(q){
     ${button('run','開始刷關','play','pop launch',taskAttrs(g,!selected||!(g.linked||g.saved)||g.active))}
     ${button('preview','試跑','eye','test-run',dis(!q||q.unlock||g.active||!g.linked)+' title="先檢查關卡路線，不消耗體力"')}
     </div>
-    <div class="estimate" aria-live="polite"><span>${number(c.count)} 輪</span>${ico('energy',16)}<strong>預計 ${number(q?.stp*c.count)} STP</strong></div>`
+    <div class="estimate" aria-live="polite"><span>${number(c.count)} 輪</span>${ico('energy',16)}<strong>${estimate(q,c.count)}</strong></div>`
 }
 function choicePanel(){
   const g=current(),c=store.choice
   const event=store.filter==='event',status=event?activityStatus(g):''
   const q=!!chosen()?.event===event?chosen():null
-  if(!q)return `${questBanner(null)}<div class="plan-body">${status||emptyRow(event?'選擇一個開放中的活動難度，或掃描新活動。':'請先選擇關卡。')}
+  if(!q)return `${questBanner(null)}<div class="plan-body">${status||emptyRow(event?'選擇活動難度，或掃描新活動。':'請先選擇關卡。')}
       ${store.filter==='event'&&g.canOperate&&g.linked?button('events','掃描活動','refresh','primary wide',taskAttrs(g)):''}
       ${store.filter==='event'?button('category','回到普通關卡','back','wide',pick('value','normal')):''}
       </div>`

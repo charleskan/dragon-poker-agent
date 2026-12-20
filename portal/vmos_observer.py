@@ -61,6 +61,7 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
     began = monotonic()
     choice, action, outcome, reason = "unknown", "unknown", "failed", "invalid"
     confidence = None
+    diagnostics = None
     client = None
     try:
         if (not _masked(current) or previous is not None and not _masked(previous)
@@ -86,14 +87,13 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
         reason = "invalid"
         choice, action, outcome, reason = _classify(decision)
         confidence = decision.confidence
-    except JevTimeout:
-        reason = "timeout"
-    except JevError:
-        reason = "unavailable"
+    except JevError as exc:
+        reason = "timeout" if isinstance(exc, JevTimeout) else "unavailable"
+        diagnostics = exc.diagnostics
     except Exception:
         # Never pass SDK exceptions, request data or response text to the log.
         pass
     screen_log.decision(model=MODEL, action=action, outcome=outcome, reason=reason,
                         confidence=confidence, elapsed_ms=round(1000 * (monotonic() - began)),
-                        called=getattr(client, "request_attempted", False) is True)
+                        called=getattr(client, "request_attempted", False) is True, **(diagnostics or {}))
     return choice

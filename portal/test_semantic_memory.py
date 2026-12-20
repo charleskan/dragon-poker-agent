@@ -12,6 +12,7 @@ from django.utils import timezone
 from drapo.quests import Quest
 from drapo.vision_agent import RecoveryDecision
 from .models import Knowledge, Tenant
+from .scan_cache import fingerprint
 from .visual_memory import Memory
 from .vmos_route import V08Route
 
@@ -105,9 +106,10 @@ class SemanticMemory(TestCase):
         second = replace(self.tap, state="selection", intent="open", target="SPECIAL")
         report = RecoveryDecision("record_event", None, None, None)
 
-        def observe(label, seq):
+        def observe(label, seq, known=True):
             session.read(menu(label), seq=seq, at=seq, memory=memory, phase="events",
-                         goal=f"Scan at {seq}", options={})
+                         goal=f"Scan at {seq}", options={}, catalogue_screen=fingerprint(menu(label)),
+                         catalogue_known=known)
             return session.review()
 
         with patch("drapo.vision_agent.recover", side_effect=[first, second, report]) as model:
@@ -122,11 +124,14 @@ class SemanticMemory(TestCase):
         session.reset()
         with patch("drapo.vision_agent.recover", return_value=report) as model:
             decision = observe("MENU", 1)
-            moved = session.ground(decision, menu("MENU", 500), seq=2, at=2)
-            self.assertEqual(moved["y"], 600)
+            self.assertIsNone(session.ground(decision, menu("MENU", 500), seq=2, at=2))
             self.assertIsNone(session.ground(decision, menu("CHANGED"), seq=2, at=2))
             observe("MENU", 3)
             model.assert_called_once()
+            session.reset()
+            observe("MENU", 1, known=False)
+            observe("MENU2", 2)
+            self.assertEqual(model.call_count, 3)
             model.reset_mock()
             session.reset()
             for seq, label in enumerate(("MENU", "SPECIAL"), 1):
@@ -140,7 +145,46 @@ class SemanticMemory(TestCase):
             observe("MENU", 4)
             self.assertEqual(model.call_count, 2)
 
-    def test_exploration_never_replays_parameters_or_unlabelled_gestures(self):
+    def test_catalogue_replays_distinct_visits_and_verified_return(self):
+        from .menu_session import MenuSession
+
+        session = MenuSession(clock=lambda: 20.)
+        memory = Memory(self.a, {})
+        actions = [
+            replace(self.tap, target="A"),
+            RecoveryDecision("back", None, None, None, shared=True),
+            RecoveryDecision("swipe", None, None, None, points=(420, 700, 420, 300), shared=True),
+            RecoveryDecision("back", None, None, None, shared=True),
+        ]
+
+        def run(known):
+            for seq, (label, expected) in enumerate(zip(("LIST", "A", "LIST", "NEXT"), actions), 1):
+                image = menu(label)
+                if known:
+                    image[110:130, 220:355] = 255  # Different player HUD on the same content.
+                session.read(image, seq=seq, at=seq, memory=memory, phase="events", goal="Scan",
+                             options={}, catalogue_screen=fingerprint(image), catalogue_known=known)
+                if seq > 1:
+                    self.assertTrue(session.observed("difficulty" if label == "A" else "event_list"))
+                action = session.review()
+                self.assertEqual(session.ground(action, image, seq=seq+1, at=seq+1), expected.gesture())
+                session.acknowledge(action)
+            session.read(menu("HOME"), seq=5, at=5, memory=memory, phase="events",
+                         goal="Scan", options={}, catalogue_screen=fingerprint(menu("HOME")))
+            self.assertTrue(session.observed("home"))
+
+        with patch("drapo.vision_agent.recover", side_effect=actions) as model:
+            run(False)
+            self.assertEqual(model.call_count, 4)
+        memory.flush()
+        memory = Memory(self.b, {})
+        session.reset()
+        with patch("drapo.vision_agent.recover") as model, self.assertNumQueries(0):
+            run(True)
+            model.assert_not_called()
+            self.assertEqual(memory.counts["replay_success"], 4)
+
+    def test_exploration_never_replays_legacy_gestures_without_content_identity(self):
         from .targets import describe
 
         image = menu("ROW")

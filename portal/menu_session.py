@@ -63,6 +63,7 @@ class Step:
     seen_at: float = 0.
     sent_at: float = 0.
     wait: PassiveWait | None = None
+    catalogue_screen: str | None = None
 
 
 def _landmarks(rows):
@@ -129,7 +130,9 @@ class MenuSession:
         self.until = None
         self.review_source = None
         self.phase = None
-        self.review_catalogue = False
+        self.catalogue_moves = {}
+        self.catalogue_screen = None
+        self.stale_screen = None
         self.pending = None
         self.before = None
         self.completed = []
@@ -178,7 +181,8 @@ class MenuSession:
         return remaining
 
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
-             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None, shared_key=None):
+             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None, shared_key=None,
+             catalogue_screen=None, catalogue_known=False):
         """Observe the current task frame. Only memory uses text to locate a previous tap."""
         from .visual_memory import menu_vector, similar
 
@@ -215,7 +219,7 @@ class MenuSession:
         revisit = False
         previous_action = self.pending.action if self.pending else last_action
 
-        if self.pending and self.before and same_menu(self.before.image, safe):
+        if self.pending and self.before and self._unchanged(safe, catalogue_screen):
             # The game may still be processing this gesture. Don't replay it.
             if not self.frames:
                 self.frames.observe(safe, seq, at)
@@ -254,19 +258,19 @@ class MenuSession:
         self.learned = None
         self.replay = None
         self.hint = ""
+        self.catalogue_screen = catalogue_screen
         if phase == "events":
-            # Only the initial approach may use memory. Gemini must inspect
-            # the current catalogue after entry, including any unseen changes.
             reader = None
             rows = ()
-            if self.review_catalogue:
-                self.key = "events:catalogue"
+            # Returning to the same list after inspecting an event may call for a
+            # different gesture. Keep these demonstrations separate across scans.
+            moves = self.catalogue_moves.get(catalogue_screen, set())
+            visit = f"{catalogue_screen}:{len(moves)}"
+            self.key = f"events:catalogue:{visit}"
+            self.shared_key = shared_key = f"events:public:{visit}"
+            if not catalogue_known or not catalogue_screen or catalogue_screen == self.stale_screen:
                 revisit = True
-            else:
-                self.shared_key = shared_key = "events:public"
-                if self.pending and self.pending.replay and self.pending.replay[3] == "event_list":
-                    revisit = True
-            if self.before and same_menu(self.before.image, safe):
+            if self.before and self._unchanged(safe, catalogue_screen):
                 self.goal += " The view is unchanged since the previous gesture. Check for unread data or move on."
         if memory is not None:
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
@@ -277,7 +281,7 @@ class MenuSession:
                 step = memory.recommend(shared_key, self.vector, self.landmarks, screen=view)
                 replay_key = shared_key
             if phase == "events" and isinstance(step, tuple):
-                if step[0] != "tap" or any(prior.replay == step[4] for prior, _ in self.completed):
+                if (step[0], step[3]) in moves:
                     step = None
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""
@@ -346,11 +350,16 @@ class MenuSession:
         self.progress()
         self.pending = Step(source, action)
 
+    def _unchanged(self, safe, catalogue_screen):
+        if catalogue_screen and self.pending and self.pending.catalogue_screen:
+            return catalogue_screen == self.pending.catalogue_screen
+        return same_menu(self.before.image, safe)
+
     def observed(self, cue):
         """Only a destination verified by the calling task can confirm an input."""
         if not cue or cue == "unknown":
             return False
-        if self.phase == "events" and self.pending and same_menu(self.before.image, self.frames[-1].image):
+        if self.phase == "events" and self.pending and self._unchanged(self.frames[-1].image, self.catalogue_screen):
             return False
         self.finish_wait(cue)
         step, self.pending = self.pending, None
@@ -364,8 +373,6 @@ class MenuSession:
         if not self.completed:
             return False
         for index, (prior, after) in enumerate(self.completed):
-            if self.phase == "events" and (prior.action != "tap" or not prior.edge):
-                continue
             if self.memory is not None:
                 if prior.wait:
                     wait = prior.wait
@@ -376,14 +383,13 @@ class MenuSession:
                 if prior.edge:
                     following = self.completed[index + 1][0] if index + 1 < len(self.completed) else None
                     dest = cue if after is None else ""
-                    if following and following.edge and following.source == prior.source:
+                    if (following and following.edge
+                            and (following.source == prior.source or self.phase == "events"
+                                 and following.source.rsplit(":", 2)[0] == prior.source.rsplit(":", 2)[0])):
                         dest = following.edge["subject"]
                     end = following.seen_at if following else self.clock()
                     edge = dict(prior.edge, object=dest, duration_ms=max(0, round(1000*(end-prior.sent_at))))
-                source = prior.source
-                if self.phase == "events" and cue != "event_list":
-                    source = "events:catalogue"
-                self.memory.learn(source, prior.vector, prior.action, cue,
+                self.memory.learn(prior.source, prior.vector, prior.action, cue,
                                   expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
                                   after=after, edge=edge, replay=prior.replay)
             self._local(prior.action, "verified")
@@ -397,7 +403,10 @@ class MenuSession:
         return True
 
     def review(self):
-        decision = self.accept(self.recovery()())
+        return self.resolve(self.recovery()())
+
+    def resolve(self, proposal):
+        decision = self.accept(proposal)
         if decision.choice == "stop":
             raise NavigationIncomplete("Agent 未找到可繼續的操作，未完成目前目標。")
         if decision.choice == "unknown":
@@ -411,8 +420,6 @@ class MenuSession:
             return WAIT
         self.retry = False
         self.misses = 0
-        if self.phase == "events" and decision.choice == "record_event":
-            self.review_catalogue = True
         if decision.choice in ("finish", "victory"):
             self.review_source = None
             self.discard_frames(preserve_wait=True)
@@ -443,7 +450,12 @@ class MenuSession:
             return lambda: proposal
         self.review_source = "model"
         # Retain the pre-action view for comparison, without reusing it for input.
-        if self.before and len(frames) < self.frames.maxlen:
+        if self.phase == "events":
+            # Send a comparison only when the last gesture did not visibly advance.
+            frames = frames[-1:]
+            if self.before and self.frames.maxlen > 1 and same_menu(self.before.image, frames[0].image):
+                frames = (self.before, *frames)
+        elif self.before and len(frames) < self.frames.maxlen:
             frames = (self.before, *frames)
         goal = self.goal + (" The previous call was malformed. No input was sent." if self.retry else "")
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
@@ -458,9 +470,15 @@ class MenuSession:
             self._local(decision.choice, "rejected", "stale")
             return None
         if self.phase == "events" and self.learned:
-            current = self.live_tap(decision, image)
+            from .scan_cache import fingerprint
+
+            if fingerprint(image) != self.catalogue_screen:
+                self.stale_screen = self.catalogue_screen
+                self._local(decision.choice, "rejected", "stale")
+                return None
+            current = self.live_tap(decision, image) if decision.choice == "tap" else decision
             if not current:
-                self.review_catalogue = True
+                self.stale_screen = self.catalogue_screen
                 return None
             return current.gesture()
         if isinstance(decision, RecoveryDecision):
@@ -496,14 +514,14 @@ class MenuSession:
         from .targets import describe
 
         edge = None
-        if self.phase in ("events", "event_run", "results") and decision.choice == "tap":
+        if self.phase == "events" or (self.phase in ("event_run", "results") and decision.choice == "tap"):
             if self.replay is not None:
                 edge = self.memory.edges.get(self.replay)
             elif isinstance(decision, RecoveryDecision):
                 edge = describe(decision, self.frames[-1].image)
         if (self.replay is None and self.shared_key and getattr(decision, "shared", False)
                 and decision.target not in ("$deck", "$sp")
-                and (self.phase != "events" or edge and edge.get("target") and not decision.target.startswith("$"))):
+                and (self.phase != "events" or not decision.target.startswith("$"))):
             self.key = self.shared_key
         self._local(decision.choice, "acknowledged")
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
@@ -520,7 +538,7 @@ class MenuSession:
         if self.pending and self.pending.vector is not None:
             # A replacement input on the unchanged screen supersedes the old
             # attempt. Waiting or taking a screenshot alone does not.
-            if same_menu(self.before.image, self.frames[-1].image):
+            if self._unchanged(self.frames[-1].image, self.catalogue_screen):
                 self._local(self.pending.action, "rejected", "no_progress")
                 if self.memory is not None:
                     self.memory.failed_step(self.pending, "no_progress")
@@ -528,6 +546,8 @@ class MenuSession:
                 self.completed.append((self.pending, self.vector))
         self.before = self.frames[-1]
         points = tuple(self.last_input[k] for k in ("x", "y", "x2", "y2") if gesture and k in self.last_input)
+        if self.phase == "events":
+            self.catalogue_moves.setdefault(self.catalogue_screen, set()).add((action, points))
         wait = self.waiting
         if wait and not wait.elapsed_ms:
             # Input was necessary on the unchanged screen. Timeout alone proves nothing.
@@ -536,5 +556,5 @@ class MenuSession:
             wait = None
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
-                            sent_at=self.clock(), wait=wait)
+                            sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen)
         self.discard_frames()

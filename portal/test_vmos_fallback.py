@@ -293,7 +293,8 @@ class FallbackTests(TestCase):
         outage = VisionError("unavailable", called=False)
         outage.args = ("UNTRUSTED",)
         self.post.side_effect = outage
-        self.assertEqual(self.login().kind, "wait")
+        with self.assertRaises(Unrecognized):
+            self.login()
         self.assertNotIn("UNTRUSTED", str(self.log.decision.call_args))
         self.assertEqual(self.log.decision.call_args.kwargs["outcome"], "failed")
         self.assertFalse(self.log.decision.call_args.kwargs["called"])

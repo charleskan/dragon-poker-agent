@@ -7,6 +7,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from drapo.provider_errors import details
 from .models import Job, ScreenIncident, Tenant
 
 IMAGE_TTL = timedelta(days=7)
@@ -68,6 +69,8 @@ def sanitize_decision(record):
                  confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
                  elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
                  timestamp=when, called=record.get("called") is True)
+    if entry["outcome"] == "failed":
+        entry.update(details(record.get("http_status"), record.get("provider_code"), record.get("provider_message")))
     # Keep IDs and relative ages paired and ordered exactly as sent to the model.
     ids, ages = record.get("frame_ids"), record.get("frame_ages_ms")
     if (type(ids) in (list, tuple) and type(ages) in (list, tuple) and 1 <= len(ids) == len(ages) <= 5
@@ -147,6 +150,7 @@ class ScreenLog:
         self.execution = execution
         self.counts = {}
         self.usage = {}
+        self._sent_frames = set()
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -158,7 +162,7 @@ class ScreenLog:
 
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})
-        for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success"):
+        for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success", "public_hits", "new_tiers"):
             row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
         return {k: v.copy() for k, v in self.usage.items()}
 
@@ -236,17 +240,28 @@ class ScreenLog:
             self.known()
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
-                 frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None):
+                 frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
+                 http_status=None, provider_code=None, provider_message=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
                                        span_ms=span_ms, input_tokens=input_tokens, cost=cost,
+                                       http_status=http_status, provider_code=provider_code, provider_message=provider_message,
                                        timestamp=timezone.now().isoformat()))
         # Count each response once, even when its screenshot or incident is discarded.
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"
             row = self.usage.setdefault(self.round, {})
+            # Sliding windows may resend earlier captures. Similar observations
+            # omitted before submission (duplicates) are not part of this count.
+            frames = entry.get("frame_ids", ())
+            before = len(self._sent_frames)
+            self._sent_frames.update(frames)
+            repeated = len(frames) - (len(self._sent_frames) - before)
             for key, amount in (("calls", 1), (kind, 1), ("elapsed_ms", entry["elapsed_ms"]),
+                                ("input_tokens", entry.get("input_tokens", 0)),
+                                # Single-image requests outside MenuSession have no frame ID.
+                                ("images_sent", len(frames) or 1), ("images_repeated", repeated),
                                 ("unpriced", int("cost" not in entry)),
                                 ("micro_usd", round(entry.get("cost", 0) * 1_000_000))):
                 row[key] = row.get(key, 0) + amount

@@ -9,7 +9,7 @@ from drapo.jev_engine import model_image
 from drapo.registration import Unrecognized, recognize
 from drapo.vision_agent import GESTURES, MODEL, RecoveryDecision
 from .jev_menu import record_decision
-from .menu_session import WAIT
+from .menu_session import NavigationIncomplete, WAIT
 from .menus import normalize, protected_game
 from .transfer_screen import rectangles
 from .vmos_fallback import choose
@@ -56,6 +56,7 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
             screen_log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)
         return RecoveryDecision("stop", 0, 0, None)
     began = monotonic()
+    diagnostics = None
     try:
         result = vision_agent.recover(frames, goal=goal, last_action=last_action, hint=hint,
                                       phase=phase, timeout=timeout)
@@ -79,9 +80,13 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
     except vision_agent.VisionError as exc:
         result = RecoveryDecision("unknown", 0, 0, None)
         called, outcome = exc.called, "failed"
+        diagnostics = exc.diagnostics
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
-    record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames, phase=phase)
-    if (phase == "login" or phase == "events" and called) and reason in ("model_timeout", "unavailable", "late"):
+    record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames,
+                    phase=phase, diagnostics=diagnostics)
+    if phase == "login" and (reason == "blocked" or reason == "unavailable" and not called):
+        raise NavigationIncomplete("登入服務目前無法處理請求，請聯絡管理員。")
+    if phase in ("login", "events") and called and reason in ("model_timeout", "unavailable", "late"):
         return WAIT
     if reason in ("invalid", "tool_count", "tool_args", "tool_forbidden"):
         return RecoveryDecision("rescan", 0, 0, None)
@@ -131,7 +136,8 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
         decision = choose(phase, safe, set())
     except JevError as exc:
         record_decision(screen_log, MODEL, Decision("stop", 0, 0, None), "failed", getattr(exc, "reason", "invalid"),
-                        monotonic() - began, getattr(exc, "called", True), (), phase=phase)
+                        monotonic() - began, getattr(exc, "called", True), (), phase=phase,
+                        diagnostics=getattr(exc, "diagnostics", None))
         return "unknown" if previous is not None or after_jev else "stop"
     wait = decision.choice == "wait" and decision.box is None
     record_decision(screen_log, MODEL, decision, "waiting" if wait else "stopped", "" if wait else "risk",

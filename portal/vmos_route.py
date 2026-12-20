@@ -102,11 +102,13 @@ class V08Route(CloudRoute):
             phase, key = "results", self.results_key
         else:
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
+            cost = ("Check STP in the game." if quest.stp is None else f"Budget at most {quest.stp} STP.")
             goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
-                    f"Budget at most {quest.stp} STP. Main deck group {deck or 'unchanged'}, "
+                    f"{cost} Main deck group {deck or 'unchanged'}, "
                     f"SP equipment group {sp or 'unchanged'}. Set requested groups on departure. "
                     "Mark gestures shared when they apply to all players regardless of deck and SP. "
-                    "Wait during loading. Stop if unavailable or over budget. "
+                    "Wait during loading. Stop if locked, closed, over budget or short of STP. "
+                    "Never refill STP, spend stones or substitute another stage. "
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
             key = self.loadout_key(groups)

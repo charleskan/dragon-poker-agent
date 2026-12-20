@@ -128,8 +128,17 @@ function roundUsage(j){
     (calls>unpriced?'已知 '+usd(micro_usd)+' · ':'')+number(unpriced)+' 次未報價'
   const seconds=ms=>((ms||0)/1000).toFixed(2)+' 秒'
   const total={calls:sum('calls'),unpriced:sum('unpriced'),micro_usd:sum('micro_usd')}
+  const local=sum('replayed')+sum('local_waits')
+  const attempts=local+total.calls
+  const share=attempts?(local*100/attempts).toFixed(1)+'%':'—'
+  const tiers=sum('new_tiers')
+  const tierCost=tiers&&!total.unpriced?usd(total.micro_usd/tiers):'—'
+  const metrics=rows.some(([,r])=>r.images_sent!=null||r.new_tiers!=null)?
+    `<p class="fine">Gemini 已回報輸入 ${number(sum('input_tokens'))} tokens · 已送 ${number(sum('images_sent'))} 張影像（重送 ${number(sum('images_repeated'))} 張）
+    <br>System 1 接管率 ${share}（記憶執行與本地等待 ${number(local)} 次，共 ${number(attempts)} 次決策） · 公共知識命中 ${number(sum('public_hits'))} 次
+    <br>NEW 難度 ${number(tiers)} 個 · 平均每個 NEW 難度 ${tierCost}</p>`:''
   const average=j.done&&!total.unpriced&&!j.active&&j.done===j.count?' · 平均每輪 '+usd(total.micro_usd/j.done):''
-  return `<details><summary>Gemini 累計 ${number(total.calls)} 次 · ${seconds(sum('elapsed_ms'))} · ${cost(total)}${average}</summary>
+  return `<details><summary>Gemini 累計 ${number(total.calls)} 次 · ${seconds(sum('elapsed_ms'))} · ${cost(total)}${average}</summary>${metrics}
     ${rows.map(([n,r])=>`<p class="fine"><b>${n==='0'?'準備及其他':'第 '+number(n)+' 輪'}</b>
     · ${number(r.calls||0)} 次（等待 ${number(r.wait||0)}、導航 ${number(r.navigation||0)}、戰況與結算 ${number(r.outcome||0)}）
     · 累計推理 ${seconds(r.elapsed_ms)} · ${cost(r)}
@@ -452,6 +461,9 @@ function decisionRow(d){
   const meta=[date(d.timestamp),d.called||d.model==='local'?model:'未呼叫模型']
   if(Number.isFinite(d.confidence))meta.push('信心 '+Math.round(d.confidence*100)+'%')
   if(Number.isFinite(d.elapsed_ms))meta.push(number(d.elapsed_ms)+' ms')
+  if(Number.isInteger(d.http_status))meta.push('HTTP '+d.http_status)
+  if(d.provider_code!=null)meta.push('供應商代碼 '+e(String(d.provider_code)))
+  if(d.provider_message)meta.push(e(d.provider_message))
   if(d.input_tokens>0)meta.push('輸入 '+number(d.input_tokens)+' tokens')
   if(Number.isFinite(d.cost))meta.push('US$'+d.cost.toLocaleString('en-US',{maximumFractionDigits:10}))
   else if(d.called&&d.frame_ids?.length)meta.push('費用未提供')

@@ -147,7 +147,8 @@ def _title(frame, allowed, log):
         result = choose("transfer", safe, allowed)
     except JevError as exc:
         record_decision(log, vision_agent.MODEL, Decision("stop", 0, 0, None), "failed", exc.reason,
-                        monotonic() - began, getattr(exc, "called", True), (), phase="transfer")
+                        monotonic() - began, getattr(exc, "called", True), (), phase="transfer",
+                        diagnostics=getattr(exc, "diagnostics", None))
         raise Unrecognized(_BLOCKED) from None
     outcome = {"stop": "stopped", "wait": "waiting"}.get(result.choice, "proposed")
     record_decision(log, vision_agent.MODEL, result, outcome, "risk" if result.choice == "stop" else "",

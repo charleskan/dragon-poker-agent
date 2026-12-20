@@ -88,7 +88,7 @@ class GameMemory:
             return
         # Count each stage at most once per job, even after repeated runs or scrolling.
         stages = {}
-        for quest in event_quests(activities):
+        for quest in event_quests(activities, vmos=bool(activities and activities.get("build"))):
             key = stage_key(quest)
             if key in stages and stages[key][1] != quest.stp:
                 stages[key] = (quest, None, False)

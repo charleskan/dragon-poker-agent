@@ -102,6 +102,8 @@ def checked_preferences(runner, profile, scan):
     if scan is not None and prior and prior.scanned:
 
         def same(q):
+            if prior.vmos_event:
+                return (q.jp, q.difficulty) == (prior.jp, prior.difficulty)
             return (q.jp, q.difficulty, q.stp, q.until) == (
                 prior.jp,
                 prior.difficulty,
@@ -111,7 +113,7 @@ def checked_preferences(runner, profile, scan):
 
         if settings.CLOUD:
             from .cloud_vision import event_quests
-            entries = event_quests(scan)
+            entries = event_quests(scan, vmos=prior.vmos_event)
         else:
             entries = available(runner.tenant.folder / "scans", scan)
         options = [q for q in entries if same(q)]
@@ -585,7 +587,7 @@ class Runner(Panel):
                     note += "、主卡組和 SP 裝備"
                 if self.activities and "runnableTierCount" in self.current:
                     note += ("。已記錄 {activityCount} 個活動、{tierCount} 個難度，其中 "
-                             "{runnableTierCount} 個可刷。").format(**self.current)
+                             "{runnableTierCount} 個可選。").format(**self.current)
                 elif self.activities:
                     note += f"。看到 {len(self.activities['rows'])} 個活動，核對到 {len(self.activities['keys'])} 個難度。"
                 else:

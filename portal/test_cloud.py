@@ -276,6 +276,50 @@ class ClassifierTests(TestCase):
         item, = lines(tsv, 1080, 2400)
         self.assertEqual(item, dict(x=25, y=30, w=30, h=20, text="次へ", confidence=.91))
 
+    @override_settings(CLOUD=True)
+    def test_legacy_vmos_observations_selectable_without_refresh(self):
+        from .models import Tenant
+
+        t = Tenant.objects.create(name="A", provider="vmos", handover={"vmos": {"installed_code": 12}})
+        old = "2020-01-01T00:00:00+00:00"
+        levels = [dict(name=str(i), stp=12 if i < 5 else None, access="open" if i < 5 else "locked")
+                  for i in range(39)]
+        entries = [dict(jp="祭", level=str(i), row=i, cost=12, until=old) for i in range(5)]
+        events = {event_key(data): data for data in entries}
+        t.activities = dict(build="12", observations=[dict(title="祭", until=old, levels=levels)],
+                            keys=list(events), events=events)
+        quests = [q for q in jobs.catalogue_for(t).values() if q.event]
+        self.assertEqual(len(quests), 39)
+        self.assertEqual(quests[0].key, event_key(entries[0]))
+        self.assertIsNone(quests[-1].stp)
+        jobs.validate_choice(t, dict(id=quests[-1].key, count=1, sp="off"), live=True)
+        self.assertEqual(len(t.activities["keys"]), 5)
+
+        # A complete refresh must retire older reports from other players.
+        Tenant.objects.create(name="B", provider="vmos", activities=dict(
+            build="12", at=old, public=dict(keys=list(events), events=events)))
+        t.activities = dict(build="12", at="2021-01-01T00:00:00+00:00", complete=True)
+        self.assertFalse(any(q.event for q in jobs.catalogue_for(t).values()))
+        t.activities["complete"] = False
+        self.assertEqual(sum(q.event for q in jobs.catalogue_for(t).values()), 5)
+
+    def test_vmos_event_identity_and_nullable_metadata(self):
+        data = dict(jp="祭", level="初級", row=0, cost=None, until=None)
+        key = event_key(data, vmos=True)
+        scan = dict(keys=[key], events={key: data})
+        q, = event_quests(scan, vmos=True)
+        self.assertTrue(q.event)
+        self.assertIsNone(q.stp)
+        self.assertIsNone(q.until)
+        self.assertFalse(list(event_quests(scan)))
+        data.update(row=5, cost=0, until="2020-01-01T00:00:00+00:00")
+        self.assertEqual(event_key(data, vmos=True), key)
+        q, = event_quests(scan, vmos=True)
+        self.assertFalse(q.expired())
+        self.assertEqual(q.stp, 0)
+        data.update(level="上級")
+        self.assertFalse(list(event_quests(scan, vmos=True)))
+
     def test_untrusted_or_tampered_event_metadata(self):
         data = dict(jp="テスト", level="初級", until="2030-01-01T00:00:00+00:00", row=1, cost=12)
         key = event_key(data)

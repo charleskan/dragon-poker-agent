@@ -1,25 +1,13 @@
 """The navigation agent records what it sees while exploring Special."""
 from datetime import datetime, timezone
-import json
 from time import monotonic
 
 from drapo.discovery import snapshot
 from drapo.registration import Unrecognized
 from .cloud_vision import event_key
 from .menu_session import device_action
-
-
-_GOAL = (
-    "Explore the Special event catalogue. Navigate freely, scroll for more and inspect each event's "
-    "difficulty list. Never select a level or depart. Use record_event for each event visible, then "
-    "append visible levels to that same title and end time as you explore. Read exact game titles, "
-    "difficulty names, STP cost and whether this account can enter. Save names even if details are missing. "
-    "Use null for missing end time or STP and unknown for unclear access. "
-    "Record only game catalogue data, never player text. Dates are Japan time. "
-    "Compare the current view with saved observations. Record new events or missing level details first. "
-    "If scrolling reveals nothing new, change approach or move on. Do not report duplicates. "
-    "When exploration is complete return home and finish."
-)
+from .scan_cache import ScanCache, fingerprint
+from .scan_context import scan_goal
 
 
 def record(catalogue, report):
@@ -29,8 +17,6 @@ def record(catalogue, report):
         end = datetime.fromisoformat(until)
         if end.tzinfo is None:
             raise ValueError
-        if end <= datetime.now(timezone.utc):
-            return
         until = end.astimezone(timezone.utc).isoformat()
     matches = [key for key in catalogue if key[0] == title]
     if not until and len(matches) == 1:
@@ -48,22 +34,95 @@ def record(catalogue, report):
 
 
 def activity_snapshot(catalogue, version):
-    rows, events, public = [], {}, {}
+    rows, events = [], {}
     for (title, until), levels in catalogue.items():
         keys = []
         for i, tier in enumerate(levels.values()):
-            if not until or not tier["stp"]:
-                continue
             data = dict(jp=title, level=tier["name"], row=i, cost=tier["stp"], until=until)
-            key = event_key(data)
-            public[key] = data
-            if tier["access"] == "open":
-                events[key] = data
-                keys.append(key)
+            key = event_key(data, vmos=True)
+            events[key] = data
+            keys.append(key)
         rows.append(dict(title=title, until=until, levels=keys, locked=[], status="ready" if keys else "unverified"))
-    return dict(snapshot(rows), events=events, build=version, public=dict(keys=list(public), events=public),
+    return dict(snapshot(rows), events=events, build=version, public=dict(keys=list(events), events=events),
                 observations=[dict(title=t, until=u, levels=list(levels.values()))
                               for (t, u), levels in catalogue.items()])
+
+
+class Exploration:
+    """Previous observations stay available until a completed traversal replaces them."""
+
+    def __init__(self, visit):
+        self.visit = visit
+        prior = visit.prior_activities
+        self.cache = ScanCache(visit.runner.tenant, visit.memory.version, prior)
+        self.catalogue = {}
+        for report in prior.get("observations", []):
+            record(self.catalogue, report)
+        self.seen = {}
+        for title, until, *names in prior.get("exploring", ()):
+            key = (title, until)
+            if key in self.catalogue:
+                self.seen[key] = set(names[0] if names else self.catalogue[key])
+        self.known = {(title, name) for (title, _), levels in self.catalogue.items() for name in levels}
+        self.feedback = self.title = ""
+
+    def count(self, key, amount):
+        log = getattr(self.visit.runner, "screen_log", None)
+        if log and isinstance(log.counts, dict):
+            log.counts[key] = log.counts.get(key, 0) + amount
+
+    def merge(self, screen, reports):
+        """Merge a batch once, before executing any gesture returned with it."""
+        changed = False
+        invalid_date = False
+        for report in reports:
+            try:
+                key = record(self.catalogue, report)
+            except ValueError:
+                key = record(self.catalogue, dict(report, until=None))
+                invalid_date = True
+            self.title, until = key
+            self.cache.observe(screen, dict(report, until=until))
+            if until and (self.title, None) in self.seen:
+                self.seen.setdefault(key, set()).update(self.seen.pop((self.title, None)))
+            changed |= key not in self.seen
+            names = self.seen.setdefault(key, set())
+            for level in report["levels"]:
+                name = level["name"].strip()
+                changed |= name not in names
+                names.add(name)
+                identity = (self.title, name)
+                if identity not in self.known:
+                    self.known.add(identity)
+                    self.count("new_tiers", 1)
+        current = activity_snapshot(self.catalogue, self.visit.memory.version)
+        changed |= current["observations"] != (self.visit.activities or {}).get("observations")
+        self.feedback = ("Invalid end time. Use ISO 8601 or null." if invalid_date else
+                         "Catalogue updated." if changed else "No new catalogue information. Move on.")
+        if changed:
+            self.visit.scan_stage = "difficulty" if any(r["levels"] for r in reports) else "event_list"
+            exploring = [[*k, sorted(names)] for k, names in self.seen.items()]
+            self.visit.activities = dict(current, exploring=exploring, **self.cache.snapshot())
+            self.visit.checkpoint_scan()
+            self.visit.update(f"已記錄 {len(self.catalogue)} 個活動、{len(current['keys'])} 個難度。")
+        return changed
+
+    def finish(self):
+        visit = self.visit
+        visit.scan_home = True
+        visit.scan_stage = "done"
+        catalogue = {
+            key: {n: tier for n, tier in self.catalogue[key].items() if n in names}
+            for key, names in self.seen.items()
+        }
+        if not catalogue:
+            visit.scan_error = "未讀到活動資料。"
+            return
+        if any(not levels for levels in catalogue.values()):
+            visit.scan_error = "部分活動尚未讀到難度。"
+        visit.activities = dict(activity_snapshot(catalogue, visit.memory.version), complete=True,
+                                **self.cache.snapshot(complete=True))
+        visit.checkpoint_scan()
 
 
 def scan(visit):
@@ -71,81 +130,52 @@ def scan(visit):
     visit.update("正在探索活動和難度", phase="events")
     session = visit.menu_session
     session.reset()
-    catalogue = {}
-    prior = visit.prior_activities
-    for report in prior.get("observations", []):
-        record(catalogue, report)
-    # Keep older entries while a refresh is in progress. Once completed, retire
-    # entries that disappeared from the catalogue. A resumed scan keeps its own progress.
-    seen = {tuple(key) for key in prior.get("exploring", ())} & catalogue.keys()
-    saved = activity_snapshot(catalogue, visit.memory.version)["observations"]
+    progress = Exploration(visit)
     visit.activities = None
     deadline = visit.navigation_deadline
     log = getattr(visit.runner, "screen_log", None)
-    goal = _GOAL + " Current time: " + datetime.now(timezone.utc).isoformat()
-    feedback = ""
-    if catalogue:
-        goal += " Continue with missing details. Recheck previously saved events and report each visible title once."
     while monotonic() < deadline:
         frame = visit.capture()
-        state = json.dumps(dict(events=saved, reviewed=[k for k in catalogue if k in seen]),
-                           ensure_ascii=False, separators=(",", ":"))
-        step = session.read(frame.image, goal=f"{goal} {feedback} Saved observations: {state}", options={},
-                            seq=frame.seq, at=frame.captured, phase="events", memory=visit.memory, reader=None,
+        screen = fingerprint(frame.image)
+        cached = progress.cache.lookup(screen)
+        if cached:
+            if progress.cache.is_public(screen):
+                progress.count("public_hits", 1)
+            progress.merge(screen, cached)
+        goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title)
+        step = session.read(frame.image, goal=goal, options={}, seq=frame.seq, at=frame.captured,
+                            phase="events", memory=visit.memory, reader=None, rows=[],
                             last_action=session.last_input.get("op") if session.last_input else None,
-                            screen_log=log, deadline=deadline, rows=[])
+                            screen_log=log, deadline=deadline, catalogue_screen=screen, catalogue_known=cached is not None)
         if step.choice == "wait":
             visit.pause(1)
             continue
-        decision = session.review()
+        proposal = session.recovery()()
         visit.check()
-        if decision.choice == "record_event":
-            report = decision.event
-            feedback = ""
-            try:
-                key = record(catalogue, report)
-            except ValueError:
-                key = record(catalogue, dict(report, until=None))
-                feedback = "Invalid end time. Provide ISO 8601 with timezone or null."
-            if key is None:
-                feedback = "That event has already ended. Continue with current events."
-                continue
-            current = activity_snapshot(catalogue, visit.memory.version)
-            if saved == current["observations"] and key in seen:
-                feedback = feedback or "No new catalogue information. Move on to unread levels or another event."
-                continue
-            seen.add(key)
-            saved = current["observations"]
-            visit.scan_stage = "difficulty" if report["levels"] else "event_list"
-            session.observed(visit.scan_stage)
-            visit.activities = dict(current, exploring=[list(k) for k in catalogue if k in seen])
-            visit.checkpoint_scan()
-            feedback = feedback or "Catalogue updated. Check what remains unread."
-            visit.update(f"已記錄 {len(catalogue)} 個活動、{sum(map(len, catalogue.values()))} 個難度。")
-        elif decision.choice == "finish":
+        reports = getattr(proposal, "events", ()) or ((proposal.event,) if proposal.choice == "record_event" else ())
+        changed = reports and progress.merge(screen, reports)
+        if cached or changed:
+            session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
+        if proposal.choice == "finish":
+            session.observed("home")
+        decision = session.resolve(proposal)
+        if decision.choice == "finish":
+            progress.cache.finish_screen(screen)
             session.progress()
-            visit.scan_home = True
-            visit.scan_stage = "done"
-            catalogue = {k: v for k, v in catalogue.items() if k in seen}
-            if not catalogue:
-                visit.scan_error = "未讀到活動資料。"
-                return
-            if any(not end or not tiers or any(t["access"] == "unknown" or
-                   t["access"] == "open" and not t["stp"] for t in tiers.values())
-                   for (_, end), tiers in catalogue.items()):
-                visit.scan_error = "部分活動的難度仍待核對。"
-            visit.activities = activity_snapshot(catalogue, visit.memory.version)
-            visit.checkpoint_scan()
+            progress.finish()
             return
-        elif decision.choice == "wait":
+        if decision.choice == "record_event":
+            continue
+        if decision.choice == "wait":
             visit.pause(1)
-        else:
-            fresh = visit.capture()
-            visit._check_menu(fresh)
-            action = session.ground(decision, fresh.image, seq=fresh.seq, at=fresh.captured, rows=[])
-            if action:
-                visit._act(fresh, device_action(action), visit.menu_max_age)
-                session.acknowledge(decision)
-                feedback = ""
-                visit.pause(1)
+            continue
+        fresh = visit.capture()
+        visit._check_menu(fresh)
+        action = session.ground(decision, fresh.image, seq=fresh.seq, at=fresh.captured, rows=[])
+        if action:
+            visit._act(fresh, device_action(action), visit.menu_max_age)
+            session.acknowledge(decision)
+            progress.cache.finish_screen(screen)
+            progress.feedback = ""
+            visit.pause(1)
     raise Unrecognized("活動掃描已達工作時限。")

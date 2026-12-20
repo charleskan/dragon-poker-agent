@@ -25,19 +25,20 @@ class Quest:
     title: str
     jp: str
     row: int
-    stp: int = 9
+    stp: int | None = 9
     difficulty: str = '★ 1'
     until: datetime | None = None
     unlock: int | None = None
     folder: Path | None = None
     scanned: bool = False
+    vmos_event: bool = False  # The game determines current availability at departure.
 
     @property
     def event(self):
-        return self.until is not None
+        return self.vmos_event or self.until is not None
 
     def expired(self, now=None):
-        return self.event and (now or datetime.now(timezone.utc))>=self.until
+        return not self.vmos_event and self.until is not None and (now or datetime.now(timezone.utc))>=self.until
 
     @property
     def steps(self):

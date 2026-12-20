@@ -15,6 +15,7 @@ from .menus import UnsafeMenu
 from .test_vmos_navigation import Phone, screen
 from .vmos_scan import activity_snapshot, record, scan
 from .vmos_visit import VmosVisit
+from .visual_memory import Memory
 
 
 def tool(name, **kwargs):
@@ -58,16 +59,16 @@ class AgentScan(TestCase):
         scan(self.visit)
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["tap", "back"])
         self.assertIn("EX+", self.agent.call_args.kwargs["goal"])
-        self.assertEqual(len(self.visit.activities["keys"]), 2)
+        self.assertEqual(len(self.visit.activities["keys"]), 4)
         self.assertEqual(len(self.visit.activities["observations"][0]["levels"]), 4)
         self.a.refresh_from_db()
         self.assertEqual(self.a.activities, self.visit.activities)
         self.assertEqual(self.visit.runner.current["tierCount"], 4)
-        self.assertEqual(self.visit.runner.current["runnableTierCount"], 2)
+        self.assertEqual(self.visit.runner.current["runnableTierCount"], 4)
         mine = [q for q in catalogue_for(self.a).values() if q.event]
-        self.assertEqual([(q.difficulty, q.stp) for q in mine], [("EX+",120), ("初",5)])
+        self.assertEqual([(q.difficulty, q.stp) for q in mine], [("EX+",120), ("初",5), ("VIP", 9), ("hidden", None)])
         shared = [q for q in catalogue_for(self.b).values() if q.event]
-        self.assertEqual({q.difficulty for q in shared}, {"EX+", "初", "VIP"})
+        self.assertEqual({q.difficulty for q in shared}, {"EX+", "初", "VIP", "hidden"})
         self.assertFalse(self.b.activities)
         self.assertNotIn("locked", str(self.a.activities["public"]))
         q = shared[0]
@@ -89,7 +90,7 @@ class AgentScan(TestCase):
             scan(self.visit)
         self.a.refresh_from_db()
         self.assertEqual(self.a.activities["observations"][0]["levels"], [tier("EX", 30)])
-        self.assertEqual(self.a.activities["exploring"], [[self.title, self.until]])
+        self.assertEqual(self.a.activities["exploring"], [[self.title, self.until, ["EX"]]])
         Job.objects.filter(pk=self.job.pk).update(execution="replacement")
         self.visit.activities = {}
         with self.assertRaises(Unrecognized):
@@ -118,7 +119,7 @@ class AgentScan(TestCase):
         self.a.refresh_from_db()
         self.assertEqual(self.a.activities["observations"][0]["levels"], [tier("EX", None, "unknown")])
         self.assertEqual(self.visit.runner.current["tierCount"], 1)
-        self.assertEqual(self.visit.runner.current["runnableTierCount"], 0)
+        self.assertEqual(self.visit.runner.current["runnableTierCount"], 1)
         self.agent.side_effect = [self.report(tier("EX", 12, "unknown"), until=self.until),
                                   self.report(tier("EX", None)), tool("finish")]
         scan(self.visit)
@@ -127,13 +128,15 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.scan_error)
 
-    def test_undated_local_lock_is_not_overridden_by_shared_data(self):
+    def test_undated_local_lock_is_private_and_selection_uses_local_data(self):
         for t, until, access in ((self.a, self.until, "open"), (self.b, None, "locked")):
             data = {}
             record(data, self.report(tier("EX", 20, access), until=until).event)
             t.activities = activity_snapshot(data, "12")
             t.save()
-        self.assertFalse(any(q.event for q in catalogue_for(self.b).values()))
+        local, = (q for q in catalogue_for(self.b).values() if q.event)
+        self.assertIsNone(local.until)
+        self.assertNotIn("locked", str(self.b.activities["public"]))
 
     def test_refresh_retires_unseen_editions_of_the_same_title(self):
         data = {}
@@ -144,16 +147,16 @@ class AgentScan(TestCase):
         scan(self.visit)
         self.assertEqual([r["until"] for r in self.visit.activities["rows"]], [newer])
 
-    def test_other_player_cannot_override_local_lock_or_expiry(self):
+    def test_game_decides_entry_even_when_observation_is_locked_or_past(self):
         for t, state in ((self.a,"open"), (self.b,"locked")):
             data = {}
             record(data, self.report(tier("EX", 20, state), until=self.until).event)
             record(data, self.report(tier("Past", 2), title="Old", until="2020-02-01T10:00:00+09:00").event)
             t.activities = activity_snapshot(data, "12")
             t.save()
-        self.assertFalse(any(q.event and not q.expired() for q in catalogue_for(self.b).values()))
+        self.assertEqual([q.difficulty for q in catalogue_for(self.b).values() if q.event], ["EX", "Past"])
         self.b.activities = {}
-        self.assertEqual([q.difficulty for q in catalogue_for(self.b).values() if q.event], ["EX"])
+        self.assertEqual([q.difficulty for q in catalogue_for(self.b).values() if q.event], ["EX", "Past"])
 
     def test_transient_failures_reobserve_without_losing_saved_events(self):
         self.agent.side_effect = [
@@ -167,6 +170,63 @@ class AgentScan(TestCase):
         self.assertIn("EX", self.agent.call_args.kwargs["goal"])
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
+
+    def test_batch_is_saved_before_gesture_and_before_wait_or_finish(self):
+        reports = (self.report(tier("初", 5)).event, self.report(tier("上", 8), title="Next").event)
+        def replies():
+            yield tool("tap", points=(200, 500), events=reports)
+            self.a.refresh_from_db()
+            self.assertEqual(len(self.a.activities["keys"]), 2)
+            yield tool("wait", ms=500, events=(self.report(tier("鬼", 10)).event,))
+            self.a.refresh_from_db()
+            self.assertEqual(len(self.a.activities["keys"]), 3)
+            yield tool("finish", events=(self.report(tier("竜", 15)).event,))
+        self.agent.side_effect = replies()
+        scan(self.visit)
+        self.assertEqual(len(self.visit.phone.actions), 1)
+        self.assertEqual(len(self.visit.activities["keys"]), 4)
+        self.assertEqual(self.agent.call_count, 3)
+
+    def test_public_scan_replay_skips_only_unchanged_screens(self):
+        def run(tenant, banners, decisions):
+            self.agent.reset_mock()
+            self.agent.side_effect = decisions
+            v = self.visit
+            if tenant != v.runner.tenant:
+                job = Job.objects.create(tenant=tenant, action="events", execution="peer")
+                v.runner.tenant, v.runner.job_id, v.runner.execution = tenant, job.pk, job.execution
+            counts = {}
+            v.runner.screen_log.counts = counts
+            v.memory = Memory(tenant, counts)
+            v.phone = Phone(*(screen(banner=i) for i in banners))
+            v.sequence = None
+            scan(v)
+            v.memory.flush()
+            self.assertTrue(v.activities["complete"])
+            self.assertEqual([a["op"] for _, a in v.phone.actions], ["tap", "swipe", "back"])
+            self.assertTrue(all(len(call.args[0]) == 1 for call in self.agent.call_args_list))
+            return counts
+
+        first = self.report(tier("初", 5, "locked")).event
+        second = self.report(tier("竜", 10)).event
+        tap = tool("tap", points=(500, 500), shared=True)
+        swipe = tool("swipe", points=(500, 800, 500, 200), shared=True, events=(first,))
+        back = tool("back", shared=True, events=(second,))
+        finish = tool("finish")
+        frames = [30,30,90,90,150,150,30]
+        cold = run(self.a, frames, [tap, swipe, back, finish])
+        self.assertEqual(cold["new_tiers"], 2)
+        self.assertEqual(self.agent.call_count, 4)
+        warm = run(self.b, frames, [finish])
+        self.assertEqual(self.agent.call_count, 1)
+        self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
+        self.assertNotIn("locked", str(self.visit.activities["observations"]))
+        changed = run(self.b, [30,30,90,90,210,210,30], [
+            tool("back", shared=True, events=(self.report(tier("神", 20)).event,)), finish])
+        self.assertEqual(self.agent.call_count, 2)
+        self.assertEqual(changed["new_tiers"], 1)
+        data = self.visit.activities
+        self.assertEqual([data["events"][k]["level"] for k in data["keys"]], ["初", "神"])
 
     def test_no_retry_when_no_request_could_be_sent(self):
         self.agent.side_effect = VisionError("unavailable", called=False)
@@ -182,11 +242,12 @@ class AgentScan(TestCase):
         self.visit.pause.assert_not_called()
         self.assertFalse(self.visit.phone.actions)
 
-    def test_missing_end_time_cannot_invent_an_open_stage(self):
+    def test_missing_end_time_allows_selection_without_inventing_a_date(self):
         self.agent.side_effect = [self.report(tier("EX", 123)), tool("finish")]
         scan(self.visit)
-        self.assertFalse(self.visit.activities["keys"])
-        self.assertTrue(self.visit.scan_error)
+        self.assertEqual(len(self.visit.activities["keys"]), 1)
+        self.assertIsNone(self.visit.activities["rows"][0]["until"])
+        self.assertFalse(self.visit.scan_error)
 
     def test_bad_date_can_be_corrected_without_a_gesture(self):
         self.agent.side_effect = [self.report(until="tomorrow"), self.report(tier("EX", 101), until=self.until),
@@ -217,6 +278,6 @@ class AgentScan(TestCase):
         self.assertIn("No new catalogue", self.agent.call_args_list[3].kwargs["goal"])
         self.assertIn("EX", self.agent.call_args_list[3].kwargs["goal"])
         self.assertIn("Event list", self.agent.call_args_list[3].kwargs["hint"])
-        self.assertTrue(self.visit.memory.recommend.called)
+        self.visit.memory.recommend.assert_not_called()
         self.visit.memory.learn.assert_not_called()
         self.assertEqual(len(self.visit.activities["keys"]), 1)

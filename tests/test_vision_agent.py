@@ -55,8 +55,8 @@ class VisionAgentTests(TestCase):
         return [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
             (12., 60), (12.5, 120), (13.25, 180))]
 
-    def recover(self, value, *, timeout=30, frames=None, phase="event_list"):
-        self.response._content = json.dumps(answer(value)).encode()
+    def recover(self, *calls, timeout=30, frames=None, phase="event_list"):
+        self.response._content = json.dumps(answer(*calls)).encode()
         return recover(self.history() if frames is None else frames, goal="Find an activity.",
                        phase=phase, last_action="special", hint="tap -> event_list", timeout=timeout)
 
@@ -134,6 +134,37 @@ class VisionAgentTests(TestCase):
         for phase in ("event_run", "login", "results"):
             with self.assertRaises(VisionError):
                 self.recover(report, phase=phase)
+
+    def test_catalogue_reports_share_one_response_and_optional_navigation(self):
+        events = tuple(dict(title=name, levels=[], until=None) for name in ("Festival", "Raid"))
+        first, second = (tool("record_event", **event) for event in events)
+        self.assertEqual(self.recover(first, phase="events").events, ())
+        reports = self.recover(first, second, phase="events")
+        self.assertEqual((reports.choice, reports.event, reports.events), ("record_event", events[0], events))
+        tap = self.recover(first, tool("tap", x=250, y=600, target="Next"), second, phase="events")
+        self.assertEqual((tap.choice, tap.points, tap.target), ("tap", (250, 600), "Next"))
+        self.assertEqual((tap.events, tap.event), (events, None))
+        self.assertEqual((tap.input_tokens, tap.cost), (412, .001))
+        finish = self.recover(first, second, tool("finish"), phase="events")
+        self.assertEqual((finish.choice, finish.events), ("finish", events))
+        wait = self.recover(first, tool("wait", ms=400), phase="events")
+        self.assertEqual((wait.choice, wait.ms, wait.events), ("wait", 400, events[:1]))
+
+    def test_catalogue_batches_reject_invalid_calls_and_multiple_actions(self):
+        report = tool("record_event", title="Raid", levels=[])
+        bad = tool("record_event", title="Raid", levels=[dict(name="EX", stp=False)])
+        tap = tool("tap", x=250, y=600)
+        for phase, calls, reason in (
+            ("events", (report, tap, bad), "tool_args"),
+            ("events", (report, tool("tap", x=-1, y=600)), "tool_args"),
+            ("events", (report, tool("victory")), "tool_forbidden"),
+            ("events", (report, tap, tool("finish")), "tool_count"),
+            ("events", (tap, tap), "tool_count"),
+            ("event_run", (report, tap), "tool_count"),
+        ):
+            with self.subTest(phase=phase, calls=calls), self.assertRaises(VisionError) as caught:
+                self.recover(*calls, phase=phase)
+            self.assertEqual(caught.exception.reason, reason)
 
     def test_agent_gestures_use_whole_image_normalized_coordinates(self):
         self.assertEqual(self.recover(tool("tap", x=1000, y=0)).gesture(), dict(op="tap", x=539, y=0))
@@ -413,7 +444,7 @@ class VisionAgentTests(TestCase):
         for failure, status, reason in ((requests.Timeout("private"), 200, "timeout"),
                                         (requests.ConnectionError("private"), 200, "unavailable"),
                                         (None, 408, "timeout"), (None, 504, "timeout"), (None, 524, "timeout"),
-                                        (None, 307, "unavailable"), (None, 403, "unavailable"),
+                                        (None, 307, "unavailable"), (None, 403, "blocked"),
                                         (None, 500, "unavailable"), (None, 200, "invalid")):
             self.send.reset_mock()
             self.send.side_effect = failure
