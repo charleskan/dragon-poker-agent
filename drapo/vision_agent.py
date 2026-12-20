@@ -19,6 +19,10 @@ class RecoveryDecision(Decision):
     ms: int = 0
     event: dict | None = None
     shared: bool = False
+    target_box: tuple = ()
+    target: str = ""
+    state: str = ""
+    intent: str = ""
 
     def gesture(self):
         """Translate tool arguments to the same viewport as a Jev gesture."""

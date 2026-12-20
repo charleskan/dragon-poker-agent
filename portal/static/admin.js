@@ -113,11 +113,28 @@ function diagnostics(){
     (g?button('recoveries','Agent 紀錄','book')+button('reload','重新整理','refresh'):'')
   const heading=header('任務診斷',g?g.character+' · 目前任務及最近 40 筆紀錄':'請先選擇角色',tools)
   if(!g)return heading
-  const rows=[g.active,...g.history].filter(j=>j&&(j.routes||j.route))
+  const rows=[g.active,...g.history].filter(j=>j&&(j.routes||j.route||j.usage))
   return heading+`<div class="stack">${rows.map(j=>`<section class="panel">
     ${cardHead(logTitle(j),j.active?workBadge(j):logResult(j))}
-    <p class="fine">${date(j.started,true)}</p>${logId(j.job)}${routeInfo(j)}
+    <p class="fine">${date(j.started,true)}</p>${logId(j.job)}${routeInfo(j)}${roundUsage(j)}
   </section>`).join('')||emptyRow('尚無任務診斷資料')}</div>`
+}
+function roundUsage(j){
+  const rows=Object.entries(j.usage||{})
+  if(!rows.length)return ''
+  const sum=key=>rows.reduce((total,[,r])=>total+(r[key]||0),0)
+  const usd=n=>'US$ '+(n/1e6).toFixed(6)
+  const cost=({calls=0,unpriced=0,micro_usd=0})=>unpriced===0?usd(micro_usd):
+    (calls>unpriced?'已知 '+usd(micro_usd)+' · ':'')+number(unpriced)+' 次未報價'
+  const seconds=ms=>((ms||0)/1000).toFixed(2)+' 秒'
+  const total={calls:sum('calls'),unpriced:sum('unpriced'),micro_usd:sum('micro_usd')}
+  const average=j.done&&!total.unpriced&&!j.active&&j.done===j.count?' · 平均每輪 '+usd(total.micro_usd/j.done):''
+  return `<details><summary>Gemini 累計 ${number(total.calls)} 次 · ${seconds(sum('elapsed_ms'))} · ${cost(total)}${average}</summary>
+    ${rows.map(([n,r])=>`<p class="fine"><b>${n==='0'?'準備及其他':'第 '+number(n)+' 輪'}</b>
+    · ${number(r.calls||0)} 次（等待 ${number(r.wait||0)}、導航 ${number(r.navigation||0)}、戰況與結算 ${number(r.outcome||0)}）
+    · 累計推理 ${seconds(r.elapsed_ms)} · ${cost(r)}
+    <br>記憶候選 ${number(r.memory||0)} · 執行 ${number(r.replayed||0)} · 成功 ${number(r.replay_success||0)}
+    · 本地等待 ${number(r.local_waits||0)} · 自然轉換 ${number(r.wait_success||0)}</p>`).join('')}</details>`
 }
 function routeInfo(j){
   const r=j.route

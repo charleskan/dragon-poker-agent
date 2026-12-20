@@ -87,7 +87,7 @@ def frame_evidence(frames):
                 span_ms=round(1000 * (latest.at - frames[0].first_at)))
 
 
-def record_decision(screen_log, model, result, outcome, reason, elapsed, called, frames):
+def record_decision(screen_log, model, result, outcome, reason, elapsed, called, frames, phase=None):
     """Log provider measurements before rejected proposals become an unknown screen."""
     if screen_log is None:
         return
@@ -98,7 +98,7 @@ def record_decision(screen_log, model, result, outcome, reason, elapsed, called,
     screen_log.decision(model=model, action=result.choice, outcome=outcome, reason=reason,
                         confidence=result.confidence if outcome != "failed" else None,
                         elapsed_ms=round(elapsed * 1000), called=called,
-                        input_tokens=result.input_tokens, cost=result.cost,
+                        input_tokens=result.input_tokens, cost=result.cost, phase=phase,
                         **(frame_evidence(frames) if called else {}))
 
 

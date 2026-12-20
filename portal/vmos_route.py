@@ -69,6 +69,26 @@ class V08Route(CloudRoute):
 
     agent_navigation = True
 
+    shared_key = "event_run:shared-v1"
+    results_key = "results:goal-v2"
+
+    @staticmethod
+    def loadout_key(groups):
+        return f"loadout:{groups.get('deckGroup')}:{groups.get('spGroup')}:goal-v2"
+
+    @classmethod
+    def goals(cls, groups):
+        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key)
+
+    def checkpoint(self, stop):
+        if self.screen_log is None:
+            return True
+        from django.db import close_old_connections
+        try:
+            return self.memory.checkpoint(self.screen_log.job_id, self.screen_log.execution, stop)
+        finally:
+            close_old_connections()
+
     def request(self, frame, in_battle, deadline):
         """One goal covers both normal and event dungeons, including the departure popup."""
         quest = self.quest
@@ -79,7 +99,7 @@ class V08Route(CloudRoute):
                     "On defeat or a conflicting login, stop. Never revive, spend, replay or start another battle. "
                     "On victory, including earned rewards even without a CLEAR banner, advance through results. "
                     "Call victory only after this battle is won and you are back at the lobby or dungeon menu.")
-            phase, key = "results", "results"
+            phase, key = "results", self.results_key
         else:
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
             goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
@@ -89,12 +109,10 @@ class V08Route(CloudRoute):
                     "Wait during loading. Stop if unavailable or over budget. "
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
-            key = f"loadout:{deck}:{sp}"
-        # Exclude legacy gestures rewarded solely for a pixel change.
-        key += ":goal-v2"
+            key = self.loadout_key(groups)
         session = self.menu_session
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
-                            shared_key=None if in_battle else "event_run:shared-v1",
+                            shared_key=None if in_battle else self.shared_key,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
                             memory=self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":

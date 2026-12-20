@@ -7,7 +7,7 @@ from django.db import connection
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import StageKnowledge, VisualTransition
+from .models import Knowledge, StageKnowledge, VisualTransition
 
 
 _migrated = False
@@ -21,7 +21,7 @@ def ready():
     # The worker revision may start before the web revision migrates the database.
     global _migrated
     if not _migrated:
-        _migrated = StageKnowledge._meta.db_table in connection.introspection.table_names()
+        _migrated = Knowledge._meta.db_table in connection.introspection.table_names()
     return _migrated
 
 

@@ -10,7 +10,7 @@ from drapo.device import PACKAGE
 from drapo.jev import Box, Decision, JevError
 from drapo.jev_screen import _still
 from drapo.registration import Unrecognized, clean, recognize
-from .jev_menu import menu_image, point as menu_point, read_menu
+from .jev_menu import menu_image, point as menu_point, read_menu, record_decision
 from .menu_session import menu_rows
 from .menus import UNSAFE
 from .transfer_screen import CONTEXT, DENIED, TITLE, UNSAFE as ACCOUNT, rectangles
@@ -142,18 +142,16 @@ def _title(frame, allowed, log):
     safe = menu_image(frame.image)
     if log is not None:
         log.unknown("transfer", image=None)
+    began = monotonic()
     try:
         result = choose("transfer", safe, allowed)
     except JevError as exc:
-        if log is not None:
-            log.decision(model=vision_agent.MODEL, action="stop", outcome="failed", reason=exc.reason,
-                         elapsed_ms=0, called=getattr(exc, "called", True))
+        record_decision(log, vision_agent.MODEL, Decision("stop", 0, 0, None), "failed", exc.reason,
+                        monotonic() - began, getattr(exc, "called", True), (), phase="transfer")
         raise Unrecognized(_BLOCKED) from None
-    if log is not None:
-        outcome = {"stop": "stopped", "wait": "waiting"}.get(result.choice, "proposed")
-        log.decision(model=vision_agent.MODEL, action=result.choice, outcome=outcome,
-                     reason="risk" if result.choice == "stop" else "", called=True,
-                     confidence=result.confidence, elapsed_ms=result.elapsed_ms)
+    outcome = {"stop": "stopped", "wait": "waiting"}.get(result.choice, "proposed")
+    record_decision(log, vision_agent.MODEL, result, outcome, "risk" if result.choice == "stop" else "",
+                    monotonic() - began, True, (), phase="transfer")
     return result, "model"
 
 

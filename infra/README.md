@@ -54,7 +54,7 @@ gcloud run jobs execute drapo-worker --project=drapo-prod-12345 --region=asia-no
 
 ### 設定 OpenRouter
 
-所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。[Jev 1.16](VMOS.md#vmos-畫面判讀) 負責卡組和 SP 同步、活動掃描、選關、出發及結算的選單判斷。Gemini 4 Neon 可透過工具呼叫[接手陌生選單](VMOS.md#未知選單)及處理公開登入提示。手機操作由 Worker 執行。兩個模型共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
+所有 VMOS 刷關任務使用[共用串流控制器](VMOS.md#vmos-共用串流控制器)。刷關時優先重用已驗證的經驗，遇上陌生選單便交給 Gemini 4 Neon 使用工具操作。登入流程也會使用 [Jev 1.16](VMOS.md#vmos-畫面判讀)。手機操作由 Worker 執行。兩個模型共用 `OPENROUTER_API_KEY`，無須另設模型環境變數或授予 Google Cloud 模型推論權限。
 
 1. 首次設定或升級時，由專案擁有人執行最新版 `drapo-setup.py`。腳本會建立 `drapo-openrouter-key`，缺少版本時以隱藏輸入收取金鑰，存入 Secret Manager。請使用單行金鑰，不含空格或換行。重跑不會覆寫現有版本。
 2. 腳本只向 `drapo-worker@drapo-prod-12345.iam.gserviceaccount.com` 授予這個密鑰的 `roles/secretmanager.secretAccessor`。Web 不會取得金鑰。
@@ -126,12 +126,13 @@ gcloud iam workload-identity-pools providers update-oidc github \
 
 ## 選單如何學習
 
-引繼後的登入畫面和遊戲選單共用 [MenuSession](../portal/menu_session.py)。Worker 先比對已核實的手勢，未命中時交給 [Jev](../portal/jev_menu.py)，仍無法辨認便交給 Gemini 逐步操作。
+[MenuSession](../portal/menu_session.py) 把操作和下一個觀察配對。手機收到手勢後，Worker 等到看見手牌或確認返回選單才把成功經驗寫入 [VisualTransition](../portal/visual_memory.py)。繞回原處或原畫面仍需修正時，對應操作會降權。
 
-[選單記憶](../portal/visual_memory.py)沿用 VisualTransition。手機確認輸入後保留當步畫面和動作，任務核實到達目標後，逐步記下下一個操作畫面的特徵雜湊，最後一步記目的頁。沒有進展或繞回原處的操作記為失敗。工作結束時寫入，下一次工作開始時載入。
-
-- **畫面與操作**使用遮罩畫面四個分區的 HOG 特徵（1,024 位元組）。點擊和滑動的相對座標附在同一欄位，每軸以 0 至 1000 表示。畫面相似時，若找到唯一的文字標籤便重新定位，否則沿用成功位置。舊紀錄沒有座標時仍可用標籤定位。下載仍須有當次授權。記憶表不保存原圖或模型原文。
-- **適用範圍**登入和裝備同步按帳號、角色分開。首頁與活動選單等通用手勢可跨已啟用的 VMOS 帳號重用，須符合遊戲版本、目標及適用的關卡。每次最多載入 128 筆本帳號紀錄及 128 筆其他帳號的通用紀錄。只有成功過的經驗可供重用。
+- **等待**會記錄畫面自然轉換所需的時間。下次 Worker 可以在本機觀察，手牌或新畫面出現時提早接手。到期仍未轉換就交還 Gemini。
+- **定位**沿用四區 HOG 特徵。Gemini 可以在同一次點擊附上目標框，Worker 保存遮罩後的局部灰階圖和框內點擊位置。重播時在新畫面找出唯一相符的目標，跟隨清單移位。
+- **語義**由遷移 `0019_grounded_knowledge` 加入 Knowledge。每筆連到一個操作，記下來源畫面、意圖、目標和實際觀察到的目的地。例如「難度清單 → 選擇 $difficulty → 戰鬥」。兩個不同活動驗證相同關係後才能跨活動使用，活動和難度參數仍須符合本次任務。主卡組和 SP 按帳號、角色及指定組別分開。
+- **同步**按遊戲版本與任務載入經驗。每輪完成且還有下一輪時，Worker 寫入本輪結果，再讀取新增或改動的資料，移除失效紀錄。最後一輪沿用任務收尾寫入。
+- **成效**在管理員「任務診斷」或 MCP 的 `usage` 和 `usage_total` 查看。第 0 組代表準備及其他操作。比較相同活動每輪的 Gemini 呼叫、等待次數、費用和重播成功數，未報價的呼叫另計。
 
 同一畫面和動作出現不同的已核實結果，舊經驗會記一次失誤。連續兩次不符便停用，逾時或辨認失敗不計。超過 30 天未核實或活動已過期的經驗不再取用。Worker 啟動時刪除連續兩次核實錯誤、活動已到期或滿 90 天未核實的經驗。
 

@@ -80,7 +80,7 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
         result = RecoveryDecision("unknown", 0, 0, None)
         called, outcome = exc.called, "failed"
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
-    record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames)
+    record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames, phase=phase)
     if phase == "login" and reason in ("model_timeout", "unavailable", "late"):
         return WAIT
     if reason in ("invalid", "tool_count", "tool_args", "tool_forbidden"):
@@ -130,10 +130,10 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
     try:
         decision = choose(phase, safe, set())
     except JevError as exc:
-        screen_log.decision(model=MODEL, action="stop", outcome="failed", reason=getattr(exc, "reason", "invalid"),
-                            called=getattr(exc, "called", True), elapsed_ms=round(1000*(monotonic()-began)))
+        record_decision(screen_log, MODEL, Decision("stop", 0, 0, None), "failed", getattr(exc, "reason", "invalid"),
+                        monotonic() - began, getattr(exc, "called", True), (), phase=phase)
         return "unknown" if previous is not None or after_jev else "stop"
     wait = decision.choice == "wait" and decision.box is None
-    screen_log.decision(model=MODEL, action="wait" if wait else "stop", outcome="waiting" if wait else "stopped",
-                        reason="" if wait else "risk", confidence=decision.confidence, elapsed_ms=decision.elapsed_ms)
+    record_decision(screen_log, MODEL, decision, "waiting" if wait else "stopped", "" if wait else "risk",
+                    monotonic() - began, True, (), phase=phase)
     return "wait" if wait else "stop"

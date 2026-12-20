@@ -153,7 +153,7 @@ def job_info(job, admin):
         "scanPartial",
     )
     if admin:
-        keys += ("route", "routes", "balanceChangeCents", "scanStage", "activityCount", "tierCount")
+        keys += ("usage", "route", "routes", "balanceChangeCents", "scanStage", "activityCount", "tierCount")
     data = {k: job.detail[k] for k in keys if k in job.detail}
     if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
         q = CATALOGUE[data["id"]]
@@ -309,6 +309,8 @@ class Runner(Panel):
             # callback. Snapshot them here with the rest of the live state.
             summary = msg.get("current") or msg["summary"]
             summary.update(getattr(self, "loadout", {}))
+            if log := getattr(self, "screen_log", None):
+                summary["usage"] = log.snapshot()
             if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
                 # Include failures raised after provider.run(), before the job is marked inactive.
                 if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
@@ -373,6 +375,8 @@ class Runner(Panel):
         setup.run(until)
 
     def report(self, **data):
+        if "round_start" in data and (log := getattr(self, "screen_log", None)):
+            log.start_round(getattr(self, "round_offset", 0) + data["round_start"])
         if self.tenant.pool and data.get("stopped") in {
             "login_unavailable", "session_conflict", "home_unverified", "no_recognized_action",
             "clear_unverified", "unknown_screen", "recovery_unverified",
@@ -604,6 +608,17 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 requestedAction=before.get("requestedAction", job.action))
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
+    # The stream restarts its counters on a device handoff. Merge from the fixed checkpoint.
+    if "usage" in before:
+        data["usage"] = deepcopy(before["usage"])
+        for number, metrics in detail.get("usage", {}).items():
+            row = data["usage"].setdefault(number, {})
+            for key, value in metrics.items():
+                row[key] = row.get(key, 0) + value
+    if "routes" in before:
+        data["routes"] = dict(before["routes"])
+        for key, value in detail.get("routes", {}).items():
+            data["routes"][key] = data["routes"].get(key, 0) + value
     data["events"] = (before.get("events", []) + detail.get("events", []))[-70:]
     with transaction.atomic():
         if final:

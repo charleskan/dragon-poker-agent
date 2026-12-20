@@ -13,7 +13,7 @@ class MenuEvidence(SimpleTestCase):
     def setUp(self):
         self.now = 0
         self.session = MenuSession(clock=lambda: self.now)
-        self.memory = Mock()
+        self.memory = Mock(edges={})
         self.memory.recommend.return_value = None
         self.a = np.random.default_rng(6).integers(0, 255, (1200, 540, 3), dtype=np.uint8)
         self.b = self.a.copy()

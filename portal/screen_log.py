@@ -145,12 +145,27 @@ class ScreenLog:
         except ValueError:
             self.job_id = None
         self.execution = execution
+        self.counts = {}
+        self.usage = {}
+        self.round = "0"
+        self.baseline = {}
         self.failed = False
         self.phase = "unknown"
         self._latest = None
         # Reserve room in the MCP's ten-entry window for recovery and its outcome.
         self._recent = deque(maxlen=8)
         self.known()
+
+    def snapshot(self):
+        row = self.usage.setdefault(self.round, {})
+        for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success"):
+            row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
+        return {k: v.copy() for k, v in self.usage.items()}
+
+    def start_round(self, number):
+        self.snapshot()
+        self.round = str(number)
+        self.baseline = self.counts.copy()
 
     def remember(self, image, phase=None):
         """Frames have their own buffers. No encoding, OCR or database work on the capture path."""
@@ -221,12 +236,20 @@ class ScreenLog:
             self.known()
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
-                 frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None):
+                 frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
                                        span_ms=span_ms, input_tokens=input_tokens, cost=cost,
                                        timestamp=timezone.now().isoformat()))
+        # Count each response once, even when its screenshot or incident is discarded.
+        if entry["called"] and entry["model"] == "google/gemini-4-neon":
+            kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"
+            row = self.usage.setdefault(self.round, {})
+            for key, amount in (("calls", 1), (kind, 1), ("elapsed_ms", entry["elapsed_ms"]),
+                                ("unpriced", int("cost" not in entry)),
+                                ("micro_usd", round(entry.get("cost", 0) * 1_000_000))):
+                row[key] = row.get(key, 0) + amount
         if not self._incident:
             # Preflight rejection has no model input. Keep its reason without inventing a frame.
             if "frame_ids" in entry or not entry["called"] and entry["reason"]:

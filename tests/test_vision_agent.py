@@ -106,6 +106,23 @@ class VisionAgentTests(TestCase):
                 self.recover(call, phase=phase)
             self.assertEqual(caught.exception.reason, "tool_args")
 
+    def test_grounded_tap_annotations_are_optional_and_never_change_the_input(self):
+        for phase in ("event_run", "results"):
+            tap = self.recover(tool("tap", x=150, y=300, state="List", target="$difficulty",
+                                    intent="choose level", target_box=[100, 200, 300, 400]), phase=phase)
+            self.assertEqual((tap.state, tap.intent, tap.target), ("List", "choose level", "$difficulty"))
+            self.assertEqual(tap.target_box, (100, 200, 300, 400))
+            for crop in (None, "bad", [1, False, 300, 500], [1, 2], [3, 4, 1, 2], [1, 2, 1001, 500]):
+                other = self.recover(tool("tap", x=150, y=300, target_box=crop,
+                                          intent="a"*81, state=[1], target="bad\x00"), phase=phase)
+                self.assertEqual(other.gesture(), tap.gesture())
+                self.assertEqual((other.target_box, other.intent, other.state, other.target), ((), "", "", ""))
+        for param in ("$deck", "$sp"):
+            tap = self.recover(tool("tap", x=150, y=300, shared=True, target=param), phase="event_run")
+            self.assertFalse(tap.shared)
+        with self.assertRaises(VisionError):
+            self.recover(tool("tap", x=150, y=300, target="$event"), phase="login")
+
     def test_agent_catalogue_and_departure_tools_are_scoped_to_the_task(self):
         event = dict(title="New ✨ Festival", until=None, levels=[dict(name="EX", stp=110, access="open")])
         report = tool("record_event", **event)

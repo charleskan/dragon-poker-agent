@@ -82,7 +82,9 @@ class MCPDiagnostics(TransactionTestCase):
             done=True, verified="PRIVATE", events=[None, {"t": 0, "text": "正在核對活動清單"},
                                                    {"t": "PRIVATE", "tone": "PRIVATE", "text": "PRIVATE"}],
             route={"cue": "event_list", "handler": "events", "motion": "PRIVATE", "frames": 2, "secret": "PRIVATE"},
-            routes={"vision": 1, "jev": 3, "memory": 2, "replayed": 2, "replay_success": 1,
+            usage={"0": {"micro_usd": 8, "calls": 1, "secret": "PRIVATE"}, "PRIVATE": {"calls": 1},
+                   "1": {"calls": 1, "unpriced": 1, "elapsed_ms": 333, "memory": "PRIVATE"}},
+            routes={"local_waits": 4, "wait_success": 2, "vision": 2, "jev": 3, "memory": 2, "replayed": 2, "replay_success": 1,
                     "verified": 0, "local": 4, "recovery": 0, "other": "PRIVATE"})
         self.job.save()
         ScreenIncident.objects.filter(pk=self.incident.pk).update(
@@ -92,7 +94,12 @@ class MCPDiagnostics(TransactionTestCase):
         self.assertEqual((data["scanStage"], data["scanPartial"], data["activityCount"], data["tierCount"]),
                          ("event_list", True, 2, 3))
         self.assertEqual((data["route"]["cue"], data["route"]["frames"]), ("event_list", 2))
-        self.assertEqual(data["routes"], dict(vision=1, jev=3, memory=2, replayed=2, replay_success=1,
+        self.assertEqual(data["usage"]["0"], {"micro_usd": 8, "calls": 1})
+        self.assertEqual(data["usage"]["1"], {"calls": 1, "unpriced": 1, "elapsed_ms": 333})
+        totals = data["usage_total"]
+        self.assertEqual((totals["calls"], totals["micro_usd"], totals["unpriced"], totals["elapsed_ms"]),
+                         (2, 8, 1, 333))
+        self.assertEqual(data["routes"], dict(local_waits=4, wait_success=2, vision=2, jev=3, memory=2, replayed=2, replay_success=1,
                                               verified=0, local=4, recovery=0))
         self.assertIsNone(data["message"])
         self.assertIsNone(data["id"])

@@ -375,6 +375,20 @@ class ScreenIncident(models.Model):
         ]
 
 
+class Knowledge(models.Model):
+    """One grounded graph edge. Its transition owns scope, version, expiry and outcome counts."""
+    transition = models.OneToOneField(VisualTransition, on_delete=models.CASCADE, related_name="knowledge")
+    subject = models.CharField(max_length=80, blank=True)
+    relation = models.CharField(max_length=80, blank=True)
+    object = models.CharField(max_length=80, blank=True)
+    target = models.CharField(max_length=80, blank=True)
+    bound = models.CharField(max_length=64, blank=True)
+    example = models.CharField(max_length=64, blank=True)
+    template = models.BinaryField(default=bytes)
+    offset = models.JSONField(default=list)
+    duration_ms = models.PositiveIntegerField(default=0)
+
+
 class StageKnowledge(models.Model):
     """One public STP observation per game build and stage, independent of its row."""
     game_version = models.CharField(max_length=64)

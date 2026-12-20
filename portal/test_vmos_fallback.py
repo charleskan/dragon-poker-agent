@@ -70,7 +70,7 @@ class FallbackTests(TestCase):
         self.log.unknown.assert_called_once_with("login", image=None)
         self.log.decision.assert_called_once_with(model=MODEL, action="tap", outcome="proposed", reason="",
                                                   confidence=.99, elapsed_ms=ANY, called=True,
-                                                  input_tokens=0, cost=None, frame_ids=[7], frame_ages_ms=[0],
+                                                  input_tokens=0, cost=None, phase="login", frame_ids=[7], frame_ages_ms=[0],
                                                   duplicates=0, span_ms=0)
         self.assertEqual(image.shape, (1200, 540, 3))
         self.assertFalse(image[:30, :50].any())

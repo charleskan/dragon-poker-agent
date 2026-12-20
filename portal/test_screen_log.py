@@ -33,6 +33,41 @@ class ScreenLogTests(TestCase):
         self.public = np.full((1200, 540, 3), 180, np.uint8)
         cv.putText(self.public, "BEFORE", (50, 610), cv.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
 
+    def test_meter_all_calls_without_an_incident_and_split_counter_deltas_by_round(self):
+        log = self.log
+        log.decision(model=MODEL, action="wait", outcome="waiting", elapsed_ms=23, cost=0)
+        log.decision(model=MODEL, action="tap", outcome="executed", called=False)
+        log.decision(model="typesafe/jev-1.16", action="tap", outcome="proposed")
+        log.counts.update(memory=3)
+        log.start_round(1)
+        log.decision(model=MODEL, action="tap", outcome="proposed", elapsed_ms=550, cost=.000021)
+        log.counts.update(memory=4, replayed=1, replay_success=1)
+        progress = log.snapshot()
+        log.decision(model=MODEL, action="victory", phase="results", outcome="proposed", elapsed_ms=89)
+        log.start_round(2)
+        log.counts.update(local_waits=2, wait_success=1)
+        setup, first, second = log.snapshot().values()
+        self.assertEqual((setup["wait"], setup["calls"], setup["unpriced"], setup["elapsed_ms"]), (1, 1, 0, 23))
+        self.assertEqual(progress["1"]["calls"], 1)
+        self.assertEqual((first["calls"], first["navigation"], first["outcome"], first["elapsed_ms"]), (2, 1, 1, 639))
+        self.assertEqual((first["micro_usd"], first["unpriced"], first["memory"], first["replay_success"]), (21, 1, 1, 1))
+        self.assertEqual((second["memory"], second["replayed"], second["local_waits"], second["wait_success"]), (0, 0, 2, 1))
+
+    def test_pool_meter_merges_once_and_only_for_admin(self):
+        from .jobs import job_info, persist_pool
+
+        self.job.detail = dict(started="now", count=3, done=1, routes=dict(vision=2),
+                               usage={"1": dict(calls=1), "2": dict(calls=1, micro_usd=9)})
+        self.job.save()
+        new = dict(routes=dict(vision=1), usage={"2": dict(calls=1, micro_usd=7)})
+        for _ in range(2):
+            persist_pool(self.job, None, "progress", new, {}, None)
+        self.job.refresh_from_db()
+        self.assertNotIn("usage", job_info(self.job, False))
+        admin = job_info(self.job, True)
+        self.assertEqual(admin["routes"]["vision"], 3)
+        self.assertEqual(admin["usage"], {"1": dict(calls=1), "2": dict(calls=2, micro_usd=16)})
+
     def test_partial_scan_saves_current_frame_without_rechecking_phone(self):
         from .vmos_visit import VmosVisit
 

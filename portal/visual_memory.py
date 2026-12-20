@@ -1,4 +1,4 @@
-"""Bounded, per-character visual memory for the Cloud Run worker.
+"""Task-scoped visual memory for the Cloud Run worker.
 
 Only confirmed transitions survive a session. The feature extraction, lookup and
 candidate checks are offline. On a miss, the shared vision agent may classify the label strips.
@@ -19,10 +19,10 @@ from django.utils import timezone
 from drapo.registration import Unrecognized
 from drapo.vision_agent import GESTURES
 from .game_memory import hints_enabled, stage_key
-from .models import Tenant, VisualTransition
+from .models import Knowledge, Tenant, VisualTransition
+from .targets import binding, digest, locate
 from .vmos_observer import _ACTIONS
 
-LIMIT = 128
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
 _STAGE_INDEPENDENT = {"login", "results", "home"}
@@ -48,7 +48,7 @@ PAGES = {
     "level_energy": "level up with STP restoration",
     "unknown": "ambiguous, unsafe, unrelated, account, purchase, notices or unsupported",
 }
-_MENU_ACTIONS = _ACTIONS | GESTURES.keys() | {"notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
+_MENU_ACTIONS = _ACTIONS | GESTURES.keys() | {"wait", "notice", "download", "back", "category", "entrance", "event_list", "results", "teammates"}
 _DESTINATIONS = frozenset(("battle", "depart", "home", "event_list", "collab", "difficulty", "cards", "deck", "sp", "everyone",
                            "areas", "stage", "menu", "category", "notice", "download", "results", "teammates"))
 
@@ -139,13 +139,14 @@ def purge_expired(now=None):
 
 
 class Memory:
-    def __init__(self, tenant, counts, quest=None):
+    def __init__(self, tenant, counts, quest=None, *, goals=()):
         from .game_memory import game_version
 
         self.tenant = tenant
         self.signature = tenant.signature
         self.quest = quest
         self.counts = counts
+        self.goals = goals
         self.calls = 0
         self.version = None
         self.set_version(game_version(tenant))
@@ -155,6 +156,9 @@ class Memory:
         if version == self.version:
             return
         self.version = version
+        self.edges = {}
+        self.cache = {}
+        self.general = set()
         self.confirmed = {}
         self.history = {}
         self.points = {}
@@ -172,19 +176,80 @@ class Memory:
             self.game = GameMemory(self)
             if not version:
                 return
-        personal = VisualTransition.active(self.tenant, version=version)
-        self._load(personal)
-        if self.game:
-            shared = VisualTransition.active(None, version=version, shared=True)
-            self._load(shared.exclude(tenant=self.tenant), shared=True)
+        self.refresh()
 
-    def _load(self, rows, shared=False):
-        for row in rows.order_by("-verified")[:LIMIT]:
+    def checkpoint(self, job_id, execution, stop):
+        """Publish this round only while the same worker still owns the assignment."""
+        from .game_memory import game_version
+        from .models import Job
+        from .vmos_access import authorized
+
+        if not execution or stop.is_set():
+            return False
+        with transaction.atomic():
+            tenant = Tenant.objects.select_for_update().filter(pk=self.tenant.pk, enabled=True).first()
+            if (not tenant or tenant.removing or tenant.revision != self.tenant.revision
+                    or game_version(tenant) != self.version):
+                return False
+            job = (Job.objects.select_for_update(of=("self",)).select_related("actor")
+                   .filter(pk=job_id, tenant=tenant, action="run", active=True, result="running",
+                           execution=execution, stop="").first())
+            if not job or not authorized(job, tenant) or stop.is_set():
+                return False
+            self.flush()
+        if self.game and self.version:
+            self.refresh()
+        return not stop.is_set()
+
+    def refresh(self):
+        """Read active IDs and revisions. Fetch only new or changed payloads, drop retired rows."""
+        rows = VisualTransition.active(self.tenant, version=self.version)
+        if self.game:
+            rows = rows | VisualTransition.active(None, version=self.version, shared=True)
+        if self.goals:
+            scopes = {s for goal in self.goals for s in self._scopes(goal)}
+            rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
+        examples, candidates, relevant = {}, {}, {}
+        # Only read labels outside the requested scopes. A general relation needs
+        # different events, and only its latest matching target needs pixels.
+        for pk, stamp, failures, scope, source, relation, target, dest, example, bound in rows.values_list(
+                "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
+                "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound"):
+            direct = not self.goals or scope in scopes
+            if direct:
+                relevant[pk] = (stamp, failures)
+            if example and scope.startswith("g:") and source and relation and target and dest:
+                edge = (source, relation, target, dest)
+                examples.setdefault(edge, set()).add(example)
+                if not direct and self.quest and bound and bound == binding(target, self.quest):
+                    candidates[edge] = max((stamp, pk, failures), candidates.get(edge, ()))
+        self.general = {edge for edge, events in examples.items() if len(events) >= 2}
+        for edge in self.general & candidates.keys():
+            stamp, pk, failures = candidates[edge]
+            relevant[pk] = (stamp, failures)
+        cache = {pk: row for pk, row in self.cache.items()
+                 if relevant.get(pk) == (row.verified, row.failure_count)}
+        for row in rows.filter(pk__in=relevant.keys() - cache.keys()).select_related("knowledge"):
+            cache[row.pk] = row
+        self.cache = cache
+        self.confirmed.clear()
+        self.history.clear()
+        self.points.clear()
+        self.edges.clear()
+        self.borrowed.clear()
+        self.outcomes.clear()
+        for row in sorted(cache.values(), key=lambda r: (r.tenant_id == self.tenant.pk, r.verified), reverse=True):
+            shared = row.tenant_id != self.tenant.pk
             key = (row.scope, row.cue, row.action, row.successor)
             if key in self.confirmed:
                 continue
             if shared:
                 self.borrowed[key] = row.pk
+            if edge := getattr(row, "knowledge", None):
+                info = {k: getattr(edge, k) for k in ("subject", "relation", "object", "target", "bound",
+                                                       "example", "offset", "duration_ms")}
+                info["template"] = bytes(edge.template)
+                self.edges[key] = info
             data = bytes(row.vector)
             if len(data) in (_SCREEN + 4, _SCREEN + 8):
                 self.points[key] = struct.unpack(">2H" if len(data) == _SCREEN + 4 else ">4H", data[_SCREEN:])
@@ -193,13 +258,17 @@ class Memory:
             self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
                                          row.verified, row.expires_at)
 
-    def _context(self, goal, image):
+    def _scopes(self, goal):
         stage = stage_key(self.quest) if self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT else ""
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private
         if self.game and goal.partition(":")[0] in _SHARED_PHASES:
             scope = "g:" + sha256(context).hexdigest()[:62]
+        return scope, private
+
+    def _context(self, goal, image):
+        scope, private = self._scopes(goal)
         vector = image if isinstance(image, bytes) else menu_vector(image)
         now = timezone.now()
         keys = []
@@ -219,12 +288,87 @@ class Memory:
             return key[2], self.points.get(key, ())
         return key[3]
 
-    def recommend(self, goal, image, landmarks=()):
+    def wait_for(self, goal, vector):
+        if not self.version or not hints_enabled():
+            return None
+        _, _, keys = self._context(goal, vector)
+        waits = [k for k in keys if k[2] == "wait" and self.outcomes.get(k) is not False
+                 and self.edges.get(k, {}).get("duration_ms")]
+        if not waits or any(k[2] in GESTURES for k in keys):
+            return None
+        key = max(waits, key=lambda k: (self.history[k].rank(), self.history[k].verified))
+        return key, self.edges[key]["duration_ms"]
+
+    def wait_started(self):
+        self.counts["local_waits"] = self.counts.get("local_waits", 0) + 1
+
+    def wait_miss(self, key):
+        if key in self.confirmed:
+            self._contradict(key)
+
+    def wait_result(self, goal, vector, elapsed_ms, cue, after, replay):
+        if replay is not None:
+            self.counts["wait_success"] = self.counts.get("wait_success", 0) + 1
+        self.learn(goal, vector, "wait", cue, after=after, replay=replay,
+                   edge=dict(subject="", relation="wait", object=cue, target="", duration_ms=max(1, elapsed_ms)))
+
+    def _eligible(self, goal, key, edge):
+        if key[0] in self._scopes(goal):
+            return True
+        if not (goal.startswith("event_run:") and key[0].startswith("g:") and self.quest):
+            return False
+        triple = (edge["subject"], edge["relation"], edge["target"], edge["object"])
+        return (triple in self.general and bool(edge["bound"])
+                and edge["bound"] == binding(edge["target"], self.quest))
+
+    def context_hint(self, goal):
+        if not hints_enabled():
+            return ""
+        hints = sorted(self.general) if goal.startswith("event_run:") else []
+        for key, edge in self.edges.items():
+            if (key[0] in self._scopes(goal) and key in self.confirmed and self.outcomes.get(key) is not False
+                    and edge["subject"] and edge["relation"] and edge["object"]):
+                hints.append((edge["subject"], edge["relation"], edge["target"], edge["object"]))
+        return " | ".join(dict.fromkeys(f"{s} -> {r} {t} -> {d}" for s, r, t, d in hints))[:600]
+
+    def recommend(self, goal, image, landmarks=(), *, screen=None):
         """Prefer a live landmark and fall back to the verified screen-relative gesture."""
         if not self.version or not self.confirmed or not hints_enabled():
             return None
-        _, _, keys = self._context(goal, image)
-        keys = [k for k in keys if self.outcomes.get(k) is not False or k[2] not in GESTURES]
+        _, vector, keys = self._context(goal, image)
+        grounded = any(self.edges.get(k, {}).get("template") for k in keys)
+        keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
+                and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
+        if screen is not None:
+            # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
+            keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
+            locations = {}
+            now = timezone.now()
+            gray = None
+            matches = {}
+            for key, edge in self.edges.items():
+                if (not edge.get("template") or key not in self.confirmed or self.outcomes.get(key) is False
+                        or not self._eligible(goal, key, edge)):
+                    continue
+                history = self.history[key]
+                if (history.verified <= now - VisualTransition.FRESH_FOR
+                        or history.expires_at and history.expires_at <= now):
+                    continue
+                if gray is None:
+                    gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
+                label = (edge["template"], tuple(edge["offset"]))
+                if label not in locations:
+                    locations[label] = locate(gray, edge)
+                point = locations[label]
+                if point:
+                    matches[key] = point
+            if matches:
+                local = {k: p for k, p in matches.items() if k[0] in self._scopes(goal)}
+                matches = local or matches
+                if len(set(matches.values())) != 1:
+                    return None
+                best = max(matches, key=lambda k: self.history[k].rank())
+                return best[2], best[3], None, matches[best], best
         if not keys:
             return None
         best = max(keys, key=lambda key: (self.history[key].rank(), key[1] in landmarks,
@@ -248,14 +392,28 @@ class Memory:
         name = "replay_success" if verified else "replayed"
         self.counts[name] = self.counts.get(name, 0) + 1
 
-    def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None):
+    def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None, edge=None, replay=None):
         """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
+            return
+        # A global results screen has no task parameters to bind to a future run.
+        if edge and goal.startswith("results:") and edge.get("target", "").startswith("$"):
             return
         if expires_at is None and self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT:
             expires_at = self.quest.until
         if expires_at and expires_at <= timezone.now():
             return
+        if replay in self.confirmed and replay in self.edges:
+            # A relocated replay confirms the original evidence. It cannot create
+            # a second independent demonstration of the same semantic relation.
+            if self.outcomes.get(replay) is None:
+                old = self.edges[replay]
+                if edge and edge.get("duration_ms"):
+                    n = self.history[replay].successes
+                    old["duration_ms"] = round((n * old["duration_ms"] + edge["duration_ms"]) / (n + 1))
+                self.outcomes[replay] = True
+                self._record(replay, self.confirmed[replay], self.history[replay].expires_at)
+            return replay
         scope, vector, keys = self._context(goal, image)
         if not any(vector):
             return
@@ -266,8 +424,12 @@ class Memory:
         # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
             self.points[key] = points
+            if edge:
+                if goal.startswith("event_run:") and self.quest and action == "tap":
+                    edge.update(example=digest(self.quest.jp), bound=binding(edge["target"], self.quest))
+                self.edges[key] = edge
             for prior in keys:
-                if not points and prior[2] == action and self._result(prior) != self._result(key):
+                if action != "wait" and not points and prior[2] == action and self._result(prior) != self._result(key):
                     self._contradict(prior)
             self.outcomes[key] = True
             self._record(key, vector, expires_at)
@@ -412,11 +574,13 @@ class Memory:
                     defaults = dict(data, success_count=F("success_count") + change.successes, failure_count=failures)
                     if not change.successes:
                         defaults["consecutive_failures"] = F("consecutive_failures") + change.failures
-                    tenant.transitions.update_or_create(
+                    row, _ = tenant.transitions.update_or_create(
                         **lookup,
                         defaults=defaults,
                         create_defaults=dict(data, success_count=change.successes, failure_count=change.failures),
                     )
+                    if change.successes and key in self.edges:
+                        Knowledge.objects.update_or_create(transition=row, defaults=self.edges[key])
                 else:
                     # update() leaves auto_now untouched on failed observations.
                     rows = tenant.transitions
@@ -424,7 +588,4 @@ class Memory:
                         rows = VisualTransition.objects.filter(pk=self.borrowed[key], scope__startswith="g:")
                     rows.filter(**lookup, game_version=self.version).update(
                         failure_count=failures, consecutive_failures=F("consecutive_failures") + change.failures)
-            old = list(tenant.transitions.order_by("-verified").values_list("pk", flat=True)[LIMIT:])
-            if old:
-                tenant.transitions.filter(pk__in=old).delete()
         self.changes.clear()

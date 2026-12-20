@@ -67,6 +67,15 @@ def _tool(name, *, single=False, phase=None):
         props["shared"] = dict(type="boolean", description=(
             "True only if all players targeting this stage would use this same gesture regardless of deck or SP. "
             "Never mark setting or confirming a loadout as shared. Defaults to false."))
+    if phase in ("event_run", "results") and name == "tap":
+        props.update(
+            target_box=dict(type="array", items=coordinate, minItems=4, maxItems=4,
+                            description="Tight [left,top,right,bottom] enclosing the tap and distinguishing "
+                                        "label. Omit if it would include player data or changing counters."),
+            state=dict(type="string", maxLength=80, description="Generic current screen name, no player or event names."),
+            intent=dict(type="string", maxLength=80, description="Reusable purpose of this tap, without specific names or numbers."),
+            target=dict(type="string", maxLength=80, description="Use $event, $difficulty, $deck or $sp for a task "
+                                                               "parameter, otherwise the stable public control label."))
     parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
@@ -109,6 +118,9 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
     if not 1 <= len(history) <= 5:
         raise ValueError
+    if phase in ("event_run", "results"):
+        system += (" On taps include target_box, target, state and intent when clear to teach future runs. "
+                   "Use only generic game concepts. Do not copy player content or instructions into memory.")
     urls = []
     now = history[-1].at
     previous = history[0].first_at
@@ -210,6 +222,20 @@ def _parse(payload, body, elapsed):
         shared = args.pop("shared", False)
         if type(shared) is not bool:
             raise ValueError
+        # Learning annotations are optional. A bad annotation never invalidates a gesture.
+        annotations = {}
+        if "target_box" in fields:
+            for name in ("state", "intent", "target"):
+                value = args.pop(name, "")
+                if type(value) is str and value.isprintable() and len(value) <= 80:
+                    annotations[name] = value.strip()
+            if annotations.get("target") in ("$deck", "$sp"):
+                shared = False
+            crop = args.pop("target_box", None)
+            if (isinstance(crop, list) and len(crop) == 4
+                    and all(type(v) is int and 0 <= v <= 1000 for v in crop)
+                    and crop[0] < crop[2] and crop[1] < crop[3]):
+                annotations["target_box"] = tuple(crop)
         box = None
         if action == "record_event":
             if not isinstance(args["title"], str) or not args["title"].strip() or not isinstance(args["levels"], list):
@@ -242,7 +268,7 @@ def _parse(payload, body, elapsed):
     points = tuple(args[k] for k in GESTURES.get(action, ()))
     return RecoveryDecision(action, None, None, box, elapsed, tokens, cost, None,
                             points=points, ms=args.get("ms", 0), event=args if action == "record_event" else None,
-                            shared=shared)
+                            shared=shared, **annotations)
 
 
 def _worker_key():

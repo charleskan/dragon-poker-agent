@@ -6,7 +6,7 @@
 
 管理員可設定成員權限，或透過 MCP [用紀錄 ID 診斷工作](CONSOLE.md#用紀錄-id-診斷工作)。舊版短期權杖須重新發行。
 
-要用私人 Console、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。這條路線會按角色從空白記憶開始學習，不需要上載 Mac 的私人範本。
+要用私人 Console、共用 Cloud Run Worker 和 Neon，請跟 [Drapo 雲端設定](infra/README.md)。VMOS 可共用已核實的遊戲操作。主卡組和 SP 選擇按角色分開，不需要上載 Mac 的私人範本。
 
 ## 從 Git 取得專案
 

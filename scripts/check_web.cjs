@@ -299,16 +299,18 @@ async function screenIncidents(owner,player,viewer,id){
   await owner.locator('.page.diagnostics h1').waitFor()
   const summary=await owner.evaluate(()=>{
     const g=store.g
-    const j={routes:{jev:2,vision:1,memory:3,replayed:2,replay_success:1},action:'run',job:'test',active:true,
+    const j={routes:{jev:2,vision:2,memory:3,replayed:2,replay_success:1},action:'run',job:'test',active:true,
+      usage:{0:{calls:1,elapsed_ms:1400,micro_usd:50,navigation:1},2:{calls:1,wait:1,unpriced:1,elapsed_ms:200,local_waits:3,wait_success:2}},
       phase:'battle',target:'Test',count:3,done:1,started:new Date().toISOString(),events:[{text:'第 2 / 3 輪 · 戰鬥中',t:1}]}
     try{
       store.g={...g,character:'Test',active:j,history:[]}
       const html=livePanel(j)
-      if(html.includes('Gemini')||html.includes('記憶候選')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
+      if(html.includes('Gemini')||html.includes('US$')||html.includes('記憶候選')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
       return diagnostics()
     }finally{store.g=g}
   })
-  for(const label of ['Jev 選單 2 次','Gemini 1 次','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
+  for(const label of ['Jev 選單 2 次','Gemini 2 次','Gemini 累計 2 次 · 1.60 秒 · 已知 US$ 0.000050 · 1 次未報價',
+    '本地等待 3 · 自然轉換 2','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
   const viewport=owner.viewportSize(),images=[]
   const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}
   owner.on('request',trace)

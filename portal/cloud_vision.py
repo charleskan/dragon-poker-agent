@@ -253,14 +253,18 @@ class CloudRoute:
 
 
 def connect(runner, args, visit):
-    runner.memory = memory = Memory(runner.tenant, runner.router.counts, quest=args.quest_entry)
     route = CloudRoute
+    goals = ()
     if runner.tenant.provider == "vmos":
         from .vmos_route import V08Route
         route = V08Route
+        loadout = getattr(args, "loadout", {})
+        if getattr(runner, "action", None) == "run":
+            goals = route.goals(loadout)
+    runner.memory = memory = Memory(runner.tenant, runner.router.counts, quest=args.quest_entry, goals=goals)
     args.visual_route = args.calibrated = route(memory, args.identity, args.quest_entry)
     if runner.tenant.provider == "vmos":
-        args.visual_route.loadout = getattr(args, "loadout", {})
+        args.visual_route.loadout = loadout
         args.visual_route.screen_log = getattr(args, "screen_log", None)
         if args.visual_route.screen_log:
             args.visual_route.screen_log.game = getattr(memory, "game", None)

@@ -121,8 +121,15 @@ def _log(job):
                                source=_choice(route.get("source"), {"local", "memory", "vision", "verified"}),
                                motion=_choice(route.get("motion"), {"new", "moving", "steady"}),
                                **_counts(route, ("frames", "span", "epoch", "dropped")))
+    if isinstance(data.get("usage"), dict):
+        fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
+                  "memory", "replayed", "replay_success", "local_waits", "wait_success")
+        result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
+                           if re.fullmatch(r"[0-9]{1,8}", str(n))}
+        result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
     result["routes"] = _counts(data.get("routes"), (
-        "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified"))
+        "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified",
+        "local_waits", "wait_success"))
     return result
 
 

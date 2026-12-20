@@ -493,6 +493,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     discarded_request = menu_step.discard()
                     menu_step = None
                 session = learning.menu_session
+                if board and session.waiting:
+                    session.finish_wait('battle')
                 if board and not runs.in_battle:
                     await asyncio.to_thread((entry_session or session).observed, 'battle')
                     entry_session = None
@@ -501,7 +503,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     runs.started += 1
                     runs.in_battle = owned_departure = True
                     event(device=phone.name, page='depart', started=runs.started)
-                if runs.in_battle and session.phase:
+                if runs.in_battle and session.phase and (board or not session.waiting):
                     session.progress()
             # A pooled account can still be open on the owner's phone. Never
             # press a title/reconnect action to compete with a manual login.
@@ -741,8 +743,20 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         event(device=phone.name, stopped='run_limit' if runs.finished >= runs.limit
                               else 'finish_round', results=runs.finished)
                         break
+                    if not await asyncio.to_thread(learning.checkpoint, stop):
+                        cancel = stop.stop if isinstance(stop, SessionGuard) else stop
+                        cancel.set()
+                        break
+                    if finished():
+                        event(device=phone.name, stopped='finish_round', results=runs.finished)
+                        break
                     event(device=phone.name, round_start=runs.finished + 1)
                 elif decision.choice in ('tap', 'swipe', 'back'):
+                    if decision.choice == "tap" and session.replay is not None:
+                        decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
+                        if decision is None:
+                            menu_step = None
+                            continue
                     verify_menu_input()
                     seq = await guarded_input(phone, menu_step.action(decision), frame,
                                               before_input=verify_menu_input)

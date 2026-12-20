@@ -15,7 +15,7 @@ from drapo.vision_agent import RecoveryDecision
 from .menu_session import MenuSession
 from .game_memory import finish_memory
 from .models import Tenant
-from .visual_memory import LIMIT, Memory, purge_expired
+from .visual_memory import Memory, purge_expired
 
 
 class MenuMemoryTests(TestCase):
@@ -264,13 +264,14 @@ class MenuMemoryTests(TestCase):
             self.assertFalse(fresh.hint_for(self.goal, self.screen))
             self.assertFalse(fresh.game.hint("special"))
 
-    def test_approved_partial_progress_is_batched_and_bounded(self):
+    def test_approved_partial_progress_is_batched_and_keeps_older_scopes(self):
         runner = SimpleNamespace(memory=self.memory, stop=Event(), activities=None)
-        for i in range(LIMIT + 1):
+        for i in range(129):
             self.memory.learn(str(i), self.screen, "category", "event_list")
         self.assertFalse(self.t.transitions.exists())
         finish_memory(runner, "incomplete")
-        self.assertEqual(self.t.transitions.count(), LIMIT)
+        self.assertEqual(self.t.transitions.count(), 129)
+        self.assertTrue(Memory(self.t, {}).recommend('0', self.screen))
         finish_memory(runner, "incomplete")
         self.assertFalse(self.t.transitions.exclude(success_count=1).exists())
 
