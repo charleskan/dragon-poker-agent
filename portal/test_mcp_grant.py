@@ -20,7 +20,7 @@ class TestGrantAccess(TestCase):
         self.client.force_login(self.admin)
         self.game = Tenant.objects.create(name="only", provider="vmos")
         self.data = dict(action="issue", game_id=str(self.game.pk), stage_ids=["grass"],
-                         rounds=3, max_rounds=9, hours=1, budget_micro_usd=500000)
+                         rounds=3, hours=1, budget_micro_usd=500000)
 
     def issue(self):
         response = send(self.client, URL, self.data)
@@ -43,6 +43,7 @@ class TestGrantAccess(TestCase):
         status = send(self.client, URL, {"action": "status"}).json()
         self.assertNotIn("token", status)
         self.assertEqual(status["grant"]["used_rounds"], 6)
+        self.assertNotIn("max_rounds", status["grant"])
         new = self.issue()
         self.assertIsNone(authenticate_test(token))
         self.assertEqual(authenticate_test(new).used_rounds, 0)

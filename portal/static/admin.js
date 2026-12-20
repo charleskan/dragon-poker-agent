@@ -104,7 +104,7 @@ async function testGrant(action='status',payload={}){
   const account=g=>g.name===g.character?g.name:g.name+' · '+g.character
   const summary=grant?`<section class="stack">
     <b>${Date.parse(grant.expires)<=Date.now()?'已到期':'已授權'} · ${e(game?account(game):grant.game_id)}</b>
-    <p>每批 ${grant.rounds} 輪，已用 ${grant.used_rounds} / ${grant.max_rounds} 輪。到期時間 ${date(grant.expires,true)}。</p>
+    <p>每批 ${grant.rounds} 輪。到期時間 ${date(grant.expires,true)}。</p>
     <p>${grant.budget_micro_usd==null?'未設定 Gemini 費用門檻':'Gemini 費用門檻 US$ '+grant.budget_micro_usd/1e6}</p>
     <details><summary>授權關卡 ID（${grant.stage_ids.length}）</summary>${grant.stage_ids.map(id=>`<p><code>${e(id)}</code></p>`).join('')}</details>
     ${button('test-revoke','撤銷測試權杖','stop','danger')}</section>`:''
@@ -124,11 +124,10 @@ async function testGrant(action='status',payload={}){
     <div id="test-stages" role="group" aria-label="可測試關卡" aria-live="polite"></div>
     <div class="inputgrid">
       ${label('每批輪數','<input type="number" name="rounds" min="1" max="10" value="3" required>')}
-      ${label('總輪數上限','<input type="number" name="max_rounds" min="1" max="1000" value="9" required>')}
       ${label('有效時數','<input type="number" name="hours" min="1" max="168" value="6" required>')}
       ${label('Gemini 門檻（US$）','<input type="number" name="budget" min="0.000001" step="0.000001" placeholder="選填">')}
     </div>
-    <small>每批開始前檢查累計費用。最後一批可能超過門檻。</small>`:
+    <small>授權期間不限批次。若設定費用門檻，每批開始前會檢查累計費用。最後一批可能超過門檻。</small>`:
     '<p>目前沒有可操作且已綁定的 VMOS 帳號。</p>'}`,choices?'產生測試權杖':'','test-grant')
   if(games.length===1){
     $('#test-game').value=games[0].id
@@ -807,9 +806,8 @@ async function submitAdmin(op,fd,d,tid,revision){
   if(op==='test-grant'){
     const stage_ids=fd.getAll('stage_ids')
     if(!stage_ids.length)throw new Error('請選擇至少一個測試關卡。')
-    if(Number(d.rounds)>Number(d.max_rounds))throw new Error('每批輪數不能超過總輪數上限。')
     return testGrant('issue',{game_id:d.game_id,stage_ids,rounds:Number(d.rounds),
-      max_rounds:Number(d.max_rounds),hours:Number(d.hours),budget_micro_usd:d.budget?Math.round(Number(d.budget)*1e6):null})
+      hours:Number(d.hours),budget_micro_usd:d.budget?Math.round(Number(d.budget)*1e6):null})
   }
   if(op==='pool-master')return submitMaster(fd,revision)
   if(op==='game'){

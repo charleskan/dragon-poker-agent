@@ -184,7 +184,6 @@ class MCPTestGrant(models.Model):
     auth_hash = models.CharField(max_length=64, editable=False)
     stage_ids = models.JSONField()
     rounds = models.PositiveSmallIntegerField()
-    max_rounds = models.PositiveSmallIntegerField()
     budget_micro_usd = models.PositiveBigIntegerField(null=True)
     expires = models.DateTimeField()
     job_ids = models.JSONField(default=list)

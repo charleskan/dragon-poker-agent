@@ -82,7 +82,7 @@ def test_grant(request):
     if action == "issue":
         if not user.has_usable_password():
             raise Problem("請先設定登入密碼。", 403)
-        if data.keys() - {"action", "game_id", "stage_ids", "rounds", "max_rounds", "hours", "budget_micro_usd"}:
+        if data.keys() - {"action", "game_id", "stage_ids", "rounds", "hours", "budget_micro_usd"}:
             raise Problem("請檢查測試授權設定。")
         try:
             game_id = UUID(str(data.get("game_id")))
@@ -97,12 +97,10 @@ def test_grant(request):
         quests = catalogue_for(tenant)
         if any(k not in quests or quests[k].unlock or quests[k].expired() for k in stages):
             raise Problem("所選關卡未開放、未解鎖或已截止。")
-        rounds, maximum, hours = data.get("rounds"), data.get("max_rounds"), data.get("hours")
+        rounds, hours = data.get("rounds"), data.get("hours")
         budget = data.get("budget_micro_usd")
         if type(rounds) is not int or not 1 <= rounds <= min(10, tenant.limit):
             raise Problem(f"每批輪數需介乎 1 至 {min(10, tenant.limit)}。")
-        if type(maximum) is not int or not rounds <= maximum <= 1000:
-            raise Problem("總輪數不可少於每批輪數，最多 1000 輪。")
         if type(hours) is not int or not 1 <= hours <= 168:
             raise Problem("有效期需介乎 1 至 168 小時。")
         if budget is not None and (type(budget) is not int or not 0 < budget < 2**53):
@@ -110,9 +108,9 @@ def test_grant(request):
         value = "drapo_test_" + secrets.token_urlsafe(64)
         row, _ = MCPTestGrant.objects.update_or_create(user=user, defaults=dict(
             digest=sha256(value.encode("ascii")).hexdigest(), auth_hash=user.get_session_auth_hash(),
-            tenant=tenant, stage_ids=list(dict.fromkeys(stages)), rounds=rounds, max_rounds=maximum,
+            tenant=tenant, stage_ids=list(dict.fromkeys(stages)), rounds=rounds,
             expires=timezone.now() + timedelta(hours=hours), budget_micro_usd=budget, job_ids=[]))
-        audit(user, "mcp_test_issue", tenant, f"{rounds} × {maximum // rounds}, {hours}h")
+        audit(user, "mcp_test_issue", tenant, f"{rounds} 輪/批, {hours}h")
     elif action in ("status", "revoke") and set(data) == {"action"}:
         if row and action == "revoke":
             audit(user, "mcp_test_revoke", row.tenant)
@@ -123,7 +121,7 @@ def test_grant(request):
     if not row or row.expires <= timezone.now() or not constant_time_compare(row.auth_hash, user.get_session_auth_hash()):
         return {"grant": None}
     result = dict(grant=dict(game_id=str(row.tenant_id), stage_ids=row.stage_ids, rounds=row.rounds,
-                             max_rounds=row.max_rounds, used_rounds=row.used_rounds, expires=row.expires.isoformat(),
+                             used_rounds=row.used_rounds, expires=row.expires.isoformat(),
                              budget_micro_usd=row.budget_micro_usd), endpoint=settings.ORIGIN + "/mcp/test")
     if value:
         result["token"] = value

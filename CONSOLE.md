@@ -142,9 +142,9 @@ VMOS 完成綁定或同步時只讀取首頁。卡組分頁保留歷史紀錄。
 
 ## MCP 實機測試
 
-管理員在「個人帳號 → MCP 連線 → 設定實機測試授權」選擇已綁定的 VMOS 帳號、可刷關卡、每批輪數、總輪數及期限。測試使用已保存的卡組與 SP 設定，僅使用原機。重新簽發會替換該管理員的測試授權並重設額度。撤銷或到期會停止新請求，已啟動的任務可在控制台停止。
+管理員在「個人帳號 → MCP 連線 → 設定實機測試授權」選擇已綁定的 VMOS 帳號、可刷關卡、每批輪數及期限，可選填 Gemini 累計費用門檻。授權期間不限批次。測試使用已保存的卡組與 SP 設定，僅使用原機。重新簽發會替換該管理員的測試授權。撤銷或到期會停止新請求，已啟動的任務可在控制台停止。
 
-獨立端點 `/mcp/test` 僅接受測試權杖。`start_test_run(stage_id, nonce)` 以 UUID 作請求編號，重試同一批須沿用編號。每次成功提交即扣整批輪數，包括後來取消或失敗的批次。`stop_test_run(job_id)`、`get_job_log(job_id)` 及 `get_job_screenshot(job_id, incident_id)` 僅適用於這枚權杖啟動的任務。Gemini 費用門檻只在下一批開始前檢查，最後一批可能超出門檻。詳見[迭代與驗收](docs/iteration.md)。
+獨立端點 `/mcp/test` 僅接受測試權杖。`start_test_run(stage_id, nonce)` 以 UUID 作請求編號，重試同一批須沿用編號。`stop_test_run(job_id)`、`get_job_log(job_id)` 及 `get_job_screenshot(job_id, incident_id)` 僅適用於這枚權杖啟動的任務。Gemini 費用門檻只在下一批開始前檢查，最後一批可能超出門檻。詳見[迭代與驗收](docs/iteration.md)。
 
 ## 開發及部署
 

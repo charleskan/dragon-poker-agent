@@ -28,7 +28,7 @@ class TestRunTransport(TransactionTestCase):
         self.grant = MCPTestGrant.objects.create(
             user=self.owner, tenant=self.t, digest=sha256(self.token.encode()).hexdigest(),
             auth_hash=self.owner.get_session_auth_hash(), stage_ids=["grass", "stage2"],
-            rounds=3, max_rounds=3, expires=timezone.now()+timedelta(hours=1))
+            rounds=3, expires=timezone.now()+timedelta(hours=1))
         self.web = self.enterContext(TestClient(api.create_app(), base_url=ORIGIN))
         self.web.headers.update({"Origin": ORIGIN, "Accept": "application/json, text/event-stream"})
 
@@ -55,7 +55,7 @@ class TestRunTransport(TransactionTestCase):
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
 
-    def test_scope_retry_quota_and_log(self):
+    def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
         self.t.save()
@@ -75,7 +75,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.grant.job_ids, [summary["job_id"]])
         log = self.call("get_job_log", job_id=summary["job_id"])
         self.assertEqual(log["worker_version"], "a"*64)
-        self.assertEqual(log["remaining_rounds"], 0)
+        self.assertNotIn("remaining_rounds", log)
         other = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
         self.call("get_job_log", error=True, job_id=str(other.pk))
         with patch.object(jobs, "stop_test_run", return_value=Job.objects.get(pk=summary["job_id"])) as stop:
@@ -84,12 +84,24 @@ class TestRunTransport(TransactionTestCase):
             self.call("stop_test_run", job_id=summary["job_id"])
             stop.assert_called_once()
 
+    def test_new_batch_after_nine_rounds_with_same_grant(self):
+        self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
+        self.t.save()
+        self.grant.job_ids = [str(Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False).pk)
+                              for _ in range(3)]
+        self.grant.save()
+        with patch("portal.dispatch.check_heartbeat"), patch("portal.dispatch.wake") as wake, \
+                patch("portal.jobs.lease_current", return_value=True):
+            self.call("start_test_run", stage_id="grass", nonce=str(uuid4()))
+        wake.assert_called_once()
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.used_rounds, 12)
+
     def test_cost_threshold_before_next_batch(self):
         prior = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                    detail={"usage": {"1": {"micro_usd": 50}, "2": {"micro_usd": 30}}})
         self.grant.job_ids = [str(prior.pk)]
         self.grant.budget_micro_usd = 80
-        self.grant.max_rounds = 9
         self.grant.save()
         with patch.object(jobs, "start_test_run") as start:
             self.call("start_test_run", error=True, stage_id="grass", nonce=str(uuid4()))
