@@ -326,7 +326,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     menu_step = discarded_request = None
     if navigating:
         from .stream_menu import MenuStep
-        from portal.menu_session import NavigationIncomplete
+        from portal.menu_session import MenuSession, NavigationIncomplete
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
@@ -346,10 +346,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     runs=Runs(getattr(args,'runs',1),steps=getattr(route,'steps',()),require_home=bool(
         not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
+    entry_session = None
     victory=False
     unreadable=0
     def finished():
-        return bool(finish and finish.is_set() and not runs.in_battle and not runs.returning)
+        return bool(finish and finish.is_set() and entry_session is None and not runs.in_battle and not runs.returning)
     seq=initial.seq
     if initial.package!=PACKAGE or type(seq) is not int or seq<0:
         if screen_log is not None:
@@ -379,7 +380,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
     navigation_actions = 0
-    awaiting_hand = False
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
     strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
@@ -454,7 +454,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if menu_step:
                         discarded_request = menu_step.discard()
                         menu_step = None
-                    learning.reset()
+                    if navigating:
+                        learning.menu_session.discard_frames()
+                    else:
+                        learning.reset()
                     first_miss = outcome_sample = previous_menu = None
                     if outcome_task:
                         outcome_task.cancel()
@@ -489,8 +492,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     menu_step = None
                 session = learning.menu_session
                 if board and not runs.in_battle:
-                    await asyncio.to_thread(session.observed, 'battle')
-                    awaiting_hand = False
+                    await asyncio.to_thread((entry_session or session).observed, 'battle')
+                    entry_session = None
                     gate = Gate()
                     sp_lock_until = 0.
                     runs.started += 1
@@ -699,13 +702,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not window.items:
                     continue
                 session = learning.menu_session
+                in_round = runs.in_battle or entry_session is not None
                 frame.number, frame.captured = number, at
                 if not menu_step:
                     if discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
                     await asyncio.to_thread(require_foreground, phone, screen_log)
-                    request = await asyncio.to_thread(learning.request, frame, runs.in_battle or awaiting_hand, deadline)
+                    request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
                         menu_step = MenuStep(seq, request)
                     continue
@@ -714,14 +718,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 decision = session.accept(menu_step.task.result())
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
-                if decision.choice == 'finish' and not (runs.in_battle or awaiting_hand):
-                    # Entry is not a win. Keep observing even if auto-play skips our hand.
-                    awaiting_hand = True
-                    session.progress()
-                elif decision.choice == 'finish':
-                    if awaiting_hand:
+                if decision.choice == 'finish' and not in_round:
+                    # Keep entry gestures separate until a hand or an auto-play win confirms them.
+                    entry_session = session
+                    learning.menu_session = MenuSession(clock=session.clock)
+                elif decision.choice == 'victory' and in_round:
+                    if entry_session is not None:
+                        await asyncio.to_thread(entry_session.observed, 'battle')
+                        entry_session = None
                         runs.started += 1
-                        awaiting_hand = False
                     await asyncio.to_thread(session.observed, 'menu')
                     session.progress()
                     event(device=phone.name, victory=runs.started)

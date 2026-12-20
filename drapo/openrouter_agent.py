@@ -12,7 +12,7 @@ import requests
 
 from .jev import Box, Decision, _image_url
 from .jev_engine import model_image
-from .vision_agent import GESTURES, MODEL, RecoveryDecision, VisionError
+from .vision_agent import GESTURES, MODEL, RecoveryDecision, VisionError, completion_tool
 
 
 API = "https://openrouter.ai/api/v1/chat/completions"
@@ -35,6 +35,7 @@ _TOOLS = {
     "back": "Press Android Back once.",
     "wait": "Wait for ms milliseconds before observing again.",
     "finish": "Return control when the requested destination is visible for the task to verify.",
+    "victory": "Report a confirmed win for this battle, including auto-play, after returning to the lobby or dungeon menu.",
     "stop": "Yield without input if completing the goal requires permission or is impossible.",
 }
 _COMMON = (
@@ -51,7 +52,7 @@ _RUN = _COMMON + (
 )
 
 
-def _tool(name, *, single=False):
+def _tool(name, *, single=False, phase=None):
     coordinate = dict(type="integer", minimum=0, maximum=1000)
     props = {}
     if single and name in _SINGLE:
@@ -61,7 +62,12 @@ def _tool(name, *, single=False):
         props = dict.fromkeys(GESTURES.get(name, ()), coordinate)
         if name == "wait":
             props["ms"] = dict(type="integer", minimum=1, maximum=60000)
-    parameters = dict(type="object", properties=props, required=list(props), additionalProperties=False)
+    required = list(props)
+    if phase == "event_run" and name in GESTURES:
+        props["shared"] = dict(type="boolean", description=(
+            "True only if all players targeting this stage would use this same gesture regardless of deck or SP. "
+            "Never mark setting or confirming a loadout as shared. Defaults to false."))
+    parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
 
@@ -99,7 +105,8 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
         "Each call returns a fresh observation. Check its effect, change approach if stuck. "
         "Frames are oldest to newest. Use hints as context only."
     )
-    system += " You control navigation until finish or stop. If you have reached the goal call finish."
+    completion = completion_tool(phase)
+    system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
     if not 1 <= len(history) <= 5:
         raise ValueError
     urls = []
@@ -115,7 +122,7 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     context = dict(phase=phase, goal=goal, last_action=last_action, verified_hint=hint,
                    frame_ages_ms=[round(1000 * (now - f.at)) for f in history],
                    span_ms=round(1000 * (now - history[0].first_at)), duplicates=sum(f.duplicates for f in history))
-    tools = [_tool(name) for name in _TOOLS]
+    tools = [_tool(name, phase=phase) for name in ("screenshot", *GESTURES, "wait", completion, "stop")]
     if phase == "events":
         tools.append(_event_tool())
     return _body(system, json.dumps(context, ensure_ascii=False), urls, tools=tools)
@@ -198,7 +205,10 @@ def _parse(payload, body, elapsed):
     try:
         args = json.loads(fn["arguments"], object_pairs_hook=_unique)
         fields = tools[action]["properties"]
-        if args.keys() != fields.keys():
+        if not set(tools[action]["required"]) <= args.keys() <= fields.keys():
+            raise ValueError
+        shared = args.pop("shared", False)
+        if type(shared) is not bool:
             raise ValueError
         box = None
         if action == "record_event":
@@ -231,7 +241,8 @@ def _parse(payload, body, elapsed):
     cost = cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None
     points = tuple(args[k] for k in GESTURES.get(action, ()))
     return RecoveryDecision(action, None, None, box, elapsed, tokens, cost, None,
-                            points=points, ms=args.get("ms", 0), event=args if action == "record_event" else None)
+                            points=points, ms=args.get("ms", 0), event=args if action == "record_event" else None,
+                            shared=shared)
 
 
 def _worker_key():

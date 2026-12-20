@@ -25,6 +25,7 @@ from .vmos_observer import _ACTIONS
 LIMIT = 128
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
+_STAGE_INDEPENDENT = {"login", "results", "home"}
 _SHARED_PHASES = {"results", "event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
 # A hard ceiling on distinct, billable classifications within one session.
 MAX_REQUESTS = 24
@@ -193,7 +194,7 @@ class Memory:
                                          row.verified, row.expires_at)
 
     def _context(self, goal, image):
-        stage = stage_key(self.quest) if self.quest and goal.partition(":")[0] not in ("login", "results", "home") else ""
+        stage = stage_key(self.quest) if self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT else ""
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private
@@ -238,14 +239,20 @@ class Memory:
         if not step:
             return self.game.hint(last_action) if self.game and last_action else ""
         self.counts["memory"] = self.counts.get("memory", 0) + 1
+        self.counts.setdefault("replayed", 0)
+        self.counts.setdefault("replay_success", 0)
         target = "next screen" if step[1].startswith("#") else step[1]
         return f"Similar verified menu: {step[0]} -> {target}."
+
+    def replayed(self, *, verified=False):
+        name = "replay_success" if verified else "replayed"
+        self.counts[name] = self.counts.get(name, 0) + 1
 
     def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None):
         """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
-        if expires_at is None and self.quest and goal != "login":
+        if expires_at is None and self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT:
             expires_at = self.quest.until
         if expires_at and expires_at <= timezone.now():
             return

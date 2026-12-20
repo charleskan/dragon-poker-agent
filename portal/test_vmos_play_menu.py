@@ -15,7 +15,6 @@ from drapo.semantic import Router
 from drapo.stream import process
 from drapo.vision import Board
 from drapo.vision_agent import RecoveryDecision
-from .menu_session import MenuSession
 from .test_event_scan import banner
 from .vmos_route import NavigationIncomplete, V08Route
 
@@ -24,7 +23,7 @@ def tool(name, *points):
     return RecoveryDecision(name, None, None, None, points=points)
 
 
-class PlayMenus(SimpleTestCase):
+class OfflineStream:
     def setUp(self):
         self.jev = self.enterContext(patch("portal.jev_menu.read_menu"))
         self.ocr = self.enterContext(patch("portal.menu_session.recognize", return_value=[]))
@@ -48,12 +47,14 @@ class PlayMenus(SimpleTestCase):
         self.number += 1
         return self.number, self.frame.image, self.now
 
-    async def run_stream(self, *, limit=1, runs=1, reader=None, act=None, stop=None, reopen=None, idle=35):
+    async def run_stream(self, *, limit=1, runs=1, reader=None, act=None, stop=None, reopen=None, idle=35,
+                         finish_round=None):
         self.now, self.number, self.dropped = 10., 0, 0
         self.events = []
         args = SimpleNamespace(
             execute=True, launch=False, runs=runs, idle=idle, seconds=25, limit=limit, team="mixed",
             screen_log=self.log, identity=self.identity, visual_route=self.route, calibrated=self.route,
+            finish_round=finish_round,
             router=Router(), report=lambda **event: self.events.append(event))
         self.phone = Mock(path="/offline")
         self.phone.call.return_value = {"data": {"foreground": True}}
@@ -71,6 +72,16 @@ class PlayMenus(SimpleTestCase):
               patch("drapo.semantic.Journey", side_effect=AssertionError("fixed journey")), patch("drapo.stream.time", clock),
               patch("drapo.vision.Reader", return_value=reader)):
             return await process(self.phone, self, self.frame, args, stop or Event(), reopen=reopen)
+
+
+class PlayMenus(OfflineStream, SimpleTestCase):
+    def advance(self, action, *, frame, before_input=None):
+        if before_input:
+            before_input()
+        self.frame.image = self.frame.image.copy()
+        y = self.phone.act.call_count * 240
+        self.frame.image[y:y + 150] = 255
+        return {"seq": frame.seq + 1}
 
     async def test_agent_directly_selects_level_groups_and_departure_beyond_old_limits(self):
         self.route.loadout = {"deckGroup": 3, "spGroup": 7}
@@ -98,6 +109,63 @@ class PlayMenus(SimpleTestCase):
         self.assertIn(self.route.quest.jp, model.call_args_list[0].kwargs["goal"])
         self.phone.act.assert_called_once()
         self.assertEqual(self.events[-1]["completed"], 0)
+        self.memory.learn.assert_not_called()
+
+    async def test_two_finish_calls_on_the_same_screen_cannot_credit_a_win(self):
+        actions = [tool("finish"), tool("finish"), tool("stop")]
+        with patch("drapo.vision_agent.recover", side_effect=actions), self.assertRaises(NavigationIncomplete):
+            await self.run_stream()
+        self.phone.act.assert_not_called()
+        self.memory.learn.assert_not_called()
+        self.assertFalse(any("victory" in event for event in self.events))
+        self.assertEqual(self.events[-1]["completed"], 0)
+
+    async def test_entry_survives_reconnect_and_finish_until_a_hand_arrives(self):
+        from drapo.stream import VideoLost
+        original = self.get
+        async def disconnect(*args):
+            if self.phone.act.called:
+                self.get = original
+                raise VideoLost()
+            return await original(*args)
+
+        async def reopen():
+            return self
+
+        self.get = disconnect
+        reader = Mock(detail={})
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        def read(_):
+            playing = model.call_count >= 3 and self.phone.act.call_count == 1
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        reader.read.side_effect = read
+        reader.played.return_value = False
+        actions = [tool("tap", 500, 300), tool("finish"), tool("wait"), tool("stop")]
+        with patch("drapo.vision_agent.recover", side_effect=actions) as model, self.assertRaises(NavigationIncomplete):
+            await self.run_stream(limit=8, act=self.advance, reader=reader, reopen=reopen)
+        self.assertEqual([call.kwargs["phase"] for call in model.call_args_list],
+                         ["event_run", "event_run", "results", "results"])
+        self.memory.learn.assert_called_once()
+        self.assertEqual(self.memory.learn.call_args.args[2:4], ("tap", "battle"))
+        self.assertEqual(self.events[-1]["completed"], 0)
+
+    async def test_auto_play_credits_entry_and_results_separately_at_victory(self):
+        finish_round = Event()
+        actions = iter([tool("tap", 500, 300), tool("finish"), tool("tap", 500, 600), tool("victory")])
+        def recover(*args, **kwargs):
+            self.memory.learn.assert_not_called()
+            if kwargs["phase"] == "results":
+                finish_round.set()
+            return next(actions)
+
+        with patch("drapo.vision_agent.recover", side_effect=recover):
+            self.assertEqual(await self.run_stream(runs=2, act=self.advance, finish_round=finish_round), 1)
+        self.assertEqual([(c.kwargs["points"], c.args[3]) for c in self.memory.learn.call_args_list],
+                         [((500, 300), "battle"), ((500, 600), "menu")])
+        self.assertEqual([e["victory"] for e in self.events if "victory" in e], [1])
+        self.assertEqual(self.events[-2]["stopped"], "finish_round")
 
     async def test_cancel_under_input_lock_and_lost_ack_do_not_learn(self):
         stop = Event()
@@ -139,9 +207,7 @@ class PlayMenus(SimpleTestCase):
             return self
 
         self.get = disconnect
-        with (patch("drapo.vision_agent.recover", side_effect=recover) as model,
-              patch("portal.vmos_route.MenuSession", side_effect=lambda: MenuSession(clock=lambda: self.now)),
-              self.assertRaises(NavigationIncomplete)):
+        with patch("drapo.vision_agent.recover", side_effect=recover) as model, self.assertRaises(NavigationIncomplete):
             await self.run_stream(reopen=reconnect, idle=1)
         self.assertEqual(model.call_count, 3)
         self.phone.act.assert_called_once()
@@ -157,7 +223,7 @@ class PlayMenus(SimpleTestCase):
         reader.read.side_effect = read
         reader.played.return_value = False
         self.route.outcome = Mock(side_effect=AssertionError("local clear check"))
-        answers = [tool("tap", 500, 300), tool("tap", 300, 300), tool("finish")] * 2
+        answers = [tool("tap", 500, 300), tool("tap", 300, 300), tool("victory")] * 2
         with patch("drapo.vision_agent.recover", side_effect=answers) as model:
             self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8, idle=1), 2)
         self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results", "results"] * 2)

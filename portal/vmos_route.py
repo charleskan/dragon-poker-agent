@@ -78,22 +78,23 @@ class V08Route(CloudRoute):
                     "Wait during combat, animations, loading or uncertainty. The combat engine plays cards. "
                     "On defeat or a conflicting login, stop. Never revive, spend, replay or start another battle. "
                     "On victory, including earned rewards even without a CLEAR banner, advance through results. "
-                    "Only finish once victory is established and you are back at the lobby or dungeon menu.")
+                    "Call victory only after this battle is won and you are back at the lobby or dungeon menu.")
             phase, key = "results", "results"
         else:
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
             goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
                     f"Budget at most {quest.stp} STP. Main deck group {deck or 'unchanged'}, "
                     f"SP equipment group {sp or 'unchanged'}. Set requested groups on departure. "
-                    "Navigate from the current screen. Use tap for the level and for departure. "
+                    "Mark gestures shared when they apply to all players regardless of deck and SP. "
                     "Wait during loading. Stop if unavailable or over budget. "
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
-            key = f"loadout:{deck}:{sp}" if deck or sp else "event_run"
+            key = f"loadout:{deck}:{sp}"
         # Exclude legacy gestures rewarded solely for a pixel change.
         key += ":goal-v2"
         session = self.menu_session
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
+                            shared_key=None if in_battle else "event_run:shared-v1",
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
                             memory=self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":

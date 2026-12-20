@@ -67,16 +67,44 @@ class VisionAgentTests(TestCase):
             schema = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
             self.assertNotIn("response_format", body)
             self.assertEqual(body["tool_choice"], "required")
-            self.assertEqual(set(schema), {"screenshot", "wait", "stop", "finish", "tap", "swipe", "back"})
+            completion = "victory" if phase == "results" else "finish"
+            self.assertEqual(set(schema), {"screenshot", "wait", "stop", completion, "tap", "swipe", "back"})
             self.assertEqual(schema["tap"]["required"], ["x", "y"])
             self.assertEqual(schema["swipe"]["required"], ["x1", "y1", "x2", "y2"])
-            self.assertEqual(schema["back"]["properties"], {})
+            self.assertEqual(schema["back"]["required"], [])
+            gestures = {name for name, params in schema.items() if "shared" in params["properties"]}
+            self.assertEqual(gestures, {"tap", "swipe", "back"} if phase == "event_run" else set())
             self.assertEqual(schema["wait"]["required"], ["ms"])
         self.send.reset_mock()
         for frames in ([], self.history()*2, self.history()[::-1]):
             with self.assertRaises(VisionError):
                 self.recover(tool("back"), frames=frames)
         self.send.assert_not_called()
+
+    def test_only_results_can_report_victory_and_generic_finish_is_unavailable(self):
+        self.assertEqual(self.recover(tool("victory"), phase="results").choice, "victory")
+        system = json.loads(self.send.call_args.args[0].body)["messages"][0]["content"]
+        self.assertIn("call victory", system)
+        self.assertNotIn("finish", system)
+        for phase, action in (("results", "finish"), ("event_run", "victory"), ("events", "victory")):
+            with self.subTest(phase=phase), self.assertRaises(VisionError) as caught:
+                self.recover(tool(action), phase=phase)
+            self.assertEqual(caught.exception.reason, "tool_forbidden")
+
+    def test_only_event_run_gestures_can_opt_in_to_sharing(self):
+        for name, coords in (("tap", dict(x=50, y=70)), ("swipe", dict(x1=0, y1=500, x2=950, y2=50)), ("back", {})):
+            local = self.recover(tool(name, **coords), phase="event_run")
+            shared = self.recover(tool(name, shared=True, **coords), phase="event_run")
+            self.assertFalse(local.shared)
+            self.assertTrue(shared.shared)
+            self.assertEqual(local.gesture(), shared.gesture())
+        for phase, call in (("event_run", tool("tap", shared=True, x=100)),
+                            ("event_run", tool("back", shared=1)),
+                            ("event_run", tool("wait", shared=True, ms=1000)),
+                            ("results", tool("back", shared=True))):
+            with self.subTest(phase=phase, call=call), self.assertRaises(VisionError) as caught:
+                self.recover(call, phase=phase)
+            self.assertEqual(caught.exception.reason, "tool_args")
 
     def test_agent_catalogue_and_departure_tools_are_scoped_to_the_task(self):
         event = dict(title="New ✨ Festival", until=None, levels=[dict(name="EX", stp=110, access="open")])

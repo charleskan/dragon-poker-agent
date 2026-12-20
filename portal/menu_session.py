@@ -49,6 +49,7 @@ class Step:
     landmark: str | None = None
     points: tuple = ()
     replay: tuple | None = None
+    screen: bytes | None = None
 
 
 def _landmarks(rows):
@@ -121,7 +122,6 @@ class MenuSession:
         self.before = None
         self.completed = []
         self.last_input = None
-        self.paused_until = None
         self.retry = False
         self.landmark = None
         self.landmarks = {}
@@ -148,7 +148,7 @@ class MenuSession:
         return remaining
 
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
-             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None):
+             screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None, shared_key=None):
         """Observe the current task frame. Only memory uses text to locate a previous tap."""
         from .visual_memory import menu_vector, similar
 
@@ -166,45 +166,43 @@ class MenuSession:
             self._local("rescan", "rejected", "duplicate")
             return WAIT
         safe = menu_image(image)
-        if self.paused_until and self.clock() < self.paused_until:
-            return WAIT
-        self.paused_until = None
-        self.vector = menu_vector(safe)
-        failed = False
-        previous_action = self.pending.action if self.pending else last_action
-
-        def revisited(step):
-            return step.vector == self.vector or similar(step.vector, self.vector)
-
-        if self.pending and self.before and (same_menu(self.before.image, safe) or revisited(self.pending)):
-            self._local(self.pending.action, "rejected", "no_progress")
-            if self.review_source != "model" and not self.frames:
-                self.frames.observe(safe, seq, at)
-                return WAIT
-            if self.memory is not None:
-                self.memory.failed_step(self.pending, "no_progress")
-            failed = True
-            self.pending = None
-            self.review_source = "model"
-        elif self.pending and self.completed and any(self.vector):
-            # Returning to a previous screen erases the detour from the learned path.
-            for i, step in enumerate(self.completed):
-                if revisited(step):
-                    if self.memory is not None:
-                        for detour in [*self.completed[i:], self.pending]:
-                            self.memory.failed_step(detour, "loop")
-                    failed = True
-                    del self.completed[i:]
-                    self.pending = None
-                    self.review_source = "model"
-                    break
-        if self.frames and self.wait_until and at < self.wait_until and same_menu(self.frames[-1].image, safe):
+        if (self.frames and self.wait_until and self.clock() < self.wait_until
+                and same_menu(self.frames[-1].image, safe)):
             return WAIT
         self.wait_until = None
+        self.vector = menu_vector(safe)
+        revisit = False
+        previous_action = self.pending.action if self.pending else last_action
+
+        if self.pending and self.before and same_menu(self.before.image, safe):
+            # The game may still be processing this gesture. Don't replay it.
+            if not self.frames:
+                self.frames.observe(safe, seq, at)
+                return WAIT
+            revisit = True
+        elif self.pending and self.completed and any(self.vector):
+            # Similarity can suggest handing control back. Only an actual return
+            # to the same screen is evidence against the intervening gestures.
+            screen = sha256(safe).digest()
+            for i, (step, _) in enumerate(self.completed):
+                if step.screen == screen:
+                    if self.memory is not None:
+                        for detour, _ in self.completed[i:]:
+                            self.memory.failed_step(detour, "loop")
+                        self.memory.failed_step(self.pending, "loop")
+                    del self.completed[i:]
+                    self.pending = None
+                    revisit = True
+                    break
+                if similar(step.vector, self.vector):
+                    revisit = True
+        if revisit:
+            self.review_source = "model"
         self.frames.observe(safe, seq, at)
         self.goal, self.phase = goal, phase
         self.last_action = previous_action
         self.memory = memory
+        self.shared_key = shared_key
         self.key = memory_key or (phase if phase == "login" else f"{phase}:{goal}")
         self.expires_at = None
         if event:
@@ -224,7 +222,11 @@ class MenuSession:
             return self._handoff(image)
         if memory is not None:
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
-            step = None if failed else memory.recommend(self.key, self.vector, self.landmarks)
+            replay_key = self.key
+            step = None if revisit else memory.recommend(self.key, self.vector, self.landmarks)
+            if not revisit and not step and shared_key:
+                step = memory.recommend(shared_key, self.vector, self.landmarks)
+                replay_key = shared_key
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""
             if self.hint:
@@ -232,6 +234,10 @@ class MenuSession:
             if (isinstance(step, tuple)
                     and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
                 action, _, label, points, key = step
+                if self.pending and key is not None and key == self.pending.replay:
+                    # A changed view may still match the input awaiting its result.
+                    self.review_source = "model"
+                    return self._handoff(image)
                 if action == "download" and "download" in options:
                     action = "tap"
                 if action == "tap" and label in self.landmarks:
@@ -239,6 +245,7 @@ class MenuSession:
                     x, y, w, h = self.landmarks[label]
                     points = (round((x + w / 2) / .54), round((y + h / 2) / 1.2))
                 if action == "back" or action in ("tap", "swipe") and points:
+                    self.key = replay_key
                     self.replay = key
                     self.learned = RecoveryDecision(action, None, None, None, points=points)
                     return Decision("unknown", 0, 0, None)
@@ -278,21 +285,25 @@ class MenuSession:
 
     def observed(self, cue):
         """Only a destination verified by the calling task can confirm an input."""
-        step, self.pending = self.pending, None
-        if not step:
+        if not cue or cue == "unknown":
             return False
-        if step.vector is None:
+        step, self.pending = self.pending, None
+        if step and step.vector is None:
             if step.source == cue and step.action != "scroll":
                 return False
             self.memory.record(step.source, step.action, cue)
             return True
-        # Learn only paths that reached an independently observed destination.
-        path = [*self.completed, step]
-        for i, prior in enumerate(path):
+        if step:
+            self.completed.append((step, None))
+        if not self.completed:
+            return False
+        for prior, after in self.completed:
             if self.memory is not None:
+                if prior.replay is not None:
+                    self.memory.replayed(verified=True)
                 self.memory.learn(prior.source, prior.vector, prior.action, cue,
                                   expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
-                                  after=path[i + 1].vector if i + 1 < len(path) else None)
+                                  after=after)
             self._local(prior.action, "verified")
         self.completed.clear()
         self.before = None
@@ -318,12 +329,12 @@ class MenuSession:
             return WAIT
         self.retry = False
         self.misses = 0
-        if decision.choice == "finish":
+        if decision.choice in ("finish", "victory"):
             self.review_source = None
             self.discard_frames()
             return decision
         if decision.choice in ("wait", "screenshot"):
-            self.paused_until = min(self.until, self.clock() + getattr(decision, "ms", 0) / 1000)
+            self.wait_until = min(self.until, self.clock() + getattr(decision, "ms", 0) / 1000)
             return WAIT
         return decision
 
@@ -375,6 +386,10 @@ class MenuSession:
         return action
 
     def acknowledge(self, decision):
+        if self.replay is not None:
+            self.memory.replayed()
+        elif self.shared_key and getattr(decision, "shared", False):
+            self.key = self.shared_key
         self._local(decision.choice, "acknowledged")
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None)
 
@@ -385,11 +400,19 @@ class MenuSession:
             self.last_input = {k: round(v * 1000 / (540 if k.startswith("x") else 1200))
                                if k in ("x", "y", "x2", "y2") else v for k, v in gesture.items()}
         if self.pending and self.pending.vector is not None:
-            self.completed.append(self.pending)
+            # A replacement input on the unchanged screen supersedes the old
+            # attempt. Waiting or taking a screenshot alone does not.
+            if same_menu(self.before.image, self.frames[-1].image):
+                self._local(self.pending.action, "rejected", "no_progress")
+                if self.memory is not None:
+                    self.memory.failed_step(self.pending, "no_progress")
+            else:
+                self.completed.append((self.pending, self.vector))
         self.before = self.frames[-1]
         if self.phase == "events":
             self.discard_frames()
             return
         points = tuple(self.last_input[k] for k in ("x", "y", "x2", "y2") if gesture and k in self.last_input)
-        self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay)
+        self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
+                            sha256(self.before.image).digest())
         self.discard_frames()

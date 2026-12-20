@@ -81,6 +81,9 @@ class MenuMemoryTests(TestCase):
         session.review_source = "model"
         session.acknowledge(RecoveryDecision("tap", None, None, None, points=(200, 500)))
         self.observe(session, self.memory, self.screen, 2)
+        self.assertFalse(self.memory.changes)
+        self.observe(session, self.memory, self.screen, 3)
+        session.acknowledge(RecoveryDecision("tap", None, None, None, points=(600, 500)))
         self.memory.flush()
         row = self.t.transitions.get()
         self.assertEqual((row.successor, row.failure_count, row.success_count), ("no_progress", 1, 0))
@@ -94,13 +97,18 @@ class MenuMemoryTests(TestCase):
             memory = Memory(self.t, {})
             session = MenuSession(clock=lambda: 5.)
             self.observe(session, memory, self.screen, 1)
+            self.assertEqual(memory.counts["replayed"], 0)
             session.acknowledge(session.review())
+            self.assertEqual(memory.counts["replayed"], 1)
             self.observe(session, memory, self.screen, 2)
             self.observe(session, memory, self.screen, 3)
-            with patch("drapo.vision_agent.recover", return_value=Decision("wait", 1, 0, None)) as model:
-                session.review()
+            self.assertFalse(memory.changes)
+            replacement = RecoveryDecision("tap", None, None, None, points=(600, 400))
+            with patch("drapo.vision_agent.recover", return_value=replacement) as model:
+                session.acknowledge(session.review())
                 model.assert_called_once()
             memory.flush()
+            self.assertEqual(memory.counts["replay_success"], 0)
             self.assertEqual(self.t.transitions.get().failure_count, failure)
         self.assertIsNone(Memory(self.t, {}).recommend(goal, self.screen))
 
@@ -297,3 +305,50 @@ class MenuMemoryTests(TestCase):
         memory.flush()
         self.assertIsNone(Memory(other, {}, quest).recommend("loadout:1:2", self.screen))
         self.assertEqual(Memory(self.t, {}, quest).recommend("loadout:1:2", self.screen)[3], (123, 456))
+
+    def test_stage_gesture_shared_but_loadout_stays_private(self):
+        from .vmos_route import V08Route
+
+        other = Tenant.objects.create(name="B", signature=b"other", provider="vmos", handover=self.t.handover)
+        quest = Quest("festival", "魔法祭", "魔法祭", 1, 12, "初級", timezone.now()+timedelta(days=1))
+
+        def route_for(tenant, deck, sp, target=quest):
+            route = V08Route(Memory(tenant, {}, target), None, target)
+            route.menu_session.clock = lambda: 6.
+            route.loadout = dict(deckGroup=deck, spGroup=sp)
+            return route
+
+        def read(route, image, seq):
+            frame = SimpleNamespace(image=image, number=seq, captured=seq)
+            return route.request(frame, False, 30)()
+
+        stage = RecoveryDecision("tap", None, None, None, points=(300, 500), shared=True)
+        group = RecoveryDecision("tap", None, None, None, points=(800, 200))
+        first = route_for(self.t, 3, 2)
+        with patch("drapo.vision_agent.recover", side_effect=[stage, group]):
+            for i, screen in enumerate((self.screen, self.modal), 1):
+                first.menu_session.acknowledge(read(first, screen, i))
+        first.menu_session.observed("battle")
+        first.memory.flush()
+        self.assertEqual(self.t.transitions.filter(scope__startswith="g:").count(), 1)
+
+        with patch("drapo.vision_agent.recover", return_value=replace(group, choice="stop")) as model:
+            for tenant, deck, sp in ((other, 3, 2), (other, 1, 4), (self.t, 3, 4)):
+                new = route_for(tenant, deck, sp)
+                self.assertEqual(read(new, self.screen, 1).points, stage.points)
+                self.assertEqual(read(new, self.modal, 2).choice, "stop")
+            self.assertEqual(read(route_for(self.t, 3, 2), self.modal, 1).points, group.points)
+            harder = route_for(other, 3, 2, replace(quest, difficulty="上級"))
+            self.assertEqual(read(harder, self.screen, 1).choice, "stop")
+            self.assertEqual(model.call_count, 4)
+
+    def test_results_reusable_after_source_event_expires(self):
+        until = timezone.now() + timedelta(hours=1)
+        quest = Quest("festival", "魔法祭", "魔法祭", 1, 12, "初級", until)
+        source = Memory(self.t, {}, quest)
+        source.learn("results:goal-v2", self.screen, "tap", "menu", points=(300, 500))
+        source.flush()
+        self.assertIsNone(self.t.transitions.get().expires_at)
+        with patch("portal.visual_memory.timezone.now", return_value=until):
+            fresh = Memory(self.t, {}, replace(quest, jp="別", until=None))
+            self.assertEqual(fresh.recommend("results:goal-v2", self.screen)[3], (300, 500))

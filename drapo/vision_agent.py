@@ -8,12 +8,17 @@ MODEL = "google/gemini-4-neon"
 GESTURES = {"tap": ("x", "y"), "swipe": ("x1", "y1", "x2", "y2"), "back": ()}
 
 
+def completion_tool(phase):
+    return "victory" if phase == "results" else "finish"
+
+
 @dataclass(frozen=True)
 class RecoveryDecision(Decision):
     """A single menu tool call. Coordinates are normalized to the whole frame."""
     points: tuple[int, ...] = ()
     ms: int = 0
     event: dict | None = None
+    shared: bool = False
 
     def gesture(self):
         """Translate tool arguments to the same viewport as a Jev gesture."""

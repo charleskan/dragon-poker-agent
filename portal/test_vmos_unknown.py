@@ -153,6 +153,18 @@ class MenuRecovery(SimpleTestCase):
             self.assertEqual(self.agent.call_args.kwargs["phase"], phase)
             self.assertEqual(len(self.agent.call_args.args), 1)
 
+    def test_results_uses_a_distinct_victory_report(self):
+        from .screen_log import sanitize_decision
+
+        self.agent.return_value = RecoveryDecision("victory", None, None, None)
+        self.assertEqual(self.ask("results").choice, "victory")
+        entry = sanitize_decision(self.log.decision.call_args.kwargs)
+        self.assertEqual((entry["action"], entry["outcome"]), ("victory", "proposed"))
+        self.assertEqual(self.ask("event_run").choice, "rescan")
+        self.agent.return_value = RecoveryDecision("finish", None, None, None)
+        self.assertEqual(self.ask("results").choice, "rescan")
+        self.assertEqual(self.ask("event_run").choice, "finish")
+
     def test_no_agent_control_from_unmasked_frame(self):
         self.image[65, 80] = 255
         self.assertEqual(self.ask().choice, "stop")
