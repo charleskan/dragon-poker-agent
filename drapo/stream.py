@@ -417,6 +417,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         return frame,board if can_play else None,marker,page
 
     try:
+        if navigating:
+            event(device=phone.name, round_start=1)
         while time.monotonic()<deadline and not stop.is_set():
             if finished():
                 event(device=phone.name,stopped='finish_round',results=runs.finished)
@@ -721,6 +723,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if decision.choice == 'finish' and not in_round:
                     # Keep entry gestures separate until a hand or an auto-play win confirms them.
                     entry_session = session
+                    event(device=phone.name, entered_battle=True)
                     learning.menu_session = MenuSession(clock=session.clock)
                 elif decision.choice == 'victory' and in_round:
                     if entry_session is not None:
@@ -738,6 +741,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         event(device=phone.name, stopped='run_limit' if runs.finished >= runs.limit
                               else 'finish_round', results=runs.finished)
                         break
+                    event(device=phone.name, round_start=runs.finished + 1)
                 elif decision.choice in ('tap', 'swipe', 'back'):
                     verify_menu_input()
                     seq = await guarded_input(phone, menu_step.action(decision), frame,

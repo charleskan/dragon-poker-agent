@@ -565,8 +565,7 @@ function historyPage(){
   const g=current(),rows=g.history.filter(j=>showLog(j)&&(store.logFilter==='all'||j.action===store.logFilter))
   const tabs={all:'全部',run:'刷關',sync:'同步',link:'引繼',events:'活動',preview:'試跑'}
   if(isAdmin())tabs.refresh='裝置'
-  const diagnostics=isAdmin()?button('recoveries','Agent 紀錄','book'):''
-  return `${header('執行紀錄','最近 40 次操作',diagnostics+button('reload','重新整理','refresh'))}
+  return `${header('執行紀錄','最近 40 次操作',button('reload','重新整理','refresh'))}
     <section class="panel">${segment('log-filter',tabs,store.logFilter)}${logTable(rows)}</section>`
 }
 function logDetail(j){
@@ -576,7 +575,6 @@ function logDetail(j){
   popup(logTitle(j),`<div class="facts">${logResult(j,partial)}<span>${date(j.started,true)}</span><span>${duration(j.seconds)}</span></div>
     ${logId(j.job)}
     ${message&&(partial||['error','incomplete'].includes(j.result))?hint(message,'warn'):message?`<p>${e(message)}</p>`:''}
-    ${isAdmin()?routeInfo(j):''}
     ${j.action==='run'?`<div class="facts"><span>完成 ${number(j.done)} / ${number(j.count)} 輪</span><span>確認出牌 ${number(j.verified)} / ${number(j.sent)} 手</span>
       <span>${e(strategyLabel(j.sp))}</span></div>`:''}
     ${finance?`<p class="fine">共用餘額變化 US$ ${(j.balanceChangeCents/100).toFixed(2)}，可能包含其他裝置或延後結算。</p>`:''}
@@ -645,7 +643,6 @@ function livePanel(j){
       <div class="panel screen-panel">${canViewScreen(g)?liveScreenPanel():''}</div>
       <section class="panel progress-log">${cardHead('即時進度',badge(g.character,'blue'))}
         <div id="log-body">${eventStream(j,7)}</div>
-        ${isAdmin()?`<div id="diagnostics">${routeInfo(j)}</div>`:''}
       </section>
     </div>
   </div>`
@@ -674,5 +671,4 @@ function patchLive(before,j){
   if(!before||before.phase!==j.phase||JSON.stringify(before.events)!==JSON.stringify(j.events)){
     $('#log-body').innerHTML=eventStream(j,7)
   }
-  if(isAdmin()&&$('#diagnostics'))$('#diagnostics').innerHTML=routeInfo(j)
 }

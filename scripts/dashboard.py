@@ -315,7 +315,14 @@ class Panel:
         if self.log:
             print(json.dumps(dict(data,utc=utc()),ensure_ascii=False),file=self.log,flush=True)
         d=self.current
-        if 'page' in data:
+        if 'round_start' in data:
+            offset=getattr(self,'round_offset',0)
+            self.round_label=f"第 {offset+data['round_start']} / {offset+d['count']} 輪"
+            self.update(self.round_label+' · 正在選擇關卡',phase='navigate')
+        elif getattr(self,'round_label',None) and (data.get('entered_battle') or data.get('page')=='depart'):
+            if d['phase']!='battle':
+                self.update(self.round_label+' · 戰鬥中',phase='battle')
+        elif 'page' in data:
             name=data['page']
             if name=='depart':
                 phase='battle'
@@ -328,10 +335,12 @@ class Panel:
             self.update(f"核對體力 {data['stamina']}/{data['capacity']} STP")
         elif 'victory' in data:
             d['victories']=data['victory']
-            self.update('已確認通關，等待結算',phase='results',tone='good')
+            if not getattr(self,'round_label',None):
+                self.update('已確認通關，等待結算',phase='results',tone='good')
         elif 'returned' in data:
             d['done']=data['results']
-            self.update('已回到選單，完成第 '+str(d['done'])+' 輪',phase='returned',tone='good')
+            line=self.round_label+' · 已通關並完成結算' if getattr(self,'round_label',None) else '已回到選單，完成第 '+str(d['done'])+' 輪'
+            self.update(line,phase='returned',tone='good')
         elif 'pick' in data and data.get('sent'):
             d['sent']+=1
             d['hand']=data['hand']

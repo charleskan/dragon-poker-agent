@@ -17,7 +17,7 @@ _OPERATIONS = re.compile(
     r"扣[費款]|收費|充值|增值|費用|餘額|購買|\$|USD|按量|租用|租期|租金|續租|付款|訂單|"
     r"備份|還原|裝機|儲值|(?:日|港)圓|Play 商店|\.run\.app|https?://|vmos-[0-9a-f]+|"
     r"Jev|Open\s*Router|Gemini|Codex|Agent|Android|OpenCV|Poker\s*Engine|OCR|API|HTTP|"
-    r"判讀|模型|本機|本地選單|視覺記憶|記憶命中|截圖|擷取畫面|畫面擷取|畫面分類|"
+    r"判讀|模型|本機|本地選單|視覺記憶|記憶(?:命中|候選)|截圖|擷取畫面|畫面擷取|畫面分類|"
     r"重讀畫面|送出畫面|傳送此畫面|選單(?:核對)?結果不一致",
     re.IGNORECASE,
 )

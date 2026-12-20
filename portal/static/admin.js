@@ -1,13 +1,14 @@
 'use strict'
 // Loaded only for authenticated administrators. Server permissions are authoritative.
 const adminPhases={boot:'啟動手機',rent:'核對 VMOS 日租',restore:'還原 VMOS 備份',provision:'建立 Clousd 手機',play:'設定 Google Play',shutdown:'關機中',off:'已結束連線'}
+groups.diagnostics=['任務診斷','book']
 groups.incidents=['未知畫面','eye']
 function adminPage(){
-  const tabs=['tenants','users','audit']
+  const tabs=['tenants','users','audit','diagnostics']
   if(store.cloud)tabs.push('incidents')
   const subnav=`<nav class="management" aria-label="管理員選單">${tabs.map(menuItem).join('')}</nav>`
   if(!store.admin)return subnav+emptyRow('正在載入管理資料…')
-  return subnav+({tenants,users,audit,incidents})[store.tab]()
+  return subnav+({tenants,users,audit,incidents,diagnostics})[store.tab]()
 }
 function adminBinding(g){
   if(g.reserved){
@@ -105,6 +106,18 @@ function phoneStatus(t){
   if(t.linked&&t.provider==='adb')return badge(powers[state]||'自管裝置',state==='ready'?'mint':'')
   const busy=['busy','running','starting'].includes(state)
   return `<span class="power ${busy?'online':state==='unknown'&&t.linked?'warn':''}" title="${t.linked?'上次核對 '+date(t.phone.time,true):'沒有連接手機'}"><i></i>${t.linked?'手機'+(powers[state]||'待核對'):'未綁定手機'}</span>`
+}
+function diagnostics(){
+  const g=current()
+  const tools=(store.games.length>1||!g?button('switch','選擇角色','switch'):'')+
+    (g?button('recoveries','Agent 紀錄','book')+button('reload','重新整理','refresh'):'')
+  const heading=header('任務診斷',g?g.character+' · 目前任務及最近 40 筆紀錄':'請先選擇角色',tools)
+  if(!g)return heading
+  const rows=[g.active,...g.history].filter(j=>j&&(j.routes||j.route))
+  return heading+`<div class="stack">${rows.map(j=>`<section class="panel">
+    ${cardHead(logTitle(j),j.active?workBadge(j):logResult(j))}
+    <p class="fine">${date(j.started,true)}</p>${logId(j.job)}${routeInfo(j)}
+  </section>`).join('')||emptyRow('尚無任務診斷資料')}</div>`
 }
 function routeInfo(j){
   const r=j.route

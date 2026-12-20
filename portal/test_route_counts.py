@@ -14,6 +14,27 @@ from .visual_memory import Memory, embedding, scope_for
 
 @override_settings(CLOUD=True, LOCAL=False)
 class RouteCounts(TestCase):
+    def test_round_progress_survives_handoff_without_duplicate_battle_events(self):
+        runner = Runner(Tenant.objects.create(name="progress", provider="vmos"), "run")
+        runner.round_offset = 1
+
+        def play(*_):
+            runner.report(round_start=1)
+            runner.report(entered_battle=True)
+            runner.report(page="depart", started=1)
+            runner.report(victory=1)
+            runner.report(returned="menu", results=1)
+            runner.report(round_start=2)
+            self.assertEqual(runner.current["done"], 1)
+            self.assertEqual(runner.current["phase"], "navigate")
+            return "stopped", "已停止"
+
+        with patch.object(runner, "live", side_effect=play):
+            runner.work("run", "grass", 2, "off")
+        self.assertEqual([row["text"] for row in runner.history[0]["events"] if row["text"].startswith("第 ")],
+                         ["第 2 / 3 輪 · 正在選擇關卡", "第 2 / 3 輪 · 戰鬥中", "第 2 / 3 輪 · 已通關並完成結算",
+                          "第 3 / 3 輪 · 正在選擇關卡"])
+
     def test_menu_veto_after_classification(self):
         self.check_veto("vision")
 

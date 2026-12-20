@@ -386,15 +386,15 @@ class MenuSession:
         return action
 
     def acknowledge(self, decision):
-        if self.replay is not None:
-            self.memory.replayed()
-        elif self.shared_key and getattr(decision, "shared", False):
+        if self.replay is None and self.shared_key and getattr(decision, "shared", False):
             self.key = self.shared_key
         self._local(decision.choice, "acknowledged")
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None)
 
     def expect(self, action, gesture=None):
         """Called only after the device accepted the input."""
+        if self.replay is not None:
+            self.memory.replayed()
         self.last_input = action
         if gesture:
             self.last_input = {k: round(v * 1000 / (540 if k.startswith("x") else 1200))

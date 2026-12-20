@@ -143,8 +143,6 @@ def job_info(job, admin):
         "hand",
         "field",
         "rank",
-        "route",
-        "routes",
         "recovery",
         "target",
         "installNeeded",
@@ -155,7 +153,7 @@ def job_info(job, admin):
         "scanPartial",
     )
     if admin:
-        keys += ("balanceChangeCents", "scanStage", "activityCount", "tierCount")
+        keys += ("route", "routes", "balanceChangeCents", "scanStage", "activityCount", "tierCount")
     data = {k: job.detail[k] for k in keys if k in job.detail}
     if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
         q = CATALOGUE[data["id"]]
@@ -737,6 +735,7 @@ def persist(job, runner, kind, detail, device, profile):
 
 def execute(job, runner, choice):
     close_old_connections()
+    runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
     runner.loadout = {k: job.detail[k] for k in ("deckGroup", "spGroup") if k in job.detail}
 
     def play():
@@ -744,7 +743,7 @@ def execute(job, runner, choice):
             runner.work(
                 "preview" if job.action == "preview" else "run",
                 choice["id"],
-                choice["count"] - (job.detail.get("done", 0) if job.options.get("pool") else 0),
+                choice["count"] - runner.round_offset,
                 choice["sp"],
             )
         except Exception:

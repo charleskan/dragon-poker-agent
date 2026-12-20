@@ -17,7 +17,7 @@ const submit=p=>p.locator('form:visible button[type=submit]').first().click()
 const closed=p=>p.waitForSelector('dialog',{state:'hidden'})
 const read=(p,selector)=>p.locator(selector).first().innerText()
 const tab=async(p,name)=>{
-  if(['users','audit','incidents'].includes(name)&&!await p.locator('.management').count())await tab(p,'tenants')
+  if(['users','audit','incidents','diagnostics'].includes(name)&&!await p.locator('.management').count())await tab(p,'tenants')
   await p.locator('.navitem[data-tab="'+name+'"]:visible').first().click()
   await p.waitForSelector('.page.'+name)
 }
@@ -295,7 +295,19 @@ async function noIncidentAccess(page,image){
   }
 }
 async function screenIncidents(owner,player,viewer,id){
-  const summary=await owner.evaluate(()=>routeInfo({routes:{jev:2,vision:1,memory:3,replayed:2,replay_success:1}}))
+  await tab(owner,'diagnostics')
+  await owner.locator('.page.diagnostics h1').waitFor()
+  const summary=await owner.evaluate(()=>{
+    const g=store.g
+    const j={routes:{jev:2,vision:1,memory:3,replayed:2,replay_success:1},action:'run',job:'test',active:true,
+      phase:'battle',target:'Test',count:3,done:1,started:new Date().toISOString(),events:[{text:'第 2 / 3 輪 · 戰鬥中',t:1}]}
+    try{
+      store.g={...g,character:'Test',active:j,history:[]}
+      const html=livePanel(j)
+      if(html.includes('Gemini')||html.includes('記憶候選')||!html.includes('第 2 / 3 輪'))throw Error('live progress')
+      return diagnostics()
+    }finally{store.g=g}
+  })
   for(const label of ['Jev 選單 2 次','Gemini 1 次','記憶候選 3 次 · 執行 2 次 · 成功 1 次'])assert.ok(summary.includes(label))
   const viewport=owner.viewportSize(),images=[]
   const trace=r=>{if(r.url().startsWith(base+incidentPath+'/image'))images.push(r.url())}
@@ -358,7 +370,10 @@ async function screenIncidents(owner,player,viewer,id){
   await owner.getByText('第 1 頁').waitFor()
   assert.deepEqual(images,[base+item.image])
   owner.off('request',trace)
-  for(const page of [player,viewer])await noIncidentAccess(page,item.image)
+  for(const page of [player,viewer]){
+    assert.equal(await page.locator('[data-tab=diagnostics]').count(),0)
+    await noIncidentAccess(page,item.image)
+  }
   await owner.setViewportSize(viewport)
   await tab(owner,'tenants')
   console.log('Admin unknown screens, totals, job filter, pagination, on-demand mobile JPEG and player denial passed.')
@@ -1150,6 +1165,7 @@ async function main(){
     if(mode==='local'){
       await noMasterAccess(owner)
       await noIncidentAccess(owner,incidentPath+'/image?id=1')
+      assert.equal(await owner.locator('[data-tab=diagnostics]').count(),1)
       await click(owner,'new-game')
       await owner.fill('#dialog-form [name=name]','Test account')
       await owner.fill('#dialog-form [name=character]','Test hero')

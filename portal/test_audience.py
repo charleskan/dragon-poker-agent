@@ -58,6 +58,12 @@ class PlayerMessages(TestCase):
                     self.assertNotIn(private, error.json()["error"])
                     self.assertEqual(self.admin.get("/api/games").json()["error"], private)
 
+    def test_round_log_excludes_route_counters(self):
+        progress = dict(text="第 2 / 3 輪 · 戰鬥中", t=10)
+        detail = dict(action="run", count=3, done=1, phase="battle", routes=dict(replayed=5),
+                      route=dict(handler="battle"), events=[progress, dict(text="記憶候選 5 次")])
+        self.assertEqual(player_job(detail), dict(action="run", count=3, done=1, phase="battle", events=[progress]))
+
     def test_old_scan_uses_warning_timeline_but_zero_tiers_alone_is_a_complete_scan(self):
         data = dict(action="events", result="success", message="已掃描 2 個活動，核對到 0 個難度。")
         self.assertIs(player_job(data)["scanPartial"], False)

@@ -22,7 +22,7 @@ const store={u:null,mcpEndpoint:'',csrf:'',games:[],g:null,billing:null,admin:nu
 let serial=0,sessionId=0,toastTimer,adminScript,loadingAdmin,stream,disconnected=false,launching=null
 let pending=null,elapsedTimer,modalBusy=false,reconnectTimer,reconnectCount=0,changingAccount=false
 const isAdmin=()=>store.u?.role==='admin'
-const isSystem=(tab=store.tab)=>['tenants','users','audit','incidents'].includes(tab)
+const isSystem=(tab=store.tab)=>['tenants','users','audit','incidents','diagnostics'].includes(tab)
 const current=()=>store.g
 const profile=(k)=>current()?.profile?.[k]
 const value=k=>profile(k)?.value
@@ -59,7 +59,7 @@ function updateNotice(){
 function cleanText(value,fallback=''){
   if(!value)return fallback
   if(isAdmin())return String(value)
-  return /vm[o0]s|clou[sd]|adb|Google|worker|android|gemini|jev|open\s*router|opencv|poker engine|記憶命中|視覺記憶|模型|判讀|費用|餘額|日租|租用|供應商|收費|扣費|計費|扣款|雲端|手機|裝置|電源|開機|關機|US\$|租戶/i.test(value)?fallback:String(value)
+  return /vm[o0]s|clou[sd]|adb|Google|worker|android|gemini|jev|open\s*router|opencv|poker engine|記憶(?:命中|候選)|視覺記憶|模型|判讀|費用|餘額|日租|租用|供應商|收費|扣費|計費|扣款|雲端|手機|裝置|電源|開機|關機|US\$|租戶/i.test(value)?fallback:String(value)
 }
 function showToast(msg,fail=false){
   clearTimeout(toastTimer)
@@ -450,7 +450,8 @@ async function applySnapshot(data,source){
       if(modal.open)dismiss()
       setDetail(g,{keep:true})
       render()
-    }else if(access||changed||watchChanged)patchLive(access?null:before,j)
+    }else if(store.tab==='diagnostics'&&changed)render()
+    else if(access||changed||watchChanged)patchLive(access?null:before,j)
     if(canTransfer(g,j.job)&&pending&&!pending.inflight)deliver(pending).catch(message)
   }
   if(listOpen)tenantSwitcher()
@@ -986,7 +987,7 @@ async function handle(b){
     case 'view-game':return navigate(store.cloud?'farm':'overview',d.id)
     case 'view-deck':return navigate('deck',d.id)
     case 'view-task':return navigate('farm',d.id)
-    case 'select-game':return navigate(isSystem()||store.tab==='accounts'?'farm':store.tab,d.id)
+    case 'select-game':return navigate(store.tab==='diagnostics'?'diagnostics':isSystem()||store.tab==='accounts'?'farm':store.tab,d.id)
     case 'account':return account()
     case 'new-account':return newAccount()
     case 'automate':

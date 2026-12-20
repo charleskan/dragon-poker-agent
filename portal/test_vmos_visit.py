@@ -344,9 +344,12 @@ class VisitTests(TestCase):
         self.v.advance()
         self.assertEqual([tap for _, tap in self.inputs[2:]], [dict(op="tap", x=720, y=1274)] * 2)
         self.assertEqual(fresh.counts["memory"], 2)
+        self.assertEqual(fresh.counts["replayed"], 2)
         jev.assert_called_once()
         self.assertEqual(len(calls), 3)
         self.assertFalse(fresh.changes)  # No role confirmation in this second run.
+        self.v.menu_session.observed("home")
+        self.assertEqual(fresh.counts["replay_success"], 2)
 
     def test_fallback_cannot_bypass_download_policy_or_infer_home(self):
         for kind in ("home", "transfer", "stop", "download"):
