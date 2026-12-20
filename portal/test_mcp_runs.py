@@ -73,7 +73,9 @@ class TestRunTransport(TransactionTestCase):
         job.save()
         self.grant.refresh_from_db()
         self.assertEqual(self.grant.job_ids, [summary["job_id"]])
-        self.assertEqual(self.call("get_job_log", job_id=summary["job_id"])["worker_version"], "a"*64)
+        log = self.call("get_job_log", job_id=summary["job_id"])
+        self.assertEqual(log["worker_version"], "a"*64)
+        self.assertEqual(log["remaining_rounds"], 0)
         other = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
         self.call("get_job_log", error=True, job_id=str(other.pk))
         with patch.object(jobs, "stop_test_run", return_value=Job.objects.get(pk=summary["job_id"])) as stop:

@@ -210,9 +210,10 @@ def _grant_jobs(grant):
 
 def _jobs(request, job_id):
     if request.app.state.test:
-        return _grant_jobs(_grant(request)).filter(pk=job_id)
+        grant = _grant(request)
+        return _grant_jobs(grant).filter(pk=job_id), grant
     tenants = visible(_admin(request)).filter(enabled=True).exclude(pk__in=pending_removals().values("pk"))
-    return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
+    return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk")), None
 
 
 def _start(grant, stage_id, nonce):
@@ -315,7 +316,8 @@ def tools(*, test=False):
     @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
     def job_log(request: Request, job_id: UUID):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
-        10 recent decisions per incident. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
+        10 recent decisions plus earlier retained model calls per incident.
+        Test logs include remaining rounds after reservations. Menu frame_ids and frame_ages_ms are ordered oldest to newest.
         usage_total counts reported Gemini prompt tokens and images (repeated frame IDs include resends).
         Navigation share excludes waits and results. Battle share measures observed time without a model call.
         Graph hit rate uses predictions as denominator. Result replay share excludes waits and
@@ -325,11 +327,14 @@ def tools(*, test=False):
         Null messages were withheld. Use has_image to find retained images."""
         close_old_connections()
         try:
-            jobs = _jobs(request, job_id)
+            jobs, grant = _jobs(request, job_id)
             job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
-            return {**_log(job), **_history(jobs)}
+            log = {**_log(job), **_history(jobs)}
+            if grant:
+                log["remaining_rounds"] = grant.max_rounds - grant.used_rounds
+            return log
         finally:
             close_old_connections()
 
@@ -339,7 +344,8 @@ def tools(*, test=False):
         The image may include the player name and status bar."""
         close_old_connections()
         try:
-            rows = _incidents(_jobs(request, job_id)).filter(_has_image(), pk=incident_id)
+            jobs, _ = _jobs(request, job_id)
+            rows = _incidents(jobs).filter(_has_image(), pk=incident_id)
             raw = rows.values_list("screenshot", flat=True).first()
             if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
                 raise HTTPException(404, "No retained image")
