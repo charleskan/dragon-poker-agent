@@ -486,7 +486,11 @@ async function copyLogId(p,expected){
 async function scanFeedback(p,game){
   // Simulate completed scans using the real snapshot listener and the detail response it reads.
   const url='/api/games/'+game,detail=(await call(p,url))[1],viewport=p.viewportSize()
-  const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',locked:[4]}],keys:[]}
+  const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',until:null,locked:[4],levels:[]}],keys:[],
+    observations:[{title:'活動 A',until:null,levels:[
+      {name:'初級',access:'open',stp:10},{name:'上級',access:'open',stp:null},
+      {name:'鬼級',access:'locked',stp:30},{name:'竜級',access:null,stp:40}
+    ]}]}
   const retained='掃描活動時未能確認難度，保留上次活動紀錄。'
   const check=async(result,message,started,extra={})=>{
     const job={action:'events',job:randomUUID(),result,message,started,updated:'2026-01-01T12:02:00Z',seconds:1,...extra}
@@ -510,6 +514,12 @@ async function scanFeedback(p,game){
   const start='2026-01-01T12:00:00Z'
   await check('success','已掃描 1 個活動，核對到 0 個難度。',start,{scanPartial:false})
   assert.match(await read(p,'.plan'),/掃描完成，目前未有可刷的活動難度/)
+  const levels=await p.locator('.event-list .mission .fine').allTextContents()
+  assert.ok(levels.includes('初級 · 時限未確認 · 10 STP'))
+  assert.ok(levels.includes('上級 · 時限未確認 · STP 待確認'))
+  assert.ok(levels.includes('鬼級 · 未解鎖 · 時限未確認 · 30 STP'))
+  assert.ok(levels.includes('竜級 · 解鎖狀態待確認 · 時限未確認 · 40 STP'))
+  assert.equal(await p.locator('.event-list [data-act=stage]').count(),0)
   const partial='已讀取活動，另有 1 個難度需要重新掃描。'
   await check('success',partial,start,{scanPartial:true})
   assert.match(await read(p,'.plan'),/部分完成/)

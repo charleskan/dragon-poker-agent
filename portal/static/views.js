@@ -178,16 +178,28 @@ function stageRow(q){
     <span class="stage-price">${ico('energy',16)}${number(q.stp)} <small>STP</small></span>
     <i>${ico('check',15)}</i></button>`
 }
+function observedLevel(level,until){
+  const details=[level.name]
+  if(level.access!=='open')details.push(level.access==='locked'?'未解鎖':'解鎖狀態待確認')
+  if(!until)details.push('時限未確認')
+  details.push(level.stp?number(level.stp)+' STP':'STP 待確認')
+  return `<p class="fine">${details.map(x=>e(x)).join(' · ')}</p>`
+}
 function stageGrid(){
   const g=current(),event=store.filter==='event'
   const quests=g.catalogue.filter(q=>!!q.event===event)
   if(!event)return `<div class="normal-list">${quests.map(stageRow).join('')||emptyRow('暫無可選關卡')}</div>`
   const lists=new Map()
-  const key=(name,at)=>name+'@'+at
+  const key=(name,at)=>name+'@'+(at||'')
   const scan=g.activities||{}
   for(const row of scan.rows||[]){
     const k=key(row.title,row.until)
     if(!lists.has(k))lists.set(k,{...row,items:[]})
+  }
+  for(const report of scan.observations||[]){
+    const k=key(report.title,report.until)
+    if(!lists.has(k))lists.set(k,{title:report.title,until:report.until,items:[]})
+    lists.get(k).observed=report.levels
   }
   for(const q of quests){
     const k=key(q.jp,q.until)
@@ -200,15 +212,14 @@ function stageGrid(){
     ${g.canOperate&&g.linked?button('events','掃描活動','refresh','text-btn',taskAttrs(g)):''}</div>
     <div class="event-list">${rows.map(row=>{
       const done=ended(row),ok=row.items.some(q=>!q.unlock&&!ended(q))
-      const report=scan.observations?.find(x=>x.title===row.title&&x.until===row.until)
       const shared=q=>usesVmos(g)&&!scan.keys?.includes(q.id)
       const tag=done?'已截止':ok?row.items.every(shared)?'共用活動':'開放中':'待核對'
       return `<article class="mission">
         <div class="mission-head">${emblem()}<div class="col"><h3>${e(row.title)}</h3><small>${row.until?date(row.until)+' 截止':'時限未確認'}</small></div>${badge(tag,ok?'mint':done?'':'amber')}</div>
         ${row.items.length?`<div class="difficulties">${row.items.map(q=>`<button type="button" class="difficulty" data-act="stage" data-id="${e(q.id)}" aria-pressed="${store.choice.id===q.id}" ${dis(q.unlock||done||ended(q))}>
           <b>${e(q.level)}</b>${shared(q)?'<small>解鎖狀態待確認</small>':''}<small>${q.unlock?ico('lock',14)+'尚未解鎖':ico('energy',14)+number(q.stp)+' STP'}</small></button>`).join('')}</div>`:''}
-        ${(report?.levels||[]).filter(t=>t.access!=='open'||!t.stp).map(t=>
-          `<p class="fine">${e(t.name)} · ${t.access==='locked'?'未解鎖':'待確認'}${t.stp?' · '+number(t.stp)+' STP':''}</p>`).join('')}
+        ${(row.observed||[]).filter(t=>!row.items.some(q=>q.level===t.name&&!shared(q)))
+          .map(t=>observedLevel(t,row.until)).join('')}
         ${row.locked?.length?`<div class="gates">${ico('lock',14)}<span>未解鎖</span>${row.locked.map(n=>`<span>★ ${number(n)}</span>`).join('')}</div>`:''}
         ${!ok&&!done?'<p class="fine">尚未確認可用難度，請稍後重新掃描。</p>':''}
       </article>`

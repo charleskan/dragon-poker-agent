@@ -107,7 +107,7 @@ class VisionAgentTests(TestCase):
             self.assertEqual(caught.exception.reason, "tool_args")
 
     def test_grounded_tap_annotations_are_optional_and_never_change_the_input(self):
-        for phase in ("event_run", "results"):
+        for phase in ("events", "event_run", "results"):
             tap = self.recover(tool("tap", x=150, y=300, state="List", target="$difficulty",
                                     intent="choose level", target_box=[100, 200, 300, 400]), phase=phase)
             self.assertEqual((tap.state, tap.intent, tap.target), ("List", "choose level", "$difficulty"))
@@ -125,6 +125,9 @@ class VisionAgentTests(TestCase):
 
     def test_agent_catalogue_and_departure_tools_are_scoped_to_the_task(self):
         event = dict(title="New ✨ Festival", until=None, levels=[dict(name="EX", stp=110, access="open")])
+        partial = tool("record_event", title=event["title"], levels=[dict(name="EX")])
+        self.assertEqual(self.recover(partial, phase="events").event,
+                         dict(title=event["title"], until=None, levels=[dict(name="EX", stp=None, access="unknown")]))
         report = tool("record_event", **event)
         self.assertEqual(self.recover(report, phase="events").event, event)
         self.assertEqual(self.recover(tool("tap", x=550, y=812), phase="event_run").points, (550, 812))
@@ -389,6 +392,13 @@ class VisionAgentTests(TestCase):
             decide(None, {"download"})
         self.assertFalse(caught.exception.called)
         self.send.assert_not_called()
+
+    def test_exploration_distinguishes_rate_limits_from_request_rejections(self):
+        for status, reason in ((403, "blocked"), (408, "timeout"), (429, "unavailable"), (503, "unavailable")):
+            self.response.status_code = status
+            with self.assertRaises(VisionError) as caught:
+                self.recover(tool("wait", ms=1000), phase="events")
+            self.assertEqual(caught.exception.reason, reason)
 
     def test_late_success_is_discarded_without_replay(self):
         with patch("drapo.openrouter_agent.monotonic", side_effect=[12., 20.]), self.assertRaises(VisionError) as caught:

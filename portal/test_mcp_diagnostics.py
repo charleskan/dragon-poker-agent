@@ -109,6 +109,16 @@ class MCPDiagnostics(TransactionTestCase):
         decision, = data["incidents"][0]["decisions"]
         self.assertEqual((decision["action"], decision["reason"]), ("stop", "invalid"))
 
+    def test_scan_counts_distinguish_observed_and_runnable_levels(self):
+        message = "已同步角色首頁。已記錄 6 個活動、13 個難度，其中 0 個可刷。未完成活動探索。"
+        self.job.detail.update(message=message, tierCount=13, runnableTierCount=0,
+                               events=[dict(text="已記錄 6 個活動、13 個難度。")])
+        self.job.save()
+        data = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(data["message"], message)
+        self.assertEqual(data["events"][0]["text"], "已記錄 6 個活動、13 個難度。")
+        self.assertEqual((data["tierCount"], data["runnableTierCount"]), (13, 0))
+
     def test_scan_diagnostics_keep_safe_warning_and_classified_incident(self):
         warning = "未能核對活動詳情或地下城入口。模型與本地選單核對結果不一致，沒有送出操作。未能確認已返回角色首頁。"
         message = "已同步角色首頁。看到 2 個活動，核對到 1 個難度。" + warning

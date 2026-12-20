@@ -153,7 +153,8 @@ def job_info(job, admin):
         "scanPartial",
     )
     if admin:
-        keys += ("usage", "route", "routes", "balanceChangeCents", "scanStage", "activityCount", "tierCount")
+        keys += ("usage", "route", "routes", "balanceChangeCents", "scanStage", "activityCount", "tierCount",
+                 "runnableTierCount")
     data = {k: job.detail[k] for k in keys if k in job.detail}
     if job.action in ("run", "preview") and "target" not in data and data.get("id") in CATALOGUE:
         q = CATALOGUE[data["id"]]
@@ -414,8 +415,14 @@ class Runner(Panel):
         stage = getattr(visit, "scan_stage", None)
         if isinstance(stage, str):
             scan = visit.activities or {}
-            self.current.update(scanStage=stage, scanPartial=bool(visit.scan_error),
-                                activityCount=len(scan.get("rows", ())), tierCount=len(scan.get("keys", ())))
+            tiers = len(scan.get("keys", ()))
+            partial = bool(visit.scan_error)
+            if self.tenant.provider == "vmos" and "observations" in scan:
+                self.current["runnableTierCount"] = tiers
+                tiers = sum(len(e["levels"]) for e in scan["observations"])
+                partial = partial or stage != "done"
+            self.current.update(scanStage=stage, scanPartial=partial,
+                                activityCount=len(scan.get("rows", ())), tierCount=tiers)
 
     def _failure(self, reason):
         log = getattr(self, "screen_log", None)
@@ -576,7 +583,10 @@ class Runner(Panel):
                     note += "，部分裝備未能讀取，請重新同步"
                 elif self.action != "events":
                     note += "、主卡組和 SP 裝備"
-                if self.activities:
+                if self.activities and "runnableTierCount" in self.current:
+                    note += ("。已記錄 {activityCount} 個活動、{tierCount} 個難度，其中 "
+                             "{runnableTierCount} 個可刷。").format(**self.current)
+                elif self.activities:
                     note += f"。看到 {len(self.activities['rows'])} 個活動，核對到 {len(self.activities['keys'])} 個難度。"
                 else:
                     note += "。保留上次活動紀錄。"

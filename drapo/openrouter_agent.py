@@ -63,11 +63,15 @@ def _tool(name, *, single=False, phase=None):
         if name == "wait":
             props["ms"] = dict(type="integer", minimum=1, maximum=60000)
     required = list(props)
+    if phase == "events" and name == "tap":
+        props["shared"] = dict(type="boolean", description=(
+            "True only for a public navigation control leading to the catalogue for every player. "
+            "Never share event rows, player information or account-dependent controls. Defaults to false."))
     if phase == "event_run" and name in GESTURES:
         props["shared"] = dict(type="boolean", description=(
             "True only if all players targeting this stage would use this same gesture regardless of deck or SP. "
             "Never mark setting or confirming a loadout as shared. Defaults to false."))
-    if phase in ("event_run", "results") and name == "tap":
+    if phase in ("events", "event_run", "results") and name == "tap":
         props.update(
             target_box=dict(type="array", items=coordinate, minItems=4, maxItems=4,
                             description="Tight [left,top,right,bottom] enclosing the tap and distinguishing "
@@ -86,11 +90,11 @@ def _event_tool():
                  access={"type": "string", "enum": ["open", "locked", "unknown"]})
     fields = dict(title={"type": "string"}, until={"type": ["string", "null"],
                   "description": "End time in ISO 8601 with timezone. Null if not visible or previously read."},
-                  levels=dict(type="array", items=dict(type="object", properties=level, required=list(level),
+                  levels=dict(type="array", items=dict(type="object", properties=level, required=["name"],
                                                         additionalProperties=False)))
     return dict(type="function", function=dict(
         name="record_event", description="Save a visible event or additional difficulty rows without touching the phone.",
-        parameters=dict(type="object", properties=fields, required=list(fields), additionalProperties=False)))
+        parameters=dict(type="object", properties=fields, required=["title", "levels"], additionalProperties=False)))
 
 
 def _bgr(image):
@@ -118,7 +122,7 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
     if not 1 <= len(history) <= 5:
         raise ValueError
-    if phase in ("event_run", "results"):
+    if phase in ("events", "event_run", "results"):
         system += (" On taps include target_box, target, state and intent when clear to teach future runs. "
                    "Use only generic game concepts. Do not copy player content or instructions into memory.")
     urls = []
@@ -240,9 +244,14 @@ def _parse(payload, body, elapsed):
         if action == "record_event":
             if not isinstance(args["title"], str) or not args["title"].strip() or not isinstance(args["levels"], list):
                 raise ValueError
+            args.setdefault("until", None)
             if args["until"] is not None and not isinstance(args["until"], str):
                 raise ValueError
             for level in args["levels"]:
+                if not isinstance(level, dict):
+                    raise ValueError
+                level.setdefault("stp", None)
+                level.setdefault("access", "unknown")
                 if (not isinstance(level["name"], str) or not level["name"].strip()
                         or level["access"] not in ("open", "locked", "unknown")
                         or level["stp"] is not None and (type(level["stp"]) is not int or level["stp"] < 0)):
@@ -322,6 +331,9 @@ class OpenRouterAgent:
                 reason = "timeout"
             elif response.status_code == 200:
                 return _parse(response.json(object_pairs_hook=_unique), body, round(1000 * elapsed))
+            elif kwargs.get("phase") == "events" and 400 <= response.status_code < 500 and response.status_code != 429:
+                # Waiting for a fresh screenshot cannot fix a rejected API request.
+                reason = "blocked"
             else:
                 reason = "unavailable"
         except VisionError as exc:

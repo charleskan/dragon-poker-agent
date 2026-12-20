@@ -65,10 +65,12 @@ SCAN_WARNING = (
     r"(?:未能確認已返回角色首頁。|已返回角色首頁。)?"
 )
 PROGRESS_LINE = re.compile(
+    r"已記錄 [0-9]+ 個活動、[0-9]+ 個難度。|正在探索活動和難度|未完成活動探索。|活動掃描已達工作時限。|"
     r"(?:已回到選單，完成第 |已完成 )[0-9]{1,5} 輪|已讀取 [0-9]{1,3} 個活動。|核對體力 [0-9]{1,4}/[0-9]{1,4} STP|"
     r"(?:已綁定角色，)?(?:已同步角色首頁|未能讀取首頁數值，保留上次角色資料)(?:、主卡組和 SP 裝備|，部分裝備未能讀取，請重新同步)?"
-    r"。(?:看到 [0-9]{1,3} 個活動，核對到 [0-9]{1,3} 個難度。|保留上次活動紀錄。)"
-    rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。)?|"
+    r"。(?:已記錄 [0-9]+ 個活動、[0-9]+ 個難度，其中 [0-9]+ 個可刷。|"
+    r"看到 [0-9]{1,3} 個活動，核對到 [0-9]{1,3} 個難度。|保留上次活動紀錄。)"
+    rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。|未完成活動探索。|活動掃描已達工作時限。)?|"
     rf"(?:{SCAN_WARNING}|未能完整核對活動，保留已確認的項目。)(?:保留上次活動紀錄。)?"
 )
 
@@ -102,7 +104,7 @@ def _summary(job):
 def _log(job):
     data = job.detail if type(job.detail) is dict else {}
     result = dict(**_summary(job), created=job.created, message=_label(data.get("message")),
-                  **_counts(data, ("seconds", "sent", "verified", "victories", "activityCount", "tierCount")))
+                  **_counts(data, ("seconds", "sent", "verified", "victories", "activityCount", "tierCount", "runnableTierCount")))
     # Missing fields on earlier scans mean unknown, never zero or complete.
     if type(data.get("scanPartial")) is bool:
         result["scanPartial"] = data["scanPartial"]

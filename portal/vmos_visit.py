@@ -17,7 +17,7 @@ from .game import read_rows, stamp
 from .jev_menu import point, read_menu
 from .menu_session import MenuSession, WAIT, device_action
 from .menus import UnsafeMenu
-from .models import Job
+from .models import Job, Tenant
 from .transfer_screen import Page, UNKNOWN, rectangles
 from .vmos_panels import BUTTONS, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, readings
@@ -474,6 +474,27 @@ class VmosVisit(CloudVisit):
             if self.scan_error:
                 self.update(self.scan_error, tone="warn")
         return 1
+
+    @property
+    def prior_activities(self):
+        prior = self.runner.tenant.activities
+        return prior if isinstance(prior, dict) and prior.get("build") == self.memory.version else {}
+
+    def checkpoint_scan(self):
+        """Commit before requesting another frame, even if this worker never finishes."""
+        runner = self.runner
+        with transaction.atomic():
+            # Match the tenant-before-job lock order in jobs.persist.
+            tenant = Tenant.objects.select_for_update().only("handover").get(pk=runner.tenant.pk)
+            if tenant.removing or not Job.objects.select_for_update().filter(
+                pk=runner.job_id, tenant=tenant, execution=runner.execution, active=True, action="events"
+            ).exists():
+                raise Unrecognized("活動掃描工作已失效。")
+            # The running device lease depends on the tenant revision until job completion.
+            tenant.activities = self.activities
+            tenant.save(update_fields=["activities"])
+        runner.tenant.activities = self.activities
+        runner._visit_result(self)
 
     def scan(self):
         from .vmos_scan import scan

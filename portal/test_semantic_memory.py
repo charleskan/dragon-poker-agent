@@ -95,3 +95,60 @@ class SemanticMemory(TestCase):
                     read(other, menu("GROUP"))
                 self.assertEqual(model.call_count, 3)
         self.assertFalse(Knowledge.objects.filter(transition__scope__startswith="g:").exists())
+
+    def test_exploration_reuses_public_route_but_rereads_the_catalogue(self):
+        from .menu_session import MenuSession
+
+        session = MenuSession(clock=lambda: 10.)
+        memory = Memory(self.a, {}, self.quest)
+        first = replace(self.tap, state="lobby", intent="browse", target="MENU")
+        second = replace(self.tap, state="selection", intent="open", target="SPECIAL")
+        report = RecoveryDecision("record_event", None, None, None)
+
+        def observe(label, seq):
+            session.read(menu(label), seq=seq, at=seq, memory=memory, phase="events",
+                         goal=f"Scan at {seq}", options={})
+            return session.review()
+
+        with patch("drapo.vision_agent.recover", side_effect=[first, second, report]) as model:
+            session.acknowledge(observe("MENU", 1))
+            session.acknowledge(observe("SPECIAL", 2))
+            observe("NEW", 3)
+            self.assertTrue(session.observed("event_list"))
+            self.assertEqual(model.call_count, 3)
+        memory.flush()
+        self.assertTrue(Knowledge.objects.filter(subject="lobby", object="selection").exists())
+        memory = Memory(self.b, {})
+        session.reset()
+        with patch("drapo.vision_agent.recover", return_value=report) as model:
+            decision = observe("MENU", 1)
+            moved = session.ground(decision, menu("MENU", 500), seq=2, at=2)
+            self.assertEqual(moved["y"], 600)
+            self.assertIsNone(session.ground(decision, menu("CHANGED"), seq=2, at=2))
+            observe("MENU", 3)
+            model.assert_called_once()
+            model.reset_mock()
+            session.reset()
+            for seq, label in enumerate(("MENU", "SPECIAL"), 1):
+                decision = observe(label, seq)
+                self.assertEqual(decision.points, (500, 300))
+                self.assertTrue(session.ground(decision, menu(label), seq=seq+1, at=seq+1))
+                session.acknowledge(decision)
+            model.assert_not_called()
+            observe("NEW", 3)
+            session.observed("event_list")
+            observe("MENU", 4)
+            self.assertEqual(model.call_count, 2)
+
+    def test_exploration_never_replays_parameters_or_unlabelled_gestures(self):
+        from .targets import describe
+
+        image = menu("ROW")
+        for target in ("$difficulty", "$event", "$deck", "$sp", ""):
+            memory = Memory(self.a, {})
+            edge = describe(replace(self.tap, target=target), image)
+            memory.learn("events", image, "tap", "event_list", points=self.tap.points, edge=edge)
+            self.assertIsNone(memory.recommend("events", image, screen=image))
+        memory.learn("events", image, "swipe", "event_list", points=(500, 700, 500, 200))
+        memory.learn("events", image, "tap", "event_list", points=(100, 200))
+        self.assertIsNone(memory.recommend("events", image, screen=image))

@@ -66,13 +66,13 @@ def vmos_quests(tenant):
     seen = {(q.jp, q.until.isoformat(), q.difficulty) for q in local}
     if own.get("build") == version:
         seen.update((event["title"], event["until"], level["name"])
-                    for event in own["observations"] for level in event["levels"])
+                    for event in own.get("observations", ()) for level in event["levels"])
     reports = Tenant.objects.filter(provider="vmos", enabled=True, activities__build=version).exclude(
         pk=tenant.pk).order_by("-activities__at").values_list("activities__public", flat=True)
     for report in reports:
         for q in event_quests(report):
             key = (q.jp, q.until.isoformat(), q.difficulty)
-            if key not in seen and not q.expired():
+            if key not in seen and (q.jp, None, q.difficulty) not in seen and not q.expired():
                 seen.add(key)
                 yield q
 
