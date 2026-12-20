@@ -48,7 +48,7 @@ def _public_content(image):
     return safe
 
 
-def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
+def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, memory_miss=None):
     """One turn of the device agent. Only MenuSession may start or resume control."""
     frames = tuple(history)
     if not frames or not all(_masked(f.image) for f in frames):
@@ -82,6 +82,8 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout):
         called, outcome = exc.called, "failed"
         diagnostics = exc.diagnostics
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
+    if memory_miss:
+        diagnostics = dict(diagnostics or {}, memory_miss=memory_miss)
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames,
                     phase=phase, diagnostics=diagnostics)
     if phase == "login" and (reason == "blocked" or reason == "unavailable" and not called):

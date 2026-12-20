@@ -74,6 +74,8 @@ def sanitize_decision(record):
                  confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
                  elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
                  timestamp=when, called=record.get("called") is True)
+    if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous"):
+        entry["memory_miss"] = record["memory_miss"]
     if entry["outcome"] == "failed":
         entry.update(details(record.get("http_status"), record.get("provider_code"), record.get("provider_message")))
     # Keep IDs and relative ages paired and ordered exactly as sent to the model.
@@ -260,13 +262,13 @@ class ScreenLog:
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
                  frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
-                 http_status=None, provider_code=None, provider_message=None):
+                 http_status=None, provider_code=None, provider_message=None, memory_miss=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
                                        span_ms=span_ms, input_tokens=input_tokens, cost=cost,
                                        http_status=http_status, provider_code=provider_code, provider_message=provider_message,
-                                       timestamp=timezone.now().isoformat()))
+                                       memory_miss=memory_miss, timestamp=timezone.now().isoformat()))
         # Count each response once, even when its screenshot or incident is discarded.
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"

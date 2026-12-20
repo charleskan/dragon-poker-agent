@@ -128,3 +128,25 @@ class GraphReplay(TestCase):
             self.assertEqual(self.memory.counts["adaptive_hits"], 1)
         self.memory.hint(self.lookup(menu("ROW", 600)), None)
         self.assertEqual(self.memory.counts["adaptive_hits"], 1)
+
+    def test_different_demonstration_boxes_on_one_control_can_agree(self):
+        self.learn("list", "OPEN", "detail")
+        self.tap = replace(self.tap, target_box=(220, 235, 790, 370))
+        self.learn("list", "OPEN", "detail", x=530)
+        self.memory.flush()
+        self.memory.refresh()
+        view = menu("OPEN", 550)
+        step = self.lookup(view)
+        self.assertIsNotNone(step)
+        self.assertIn(step[3], {(500, 550), (530, 550)})
+        prediction = self.memory.predict(self.goal, dict(object="list"))
+        self.assertEqual(self.memory.match_prediction(prediction, view), step)
+
+    def test_matching_names_on_different_controls_still_conflict(self):
+        for label in ("ALPHA", "BETA"):
+            image = menu(label)
+            tap = replace(self.tap, state="list", target="choose")
+            edge = dict(describe(tap, image), object="detail", duration_ms=800)
+            self.memory.learn(self.goal, image, "tap", "battle", points=tap.points, edge=edge)
+        self.assertIsNone(self.lookup(np.maximum(menu("ALPHA", 450), menu("BETA", 700))))
+        self.assertEqual(self.memory.last_miss, "ambiguous")

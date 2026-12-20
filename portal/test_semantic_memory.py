@@ -214,6 +214,12 @@ class SemanticMemory(TestCase):
             self.assertNotIn("graph_hits", counts)
             view = menu("ROW", 700)
             self.assertTrue(session.predict(view))
+            # Reconnect invalidates pixel coordinates, not the preceding action.
+            session.discard_frames()
+            self.assertIsNone(session.predicted)
+            self.assertTrue(session.predictions)
+            self.assertFalse(session.predict(menu("OTHER")))
+            self.assertTrue(session.predict(view))
             with patch.object(route.memory, "recommend", side_effect=AssertionError("duplicate lookup")):
                 tap = read(route, view, 2)
             self.assertEqual(tap.points, (500, 700))

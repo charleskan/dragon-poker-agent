@@ -29,7 +29,13 @@ class NavigationFeedback(SimpleTestCase):
             self.memory.last_miss = "target_missing" if scope.startswith("loadout") else "no_memory"
         self.memory.recommend.side_effect = miss
         self.see(self.a, 1)
-        self.session.recovery()
+        from .screen_log import sanitize_decision
+        log = self.session.log = Mock()
+        with patch("drapo.vision_agent.recover", return_value=self.tap):
+            self.session.recovery()()
+        entry = sanitize_decision(log.decision.call_args.kwargs)
+        self.assertEqual(entry["memory_miss"], "target_missing")
+        self.assertNotIn("memory_miss", sanitize_decision({"memory_miss": "private"}))
         self.memory.nav_miss.assert_called_once_with("target_missing")
 
     def test_shared_hit_after_private_miss_and_passive_wait_are_not_misses(self):

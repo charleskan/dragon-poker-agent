@@ -20,7 +20,7 @@ from drapo.registration import Unrecognized
 from drapo.vision_agent import GESTURES
 from .game_memory import hints_enabled, stage_key
 from .models import Knowledge, Tenant, VisualTransition
-from .targets import binding, digest, match_target
+from .targets import binding, demonstrated_variation, digest, match_target, same_control
 from .vmos_observer import _ACTIONS
 
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
@@ -425,7 +425,7 @@ class Memory:
             matches = local or matches
             # Several taps inside one uniquely located label are demonstrations of one target.
             if (len({point for point, _ in matches.values()}) > 1
-                    and len({(self.edges[k]["template"], self.edges[k]["target"]) for k in matches}) > 1):
+                    and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
                 return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
             point, reason = matches[best]
@@ -558,6 +558,18 @@ class Memory:
             if edge:
                 if goal.startswith("event_run:") and self.quest and action == "tap":
                     edge.update(example=digest(self.quest.jp), bound=binding(edge["target"], self.quest))
+                if action == "tap" and edge.get("template") and edge.get("target") and not goal.startswith("events:"):
+                    # New model demonstrations can teach a target even when its replay missed.
+                    now = timezone.now()
+                    previous = self.by_subject.get(edge.get("subject"), ())
+                    for prior in sorted(previous, key=lambda k: self.history[k].verified, reverse=True):
+                        old = self.edges[prior]
+                        if (prior[0] == scope and old.get("template") and old["target"] == edge["target"]
+                                and self._active_edge(goal, prior, now)):
+                            delta = demonstrated_variation(edge, old)
+                            if delta:
+                                edge["variation"] = delta
+                                break
                 self._store_edge(key, edge)
             for prior in keys:
                 if action != "wait" and not points and prior[2] == action and self._result(prior) != self._result(key):

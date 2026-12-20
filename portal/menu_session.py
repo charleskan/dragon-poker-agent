@@ -136,6 +136,7 @@ class MenuSession:
         self.catalogue_screen = None
         self.stale_screen = None
         self.pending = None
+        self.predictions = {}
         self.before = None
         self.completed = []
         self.last_input = None
@@ -150,7 +151,6 @@ class MenuSession:
     def discard_frames(self, *, preserve_wait=False):
         """A transient capture failure does not undo an acknowledged input."""
         self.frames.clear()
-        self.predictions = {}
         self.predicted = None
         self.replay_variation = None
         self.wait_until = self.battle_wait = None
@@ -338,7 +338,7 @@ class MenuSession:
                     if step:
                         replay_key = scope
                         break
-                    if phase == "event_run":
+                    if phase in ("event_run", "results"):
                         misses.append(memory.last_miss)
                 if misses and not step:
                     # Keep the most specific evidence across private and shared lookups.
@@ -352,8 +352,6 @@ class MenuSession:
             if not step and view is not None:
                 notes = [memory.context_hint(k) for k in self.scopes]
                 self.hint = " | ".join([self.hint, *[n for n in notes if isinstance(n, str) and n]]).strip(" |")
-            if isinstance(step, tuple) and self.hint:
-                self._local("rescan", "proposed", "memory_hit")
             if (isinstance(step, tuple)
                     and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
                 action, _, label, points, key = step
@@ -495,6 +493,7 @@ class MenuSession:
             if decision.choice == "victory" and self.review_source == "local":
                 self.memory.count("result_replays")
             self.review_source = None
+            self.predictions.clear()
             self.discard_frames(preserve_wait=True)
             return decision
         if decision.choice in ("wait", "screenshot"):
@@ -522,9 +521,9 @@ class MenuSession:
             self._local(proposal.choice, "proposed", "memory_hit")
             return lambda: proposal
         self.review_source = "model"
-        if self.lookup_miss:
-            self._nav_miss(self.lookup_miss)
-            self.lookup_miss = None
+        miss, self.lookup_miss = self.lookup_miss, None
+        if miss:
+            self._nav_miss(miss)
         # A second inconclusive local read can need a motion comparison. Once
         # the agent takes over, report a stuck gesture without resending its image.
         frames = frames[-2:] if self.misses >= 2 else frames[-1:]
@@ -534,7 +533,7 @@ class MenuSession:
         if self.retry:
             goal += " The previous call was malformed. No input was sent."
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
-                       hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining)
+                       hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining, memory_miss=miss)
 
     def ground(self, decision, image, *, seq, at, rows=None):
         """Apply the requested point on the same foreground. Never move it to a named button."""
@@ -585,6 +584,7 @@ class MenuSession:
         gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
         points = locate(gray, edge)
         if not points:
+            self._local("tap", "rejected", "stale")
             self._nav_miss("stale_frame")
             return None
         self.replay_variation = variation(gray, edge, points)
@@ -646,6 +646,7 @@ class MenuSession:
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
                             sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box)
         self.discard_frames()
+        self.predictions.clear()
         if edge and self.memory is not None and self.phase in ("event_run", "results"):
             for scope in self.scopes:
                 prediction = self.memory.predict(scope, edge)

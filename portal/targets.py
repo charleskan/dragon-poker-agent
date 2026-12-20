@@ -60,12 +60,57 @@ def variation(gray, info, points):
     top = max(y-1, 96)
     strip = gray[top:min(y+h+1, 1176), x:x+w]
     y = top + cv.minMaxLoc(cv.matchTemplate(strip, crop, cv.TM_CCOEFF_NORMED))[3][1]
-    delta = cv.blur(cv.absdiff(gray[y:y+h, x:x+w], crop), (9, 9))
+    return _variation(crop, gray[y:y+h, x:x+w], info)
+
+
+def _variation(crop, sample, info):
+    delta = cv.blur(cv.absdiff(sample, crop), (9, 9))
     if info.get("variation"):
         delta = cv.addWeighted(_decode(info["variation"]), .75, delta, .25, 0)
     if not np.ptp(delta):
         return b""
     return cv.imencode(".png", delta)[1].tobytes()
+
+
+def _same_strokes(patch, detail):
+    error = cv.absdiff(_detail(patch), detail)
+    return cv.blur(error, (6, 6)).max() <= 20
+
+
+def demonstrated_variation(info, prior):
+    """Align a new confirmed crop inside an earlier demonstration by its strokes."""
+    crop, sample = _decode(info["template"]), _decode(prior["template"])
+    h, w = crop.shape
+    if h > sample.shape[0] or w > sample.shape[1]:
+        return None
+    detail = _detail(crop)
+    if crop.shape != sample.shape:
+        scores = cv.matchTemplate(_detail(sample).astype(np.float32), detail.astype(np.float32),
+                                  cv.TM_CCORR_NORMED)
+        x, y = cv.minMaxLoc(scores)[3]
+        sample = sample[y:y+h, x:x+w]
+    if _same_strokes(sample, detail):
+        return _variation(crop, sample, info)
+
+
+def same_control(matches):
+    """Different crops of one label must agree on where all demonstrated taps land."""
+    labels = {edge["target"] for edge, _ in matches}
+    if len(labels) != 1:
+        return False
+    if len({edge["template"] for edge, _ in matches}) == 1:
+        return True
+    if not all(labels):
+        return False
+    xs, ys = zip(*[point for _, point in matches])
+    for edge, (x, y) in matches:
+        h, w = _decode(edge["template"]).shape
+        dx, dy = edge["offset"]
+        left, top = x*.54 - dx*w, y*1.2 - dy*h
+        if not (left <= min(xs)*.54 and max(xs)*.54 < left+w
+                and top <= min(ys)*1.2 and max(ys)*1.2 < top+h):
+            return False
+    return True
 
 
 def locate(gray, info):
@@ -106,8 +151,7 @@ def match_target(gray, info):
             weighted = cv.matchTemplate(patch, crop, cv.TM_CCOEFF_NORMED, mask=weights)[0, 0]
             if not np.isfinite(weighted) or weighted < .94:
                 continue
-        error = cv.absdiff(_detail(patch), detail)
-        if cv.blur(error, (6, 6)).max() > 20:
+        if not _same_strokes(patch, detail):
             continue
         if match is not None:
             return None, "ambiguous"

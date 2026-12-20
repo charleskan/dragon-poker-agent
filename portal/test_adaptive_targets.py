@@ -55,3 +55,24 @@ class AdaptiveTargets(TestCase):
         self.assertEqual(step[3], (730, 675))
         memory.hint(step, None)
         self.assertEqual(memory.counts["adaptive_hits"], 1)
+
+    def test_two_confirmed_demonstrations_teach_variation_without_a_replay(self):
+        tenant = Tenant.objects.create(name="A", signature=b"A", provider="vmos",
+                                       handover={"vmos": {"installed_code": 42}})
+        memory = Memory(tenant, {})
+        for glow in (30, 0):
+            frame = self.frame(glow)
+            info = dict(describe(self.tap, frame), subject="catalogue", object="list", duration_ms=500)
+            key = memory.learn(self.goal, frame, "tap", "battle", points=self.tap.points, edge=info)
+            memory.flush()
+            memory.refresh()
+        self.assertTrue(memory.edges[key].get("variation"))
+        self.assertEqual(match_target(self.frame(75, 6)[:, :, 0], memory.edges[key]), ((730, 675), "adaptive"))
+        self.assertIsNone(match_target(self.frame(75, 6, "Stage 9")[:, :, 0], memory.edges[key])[0])
+
+    def test_other_digits_are_not_training_evidence(self):
+        from .targets import demonstrated_variation
+
+        original = describe(self.tap, self.frame(0))
+        for label in ("Stage 9", "Stage 1", "Stage 8"):
+            self.assertIsNone(demonstrated_variation(original, describe(self.tap, self.frame(30, label=label))))
