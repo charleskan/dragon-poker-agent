@@ -2,7 +2,6 @@
 
 import cv2 as cv
 
-from drapo.device import PACKAGE
 from drapo.registration import Unrecognized
 from .cloud_vision import CloudRoute
 from .game import header, record
@@ -11,7 +10,7 @@ from .menus import normalize
 from .menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
 from .sync import Snapshot
 from .vmos_hud import read_stats
-from .vmos_panels import fraction, grass_rewards, header_image, name_strip, seen
+from .vmos_panels import fraction, header_image, name_strip
 
 
 class V08Identity(Identity):
@@ -70,13 +69,16 @@ class V08Route(CloudRoute):
 
     agent_navigation = True
 
-    def request(self, frame, returning, deadline):
+    def request(self, frame, in_battle, deadline):
         """One goal covers both normal and event dungeons, including the departure popup."""
         quest = self.quest
         groups = self.loadout or {}
-        if returning:
-            goal = ("Leave the completed battle results and return to a dungeon menu or the lobby. "
-                    "Do not start another battle. Call finish once back in a menu.")
+        if in_battle:
+            goal = ("Determine whether this battle is still playing, won or lost from the screenshots. "
+                    "Wait during combat, animations, loading or uncertainty. The combat engine plays cards. "
+                    "On defeat or a conflicting login, stop. Never revive, spend, replay or start another battle. "
+                    "On victory, including earned rewards even without a CLEAR banner, advance through results. "
+                    "Only finish once victory is established and you are back at the lobby or dungeon menu.")
             phase, key = "results", "results"
         else:
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
@@ -96,18 +98,3 @@ class V08Route(CloudRoute):
                             memory=self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
             return session.recovery()
-
-    def read_outcome(self, frame):
-        # A rewards screen can outlast the transient CLEAR banner.
-        if self.reward_clear(frame):
-            return "rewards"
-        return super().read_outcome(frame)
-
-    def outcome(self, frame):
-        if frame.package == PACKAGE and seen(normalize(frame.image), "clear"):
-            return "clear"
-        return super().outcome(frame)
-
-    def reward_clear(self, frame):
-        return bool(self.quest.key == "grass" and frame.package == PACKAGE
-                    and grass_rewards(normalize(frame.image)))

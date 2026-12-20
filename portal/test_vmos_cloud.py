@@ -177,8 +177,7 @@ class Contracts(TestCase):
         snap = V08Snapshot(Mock(), verified=True)
         snap("dungeon", image)
         prior = record({}, {"level": 302, "stones": 12}, "device", "2020-01-01")
-        with patch("portal.vmos_route.seen", side_effect=AssertionError("no lobby template")), \
-                patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
+        with patch("portal.vmos_route.header", side_effect=Unrecognized("timeout")), \
                 patch("portal.vmos_route.read_stats", return_value={"stones": 0}), \
                 patch("portal.vmos_route.fraction", return_value=(855, 855)) as stp:
             profile = snap.merge(prior)

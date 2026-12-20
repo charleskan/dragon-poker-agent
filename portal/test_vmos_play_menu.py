@@ -91,11 +91,11 @@ class PlayMenus(SimpleTestCase):
     async def test_grassland_uses_same_tools_and_finishing_before_battle_cannot_credit_a_win(self):
         self.select(CATALOGUE["grass"])
         self.frame.image = np.zeros((800, 360, 3), np.uint8)
-        actions = [tool("tap", 500, 500), tool("finish")]
-        with patch("drapo.vision_agent.recover", side_effect=actions) as model:
+        actions = [tool("tap", 500, 500), tool("finish"), tool("stop")]
+        with patch("drapo.vision_agent.recover", side_effect=actions) as model, self.assertRaises(NavigationIncomplete):
             await self.run_stream()
-        self.assertEqual(model.call_count, 2)
-        self.assertIn(self.route.quest.jp, model.call_args.kwargs["goal"])
+        self.assertEqual(model.call_count, 3)
+        self.assertIn(self.route.quest.jp, model.call_args_list[0].kwargs["goal"])
         self.phone.act.assert_called_once()
         self.assertEqual(self.events[-1]["completed"], 0)
 
@@ -147,7 +147,7 @@ class PlayMenus(SimpleTestCase):
         self.phone.act.assert_called_once()
         self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=1440))
 
-    async def test_two_rounds_handoff_on_hand_and_count_after_clear_and_return(self):
+    async def test_two_rounds_without_clear_banner_or_card_confirmation(self):
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
         def read(_):
@@ -155,11 +155,40 @@ class PlayMenus(SimpleTestCase):
             reader.detail["marker"] = .92 if playing else 0
             return hand if playing else None
         reader.read.side_effect = read
-        reader.played.return_value = True
-        self.route.outcome = Mock(return_value="clear")
+        reader.played.return_value = False
+        self.route.outcome = Mock(side_effect=AssertionError("local clear check"))
         answers = [tool("tap", 500, 300), tool("tap", 300, 300), tool("finish")] * 2
         with patch("drapo.vision_agent.recover", side_effect=answers) as model:
-            self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8), 2)
+            self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8, idle=1), 2)
         self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results", "results"] * 2)
         self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe", "tap"] * 2)
         self.assertEqual([e["results"] for e in self.events if "returned" in e], [1, 2])
+
+    async def test_hand_interrupts_slow_results_tap_without_a_false_win(self):
+        started, release = Event(), Event()
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        reader = Mock(detail={})
+        reader.played.return_value = False
+
+        def read(_):
+            if started.is_set() and not release.is_set():
+                release.set()
+                reader.detail["marker"] = .92
+                return hand
+            reader.detail["marker"] = 0
+            return hand if self.number == 1 else None
+
+        def recover(*args, **kwargs):
+            self.assertEqual(kwargs["phase"], "results")
+            if started.is_set():
+                return tool("stop")
+            started.set()
+            release.wait(2)
+            return tool("tap", 500, 900)
+
+        reader.read.side_effect = read
+        with patch("drapo.vision_agent.recover", side_effect=recover), self.assertRaises(NavigationIncomplete):
+            await self.run_stream(reader=reader)
+        self.assertTrue(release.is_set())
+        self.phone.act.assert_not_called()
+        self.assertEqual(self.events[-1]["completed"], 0)

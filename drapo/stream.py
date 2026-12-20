@@ -421,7 +421,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if finished():
                 event(device=phone.name,stopped='finish_round',results=runs.finished)
                 break
-            if (not navigating or runs.in_battle) and time.monotonic()-last_progress>=args.idle:
+            if not navigating and time.monotonic()-last_progress>=args.idle:
                 fail('no_recognized_action' if runs.home_verified else 'home_unverified')
                 break
             if time.monotonic()-checked>3:
@@ -454,7 +454,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if menu_step:
                         discarded_request = menu_step.discard()
                         menu_step = None
-                    awaiting_hand = False
                     learning.reset()
                     first_miss = outcome_sample = previous_menu = None
                     if outcome_task:
@@ -483,64 +482,22 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
-            if navigating:
+            if navigating and (board or marker >= .58):
+                # The hand takes priority over an outstanding menu observation.
+                if menu_step:
+                    discarded_request = menu_step.discard()
+                    menu_step = None
                 session = learning.menu_session
-                if board and not runs.in_battle and not runs.returning:
-                    if menu_step:
-                        discarded_request = menu_step.discard()
-                        menu_step = None
+                if board and not runs.in_battle:
                     await asyncio.to_thread(session.observed, 'battle')
                     awaiting_hand = False
                     gate = Gate()
                     sp_lock_until = 0.
-                    session.progress()
                     runs.started += 1
                     runs.in_battle = owned_departure = True
-                    cards_at_departure = confirmed
-                    last_progress = time.monotonic()
                     event(device=phone.name, page='depart', started=runs.started)
-                if not runs.in_battle:
-                    if awaiting_hand or board or marker >= .58 or not window.items:
-                        continue
-                    frame.number, frame.captured = number, at
-                    if not menu_step:
-                        if discarded_request and not discarded_request.done():
-                            continue
-                        discarded_request = None
-                        await asyncio.to_thread(require_foreground, phone, screen_log)
-                        request = await asyncio.to_thread(learning.request, frame, runs.returning, deadline)
-                        if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
-                            menu_step = MenuStep(seq, request)
-                        continue
-                    if not menu_step.task.done():
-                        continue
-                    decision = session.accept(menu_step.task.result())
-                    if decision.choice == 'stop':
-                        raise NavigationIncomplete("Agent 回報無法完成目前目標。")
-                    if decision.choice == 'finish' and not runs.returning:
-                        # A hand, not the model response, starts the battle counter.
-                        awaiting_hand = True
-                    elif decision.choice == 'finish':
-                        await asyncio.to_thread(session.observed, 'menu')
-                        session.progress()
-                        runs.returning = victory = False
-                        runs.finished += 1
-                        event(device=phone.name, returned='menu', results=runs.finished)
-                        if runs.finished >= runs.limit or finished():
-                            event(device=phone.name, stopped='run_limit' if runs.finished >= runs.limit
-                                  else 'finish_round', results=runs.finished)
-                            break
-                    elif decision.choice in ('tap', 'swipe', 'back'):
-                        verify_menu_input()
-                        seq = await guarded_input(phone, menu_step.action(decision), frame,
-                                                  before_input=verify_menu_input)
-                        await asyncio.to_thread(session.acknowledge, decision)
-                        navigation_actions += 1
-                        event(device=phone.name, navigation=decision.choice, sent=True)
-                    menu_step = None
-                    window.reset(time.monotonic())
-                    gate.previous = gate.last_y = None
-                    continue
+                if runs.in_battle and session.phase:
+                    session.progress()
             # A pooled account can still be open on the owner's phone. Never
             # press a title/reconnect action to compete with a manual login.
             if getattr(args, "pool_guard", False) and page and page[0] in (
@@ -550,10 +507,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             consult_phase = None
             if screen_log is not None and not window.items:
                 first_miss = outcome_sample = previous_menu = None
-            if learning and window.items:
+            if learning and not navigating and window.items:
                 sample = window.items[-1]
                 review_rewards = False
-                if not navigating and window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
+                if window.stable(time.monotonic()) and (board or page and runs.allowed(page)):
                     learning.observed(sample.cue)
                     if screen_log is not None:
                         screen_log.known()
@@ -563,9 +520,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         outcome_task.cancel()
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
-                        if navigating and learning.outcome_label == 'rewards':
-                            learning.outcome_label = 'clear' if confirmed > cards_at_departure else None
-                        elif learning.outcome_label == 'rewards':
+                        if learning.outcome_label == 'rewards':
                             # A possible missed CLEAR only permits a results probe.
                             # The stream still checks the fresh rewards before Next.
                             review_rewards = runs.started == runs.finished + 1 and confirmed > cards_at_departure
@@ -663,7 +618,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     continue
             else:
                 unknown_at=None
-            if runs.steps and runs.in_battle and not board and not victory:
+            if not navigating and runs.steps and runs.in_battle and not board and not victory:
                 outcome=route.outcome(frame)
                 if outcome and router and router.decide(outcome).handler!='results':
                     outcome=None
@@ -677,17 +632,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         first_miss = previous_menu = consult_phase = None
                         consulted = False
                     event(device=phone.name,victory=runs.started)
-                    if navigating:
-                        runs.in_battle = False
-                        runs.returning = True
-                        pending = watching = None
-                        if live_frame is not None:
-                            try:
-                                live_frame(frame.image, at, 'results')
-                            except Exception:
-                                live_frame = None
-                        window.reset(time.monotonic())
-                        continue
             if consult_phase:
                 # Fast local outcome recognition above always has priority. The
                 # model cannot supply a button, authorize input or credit a win.
@@ -751,6 +695,60 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
             ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            if navigating and not board and marker < .58:
+                if not window.items:
+                    continue
+                session = learning.menu_session
+                frame.number, frame.captured = number, at
+                if not menu_step:
+                    if discarded_request and not discarded_request.done():
+                        continue
+                    discarded_request = None
+                    await asyncio.to_thread(require_foreground, phone, screen_log)
+                    request = await asyncio.to_thread(learning.request, frame, runs.in_battle or awaiting_hand, deadline)
+                    if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
+                        menu_step = MenuStep(seq, request)
+                    continue
+                if not menu_step.task.done():
+                    continue
+                decision = session.accept(menu_step.task.result())
+                if decision.choice == 'stop':
+                    raise NavigationIncomplete("Agent 回報無法完成目前目標。")
+                if decision.choice == 'finish' and not (runs.in_battle or awaiting_hand):
+                    # Entry is not a win. Keep observing even if auto-play skips our hand.
+                    awaiting_hand = True
+                    session.progress()
+                elif decision.choice == 'finish':
+                    if awaiting_hand:
+                        runs.started += 1
+                        awaiting_hand = False
+                    await asyncio.to_thread(session.observed, 'menu')
+                    session.progress()
+                    event(device=phone.name, victory=runs.started)
+                    runs.in_battle = owned_departure = False
+                    pending = watching = None
+                    runs.finished += 1
+                    event(device=phone.name, returned='menu', results=runs.finished)
+                    if runs.finished >= runs.limit or finished():
+                        event(device=phone.name, stopped='run_limit' if runs.finished >= runs.limit
+                              else 'finish_round', results=runs.finished)
+                        break
+                elif decision.choice in ('tap', 'swipe', 'back'):
+                    verify_menu_input()
+                    seq = await guarded_input(phone, menu_step.action(decision), frame,
+                                              before_input=verify_menu_input)
+                    await asyncio.to_thread(session.acknowledge, decision)
+                    if runs.in_battle and live_frame is not None:
+                        try:
+                            live_frame(frame.image, at, 'results')
+                        except Exception:
+                            live_frame = None
+                    navigation_actions += 1
+                    event(device=phone.name, navigation=decision.choice, sent=True)
+                menu_step = None
+                window.reset(time.monotonic())
+                gate.previous = gate.last_y = None
+                continue
             if assist:
                 eligible=(runs.steps and runs.home_verified and runs.started and runs.in_battle
                           and not victory and not runs.returning and not pending and not watching
