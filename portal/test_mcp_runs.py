@@ -1,0 +1,94 @@
+"""Exercise the real stateless test endpoint, substituting only the device dispatcher."""
+from contextlib import nullcontext
+from datetime import timedelta
+from hashlib import sha256
+import json
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from fastapi.testclient import TestClient
+
+from . import api, jobs
+from .models import Job, MCPTestGrant
+from .tests import FAST, STRONG, fixtures, send
+
+ORIGIN = "https://testserver"
+
+
+@override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)
+class TestRunTransport(TransactionTestCase):
+    def setUp(self):
+        fixtures(self)
+        self.owner.set_password(STRONG)
+        self.owner.save()
+        self.admin.force_login(self.owner)
+        self.token = "drapo_test_" + "a"*86
+        self.grant = MCPTestGrant.objects.create(
+            user=self.owner, tenant=self.t, digest=sha256(self.token.encode()).hexdigest(),
+            auth_hash=self.owner.get_session_auth_hash(), stage_ids=["grass", "stage2"],
+            rounds=3, max_rounds=3, expires=timezone.now()+timedelta(hours=1))
+        self.web = self.enterContext(TestClient(api.create_app(), base_url=ORIGIN))
+        self.web.headers.update({"Origin": ORIGIN, "Accept": "application/json, text/event-stream"})
+
+    def rpc(self, path="/mcp/test", token=None, name=None, **arguments):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        if name:
+            body.update(method="tools/call", params={"name": name, "arguments": arguments})
+        return self.web.post(path, headers={"Authorization": "Bearer " + (token or self.token)}, json=body)
+
+    def call(self, name, error=False, **arguments):
+        with self.assertLogs("fastapi_mcp.server", "ERROR") if error else nullcontext():
+            result = self.rpc(name=name, **arguments).json()["result"]
+        self.assertEqual(result.get("isError", False), error, result)
+        if not error:
+            return json.loads(result["content"][0]["text"])
+
+    def test_separate_permissions_and_revocation(self):
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.assertEqual(self.rpc(token=read).status_code, 401)
+        self.assertEqual(self.rpc("/mcp").status_code, 401)
+        names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
+        self.assertEqual(names, {"start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot"})
+        self.assertNotIn("start_test_run", self.rpc("/mcp", read).text)
+        self.grant.delete()
+        self.assertEqual(self.rpc().status_code, 401)
+
+    def test_scope_retry_quota_and_log(self):
+        args = dict(stage_id="grass", nonce=str(uuid4()))
+        self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
+        self.t.save()
+        with patch("portal.dispatch.check_heartbeat"), patch("portal.dispatch.wake") as wake, \
+                patch("portal.jobs.lease_current", return_value=True):
+            self.call("start_test_run", error=True, stage_id="other", nonce=str(uuid4()))
+            summary = self.call("start_test_run", **args)
+            self.assertEqual(self.call("start_test_run", **args), summary)
+            self.call("start_test_run", error=True, stage_id="stage2", nonce=args["nonce"])
+            self.call("start_test_run", error=True, stage_id="grass", nonce=str(uuid4()))
+        wake.assert_called_once()
+        job = Job.objects.get(pk=summary["job_id"])
+        self.assertEqual(job.detail["count"], 3)
+        job.detail["worker_version"] = "a"*64
+        job.save()
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.job_ids, [summary["job_id"]])
+        self.assertEqual(self.call("get_job_log", job_id=summary["job_id"])["worker_version"], "a"*64)
+        other = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
+        self.call("get_job_log", error=True, job_id=str(other.pk))
+        with patch.object(jobs, "stop_test_run", return_value=Job.objects.get(pk=summary["job_id"])) as stop:
+            self.call("stop_test_run", error=True, job_id=str(other.pk))
+            stop.assert_not_called()
+            self.call("stop_test_run", job_id=summary["job_id"])
+            stop.assert_called_once()
+
+    def test_cost_threshold_before_next_batch(self):
+        prior = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                   detail={"usage": {"1": {"micro_usd": 50}, "2": {"micro_usd": 30}}})
+        self.grant.job_ids = [str(prior.pk)]
+        self.grant.budget_micro_usd = 80
+        self.grant.max_rounds = 9
+        self.grant.save()
+        with patch.object(jobs, "start_test_run") as start:
+            self.call("start_test_run", error=True, stage_id="grass", nonce=str(uuid4()))
+            start.assert_not_called()

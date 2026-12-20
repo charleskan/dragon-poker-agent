@@ -6,6 +6,7 @@ OPERATIONS = [
     ("/healthz", views.health),
     ("/api/console", views.console),
     ("/api/mcp/token", mcp_access.token),
+    ("/api/mcp/test-grant", mcp_access.test_grant),
     ("/api/session", accounts.state),
     ("/api/activate", accounts.redeem),
     ("/api/login", accounts.sign_in),

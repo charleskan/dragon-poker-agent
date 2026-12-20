@@ -33,9 +33,9 @@ async def lifespan(app):
     finally:
         limiter.total_tokens = old_limit
         await realtime.shutdown()
-        if app.state.bridge:
-            await app.state.bridge[1].aclose()
-            app.state.bridge = None
+        for _, client in app.state.bridges.values():
+            await client.aclose()
+        app.state.bridges.clear()
 
 
 def _handler(operation, by_game):
@@ -127,39 +127,42 @@ async def events(request: Request, game: UUID | None = None):
     })
 
 
-def _valid_bearer(value):
+def _valid_bearer(value, test):
     with database():
-        return mcp_access.authenticate(value) is not None
+        authenticate = mcp_access.authenticate_test if test else mcp_access.authenticate
+        return authenticate(value) is not None
 
 
 async def mcp(request: Request):
+    test = request.scope["route"].path == "/mcp/test"
     if (len(request.headers.getlist("authorization")) != 1 or
-            not await run_in_threadpool(_valid_bearer, request.headers.get("authorization"))):
+            not await run_in_threadpool(_valid_bearer, request.headers.get("authorization"), test)):
         response = json_response({"error": "需要有效的 MCP 連線權杖。"}, 401)
         response.headers["WWW-Authenticate"] = 'Bearer realm="Drapo"'
         return response
     # Keep the SDK and its OpenAPI conversion off the console's cold start.
     state = request.app.state
-    if state.bridge is None:
+    if test not in state.bridges:
         async with state.bridge_lock:
-            if state.bridge is None:
+            if test not in state.bridges:
                 def build():
                     from . import mcp_server
-                    return mcp_server.build()
-                state.bridge = await run_in_threadpool(build)
+                    return mcp_server.build(test=test)
+                state.bridges[test] = await run_in_threadpool(build)
     from .mcp_server import MCPResponse
-    return MCPResponse(state.bridge[0].server)
+    return MCPResponse(state.bridges[test][0].server)
 
 
 def create_app():
     app = FastAPI(title="Drapo", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
                   redirect_slashes=False, max_body_size=128_000 if settings.CLOUD else UPLOAD_LIMIT)
-    app.state.bridge = None
+    app.state.bridges = {}
     app.state.bridge_lock = anyio.Lock()
     app.add_middleware(SameOrigin)
     app.add_api_route("/", assets.index, methods=["GET", "HEAD"], include_in_schema=False)
     app.add_api_route("/assets/{name}", assets.serve, methods=["GET", "HEAD"], include_in_schema=False)
     app.add_api_route("/api/events", events, methods=["GET"], response_class=LiveStream)
+    app.add_api_route("/mcp/test", mcp, methods=["POST"], max_body_size=JSON_LIMIT, include_in_schema=False)
     app.add_api_route("/mcp", mcp, methods=["POST"], max_body_size=JSON_LIMIT, include_in_schema=False)
     for path, handler in OPERATIONS:
         operation = handler.operation

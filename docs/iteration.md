@@ -1,0 +1,45 @@
+# 實機迭代及獨立驗收
+
+## 授權和範圍
+
+管理員在控制台的「個人帳號 → MCP 連線 → 設定實機測試授權」指定一個已綁定的 VMOS 帳號及關卡。測試端點為 `/mcp/test`，使用獨立的短期 Bearer Token。控制台原本的唯讀權杖不能啟動測試。實機測試會使用原機、遊戲體力、已保存的主卡組和 SP 設定，並可能產生 Gemini 費用。
+
+每批在提交前檢查剩餘輪數及可選的 Gemini 累計費用門檻。最後一批仍可能超出門檻。額度用完、原機不可用或授權失效時，先檢查控制台，不要自動換機、重新授權或改用其他帳號。撤銷權杖不會中斷已提交的工作。可從控制台立即停止。
+
+## 預先分組
+
+用唯讀 MCP 的 `list_stages` 或測試授權面板取得關卡 ID。先凍結各關卡舊版成功任務的每輪平均秒數。已有記憶的關卡標為 warm，真正首次探索才標 cold。holdout 是預先保留、沒有參與調整的另一個難度或關卡。只授權一個關卡時可以做診斷，不能宣稱通過獨立驗收。即使是不同難度也可能共用導航畫面，需另外說明泛化範圍。
+
+把計畫存成 `private/trial.json`。以下為格式範例，請換成核准的關卡及實測基準。
+
+```json
+[
+  {"stage":"development-id","cohort":"warm","baseline_seconds_per_round":260},
+  {"stage":"development-id","cohort":"warm","baseline_seconds_per_round":260},
+  {"stage":"reserved-id","cohort":"holdout","baseline_seconds_per_round":250}
+]
+```
+
+## 執行及復原
+
+在專案的 Python 環境執行下列命令，按提示輸入測試權杖或使用私密環境變數 `DRAPO_TEST_TOKEN`。不要把權杖寫入計畫、命令列或版本庫。
+
+```sh
+python -m scripts.iterate private/trial.json
+python -m scripts.iterate private/trial.json --report
+python -m scripts.iterate private/trial.json --stop
+```
+
+第一個命令會啟動真實任務。第二個只讀本機進度，第三個只停止該計畫已取得 ID 的任務。執行器一次只發一批，每 15 秒查看進度。連線中斷時重新執行同一命令。保留同名的 `.progress.json` 以重用已記錄的 nonce 或 Job ID。中止本機程序不會自動中止遠端工作。若收到新版本或新權杖，先核對舊任務已經結束，為下一次實驗另建檔案。
+
+## 驗收與下一輪
+
+同一 Worker 版本連續三批均完成，完成輪數等於勝場且符合以下指標，最後三批同時包含 warm 及獨立 holdout 才通過。每輪 Gemini 最多 2 次及 US$0.02，導航接管率至少 90%，重播成功率至少 98%，每輪耗時不超過相同關卡基準的 110%。未報價、缺少基準、勝場不符或缺少必要指標不能通過。勝場計數一致不能獨立證明沒有誤判，仍須核對結算回放。
+
+程式在開發批次未達標、工作未完成、版本不明或達標時停止。用 `get_job_log` 及 `get_job_screenshot` 找到反覆失敗的操作，保留失敗樣本。針對共通原因加入離線回歸測試，再作最小修改。不要以特定活動、座標、截圖或延長等待來調高數據。已用作調整的驗收樣本，下一次改列開發集，另選保留樣本。
+
+代碼修改、測試和部署由開發工作階段負責。測試權杖沒有推送或部署權限。等 CI 與部署完成後，再用新的計畫檔執行。每筆紀錄的 worker_version 是執行中 Worker 的程式與模型檔案摘要，不能直接當作 Git SHA。跨版本報告可用以下命令，失敗的工作也會計入。
+
+```sh
+python -m scripts.iteration_report private/trial.progress.json private/next.progress.json
+```

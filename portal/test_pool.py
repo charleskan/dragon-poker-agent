@@ -17,6 +17,7 @@ from django.utils import timezone
 from drapo.device import PACKAGE, decode
 from drapo.registration import Unrecognized
 from . import dispatch, jobs, lookup, pool_secret
+from .http import Problem
 from .models import Audit, Dispatch, Job, MasterImage, PoolCredential, PoolSlot, Tenant
 from .pool_api import new_pool
 from .test_vmos_cloud import Offline, pad
@@ -592,6 +593,54 @@ class PoolTest(TestCase):
         self.assertEqual(c.result, "success")
         self.assertEqual([s for s, _ in self.cloud.submissions],
                          ["createMoneyOrder", "clonePadBackup", "clonePadBackup", "clonePadBackup"])
+
+    def test_mcp_test_run_uses_only_bound_slot_and_does_not_migrate(self):
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"], rounds=3, job_ids=[])
+        nonce = uuid4()
+
+        def start():
+            return jobs.start_test_run(self.u, self.t.pk, "grass", 3, nonce, grant)
+
+        with self.assertRaises(Problem):
+            start()
+        self.assertFalse(Job.objects.exists())
+        self.link(self.t)
+        self.t.preferences = {"deckGroup": 4, "spGroup": 2}
+        self.t.save(update_fields=["preferences"])
+        orders = list(self.cloud.submissions)
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            task = start()
+            grant.job_ids.append(str(task.pk))
+        self.assertEqual(callbacks.count(dispatch.wake), 1)
+        self.assertEqual((task.detail["deckGroup"], task.detail["spGroup"]), (4, 2))
+        self.assertEqual(task.options["sameSlot"], str(PoolSlot.objects.get().pk))
+        self.assertEqual(start().pk, task.pk)
+        job, rental = self.claim()
+        self.assertFalse(job.options["rentVmos"] or job.options["vmosTransfer"])
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.prepare()
+        rental.runner.pool_drain = True
+        self.complete(job, rental, 1)
+        self.assertRegex(job.detail["worker_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual((job.active, job.result, job.detail["done"]), (False, "incomplete", 1))
+        self.assertEqual(self.cloud.submissions, orders)
+        self.assertEqual(start().pk, job.pk)
+
+    def test_mcp_test_stop_and_retry_do_not_touch_a_console_run(self):
+        self.link(self.t)
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"], rounds=1, job_ids=[])
+        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+        grant.job_ids.append(str(task.pk))
+        stopped = jobs.stop_test_run(self.u, self.t.pk, task.pk, grant)
+        self.assertEqual(stopped.result, "stopped")
+        console = self.launch(self.t, "run")
+        self.assertFalse(jobs.stop_test_run(self.u, self.t.pk, task.pk, grant).active)
+        with self.assertRaises(Problem):
+            jobs.stop_test_run(self.u, self.t.pk, console.pk, grant)
+        with self.assertRaises(Problem):
+            jobs.start_test_run(self.u, self.t.pk, "grass", 1, console.request_key, grant)
+        console.refresh_from_db()
+        self.assertTrue(console.active and not console.stop)
 
     def test_resume_only_after_confirmed_return(self):
         self.link(self.t)

@@ -1,17 +1,29 @@
-"""One persistent, revocable read-only MCP token per administrator."""
+"""Independent admin credentials for read access and bounded game tests."""
+from datetime import timedelta
 from hashlib import sha256
 import re
 import secrets
+from uuid import UUID
 
 from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY
 from django.contrib.auth.models import User
 from django.db import transaction
+from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.debug import sensitive_variables
 
 from .http import Problem, api
-from .models import MCPToken
+from .models import MCPTestGrant, MCPToken
+
+
+def _admin(request):
+    # Serialize requests across browsers and recheck authority after acquiring the lock.
+    user = User.objects.select_for_update(no_key=True).filter(pk=request.user.pk, is_active=True, is_superuser=True).first()
+    if (not user or not request.session.session_key
+            or not constant_time_compare(request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash())):
+        raise Problem("登入狀態已更新，請重新登入。", 403)
+    return user
 
 
 @api("POST", admin=True)
@@ -22,11 +34,7 @@ def token(request):
     if set(request.data) != {"action"} or action not in ("issue", "revoke"):
         raise Problem("請指定建立或撤銷連線。")
 
-    # Serialize requests across browsers and recheck authority after acquiring the lock.
-    user = User.objects.select_for_update().filter(pk=request.user.pk, is_active=True, is_superuser=True).first()
-    if (not user or not request.session.session_key
-            or not constant_time_compare(request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash())):
-        raise Problem("登入狀態已更新，請重新登入。", 403)
+    user = _admin(request)
     if action == "revoke":
         MCPToken.objects.filter(user=user).delete()
         return {"revoked": True}
@@ -56,4 +64,87 @@ def authenticate(header):
         return user
     # A new issue may have replaced this row during authentication.
     MCPToken.objects.filter(user_id=user.pk, digest=digest).delete()
+    return None
+
+
+@api("POST", admin=True)
+@transaction.atomic
+@sensitive_variables()
+def test_grant(request):
+    from .accounts import audit, tenant_for
+    from .jobs import catalogue_for
+
+    data = request.data
+    action = data.get("action")
+    user = _admin(request)
+    row = MCPTestGrant.objects.select_for_update().filter(user=user).first()
+    value = None
+    if action == "issue":
+        if not user.has_usable_password():
+            raise Problem("請先設定登入密碼。", 403)
+        if data.keys() - {"action", "game_id", "stage_ids", "rounds", "max_rounds", "hours", "budget_micro_usd"}:
+            raise Problem("請檢查測試授權設定。")
+        try:
+            game_id = UUID(str(data.get("game_id")))
+        except ValueError:
+            raise Problem("請選擇測試帳號。") from None
+        tenant = tenant_for(request, game_id, operate=True)
+        if tenant.provider != "vmos":
+            raise Problem("請選擇 VMOS 測試帳號。")
+        stages = data.get("stage_ids")
+        if not isinstance(stages, list) or not stages or not all(isinstance(k, str) for k in stages):
+            raise Problem("請選擇測試關卡。")
+        quests = catalogue_for(tenant)
+        if any(k not in quests or quests[k].unlock or quests[k].expired() for k in stages):
+            raise Problem("所選關卡未開放、未解鎖或已截止。")
+        rounds, maximum, hours = data.get("rounds"), data.get("max_rounds"), data.get("hours")
+        budget = data.get("budget_micro_usd")
+        if type(rounds) is not int or not 1 <= rounds <= min(10, tenant.limit):
+            raise Problem(f"每批輪數需介乎 1 至 {min(10, tenant.limit)}。")
+        if type(maximum) is not int or not rounds <= maximum <= 1000:
+            raise Problem("總輪數不可少於每批輪數，最多 1000 輪。")
+        if type(hours) is not int or not 1 <= hours <= 168:
+            raise Problem("有效期需介乎 1 至 168 小時。")
+        if budget is not None and (type(budget) is not int or not 0 < budget < 2**53):
+            raise Problem("費用上限必須為正數。")
+        value = "drapo_test_" + secrets.token_urlsafe(64)
+        row, _ = MCPTestGrant.objects.update_or_create(user=user, defaults=dict(
+            digest=sha256(value.encode("ascii")).hexdigest(), auth_hash=user.get_session_auth_hash(),
+            tenant=tenant, stage_ids=list(dict.fromkeys(stages)), rounds=rounds, max_rounds=maximum,
+            expires=timezone.now() + timedelta(hours=hours), budget_micro_usd=budget, job_ids=[]))
+        audit(user, "mcp_test_issue", tenant, f"{rounds} × {maximum // rounds}, {hours}h")
+    elif action in ("status", "revoke") and set(data) == {"action"}:
+        if row and action == "revoke":
+            audit(user, "mcp_test_revoke", row.tenant)
+            row.delete()
+            row = None
+    else:
+        raise Problem("請指定建立、查詢或撤銷測試授權。")
+    if not row or row.expires <= timezone.now() or not constant_time_compare(row.auth_hash, user.get_session_auth_hash()):
+        return {"grant": None}
+    result = dict(grant=dict(game_id=str(row.tenant_id), stage_ids=row.stage_ids, rounds=row.rounds,
+                             max_rounds=row.max_rounds, used_rounds=row.used_rounds, expires=row.expires.isoformat(),
+                             budget_micro_usd=row.budget_micro_usd), endpoint=settings.ORIGIN + "/mcp/test")
+    if value:
+        result["token"] = value
+    return result
+
+
+@sensitive_variables()
+def authenticate_test(header, *, lock=False):
+    """Check current authority on every call. Serialize starts against rotation and revocation."""
+    if not isinstance(header, str) or not re.fullmatch(r"(?i:Bearer) drapo_test_[A-Za-z0-9_-]{86}", header, re.ASCII):
+        return None
+    digest = sha256(header[7:].encode("ascii")).hexdigest()
+    rows = MCPTestGrant.objects.select_related("user", "tenant")
+    if lock:
+        rows = rows.select_for_update(of=("self",))
+    row = rows.filter(digest=digest, expires__gt=timezone.now()).first()
+    if not row:
+        return None
+    user = row.user
+    if (row.tenant.enabled and user.is_active and user.is_superuser and user.has_usable_password()
+            and constant_time_compare(row.auth_hash, user.get_session_auth_hash())):
+        return row
+    MCPTestGrant.objects.filter(digest=digest).delete()
     return None

@@ -176,6 +176,24 @@ class MCPToken(models.Model):
     auth_hash = models.CharField(max_length=64, editable=False)
 
 
+class MCPTestGrant(models.Model):
+    """One bounded test campaign per administrator, isolated from read tokens."""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, primary_key=True, on_delete=models.CASCADE)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE)
+    digest = models.CharField(max_length=64, unique=True, editable=False)
+    auth_hash = models.CharField(max_length=64, editable=False)
+    stage_ids = models.JSONField()
+    rounds = models.PositiveSmallIntegerField()
+    max_rounds = models.PositiveSmallIntegerField()
+    budget_micro_usd = models.PositiveBigIntegerField(null=True)
+    expires = models.DateTimeField()
+    job_ids = models.JSONField(default=list)
+
+    @property
+    def used_rounds(self):
+        return self.rounds * len(self.job_ids)
+
+
 class Throttle(models.Model):
     digest = models.CharField(max_length=64, primary_key=True)
     since = models.DateTimeField(default=timezone.now)

@@ -129,6 +129,12 @@ async function mcp(owner){
   await click(owner,'revoke-token')
   await owner.waitForFunction(()=>document.querySelector('#mcp-result')?.textContent.includes('撤銷'))
   assert.equal((await rpc()).status(),401)
+  if(mode==='cloud'){
+    await click(owner,'test-grant')
+    await owner.waitForSelector('#dialog-form[data-form=test-grant]')
+    assert.match(await read(owner,'dialog'),/MCP 實機測試/)
+    await layout(owner)
+  }
   await click(owner,'dismiss')
   console.log('Administrator MCP tools, token issuance and revocation passed.')
 }
@@ -620,9 +626,11 @@ async function liveScreen(p,admin,viewer,id,logs){
   assert.match(frame.headers()['cache-control'],/no-store/)
   assert.equal(frame.status(),200)
   assert.equal(frame.headers()['content-type'],'image/jpeg')
-  const jpeg=(await frame.body()).toString('base64')
-  assert.match(jpeg,/^\/9j\//)
+  // Chromium may discard the network body after the page consumes it as a Blob.
   await image.waitFor()
+  const src=await image.getAttribute('src')
+  assert.ok(src.startsWith('data:image/jpeg;base64,/9j/'))
+  const jpeg=src.split(',')[1]
   assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight]}),[360,800])
   assert.match(await read(p,'[data-screen-status]'),/更新於.*\d{1,2}:\d{2}:\d{2}/)
   assert.ok(await button(p,'stop').isEnabled())

@@ -1,0 +1,85 @@
+"""Test campaigns are separate from the persistent read-only credential."""
+from datetime import timedelta
+
+from django.contrib.auth.models import User
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from .mcp_access import authenticate, authenticate_test
+from .models import MCPTestGrant, Tenant
+from .tests import FAST, STRONG, send
+
+
+URL = "/api/mcp/test-grant"
+
+
+@override_settings(PASSWORD_HASHERS=FAST, CLOUD=True)
+class TestGrantAccess(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser("admin", password=STRONG)
+        self.client.force_login(self.admin)
+        self.game = Tenant.objects.create(name="only", provider="vmos")
+        self.data = dict(action="issue", game_id=str(self.game.pk), stage_ids=["grass"],
+                         rounds=3, max_rounds=9, hours=1, budget_micro_usd=500000)
+
+    def issue(self):
+        response = send(self.client, URL, self.data)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertTrue(response.json()["endpoint"].endswith("/mcp/test"))
+        return "Bearer " + response.json()["token"]
+
+    def test_separate_credentials_rotation_revocation_and_submitted_rounds(self):
+        read = "Bearer " + send(self.client, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        token = self.issue()
+        self.assertIsNone(authenticate(token))
+        self.assertIsNone(authenticate_test(read))
+        row = authenticate_test(token, lock=True)
+        self.assertNotIn(token[7:], str(vars(row)))
+        self.assertEqual(row.tenant, self.game)
+        self.assertEqual(row.stage_ids, ["grass"])
+        row.job_ids = ["a", "b"]
+        row.save(update_fields=["job_ids"])
+        status = send(self.client, URL, {"action": "status"}).json()
+        self.assertNotIn("token", status)
+        self.assertEqual(status["grant"]["used_rounds"], 6)
+        new = self.issue()
+        self.assertIsNone(authenticate_test(token))
+        self.assertEqual(authenticate_test(new).used_rounds, 0)
+        self.assertEqual(send(self.client, URL, {"action": "revoke"}).json(), {"grant": None})
+        self.assertIsNone(authenticate_test(new))
+        self.assertEqual(authenticate(read), self.admin)
+
+    def test_only_selected_scanned_tiers_are_authorized(self):
+        from .cloud_vision import event_key
+        stages = [dict(jp="Event", level=name, row=i, cost=10, until=None)
+                  for i, name in enumerate(("A", "B"))]
+        events = {event_key(stage, vmos=True): stage for stage in stages}
+        self.game.activities = dict(keys=list(events), events=events)
+        self.game.save()
+        self.data["stage_ids"] = [next(iter(events))]
+        row = authenticate_test(self.issue())
+        self.assertEqual(row.stage_ids, self.data["stage_ids"])
+
+    def test_invalid_campaign_does_not_reset_existing_budget(self):
+        token = self.issue()
+        for changes in (dict(budget_micro_usd=0), dict(hours=False), dict(max_rounds=2), dict(rounds=11),
+                        dict(stage_ids=[]), dict(stage_ids=["*"]), dict(stage_ids=[{}]), dict(hours=169),
+                        dict(job_ids=[]), dict(game_id="bad")):
+            with self.subTest(changes=changes):
+                self.assertEqual(send(self.client, URL, {**self.data, **changes}).status_code, 400)
+        self.assertIsNotNone(authenticate_test(token))
+
+    def test_expiration_or_loss_of_authority(self):
+        token = self.issue()
+        MCPTestGrant.objects.update(expires=timezone.now()-timedelta(seconds=1))
+        self.assertIsNone(authenticate_test(token))
+        token = self.issue()
+        User.objects.filter(pk=self.admin.pk).update(is_superuser=False)
+        self.assertIsNone(authenticate_test(token))
+        self.assertEqual(send(self.client, URL, self.data).status_code, 403)
+        User.objects.filter(pk=self.admin.pk).update(is_superuser=True)
+        self.assertIsNone(authenticate_test(token))
+        token = self.issue()
+        Tenant.objects.update(enabled=False)
+        self.assertIsNone(authenticate_test(token))

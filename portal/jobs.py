@@ -6,9 +6,11 @@ potential SQLite wait off the time-critical WebRTC loop.
 """
 
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread, Event
+from types import SimpleNamespace
 from uuid import UUID
 import logging
 import json
@@ -643,6 +645,10 @@ def persist_pool(job, runner, kind, detail, device, profile):
             raise RuntimeError("Invalid checkpoint")
         current.detail = data
         if final:
+            if (current.options.get("testRun") and getattr(runner, "pool_drain", False)
+                    and data["result"] == "success" and data["done"] < data["count"]):
+                # pool.finish migrates a successful partial run onto another phone.
+                data.update(result="incomplete", message="原機租期將結束，已停止測試，沒有另租手機。")
             if data["result"] == "success" and job.action == "run" and data["done"] == data["count"]:
                 data["message"] = f'已完成 {data["done"]} 輪'
             if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
@@ -661,6 +667,11 @@ def persist_pool(job, runner, kind, detail, device, profile):
 
 
 def persist(job, runner, kind, detail, device, profile):
+    if settings.CLOUD and job.action == "run":
+        from .worker_version import worker_version
+        version = worker_version()
+        # A single batch spanning different builds must not qualify for either.
+        detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
     final = kind == "end"
@@ -843,6 +854,19 @@ def request_stop(job_id, how):
 
 @api("POST")
 def launch(request, tid):
+    return job_info(_launch(request, tid), request.user.is_superuser)
+
+
+def start_test_run(user, tid, stage_id, count, nonce, grant):
+    """Called under the MCP grant lock. Only the existing phone may be used."""
+    if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
+            or stage_id not in grant.stage_ids or count != grant.rounds):
+        raise Problem("不在測試授權範圍內。", 403)
+    data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
+    return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant)
+
+
+def _launch(request, tid, *, grant=None):
     data = request.data
     action = data.get("action")
     if action not in ("refresh", "sync", "run", "preview", "link", "events"):
@@ -929,11 +953,20 @@ def launch(request, tid):
                 if (previous.actor_id != request.user.pk or
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
-                return job_info(previous, request.user.is_superuser)
+                if grant and (str(previous.pk) not in grant.job_ids or previous.detail.get("id") != data["id"]
+                              or previous.detail.get("count") != data["count"]):
+                    raise Problem("此請求編號已用於其他工作。", 409)
+                return previous
             if t.provider == "vmos" and action in dispatch.GAME_ACTIONS and MasterImage.blocked():
                 raise Problem(dispatch.UPDATE_REQUIRED, 409)
             if Job.objects.filter(tenant=t, active=True).exists():
                 raise Problem("這個帳號已有工作正在執行。", 409)
+            if grant:
+                if t.provider != "vmos" or not t.device or (t.pool and not t.pool.get("bound")):
+                    raise Problem("測試只可使用已綁定的 VMOS 原機。", 409)
+                prefs = t.preferences
+                data.update(revision=t.revision, sp=prefs.get("sp") if prefs.get("sp") in modes(t.profile) else "off",
+                            deckGroup=prefs.get("deckGroup"), spGroup=prefs.get("spGroup"))
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
@@ -957,6 +990,14 @@ def launch(request, tid):
                     raise Problem("請先恢復管理。", 403)
                 if not t.pool.get("automatic") or not t.pool.get("saved"):
                     raise Problem("請先保存引繼資料。", 409)
+                if grant:
+                    from .models import PoolSlot
+                    from .pool import DRAIN
+                    recovery = PoolSlot.objects.select_for_update().filter(
+                        tenant=t, device=t.device, state="idle", job=None,
+                        expires__gt=timezone.now() + timedelta(seconds=DRAIN)).first()
+                    if not recovery:
+                        raise Problem("原機不可用，沒有另行租機。", 409)
                 initial = not t.pool["bound"]
                 if initial and (action not in ("sync", "run") or not can_link(request.user, t)):
                     raise Problem("請先同步角色。", 409)
@@ -1031,6 +1072,7 @@ def launch(request, tid):
                 options=dict(resources=allow_resource, restart=allow_restart, revision=t.revision,
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
+                             **({"testRun": True} if grant else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},
@@ -1067,7 +1109,7 @@ def launch(request, tid):
             audit(
                 request.user,
                 {
-                    "run": "開始刷關",
+                    "run": "MCP 測試刷關" if grant else "開始刷關",
                     "sync": "同步帳號",
                     "refresh": "查詢手機",
                     "preview": "離線試跑",
@@ -1083,10 +1125,13 @@ def launch(request, tid):
                 job.active = False
                 job.detail.update(phase="preview", message=message)
                 job.save(update_fields=["active", "result", "detail", "updated"])
-                return job_info(job, request.user.is_superuser)
+                return job
         if settings.CLOUD:
-            dispatch.wake()
-            return job_info(job, request.user.is_superuser)
+            if grant:
+                transaction.on_commit(dispatch.wake)
+            else:
+                dispatch.wake()
+            return job
         thread = Thread(target=execute, args=(job, runner, choice), name="Drapo job")
         registry[job.pk] = (runner, thread)
         try:
@@ -1095,7 +1140,7 @@ def launch(request, tid):
             registry.pop(job.pk, None)
             Job.objects.filter(pk=job.pk).update(active=False, result="error")
             raise Problem("未能啟動工作。", 503)
-    return job_info(job, request.user.is_superuser)
+    return job
 
 
 def handoff_signal(request, tid, *, signal="home"):
@@ -1203,13 +1248,35 @@ def cancel(request, tid):
     how = request.data.get("action")
     if not job:
         raise Problem("找不到此工作。", 404)
-    if (settings.CLOUD and job.action == "link" and not request.user.is_superuser
-            and job.actor_id != request.user.pk):
+    _cancel(request.user, t, job, how)
+    return {"stopping": how}
+
+
+def stop_test_run(user, tid, job_id, grant):
+    """A repeated stop returns the same job and can never select its successor."""
+    from . import dispatch
+    if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
+            or str(job_id) not in grant.job_ids):
+        raise Problem("找不到此測試工作。", 404)
+    with transaction.atomic():
+        dispatch.lock()
+        t = tenant_for(SimpleNamespace(user=user), tid, operate=True)
+        job = Job.objects.select_for_update().filter(pk=job_id, tenant=t, actor=user, action="run").first()
+        if not job:
+            raise Problem("找不到此測試工作。", 404)
+        if job.active and job.stop != "stop":
+            _cancel(user, t, job, "stop")
+            job.refresh_from_db()
+        return job
+
+
+def _cancel(user, t, job, how):
+    if (settings.CLOUD and job.action == "link" and not user.is_superuser
+            and job.actor_id != user.pk):
         raise Problem("只有指定持有人可以停止引繼。", 403)
     if how not in ("stop", "finish") or not request_stop(job.pk, how):
         raise Problem("工作已結束或不能在本輪後停止。", 409)
-    audit(request.user, "立即停止" if how == "stop" else "本輪後停止", t)
-    return {"stopping": how}
+    audit(user, "立即停止" if how == "stop" else "本輪後停止", t)
 
 
 def recover():

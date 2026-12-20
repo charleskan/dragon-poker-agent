@@ -44,7 +44,7 @@ class SameOrigin:
         elif headers.get("sec-fetch-site") == "cross-site" and (
                 scope["method"] not in ("GET", "HEAD") or path.startswith(("/api/", "/mcp"))):
             reject = JSONResponse({"error": "不接受跨站請求。"}, 403)
-        elif path in ("/api/events", "/mcp") and (
+        elif path in ("/api/events", "/mcp", "/mcp/test") and (
                 len(headers.getlist("origin")) > 1 or headers.get("origin") not in (None, settings.ORIGIN)):
             reject = JSONResponse({"error": "網址不符。"}, 403)
 

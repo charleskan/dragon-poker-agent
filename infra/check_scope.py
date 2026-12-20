@@ -23,6 +23,8 @@ def category(path):
         return "docs"
     if re.fullmatch(r"(?:tests|scripts)/test_[A-Za-z0-9_]+\.py", path):
         return "unit"
+    if path in {"scripts/iteration_report.py", "scripts/iterate.py"}:
+        return "unit"
     if path in {"scripts/check_web.py", "scripts/check_web.cjs"}:
         return "browser-tests"
     if path == "portal/qa_settings.py" or re.fullmatch(r"portal/test[A-Za-z0-9_]*\.py", path):

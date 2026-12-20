@@ -1,8 +1,4 @@
-"""Stateless Streamable HTTP for multiple Cloud Run instances.
-
-The private FastAPI application has no network listener. fastapi-mcp can only
-reach the read-only projections below, even if a new console action is added.
-"""
+"""Stateless MCP. Read-only and grant-scoped test tools use separate adapters."""
 from base64 import b64encode
 import re
 from uuid import UUID
@@ -10,7 +6,7 @@ from uuid import UUID
 import httpx
 
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.responses import Response
 from fastapi_mcp import FastApiMCP
@@ -21,17 +17,20 @@ from mcp.types import ImageContent
 from drapo.quests import CATALOGUE
 from drapo.semantic import GROUPS, HANDLERS
 from scripts.dashboard import PAGES, SP, STOPS, catalogue
+from . import jobs
 from .accounts import visible
 from .audience import PHASES
 from .game import value
+from .http import Problem
 from .jobs import RECOVERY_STATUS, catalogue_for
-from .mcp_access import authenticate
+from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
+TEST_TOOLS = ("start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -105,6 +104,9 @@ def _log(job):
     data = job.detail if type(job.detail) is dict else {}
     result = dict(**_summary(job), created=job.created, message=_label(data.get("message")),
                   **_counts(data, ("seconds", "sent", "verified", "victories", "activityCount", "tierCount", "runnableTierCount")))
+    version = data.get("worker_version")
+    if isinstance(version, str) and re.fullmatch(r"[0-9a-f]{64}", version):
+        result["worker_version"] = version
     # Missing fields on earlier scans mean unknown, never zero or complete.
     if type(data.get("scanPartial")) is bool:
         result["scanPartial"] = data["scanPartial"]
@@ -193,13 +195,83 @@ def _game(request, game_id):
     return tenant
 
 
+def _grant(request, *, lock=False):
+    grant = authenticate_test(request.headers.get("authorization"), lock=lock)
+    if not grant:
+        raise HTTPException(401, "Test grant expired")
+    return grant
+
+
+def _grant_jobs(grant):
+    return Job.objects.filter(tenant_id=grant.tenant_id, actor_id=grant.user_id, action="run", pk__in=grant.job_ids)
+
+
 def _jobs(request, job_id):
+    if request.app.state.test:
+        return _grant_jobs(_grant(request)).filter(pk=job_id)
     tenants = visible(_admin(request)).filter(enabled=True).exclude(pk__in=pending_removals().values("pk"))
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def tools():
+def _start(grant, stage_id, nonce):
+    if stage_id not in grant.stage_ids:
+        raise HTTPException(403, "Stage outside grant")
+    history = _grant_jobs(grant)
+    prior = history.filter(request_key=nonce).first()
+    if prior:
+        if prior.detail.get("id") != stage_id or prior.detail.get("count") != grant.rounds:
+            raise HTTPException(409, "Nonce already used for a different batch")
+        return prior
+    if grant.used_rounds + grant.rounds > grant.max_rounds:
+        raise HTTPException(409, "Test round quota exhausted")
+    if grant.budget_micro_usd:
+        spent = 0
+        for active, detail in history.values_list("active", "detail"):
+            if active:
+                raise HTTPException(409, "Previous batch still active")
+            for row in detail.get("usage", {}).values():
+                if row.get("unpriced"):
+                    raise HTTPException(409, "Previous batch contains unpriced calls")
+                spent += row.get("micro_usd", 0)
+        if spent >= grant.budget_micro_usd:
+            raise HTTPException(409, "Test cost threshold reached")
+    job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, grant.rounds, nonce, grant)
+    grant.job_ids.append(str(job.pk))
+    grant.save(update_fields=["job_ids"])
+    return job
+
+
+def _mutate(request, operation, *args):
+    close_old_connections()
+    try:
+        with transaction.atomic():
+            return _summary(operation(_grant(request, lock=True), *args))
+    except Problem as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    finally:
+        close_old_connections()
+
+
+def _stop(grant, job_id):
+    if str(job_id) not in grant.job_ids:
+        raise HTTPException(404, "Unknown test job")
+    return jobs.stop_test_run(grant.user, grant.tenant_id, job_id, grant)
+
+
+def tools(*, test=False):
     service = FastAPI(title="Drapo", docs_url=None, redoc_url=None, openapi_url=None)
+
+    service.state.test = test
+    if test:
+        @service.post("/runs/{nonce}", operation_id="start_test_run")
+        def start(request: Request, nonce: UUID, stage_id: str):
+            """Start a real paid batch on the granted game. Reuse its UUID nonce for retries."""
+            return _mutate(request, _start, stage_id, nonce)
+
+        @service.post("/runs/{job_id}/stop", operation_id="stop_test_run")
+        def stop(request: Request, job_id: UUID):
+            """Stop this grant's specified test job only."""
+            return _mutate(request, _stop, job_id)
 
     @service.get("/characters", operation_id="list_characters")
     def characters(request: Request):
@@ -276,15 +348,18 @@ def tools():
     return service
 
 
-class _ReadMCP(FastApiMCP):
+class _DrapoMCP(FastApiMCP):
     async def _execute_api_tool(self, client, tool_name, arguments, operation_map, http_request_info=None):
         # fastapi-mcp interpolates path parameters before FastAPI validates
         # them. Reject alternate paths and query strings before dispatch.
-        if tool_name not in READ_TOOLS or set(arguments) != {p["name"] for p in operation_map[tool_name]["parameters"]}:
-            raise ValueError("Invalid read request")
+        if tool_name not in self.allowed or set(arguments) != {p["name"] for p in operation_map[tool_name]["parameters"]}:
+            raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
         for key, value in arguments.items():
-            if key == "incident_id":
+            if key == "stage_id":
+                if not isinstance(value, str):
+                    raise ValueError("Invalid stage ID")
+            elif key == "incident_id":
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid incident ID")
             else:
@@ -300,16 +375,18 @@ class _ReadMCP(FastApiMCP):
         return result
 
 
-def build():
+def build(*, test=False):
     # The stock mount stores sessions in a process. Use the SDK's stateless
     # transport so every replica can authorize a request and no replica holds
     # the client's token or an open MCP session between requests.
-    service = tools()
+    service = tools(test=test)
+    allowed = TEST_TOOLS if test else READ_TOOLS
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=service, raise_app_exceptions=False),
                                trust_env=False, base_url="http://drapo.internal", timeout=10)
-    adapter = _ReadMCP(service, http_client=client, name="Drapo", include_operations=list(READ_TOOLS),
+    adapter = _DrapoMCP(service, http_client=client, name="Drapo", include_operations=list(allowed),
                        headers=["authorization"])
-    if {t.name for t in adapter.tools} != set(READ_TOOLS):
+    adapter.allowed = allowed
+    if {t.name for t in adapter.tools} != set(allowed):
         raise RuntimeError("Unexpected MCP tool list")
     return adapter, client
 

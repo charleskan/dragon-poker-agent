@@ -427,7 +427,9 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 .readings>.splitline b{white-space:nowrap}
 .modalbody input[readonly]{background:var(--wash)}
 #invite-link,#mcp-token,#mcp-address{font-family:ui-monospace,monospace;font-size:14px}
-#mcp-result:empty{display:none}
+#mcp-result:empty,#test-stages:empty{display:none}
+#test-stages{display:grid;gap:6px;max-height:32vh;overflow:auto;overflow-wrap:anywhere}
+#test-stages .tick{padding:9px}
 #mcp-result{display:grid;gap:12px}
 
 /* Management */
