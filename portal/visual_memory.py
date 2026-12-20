@@ -411,7 +411,7 @@ class Memory:
                     continue
                 if gray is None:
                     gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
-                label = (edge["template"], tuple(edge["offset"]), edge.get("variation"))
+                label = (edge["template"], tuple(edge["offset"]), edge.get("variation"), edge.get("target"))
                 if label not in locations:
                     locations[label] = match_target(gray, edge)
                 point, reason = locations[label]

@@ -40,6 +40,21 @@ class PredictionObserver(SimpleTestCase):
         self.assertEqual(self.observer.reviewed[0, 0, 0], 150)
         self.memory.nav_miss.assert_not_called()
 
+    async def test_static_transition_keeps_probing_until_next_target(self):
+        self.session.wait_until = None
+        self.assertFalse(await self.review(0, 0))
+        self.assertFalse(await self.review(1, 120))
+        self.assertFalse(await self.review(4, 120))
+        self.session.predict.return_value = True
+        self.assertTrue(await self.review(5, 120))
+        self.memory.nav_miss.assert_not_called()
+
+    async def test_missing_target_on_static_transition_falls_back_at_learned_time(self):
+        self.session.wait_until = None
+        self.assertFalse(await self.review(0, 0))
+        self.assertFalse(await self.review(4, 0))
+        self.assertTrue(await self.review(12, 0))
+
     async def test_no_prediction_skips_probes_and_stable_view_falls_back(self):
         self.session.predictions = ()
         self.assertFalse(await self.review(0, 0))

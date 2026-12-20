@@ -72,9 +72,13 @@ def _variation(crop, sample, info):
     return cv.imencode(".png", delta)[1].tobytes()
 
 
-def _same_strokes(patch, detail):
-    error = cv.absdiff(_detail(patch), detail)
-    return cv.blur(error, (6, 6)).max() <= 20
+def _same_strokes(patch, detail, target):
+    error = cv.subtract(_detail(patch), detail)
+    if target and not target.startswith("$"):
+        # Resampling moves contrast between adjacent pixels on a stroke. Cancel
+        # opposite residuals before measuring error only for named controls.
+        error = cv.GaussianBlur(error, (5, 5), 0)
+    return cv.blur(np.abs(error), (6, 6)).max() <= 20
 
 
 def demonstrated_variation(info, prior):
@@ -89,7 +93,7 @@ def demonstrated_variation(info, prior):
                                   cv.TM_CCORR_NORMED)
         x, y = cv.minMaxLoc(scores)[3]
         sample = sample[y:y+h, x:x+w]
-    if _same_strokes(sample, detail):
+    if _same_strokes(sample, detail, info.get("target")):
         return _variation(crop, sample, info)
 
 
@@ -151,7 +155,7 @@ def match_target(gray, info):
             weighted = cv.matchTemplate(patch, crop, cv.TM_CCOEFF_NORMED, mask=weights)[0, 0]
             if not np.isfinite(weighted) or weighted < .94:
                 continue
-        if not _same_strokes(patch, detail):
+        if not _same_strokes(patch, detail, info.get("target")):
             continue
         if match is not None:
             return None, "ambiguous"
