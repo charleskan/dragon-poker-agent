@@ -34,6 +34,7 @@ class ScreenObserver:
         self.motion = False
         self.expected = 0
         self.next_probe = 0
+        self.entry_until = 0
 
     async def review(self, frame, image, session, memory, *, battle):
         """Probe only prepared targets while the full-screen observer is waiting."""
@@ -60,7 +61,10 @@ class ScreenObserver:
             if not battle and session.pending and session.pending.replay is not None:
                 edge = memory.edges.get(session.pending.replay, {})
                 self.expected = edge.get("duration_ms", 0) / 1000
-                self.review_at = max(self.review_at, session.pending.sent_at + self.expected)
+                end = session.pending.sent_at + self.expected
+                self.review_at = max(self.review_at, end)
+                if edge.get("object") == "battle":
+                    self.entry_until = end
             return False
 
         # Compare against the start of the interval so slow fades cannot pass
@@ -73,6 +77,10 @@ class ScreenObserver:
                 self.expected = (duration or 0) / 1000
                 self.motion = True
             self.anchor = frame
+        # A loading screen can settle before the first hand. The stream still
+        # checks every frame for a board, and review() probes predicted targets.
+        if not battle and at < self.entry_until:
+            return False
         stable = at - self.anchor.at >= self.SETTLE
         if stable and self.motion:
             session.finish_wait('results')

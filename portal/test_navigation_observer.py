@@ -31,6 +31,21 @@ class NavigationObservation(SimpleTestCase):
         self.assertFalse(self.ready(5.6))
         self.memory.nav_miss.assert_called_once_with("wait_expired")
 
+    def test_learned_entry_waits_through_static_loading_without_assuming_success(self):
+        self.memory.edges = {"key": {"duration_ms": 5500, "object": "battle"}}
+        self.session.pending = Step("goal", "tap", replay="key", sent_at=1)
+        self.assertFalse(self.ready(2))
+        self.assertFalse(self.ready(3, 100))
+        self.assertFalse(self.ready(6, 100))
+        self.assertTrue(self.ready(6.5, 100))
+        self.assertIsNotNone(self.session.pending)
+
+    def test_other_destinations_still_wake_early(self):
+        self.memory.edges = {"key": {"duration_ms": 5500, "object": "menu"}}
+        self.session.pending = Step("goal", "tap", replay="key", sent_at=1)
+        self.assertFalse(self.ready(2))
+        self.assertTrue(self.ready(3))
+
     def test_motion_review_is_bounded_and_does_not_train_battle_memory(self):
         reviews = [i / 4 for i in range(26) if self.ready(i / 4, 100 * (i % 2))]
         self.assertEqual(reviews, [3, 6])

@@ -255,6 +255,14 @@ class MCPDiagnostics(TransactionTestCase):
                 response = self.rpc("get_job_screenshot", job_id=self.job_id, incident_id=item["incident_id"])
                 self.assertEqual(response.json()["result"]["content"][0]["data"], IMAGE_DATA)
 
+    def test_handoffs_survive_local_acknowledgements(self):
+        ScreenIncident.objects.filter(pk=self.incident.pk).update(decisions=[
+            {"called": True, "memory_miss": "target_missing"}, *([{}] * 12), {"called": True}])
+        decisions = self.read("get_job_log", job_id=self.job_id)["incidents"][0]["decisions"]
+        self.assertEqual(len(decisions), 11)
+        self.assertEqual(decisions[0]["memory_miss"], "target_missing")
+        self.assertTrue(decisions[-1]["called"])
+
     def test_bounded_history_keeps_available_images(self):
         ScreenIncident.objects.bulk_create([ScreenIncident(job=self.job, phase="sync", decisions=[{}] * 18)
                                             for _ in range(MAX_IMAGES + 1)])

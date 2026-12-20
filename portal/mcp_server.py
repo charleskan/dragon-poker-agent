@@ -176,7 +176,9 @@ def _history(jobs):
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
         row["phase"] = normalize_phase(row["phase"])
-        row["decisions"] = recent_decisions(row["decisions"], limit=10)
+        decisions = recent_decisions(row["decisions"])
+        # Local acknowledgements can otherwise displace every model handoff.
+        row["decisions"] = [d for d in decisions[:-10] if d["called"]] + decisions[-10:]
         incidents.append(row)
     return dict(incidents=incidents, moreIncidents=len(rows) > MAX_IMAGES)
 
