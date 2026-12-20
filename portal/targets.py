@@ -47,6 +47,11 @@ def _detail(image):
 
 def locate(gray, info):
     """Return the demonstrated tap only when exactly one candidate matches the label."""
+    return match_target(gray, info)[0]
+
+
+def match_target(gray, info):
+    """Distinguish absent labels from multiple equally valid locations."""
     crop = cv.imdecode(np.frombuffer(info["template"], np.uint8), cv.IMREAD_GRAYSCALE)
     h, w = crop.shape
     scores = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
@@ -57,13 +62,13 @@ def locate(gray, info):
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
         if score < .94:
-            return match
+            return (match, "") if match else (None, "target_missing")
         scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = -1
         y += 96
         error = cv.absdiff(_detail(gray[y:y+h, x:x+w]), detail)
         if cv.blur(error, (6, 6)).max() > 20:
             continue
         if match is not None:
-            return None
+            return None, "ambiguous"
         dx, dy = info["offset"]
         match = (round((x+w*dx)/.54), round((y+h*dy)/1.2))

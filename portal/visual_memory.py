@@ -20,7 +20,7 @@ from drapo.registration import Unrecognized
 from drapo.vision_agent import GESTURES
 from .game_memory import hints_enabled, stage_key
 from .models import Knowledge, Tenant, VisualTransition
-from .targets import binding, digest, locate
+from .targets import binding, digest, match_target
 from .vmos_observer import _ACTIONS
 
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
@@ -158,6 +158,8 @@ class Memory:
             return
         self.version = version
         self.edges = {}
+        self.by_subject = {}
+        self.last_miss = ""
         self.cache = {}
         self.general = set()
         self.confirmed = {}
@@ -237,6 +239,7 @@ class Memory:
         self.history.clear()
         self.points.clear()
         self.edges.clear()
+        self.by_subject.clear()
         self.borrowed.clear()
         self.outcomes.clear()
         for row in sorted(cache.values(), key=lambda r: (r.tenant_id == self.tenant.pk, r.verified), reverse=True):
@@ -250,7 +253,7 @@ class Memory:
                 info = {k: getattr(edge, k) for k in ("subject", "relation", "object", "target", "bound",
                                                        "example", "offset", "duration_ms")}
                 info["template"] = bytes(edge.template)
-                self.edges[key] = info
+                self._store_edge(key, info)
             data = bytes(row.vector)
             if len(data) in (_SCREEN + 4, _SCREEN + 8):
                 self.points[key] = struct.unpack(">2H" if len(data) == _SCREEN + 4 else ">4H", data[_SCREEN:])
@@ -337,6 +340,35 @@ class Memory:
         return (triple in self.general and bool(edge["bound"])
                 and edge["bound"] == binding(edge["target"], self.quest))
 
+    def _store_edge(self, key, edge):
+        old = self.edges.get(key, {}).get("subject")
+        if old in self.by_subject:
+            self.by_subject[old].discard(key)
+        self.edges[key] = edge
+        if edge.get("subject"):
+            self.by_subject.setdefault(edge["subject"], set()).add(key)
+
+    def _next_steps(self, goal, previous, now):
+        """Follow the last demonstrated transition, including a fresh model action."""
+        if not previous:
+            return set()
+        subjects = {previous["object"]} if previous.get("object") else set()
+        if not subjects and previous.get("relation") and previous.get("target"):
+            for key in self.by_subject.get(previous.get("subject"), ()):
+                edge = self.edges[key]
+                if (edge.get("object") and edge["relation"] == previous["relation"]
+                        and edge["target"] == previous["target"] and self._active_edge(goal, key, now)):
+                    subjects.add(edge["object"])
+        return {key for subject in subjects for key in self.by_subject.get(subject, ())}
+
+    def _active_edge(self, goal, key, now):
+        if key not in self.confirmed or self.outcomes.get(key) is False:
+            return False
+        history = self.history[key]
+        return (history.verified > now - VisualTransition.FRESH_FOR
+                and (not history.expires_at or history.expires_at > now)
+                and self._eligible(goal, key, self.edges[key]))
+
     def context_hint(self, goal):
         if not hints_enabled():
             return ""
@@ -347,74 +379,92 @@ class Memory:
                 hints.append((edge["subject"], edge["relation"], edge["target"], edge["object"]))
         return " | ".join(dict.fromkeys(f"{s} -> {r} {t} -> {d}" for s, r, t, d in hints))[:600]
 
-    def recommend(self, goal, image, landmarks=(), *, screen=None):
+    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None):
         """Prefer a live landmark and fall back to the verified screen-relative gesture."""
+        self.last_miss = ""
         if not self.version or not self.confirmed or not hints_enabled():
-            return None
+            return self._miss_reason("no_memory")
         _, vector, keys = self._context(goal, image)
         if goal in ("events", "events:public", "events:catalogue"):
             # Legacy exploration records lack a content fingerprint.
-            return None
+            return self._miss_reason("no_memory")
         if goal.startswith(_CATALOGUE):
             from .scan_cache import fingerprint
 
             if screen is None or fingerprint(screen) != goal.split(":")[2]:
-                return None
+                return self._miss_reason("visual_mismatch")
             # The scope includes the previously read content and visit number.
             # A contradictory demonstration leaves the choice to the model.
             keys = [k for k in keys if k[2] in GESTURES and self.outcomes.get(k) is not False
                     and len(self.points.get(k, ())) == len(GESTURES[k[2]])]
             if len({(k[2], self.points.get(k, ())) for k in keys}) != 1:
-                return None
+                return self._miss_reason("ambiguous" if keys else "no_memory")
             best = max(keys, key=lambda k: self.history[k].rank())
             edge = self.edges.get(best, {})
             points = self.points.get(best, ())
             if edge.get("template"):
-                points = locate(cv.cvtColor(screen, cv.COLOR_BGR2GRAY), edge)
+                points, miss = match_target(cv.cvtColor(screen, cv.COLOR_BGR2GRAY), edge)
                 if not points:
-                    return None
+                    return self._miss_reason(miss)
             return best[2], best[3], None, points, best
-        candidates = self.edges.items()
+        now = timezone.now()
+        preferred = self._next_steps(goal, previous, now)
         grounded = any(self.edges.get(k, {}).get("template") for k in keys)
         keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
                 and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
         # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
         if screen is not None:
             keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
+        miss = ""
         if screen is not None:
             locations = {}
-            now = timezone.now()
             gray = None
-            matches = {}
-            for key, edge in candidates:
-                if (not edge.get("template") or key not in self.confirmed or self.outcomes.get(key) is False
-                        or not self._eligible(goal, key, edge)):
-                    continue
-                history = self.history[key]
-                if (history.verified <= now - VisualTransition.FRESH_FOR
-                        or history.expires_at and history.expires_at <= now):
-                    continue
-                if gray is None:
-                    gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
-                label = (edge["template"], tuple(edge["offset"]))
-                if label not in locations:
-                    locations[label] = locate(gray, edge)
-                point = locations[label]
-                if point:
-                    matches[key] = point
-            if matches:
-                local = {k: p for k, p in matches.items() if k[0] in self._scopes(goal)}
-                matches = local or matches
-                if len(set(matches.values())) != 1:
-                    return None
-                best = max(matches, key=lambda k: self.history[k].rank())
-                return best[2], best[3], None, matches[best], best
+            # Look for the learned successor first. An absent prediction leaves
+            # the ordinary visual lookup intact, even on an unfamiliar route.
+            for candidates in (preferred, (k for k in self.edges if k not in preferred)):
+                matches = {}
+                for key in candidates:
+                    edge = self.edges[key]
+                    if not edge.get("template") or not self._active_edge(goal, key, now):
+                        continue
+                    if gray is None:
+                        gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
+                    label = (edge["template"], tuple(edge["offset"]))
+                    if label not in locations:
+                        locations[label] = match_target(gray, edge)
+                    point, reason = locations[label]
+                    if point:
+                        matches[key] = point
+                    elif miss != "ambiguous":
+                        miss = reason
+                if matches:
+                    local = {k: p for k, p in matches.items() if k[0] in self._scopes(goal)}
+                    matches = local or matches
+                    # Different taps within the same uniquely located template
+                    # are demonstrations of one target, not competing actions.
+                    if (len(set(matches.values())) > 1
+                            and len({(self.edges[k]["template"], self.edges[k]["target"]) for k in matches}) > 1):
+                        return self._miss_reason("ambiguous")
+                    best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
+                    return best[2], best[3], None, matches[best], best
         if not keys:
-            return None
-        best = max(keys, key=lambda key: (self.history[key].rank(), key[1] in landmarks,
+            if not miss:
+                scopes = self._scopes(goal)
+                known = any(k[0] in scopes and k[2] != "wait" for k in self.confirmed)
+                miss = "visual_mismatch" if known else "no_memory"
+            return self._miss_reason(miss)
+        best = max(keys, key=lambda key: (key in preferred, self.history[key].rank(), key[1] in landmarks,
                                          key not in self.borrowed, self.history[key].verified))
         result = (best[2], best[3], best[1] if best[1].startswith("@") else None)
         return (*result, self.points.get(best, ()), best)
+
+    def nav_miss(self, reason):
+        name = "nav_miss_" + reason
+        self.counts[name] = self.counts.get(name, 0) + 1
+
+    def _miss_reason(self, reason):
+        self.last_miss = reason
+        return None
 
     def hint_for(self, goal, image, last_action=None):
         return self.hint(self.recommend(goal, image), last_action)
@@ -450,6 +500,8 @@ class Memory:
             # a second independent demonstration of the same semantic relation.
             if self.outcomes.get(replay) is None:
                 old = self.edges[replay]
+                if edge and edge.get("object") and not old.get("object"):
+                    old["object"] = edge["object"]
                 if edge and edge.get("duration_ms"):
                     n = self.history[replay].successes
                     old["duration_ms"] = round((n * old["duration_ms"] + edge["duration_ms"]) / (n + 1))
@@ -469,7 +521,7 @@ class Memory:
             if edge:
                 if goal.startswith("event_run:") and self.quest and action == "tap":
                     edge.update(example=digest(self.quest.jp), bound=binding(edge["target"], self.quest))
-                self.edges[key] = edge
+                self._store_edge(key, edge)
             for prior in keys:
                 if action != "wait" and not points and prior[2] == action and self._result(prior) != self._result(key):
                     self._contradict(prior)

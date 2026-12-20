@@ -1,0 +1,77 @@
+"""Navigation feedback is scoped to the decision, not to each lookup or frame."""
+from unittest.mock import Mock, patch
+
+import numpy as np
+from django.test import SimpleTestCase
+
+from drapo.vision_agent import RecoveryDecision
+from .menu_session import MenuSession
+
+
+class NavigationFeedback(SimpleTestCase):
+    def setUp(self):
+        self.session = MenuSession(clock=lambda: 10.)
+        self.memory = Mock(edges={}, last_miss="no_memory")
+        self.memory.recommend.return_value = None
+        self.memory.wait_for.return_value = None
+        self.a, self.b, self.c = np.random.default_rng(3).integers(0, 255, (3, 1200, 540, 3), dtype=np.uint8)
+        self.tap = RecoveryDecision("tap", None, None, None, points=(120, 400))
+        self.key = ("scope", "cue", "tap", "battle")
+        self.replay = ("tap", "battle", None, self.tap.points, self.key)
+
+    def see(self, image, at):
+        return self.session.read(image, goal="Enter", options={}, seq=at, at=at, phase="event_run",
+                                 reader=None, rows=[], memory=self.memory,
+                                 memory_key="loadout:1:2", shared_key="event_run:shared").choice
+
+    def test_count_only_final_lookup_on_handoff(self):
+        def miss(scope, *args, **kwargs):
+            self.memory.last_miss = "target_missing" if scope.startswith("loadout") else "no_memory"
+        self.memory.recommend.side_effect = miss
+        self.see(self.a, 1)
+        self.session.recovery()
+        self.memory.nav_miss.assert_called_once_with("target_missing")
+
+    def test_shared_hit_after_private_miss_and_passive_wait_are_not_misses(self):
+        self.memory.recommend.side_effect = [None, self.replay, None, None]
+        self.see(self.a, 1)
+        self.assertEqual(self.session.review().points, self.tap.points)
+        self.memory.wait_for.return_value = (self.key, 3000)
+        self.assertEqual(self.see(self.b, 2), "wait")
+        self.memory.nav_miss.assert_not_called()
+
+    def test_replay_context_and_feedback(self):
+        edge = dict(subject="page", relation="open", target="label", object="list", template=b"x")
+        self.memory.edges[self.key] = edge
+        self.memory.recommend.return_value = self.replay
+        self.see(self.a, 1)
+        self.session.acknowledge(self.session.review())
+        self.assertEqual(self.see(self.a, 2), "wait")
+        self.memory.nav_miss.assert_not_called()
+        self.see(self.b, 3)
+        self.assertEqual(self.memory.recommend.call_args.kwargs["previous"], edge)
+        self.memory.nav_miss.assert_not_called()
+        self.see(self.a, 4)
+        self.session.acknowledge(self.tap)
+        self.memory.nav_miss.assert_called_once_with("no_progress")
+        self.memory.failed_step.assert_called_once()
+
+    def test_stale_replay_does_not_penalize_an_unsent_action(self):
+        self.memory.edges[self.key] = dict(template=b"x")
+        self.memory.recommend.return_value = self.replay
+        self.see(self.a, 1)
+        with patch("portal.targets.locate", return_value=None):
+            self.assertIsNone(self.session.live_tap(self.session.review(), self.b))
+        self.memory.nav_miss.assert_called_once_with("stale_frame")
+        self.memory.failed_step.assert_not_called()
+
+    def test_shared_edge_does_not_store_private_successor(self):
+        for at, (image, subject, shared) in enumerate(((self.a, "public", True), (self.b, "private", False),
+                                                      (self.c, "public2", True)), 1):
+            self.see(image, at)
+            self.session.acknowledge(RecoveryDecision("tap", None, None, None, points=(500, 500),
+                                                      state=subject, shared=shared))
+        self.session.observed("battle")
+        first, second, _ = self.memory.learn.call_args_list
+        self.assertEqual(first.kwargs["edge"]["object"], "")
+        self.assertEqual(second.kwargs["edge"]["object"], "public2")

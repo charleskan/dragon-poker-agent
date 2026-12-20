@@ -123,6 +123,15 @@ class MCPDiagnostics(TransactionTestCase):
         self.job.save()
         self.assertIsNone(self.read("get_job_log", job_id=self.job_id)["usage_total"]["micro_usd_per_new_tier"])
 
+    def test_navigation_diagnostics_by_round_exclude_unknown_keys(self):
+        self.job.detail["usage"] = {"1": dict(nav_miss_ambiguous=2, nav_miss_unknown=3),
+                                    "2": dict(nav_miss_ambiguous=1, nav_miss_wait_expired=4)}
+        self.job.save()
+        log = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(log["usage"]["1"], {"nav_miss_ambiguous": 2})
+        self.assertEqual(log["usage_total"]["nav_miss_ambiguous"], 3)
+        self.assertEqual(log["usage_total"]["nav_miss_wait_expired"], 4)
+
     def test_navigation_and_battle_ratios_are_weighted_and_unavailable_for_legacy_jobs(self):
         usage = {"1": dict(navigation=6, nav_replays=0, battle_ms=1000, local_observe_ms=1000),
                  "2": dict(navigation=2, nav_replays=4, battle_ms=3000, local_observe_ms=1000,

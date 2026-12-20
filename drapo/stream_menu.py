@@ -19,28 +19,36 @@ class MenuStep:
         return device_action(decision.gesture())
 
 
-class BattleObserver:
-    """Hands interrupt immediately. Review settled changes and stalled battles."""
+class ScreenObserver:
+    """Hands interrupt immediately. Review settled changes and stalled transitions."""
 
     SETTLE = .75
     REVIEW = 30.
+    # Interactive menus can have perpetual background motion.
+    NAV_REVIEW = 3.
 
-    def __init__(self):
-        self.anchor = self.reviewed = None
+    def __init__(self, previous=None):
+        self.anchor = None
+        self.reviewed = previous
         self.motion = False
         self.expected = 0
 
-    def ready(self, frame, session, memory):
+    def ready(self, frame, session, memory, *, battle=True):
         at = frame.at
+        interval = self.REVIEW if battle else self.NAV_REVIEW
         if self.anchor is None:
             self.anchor = frame
-            self.review_at = at + self.REVIEW
+            self.review_at = at + interval
+            if not battle and session.pending and session.pending.replay is not None:
+                edge = memory.edges.get(session.pending.replay, {})
+                self.expected = edge.get("duration_ms", 0) / 1000
+                self.review_at = max(self.review_at, session.pending.sent_at + self.expected)
             return False
 
         # Compare against the start of the interval so slow fades cannot pass
         # as a static view. Use the small, already downsampled stream images.
         if not same_menu(self.anchor.pixels, frame.pixels):
-            if not self.motion:
+            if battle and not self.motion:
                 duration = session.begin_battle_wait(memory, self.anchor.at)
                 # Allow the expected animation time before counting inactivity.
                 # Repeated bursts cannot keep moving the review deadline.
@@ -54,11 +62,14 @@ class BattleObserver:
 
         # A different stable view wakes the agent or memory early. Animation
         # and a still waiting screen only need occasional no-progress review.
-        waiting = (session.wait_until is not None and self.reviewed is not None
-                   and same_menu(self.reviewed, frame.pixels))
+        waiting = ((session.wait_until is not None or self.expected and not battle)
+                   and self.reviewed is not None and same_menu(self.reviewed, frame.pixels))
         if not stable or waiting:
-            if at < max(self.review_at + self.expected, session.wait_until or 0):
+            review = self.review_at + self.expected if battle else self.review_at
+            if at < max(review, session.wait_until or 0):
                 return False
+            if not battle:
+                memory.nav_miss("wait_expired")
             if self.motion:
                 session.motion_timeout()
                 self.motion = False
@@ -67,5 +78,8 @@ class BattleObserver:
         self.anchor = frame
         self.expected = 0
         self.reviewed = frame.pixels
-        self.review_at = at + self.REVIEW
+        self.review_at = at + interval
         return True
+
+
+BattleObserver = ScreenObserver

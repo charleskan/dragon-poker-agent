@@ -142,6 +142,7 @@ class MenuSession:
         self.landmark = None
         self.landmarks = {}
         self.replay = None
+        self.lookup_miss = None
 
     reset = progress
 
@@ -194,6 +195,10 @@ class MenuSession:
         if self.log is not None:
             self.log.decision(model="local", action=action, outcome=outcome, reason=reason,
                               called=False, **frame_evidence(tuple(self.frames)[-1:]))
+
+    def _nav_miss(self, reason):
+        if self.phase == "event_run":
+            self.memory.nav_miss(reason)
 
     def _remaining(self):
         remaining = self.until - self.clock()
@@ -254,6 +259,8 @@ class MenuSession:
             for i, (step, _) in enumerate(self.completed):
                 if step.screen == screen:
                     if self.memory is not None:
+                        if self.pending.replay is not None or any(s.replay is not None for s, _ in self.completed[i:]):
+                            self._nav_miss("no_progress")
                         for detour, _ in self.completed[i:]:
                             self.memory.failed_step(detour, "loop")
                         self.memory.failed_step(self.pending, "loop")
@@ -277,6 +284,7 @@ class MenuSession:
             self.expires_at = datetime.fromisoformat(event["until"])
         self.landmark = None
         self.landmarks = {}
+        self.lookup_miss = None
         self.learned = None
         self.replay = None
         self.hint = ""
@@ -298,10 +306,23 @@ class MenuSession:
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
             replay_key = self.key
             view = safe if phase in ("events", "event_run", "results") else None
-            step = None if revisit else memory.recommend(self.key, self.vector, self.landmarks, screen=view)
-            if not revisit and not step and shared_key:
-                step = memory.recommend(shared_key, self.vector, self.landmarks, screen=view)
-                replay_key = shared_key
+            step = None
+            if not revisit:
+                previous = self.pending.edge if phase == "event_run" and self.pending else None
+                misses = []
+                for scope in (self.key, shared_key):
+                    if not scope:
+                        continue
+                    step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous)
+                    if step:
+                        replay_key = scope
+                        break
+                    if phase == "event_run":
+                        misses.append(memory.last_miss)
+                if misses and not step:
+                    # Keep the most specific evidence across private and shared lookups.
+                    reasons = ("ambiguous", "target_missing", "visual_mismatch", "no_memory")
+                    self.lookup_miss = next((r for r in reasons if r in misses), None)
             if phase == "events" and isinstance(step, tuple):
                 if (step[0], step[3]) in moves:
                     step = None
@@ -406,7 +427,9 @@ class MenuSession:
                     following = self.completed[index + 1][0] if index + 1 < len(self.completed) else None
                     dest = cue if after is None else ""
                     if (following and following.edge
-                            and (following.source == prior.source or self.phase == "events"
+                            and (following.source == prior.source
+                                 or self.phase == "event_run" and following.source == self.shared_key
+                                 or self.phase == "events"
                                  and following.source.rsplit(":", 2)[0] == prior.source.rsplit(":", 2)[0])):
                         dest = following.edge["subject"]
                     end = following.seen_at if following else self.clock()
@@ -471,6 +494,9 @@ class MenuSession:
             self._local(proposal.choice, "proposed", "memory_hit")
             return lambda: proposal
         self.review_source = "model"
+        if self.lookup_miss:
+            self._nav_miss(self.lookup_miss)
+            self.lookup_miss = None
         # A second inconclusive local read can need a motion comparison. Once
         # the agent takes over, report a stuck gesture without resending its image.
         frames = frames[-2:] if self.misses >= 2 else frames[-1:]
@@ -529,7 +555,10 @@ class MenuSession:
             return decision
         safe = menu_image(normalize(image))
         points = locate(cv.cvtColor(safe, cv.COLOR_BGR2GRAY), edge)
-        return replace(decision, points=points) if points else None
+        if not points:
+            self._nav_miss("stale_frame")
+            return None
+        return replace(decision, points=points)
 
     def acknowledge(self, decision):
         from .targets import describe
@@ -562,6 +591,8 @@ class MenuSession:
             if self._unchanged(self.frames[-1].image, self.catalogue_screen):
                 self._local(self.pending.action, "rejected", "no_progress")
                 if self.memory is not None:
+                    if self.pending.replay is not None:
+                        self._nav_miss("no_progress")
                     self.memory.failed_step(self.pending, "no_progress")
             else:
                 self.completed.append((self.pending, self.vector))

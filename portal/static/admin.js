@@ -128,6 +128,13 @@ function roundUsage(j){
     (calls>unpriced?'已知 '+usd(micro_usd)+' · ':'')+number(unpriced)+' 次未報價'
   const seconds=ms=>((ms||0)/1000).toFixed(2)+' 秒'
   const percent=(value,total)=>value!=null&&total>0?(100*value/total).toFixed(1)+'%':'—'
+  const diagnostics=r=>{
+    const labels={no_memory:'無相關記憶',visual_mismatch:'畫面不符',target_missing:'找不到目標',
+      ambiguous:'候選衝突',stale_frame:'畫面已變',no_progress:'操作未推進',wait_expired:'等待後重新判斷'}
+    const items=Object.entries(labels).filter(([key])=>r['nav_miss_'+key]>0)
+      .map(([key,label])=>label+' '+number(r['nav_miss_'+key]))
+    return items.length?'<br>導航診斷 · '+items.join(' · '):''
+  }
   const rates=r=>`導航記憶接管率 ${percent(r.nav_replays,r.nav_replays+(r.navigation||0))}
     · 戰鬥本機觀察時間佔比 ${percent(r.local_observe_ms,r.battle_ms)}
     · 重播成功率 ${percent(r.replay_success,r.replayed)}`
@@ -150,7 +157,7 @@ function roundUsage(j){
     · 累計推理 ${seconds(r.elapsed_ms)} · ${cost(r)}
     ${n!=='0'?`<br>${rates(r)} · 影像重送比例 ${percent(r.images_repeated,r.images_sent)}`:''}
     <br>記憶候選 ${number(r.memory)} · 執行 ${number(r.replayed)} · 成功 ${number(r.replay_success)}
-    · 本地等待 ${number(r.local_waits)} · 自然轉換 ${number(r.wait_success)}</p>`).join('')}</details>`
+    · 本地等待 ${number(r.local_waits)} · 自然轉換 ${number(r.wait_success)}${diagnostics(r)}</p>`).join('')}</details>`
 }
 function routeInfo(j){
   const r=j.route

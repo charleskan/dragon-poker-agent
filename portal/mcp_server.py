@@ -29,7 +29,7 @@ from .mcp_access import authenticate
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, normalize_phase, recent_decisions
+from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, normalize_phase, recent_decisions
 
 
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
@@ -127,7 +127,7 @@ def _log(job):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
                   "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
-                  "nav_replays", "battle_ms", "local_observe_ms")
+                  "nav_replays", "battle_ms", "local_observe_ms", *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}

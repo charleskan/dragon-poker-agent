@@ -325,9 +325,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     route=getattr(args,'calibrated',None) or Route(args.route)
     menu_step = discarded_request = None
     if navigating:
-        from .stream_menu import BattleObserver, MenuStep
+        from .stream_menu import ScreenObserver, MenuStep
         from portal.menu_session import MenuSession, NavigationIncomplete
-        observer = BattleObserver()
+        observer = ScreenObserver()
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
@@ -455,7 +455,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         discarded_request = menu_step.discard()
                         menu_step = None
                     if navigating:
-                        observer = BattleObserver()
+                        observer = ScreenObserver()
                         if battle_tick:
                             battle_tick(None)
                         learning.menu_session.discard_frames()
@@ -497,7 +497,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     menu_step = None
                 session = learning.menu_session
                 if board:
-                    observer = BattleObserver()
+                    observer = ScreenObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
                     await asyncio.to_thread((entry_session or session).observed, 'battle')
@@ -716,7 +716,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
-                    if in_round and not observer.ready(window.items[-1], session, learning.memory):
+                    if not observer.ready(window.items[-1], session, learning.memory, battle=in_round):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
@@ -731,10 +731,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if decision.choice == 'finish' and not in_round:
                     # Keep entry gestures separate until a hand or an auto-play win confirms them.
                     entry_session = session
+                    observer = ScreenObserver()
                     event(device=phone.name, entered_battle=True)
                     learning.menu_session = MenuSession(clock=session.clock)
                 elif decision.choice == 'victory' and in_round:
-                    observer = BattleObserver()
+                    observer = ScreenObserver()
                     if entry_session is not None:
                         await asyncio.to_thread(entry_session.observed, 'battle')
                         entry_session = None
@@ -768,7 +769,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq = await guarded_input(phone, menu_step.action(decision), frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
-                    observer = BattleObserver()
+                    observer = ScreenObserver(previous=observer.reviewed if not in_round else None)
                     navigation_actions += 1
                     event(device=phone.name, navigation=decision.choice, sent=True)
                 menu_step = None
