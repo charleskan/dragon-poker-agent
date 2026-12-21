@@ -1,0 +1,28 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2 as cv
+from django.test import TestCase
+
+from .replay_frame import replay_frame
+from . import test_semantic_memory as fixture
+from .models import VisualTransition
+
+
+class TestFrameReplay(TestCase):
+    setUp = fixture.SemanticMemory.setUp
+    route = fixture.SemanticMemory.route
+    demonstrate = fixture.SemanticMemory.demonstrate
+
+    def test_current_memory_on_jpeg_does_not_act_or_train(self):
+        image = fixture.menu("TIER")
+        self.demonstrate("A", [(image, self.tap)])
+        job = SimpleNamespace(tenant=self.a, detail={"deckGroup": 1, "spGroup": 2})
+        raw = cv.imencode(".jpg", image)[1].tobytes()
+        before = list(VisualTransition.objects.values())
+        with patch("drapo.vision_agent.recover", side_effect=AssertionError):
+            result = replay_frame(job, self.quest, raw)
+        self.assertEqual(result["shared"]["point"], (500, 300))
+        self.assertEqual(result["shared"]["candidates"][0]["target"], "$difficulty")
+        self.assertNotIn("tiers", str(result))
+        self.assertEqual(before, list(VisualTransition.objects.values()))

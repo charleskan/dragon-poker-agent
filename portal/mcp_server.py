@@ -30,7 +30,8 @@ from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot")
+TEST_TOOLS = ("get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
+              "replay_test_frame")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -167,6 +168,13 @@ def _incidents(jobs):
     return ScreenIncident.objects.filter(job_id__in=jobs.values("pk"))
 
 
+def _retained_jpeg(rows, incident_id):
+    raw = rows.filter(_has_image(), pk=incident_id).values_list("screenshot", flat=True).first()
+    if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
+        raise HTTPException(404, "No retained image")
+    return bytes(raw)
+
+
 def _history(jobs):
     # Prioritize retained images so intervening withheld frames cannot displace
     # a retrievable screenshot. Never load the binary column in a log query.
@@ -279,6 +287,24 @@ def tools(*, test=False):
             finally:
                 close_old_connections()
 
+        @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
+        def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
+            """Evaluate current memory on a retained event_run frame without operating the phone."""
+            close_old_connections()
+            try:
+                scoped = _jobs(request, job_id)
+                job = scoped.select_related("tenant").first()
+                if not job:
+                    raise HTTPException(404, "Unknown test job")
+                raw = _retained_jpeg(_incidents(scoped).filter(phase="event_run"), incident_id)
+                quest = catalogue_for(job.tenant).get(job.detail.get("id"))
+                if not quest:
+                    raise HTTPException(404, "Stage no longer available")
+                from .replay_frame import replay_frame
+                return replay_frame(job, quest, raw)
+            finally:
+                close_old_connections()
+
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str):
             """Start a real paid batch on the granted game. Reuse its UUID nonce for retries."""
@@ -355,10 +381,7 @@ def tools(*, test=False):
         close_old_connections()
         try:
             jobs = _jobs(request, job_id)
-            rows = _incidents(jobs).filter(_has_image(), pk=incident_id)
-            raw = rows.values_list("screenshot", flat=True).first()
-            if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
-                raise HTTPException(404, "No retained image")
+            raw = _retained_jpeg(_incidents(jobs), incident_id)
             return ImageContent(type="image", mimeType="image/jpeg", data=b64encode(raw).decode("ascii"))
         finally:
             close_old_connections()

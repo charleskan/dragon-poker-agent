@@ -11,7 +11,7 @@ from django.utils import timezone
 from fastapi.testclient import TestClient
 
 from . import api, jobs
-from .models import Job, MCPTestGrant
+from .models import Job, MCPTestGrant, ScreenIncident
 from .tests import FAST, STRONG, fixtures, send
 
 ORIGIN = "https://testserver"
@@ -50,10 +50,40 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot"})
-        self.assertNotIn("start_test_run", self.rpc("/mcp", read).text)
+        self.assertEqual(names, {"get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
+                                 "get_job_screenshot", "replay_test_frame"})
+        read_tools = self.rpc("/mcp", read).text
+        self.assertNotIn("start_test_run", read_tools)
+        self.assertNotIn("replay_test_frame", read_tools)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
+
+    def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
+        def create():
+            return Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                      detail={"id": "grass"})
+        job, other = create(), create()
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        jpeg = b"\xff\xd8\xffPRIVATE\xff\xd9"
+        frame = ScreenIncident.objects.create(job=job, phase="event_run", screenshot=jpeg)
+        unrelated = ScreenIncident.objects.create(job=other, phase="event_run", screenshot=jpeg)
+        result = ScreenIncident.objects.create(job=job, phase="results", screenshot=jpeg)
+        with patch("portal.replay_frame.replay_frame", return_value={"match": True}) as replay:
+            data = self.call("replay_test_frame", job_id=str(job.pk), incident_id=frame.pk)
+            self.assertEqual(data, {"match": True})
+            actual, quest, raw = replay.call_args.args
+            self.assertEqual((actual, quest.key, raw), (job, "grass", jpeg))
+            for item, incident in ((other, unrelated), (job, unrelated), (job, result)):
+                self.call("replay_test_frame", error=True, job_id=str(item.pk), incident_id=incident.pk)
+            job.detail = {"id": "retired"}
+            job.save()
+            self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=frame.pk)
+            job.detail = {"id": "grass"}
+            job.save()
+            ScreenIncident.objects.filter(pk=frame.pk).update(created=timezone.now()-timedelta(days=8))
+            self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=frame.pk)
+            replay.assert_called_once()
 
     def test_scope_exposes_only_authorized_stages_without_starting(self):
         self.grant.stage_ids = ["grass", "old-stage"]
