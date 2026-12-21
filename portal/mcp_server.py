@@ -178,7 +178,7 @@ def _history(jobs):
         row["phase"] = normalize_phase(row["phase"])
         decisions = recent_decisions(row["decisions"])
         # Local acknowledgements can otherwise displace every model handoff.
-        row["decisions"] = [d for d in decisions[:-10] if d["called"]] + decisions[-10:]
+        row["decisions"] = [d for d in decisions[:-10] if d["called"] or d.get("template_source")] + decisions[-10:]
         incidents.append(row)
     return dict(incidents=incidents, moreIncidents=len(rows) > MAX_IMAGES)
 
@@ -313,7 +313,7 @@ def tools(*, test=False):
     @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
     def job_log(request: Request, job_id: UUID):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
-        10 recent decisions plus earlier retained model calls per incident.
+        10 recent decisions plus earlier retained model calls and crop sources per incident.
         Menu frame_ids and frame_ages_ms are ordered oldest to newest.
         usage_total counts reported Gemini prompt tokens and images (repeated frame IDs include resends).
         Navigation share excludes waits and results. Battle share measures observed time without a model call.

@@ -348,6 +348,20 @@ class MenuSession:
             if (isinstance(step, tuple)
                     and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
                 action, _, label, points, key = step
+                if (phase == "event_run" and action == "tap" and key is not None
+                        and any(prior.replay == key for prior, _ in self.completed)):
+                    # A persistent control may match on several different pages.
+                    # Let the agent see the attempted route instead of repeating it.
+                    self.review_source = "model"
+                    self.lookup_miss = "no_progress"
+                    self.hint = ""
+                    self.goal += f" The tap at {points} was already tried on this route. Check for a loop."
+                    return self._handoff(image)
+                if (phase == "event_run" and action == "tap" and self.pending and key is not None
+                        and key != self.pending.replay and self._persistent_target(key, points)):
+                    self.lookup_miss = "visual_mismatch"
+                    self.hint = ""
+                    return self._handoff(image)
                 if self.pending and key is not None and key == self.pending.replay:
                     # A changed view may still match the input awaiting its result.
                     self.review_source = "model"
@@ -395,8 +409,24 @@ class MenuSession:
         self.misses = 0
         return decision
 
+    def _persistent_target(self, key, points):
+        """A control already visible before the last input cannot establish arrival."""
+        from .targets import locate
+        from .visual_memory import similar
+        import cv2 as cv
+
+        edge = self.memory.edges.get(key)
+        if not self.before or not edge or not edge.get("template"):
+            return False
+        source = self.memory.confirmed.get(key)
+        if not isinstance(source, bytes) or source == self.vector or similar(source, self.vector):
+            return False
+        return locate(cv.cvtColor(self.before.image, cv.COLOR_BGR2GRAY), edge) == points
+
     def _handoff(self, image):
-        if self.log is not None and self.review_source != "model":
+        # A continuing agent can reach a new page or revisit a loop. ScreenLog
+        # groups consecutive matching views before touching the database.
+        if self.log is not None and (self.review_source != "model" or self.phase in ("event_run", "results")):
             self.log.unknown(self.phase, image=None if self.phase == "login" else image)
         return Decision("unknown", 0, 0, None)
 

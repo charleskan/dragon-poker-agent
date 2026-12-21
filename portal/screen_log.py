@@ -74,7 +74,7 @@ def sanitize_decision(record):
                  confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
                  elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
                  timestamp=when, called=record.get("called") is True)
-    if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous"):
+    if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "no_progress"):
         entry["memory_miss"] = record["memory_miss"]
     if record.get("template_source") in ("none", "model", "inferred"):
         entry["template_source"] = record["template_source"]

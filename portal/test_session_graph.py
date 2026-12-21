@@ -49,6 +49,44 @@ class NavigationFeedback(SimpleTestCase):
         self.assertEqual(self.see(self.b, 2), "wait")
         self.memory.nav_miss.assert_not_called()
 
+    def test_predicted_control_already_used_on_route_yields_to_agent(self):
+        self.memory.recommend.return_value = self.replay
+        self.see(self.a, 1)
+        self.session.acknowledge(self.session.review())
+        self.memory.recommend.return_value = None
+        self.see(self.b, 2)
+        self.session.acknowledge(RecoveryDecision("tap", None, None, None, points=(350, 500)))
+        self.session.predicted = ("loadout:1:2", self.replay)
+        self.see(self.c, 3)
+        with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
+            self.session.review()
+        self.assertIn("already tried", model.call_args.kwargs["goal"])
+        self.assertEqual(model.call_args.kwargs["hint"], "")
+        self.memory.nav_miss.assert_called_once_with("no_progress")
+        self.memory.failed_step.assert_not_called()
+        self.session.observed("battle")
+        self.see(self.a, 4)
+        self.assertFalse(self.session.completed)
+
+    def test_persistent_control_does_not_identify_unrelated_page(self):
+        from .visual_memory import menu_vector
+        from .targets import describe
+        from dataclasses import replace
+        self.see(self.a, 1)
+        self.session.acknowledge(self.tap)
+        target = replace(self.tap, target_box=(90, 380, 150, 420))
+        self.memory.edges[self.key] = describe(target, self.a)
+        self.memory.confirmed = {self.key: menu_vector(self.a)}
+        other = np.zeros_like(self.a)
+        other[430:530] = self.a[430:530]
+        self.memory.recommend.return_value = self.replay
+        self.see(other, 2)
+        self.assertIsNone(self.session.learned)
+        self.assertEqual(self.session.lookup_miss, "visual_mismatch")
+        self.memory.confirmed[self.key] = menu_vector(other)
+        self.see(other, 3)
+        self.assertEqual(self.session.replay, self.key)
+
     def test_replay_context_and_feedback(self):
         edge = dict(subject="page", relation="open", target="label", object="list", template=b"x")
         self.memory.edges[self.key] = edge
