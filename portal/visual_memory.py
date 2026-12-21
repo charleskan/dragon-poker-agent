@@ -403,7 +403,7 @@ class Memory:
         step, _ = self._match_targets(goal, screen, (keys,), timezone.now())
         return step
 
-    def _match_targets(self, goal, screen, groups, now):
+    def _match_targets(self, goal, screen, groups, now, *, context=()):
         gray = None
         locations = {}
         miss = ""
@@ -427,7 +427,10 @@ class Memory:
             if not matches:
                 continue
             local = {k: p for k, p in matches.items() if k[0] in scopes}
-            matches = local or matches
+            # A persistent control can match on several pages. Prefer live labels
+            # demonstrated on this page, retaining relocation when none qualify.
+            contextual = {k: p for k, p in matches.items() if k in context}
+            matches = contextual or local or matches
             # Several taps inside one uniquely located label are demonstrations of one target.
             if (len(matches) > 1
                     and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
@@ -469,7 +472,7 @@ class Memory:
             return best[2], best[3], None, points, best
         now = timezone.now()
         preferred = prepared[1] if prepared else self._next_steps(goal, previous, now)[0]
-        grounded = any(self.edges.get(k, {}).get("template") for k in keys)
+        grounded = {k for k in keys if self.edges.get(k, {}).get("template")}
         keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
                 and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
         # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
@@ -479,7 +482,7 @@ class Memory:
         if screen is not None:
             # Ordinary visual lookup remains available when the predicted label is absent.
             groups = (preferred, (k for k in self.edges if k not in preferred))
-            step, miss = self._match_targets(goal, screen, groups, now)
+            step, miss = self._match_targets(goal, screen, groups, now, context=grounded)
             if step:
                 return step
             if miss == "ambiguous":

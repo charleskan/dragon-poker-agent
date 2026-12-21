@@ -66,6 +66,19 @@ class Step:
     wait: PassiveWait | None = None
     catalogue_screen: str | None = None
     win_box: tuple = ()
+    detour: bool = False
+
+
+def _same_tap(step, image):
+    from .targets import locate
+    import cv2 as cv
+
+    if step.action != "tap" or not step.edge or not step.edge.get("template"):
+        return False
+    match = locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), step.edge)
+    if not match:
+        return False
+    return (round(match[0]*.54), round(match[1]*1.2)) == (round(step.points[0]*.54), round(step.points[1]*1.2))
 
 
 def _landmarks(rows):
@@ -162,13 +175,20 @@ class MenuSession:
     def predict(self, image):
         """Probe expected labels only. A miss leaves the observer and the session untouched."""
         from .menus import normalize
+        from .visual_memory import menu_vector
 
         safe = menu_image(normalize(image))
         for scope, prepared in self.predictions.items():
             step = self.memory.match_prediction(prepared, safe)
-            if step and step[-1] != self.pending.replay:
-                self.predicted = scope, step
-                return True
+            if not step or step[-1] == self.pending.replay:
+                continue
+            if self.phase == "event_run" and step[0] == "tap":
+                if self._tried(step[-1]):
+                    continue
+                if self._persistent_target(step[-1], step[3], menu_vector(safe)):
+                    continue
+            self.predicted = scope, step
+            return True
         return False
 
     def _begin_wait(self, replay=None):
@@ -267,6 +287,7 @@ class MenuSession:
             # Similarity can suggest handing control back. Only an actual return
             # to the same screen is evidence against the intervening gestures.
             screen = sha256(safe).digest()
+            suspect = None
             for i, (step, _) in enumerate(self.completed):
                 if step.screen == screen:
                     if self.memory is not None:
@@ -282,6 +303,17 @@ class MenuSession:
                     break
                 if similar(step.vector, self.vector):
                     revisit = True
+                    if phase == "event_run" and not step.detour and _same_tap(step, safe):
+                        suspect = i
+            else:
+                if suspect is not None:
+                    # Keep attempted controls for _tried, without treating a
+                    # probable detour as proof of either success or failure.
+                    for i in range(suspect, len(self.completed)):
+                        prior, after = self.completed[i]
+                        self.completed[i] = (replace(prior, detour=True), after)
+                    self.pending = replace(self.pending, detour=True)
+                    self.predictions.clear()
         if revisit:
             self.review_source = "model"
         self.frames.observe(safe, seq, at)
@@ -328,6 +360,13 @@ class MenuSession:
                 for scope in self.scopes:
                     step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
                                             prepared=self.predictions.get(scope))
+                    if (phase == "event_run" and self.pending and isinstance(step, tuple)
+                            and step[0] == "tap" and step[-1] != self.pending.replay
+                            and not self._tried(step[-1])
+                            and self._persistent_target(step[-1], step[3], self.vector)):
+                        misses.append("visual_mismatch")
+                        step = None
+                        continue
                     if step:
                         replay_key = scope
                         break
@@ -349,18 +388,13 @@ class MenuSession:
                     and os.getenv("DRAPO_MENU_RECOVERY") != "off"):
                 action, _, label, points, key = step
                 if (phase == "event_run" and action == "tap" and key is not None
-                        and any(prior.replay == key for prior, _ in self.completed)):
+                        and self._tried(key)):
                     # A persistent control may match on several different pages.
                     # Let the agent see the attempted route instead of repeating it.
                     self.review_source = "model"
                     self.lookup_miss = "no_progress"
                     self.hint = ""
                     self.goal += f" The tap at {points} was already tried on this route. Check for a loop."
-                    return self._handoff(image)
-                if (phase == "event_run" and action == "tap" and self.pending and key is not None
-                        and key != self.pending.replay and self._persistent_target(key, points)):
-                    self.lookup_miss = "visual_mismatch"
-                    self.hint = ""
                     return self._handoff(image)
                 if self.pending and key is not None and key == self.pending.replay:
                     # A changed view may still match the input awaiting its result.
@@ -409,7 +443,10 @@ class MenuSession:
         self.misses = 0
         return decision
 
-    def _persistent_target(self, key, points):
+    def _tried(self, key):
+        return any(prior.replay == key for prior, _ in self.completed)
+
+    def _persistent_target(self, key, points, vector):
         """A control already visible before the last input cannot establish arrival."""
         from .targets import locate
         from .visual_memory import similar
@@ -419,7 +456,7 @@ class MenuSession:
         if not self.before or not edge or not edge.get("template"):
             return False
         source = self.memory.confirmed.get(key)
-        if not isinstance(source, bytes) or source == self.vector or similar(source, self.vector):
+        if not isinstance(source, bytes) or source == vector or similar(source, vector):
             return False
         return locate(cv.cvtColor(self.before.image, cv.COLOR_BGR2GRAY), edge) == points
 
@@ -460,6 +497,8 @@ class MenuSession:
         if not self.completed:
             return False
         for index, (prior, after) in enumerate(self.completed):
+            if prior.detour:
+                continue
             if self.memory is not None:
                 if prior.wait:
                     wait = prior.wait

@@ -48,6 +48,30 @@ class GraphReplay(TestCase):
             self.assertEqual(self.lookup(screen, dict(object="detail"))[3], (500, 800))
             self.assertEqual(self.lookup(menu("NEXT"), previous)[3], (500, 300))
 
+    def test_matching_source_disambiguates_persistent_control_but_not_same_page_conflicts(self):
+        footer = menu("Home", 900)
+        page = np.maximum(menu("Open"), footer)
+        other = np.maximum(menu("Other"), footer)
+        control = replace(self.tap, state="list", target="Open")
+        home = replace(control, target="Home", points=(500, 900), target_box=(200, 850, 800, 950))
+
+        def teach(image, tap):
+            edge = dict(describe(tap, image), object="detail", duration_ms=800)
+            self.memory.learn(self.goal, image, "tap", "battle", points=tap.points, edge=edge)
+
+        teach(page, control)
+        teach(other, home)
+        self.memory.flush()
+        self.memory.refresh()
+        for previous in (None, dict(object="list")):
+            self.assertEqual(self.lookup(page, previous)[3], control.points)
+            self.assertEqual(self.lookup(other, previous)[3], home.points)
+
+        teach(page, home)
+        for previous in (None, dict(object="list")):
+            self.assertIsNone(self.lookup(page, previous))
+            self.assertEqual(self.memory.last_miss, "ambiguous")
+
     def test_duplicate_targets_and_missing_labels(self):
         self.assertIsNone(self.lookup(menu("NEW")))
         self.assertEqual(self.memory.last_miss, "no_memory")

@@ -56,7 +56,11 @@ class NavigationFeedback(SimpleTestCase):
         self.memory.recommend.return_value = None
         self.see(self.b, 2)
         self.session.acknowledge(RecoveryDecision("tap", None, None, None, points=(350, 500)))
-        self.session.predicted = ("loadout:1:2", self.replay)
+        self.session.predictions = {"loadout:1:2": ("loadout:1:2", {self.key}, 0)}
+        self.memory.match_prediction.return_value = self.replay
+        self.assertFalse(self.session.predict(self.c))
+        self.memory.nav_miss.assert_not_called()
+        self.memory.recommend.return_value = self.replay
         self.see(self.c, 3)
         with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
             self.session.review()
@@ -68,7 +72,7 @@ class NavigationFeedback(SimpleTestCase):
         self.see(self.a, 4)
         self.assertFalse(self.session.completed)
 
-    def test_persistent_control_does_not_identify_unrelated_page(self):
+    def persistent_view(self):
         from .visual_memory import menu_vector
         from .targets import describe
         from dataclasses import replace
@@ -79,13 +83,35 @@ class NavigationFeedback(SimpleTestCase):
         self.memory.confirmed = {self.key: menu_vector(self.a)}
         other = np.zeros_like(self.a)
         other[430:530] = self.a[430:530]
+        self.session.predictions = {scope: (scope, {self.key}, 0) for scope in self.session.scopes}
+        return other
+
+    def test_persistent_control_does_not_identify_unrelated_page(self):
+        from .visual_memory import menu_vector
+        other = self.persistent_view()
+        self.memory.match_prediction.return_value = self.replay
+        self.assertFalse(self.session.predict(other))
+        self.memory.nav_miss.assert_not_called()
         self.memory.recommend.return_value = self.replay
         self.see(other, 2)
         self.assertIsNone(self.session.learned)
         self.assertEqual(self.session.lookup_miss, "visual_mismatch")
         self.memory.confirmed[self.key] = menu_vector(other)
+        self.assertTrue(self.session.predict(other))
         self.see(other, 3)
         self.assertEqual(self.session.replay, self.key)
+
+    def test_persistent_private_target_does_not_hide_new_shared_target(self):
+        other = self.persistent_view()
+        key = ("shared", "new", "tap", "battle")
+        shared = ("tap", "battle", None, (400, 600), key)
+        self.memory.recommend.side_effect = [self.replay, shared]
+        self.see(other, 2)
+        self.assertEqual(self.session.replay, key)
+        self.memory.match_prediction.side_effect = [self.replay, shared]
+        self.assertTrue(self.session.predict(other))
+        self.assertEqual(self.session.predicted, ("event_run:shared", shared))
+        self.memory.nav_miss.assert_not_called()
 
     def test_replay_context_and_feedback(self):
         edge = dict(subject="page", relation="open", target="label", object="list", template=b"x")

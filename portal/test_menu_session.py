@@ -63,6 +63,22 @@ class MenuEvidence(SimpleTestCase):
         self.memory.learn.assert_called_once()
         self.assertEqual(self.memory.learn.call_args.kwargs["after"], menu_vector(self.b))
 
+    def test_return_to_same_control_after_detour_does_not_reinforce_or_penalize_it(self):
+        self.see(self.a)
+        self.session.acknowledge(RecoveryDecision("tap", None, None, None, points=(500, 300),
+                                                  target_box=(420, 250, 580, 350), target="Open"))
+        self.see(self.b)
+        self.tap(200)
+        changed = self.a.copy()
+        changed[740:750, 40:50] = 42
+        self.assertTrue(similar(menu_vector(self.a), menu_vector(changed)))
+        self.see(changed)
+        self.tap(300)
+        self.session.observed("battle")
+        self.memory.failed_step.assert_not_called()
+        self.memory.learn.assert_called_once()
+        self.assertEqual(self.memory.learn.call_args.kwargs["points"], (300, 500))
+
     def test_wait_wakes_on_a_small_change_even_when_the_gesture_search_would_match(self):
         changed = self.a.copy()
         changed[400:420, 190:210] = 0
