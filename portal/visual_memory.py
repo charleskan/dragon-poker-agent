@@ -87,10 +87,10 @@ def menu_vector(image):
     return embedding(np.split(image[96:1176], 4))
 
 
-def similar(left, right):
+def similar(left, right, *, whole=False):
     if not left or len(left) != len(right) or len(left) % 256:
         return False
-    a, b = [np.frombuffer(v, np.uint8).astype(np.float32).reshape(-1, 256) for v in (left, right)]
+    a, b = [np.frombuffer(v, np.uint8).astype(np.float32).reshape(-1, len(left) if whole else 256) for v in (left, right)]
     cosine = (a * b).sum(1) / np.maximum(1, np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
     return bool(np.all(cosine >= .965))
 
@@ -273,7 +273,7 @@ class Memory:
             scope = "g:" + sha256(context).hexdigest()[:62]
         return scope, private
 
-    def _context(self, goal, image):
+    def _context(self, goal, image, *, page=False):
         scope, private = self._scopes(goal)
         vector = image if isinstance(image, bytes) else menu_vector(image)
         now = timezone.now()
@@ -282,7 +282,7 @@ class Memory:
             if key[0] not in (scope, private):
                 continue
             # The catalogue scope already binds the content, excluding the changing player HUD.
-            if not goal.startswith(_CATALOGUE) and vector != saved and not similar(vector, saved):
+            if not goal.startswith(_CATALOGUE) and vector != saved and not similar(vector, saved, whole=page):
                 continue
             entry = self.history[key]
             if entry.verified > now - VisualTransition.FRESH_FOR and (not entry.expires_at or entry.expires_at > now):
@@ -393,7 +393,7 @@ class Memory:
         candidates, duration_ms = self._next_steps(goal, previous, now)
         keys = frozenset(k for k in candidates
                          if self.edges[k].get("template") and self._active_edge(goal, k, now))
-        return (goal, keys, duration_ms) if keys else None
+        return (goal, self._route(goal, keys, now) or keys, duration_ms) if keys else None
 
     def match_prediction(self, prepared, screen):
         """Probe only the expected successors, without HOG, full lookup or logging misses."""
@@ -403,35 +403,38 @@ class Memory:
         step, _ = self._match_targets(goal, screen, (keys,), timezone.now())
         return step
 
-    def _tap_consensus(self, matches, context):
-        """Verified taps vote for live controls, never for replaying a saved position."""
-        votes = []
-        for key in context:
-            edge = self.edges.get(key, {})
-            history = self.history[key]
-            weight = history.successes - history.failures
-            if (key[2] != "tap" or weight <= 0 or self.outcomes.get(key) is False
-                    or len(self.points.get(key, ())) != 2 or edge.get("template") and key not in matches):
+    def _route(self, goal, candidates, now):
+        """Walk verified transitions backwards from battle, inside this task's scopes."""
+        if not goal.startswith(("event_run:", "loadout:")) or not candidates:
+            return set()
+        # Shared navigation can end at this player's private loadout. Join via
+        # observed frames in memory only, never publish the player's choice.
+        goals = {goal}
+        if goal in self.goals:
+            goals.update(g for g in self.goals if g.startswith(("event_run:", "loadout:")))
+        incoming = {}
+        for key, edge in self.edges.items():
+            if (key[2] != "tap" or not edge.get("template")
+                    or not any(self._active_edge(g, key, now) for g in goals)):
                 continue
-            votes.append((self.points[key], edge.get("target", ""), weight))
-        total = sum(weight for _, _, weight in votes)
-        if total < 2:
-            return {}
-        supported = {}
-        for key, ((x, y), reason) in matches.items():
-            edge = self.edges[key]
-            h, w = cv.imdecode(np.frombuffer(edge["template"], np.uint8), cv.IMREAD_GRAYSCALE).shape
-            dx, dy = edge["offset"]
-            left, top = x*.54 - dx*w, y*1.2 - dy*h
-            support = 0
-            for (px, py), label, weight in votes:
-                if left <= px*.54 < left+w and top <= py*1.2 < top+h:
-                    if label and label != edge["target"] and (label.startswith("$") or edge["target"].startswith("$")):
-                        return {}
-                    support += weight
-            if support * 2 > total:
-                supported[key] = (x, y), reason
-        return supported
+            dest = edge.get("object")
+            if dest and (dest != "battle" or key[3] == "battle"):
+                incoming.setdefault(dest, set()).add(key)
+            if key[3].startswith("#"):
+                incoming.setdefault(key[3], set()).add(key)
+
+        frontier, seen = {"battle"}, set()
+        while frontier:
+            steps = {k for state in frontier for k in incoming.get(state, ())}
+            # Only choose between actions available at the recognized source.
+            choices = steps & candidates
+            if choices:
+                return choices
+            seen.update(frontier)
+            frontier = {self.edges[k].get("subject") for k in steps}
+            frontier.update("#" + sha256(self.confirmed[k]).hexdigest()[:23] for k in steps)
+            frontier = frontier - seen - {"", None}
+        return set()
 
     def _match_targets(self, goal, screen, groups, now, *, context=()):
         gray = None
@@ -464,9 +467,7 @@ class Memory:
             # Several taps inside one uniquely located label are demonstrations of one target.
             if (len(matches) > 1
                     and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
-                matches = self._tap_consensus(matches, context)
-                if not matches or not same_control([(self.edges[k], m[0]) for k, m in matches.items()]):
-                    return None, "ambiguous"
+                return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
             point, reason = matches[best]
             self.last_adaptive = best if reason == "adaptive" else None
@@ -479,7 +480,10 @@ class Memory:
         self.last_adaptive = None
         if not self.version or not self.confirmed or not hints_enabled():
             return self._miss_reason("no_memory")
-        _, vector, keys = self._context(goal, image)
+        # Use the whole menu for page recognition. The live control is
+        # localized separately; a page match alone never authorizes a tap.
+        navigation = screen is not None and goal.startswith(("loadout:", "event_run:"))
+        _, vector, keys = self._context(goal, image, page=navigation)
         if goal in ("events", "events:public", "events:catalogue"):
             # Legacy exploration records lack a content fingerprint.
             return self._miss_reason("no_memory")
@@ -513,13 +517,19 @@ class Memory:
             keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
         miss = ""
         if screen is not None:
-            # Ordinary visual lookup remains available when the predicted label is absent.
-            groups = (preferred, (k for k in self.edges if k not in preferred))
+            source = (preferred & context) or context or preferred
+            route = self._route(goal, source, now)
+            # If we know the page and route, a missing label calls for a
+            # fresh demonstration. A control on another page is not a substitute.
+            if route and context:
+                groups = (route,)
+            else:
+                groups = (route, preferred - route, (k for k in self.edges if k not in preferred and k not in route))
             step, miss = self._match_targets(goal, screen, groups, now, context=context)
             if step:
                 return step
-            if miss == "ambiguous":
-                return self._miss_reason(miss)
+            if miss == "ambiguous" or route and context:
+                return self._miss_reason(miss or "target_missing")
         if not keys:
             if not miss:
                 scopes = self._scopes(goal)

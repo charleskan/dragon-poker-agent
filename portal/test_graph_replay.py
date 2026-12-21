@@ -72,7 +72,7 @@ class GraphReplay(TestCase):
             self.assertIsNone(self.lookup(page, previous))
             self.assertEqual(self.memory.last_miss, "ambiguous")
 
-    def test_unboxed_taps_resolve_live_ambiguity_but_never_supply_the_coordinates(self):
+    def test_unboxed_taps_cannot_outvote_an_ambiguous_view(self):
         self.learn("list", "OPEN", "detail")
         self.learn("list", "HOME", "home")
         view = np.maximum(menu("OPEN", 550), menu("HOME", 800))
@@ -82,12 +82,12 @@ class GraphReplay(TestCase):
         other = self.memory.learn(self.goal, view, "tap", "battle", points=(470, 545))
         self.memory.flush()
         self.memory.refresh()
-        self.assertEqual(self.lookup(view)[3], (500, 550))
-        self.assertEqual(self.lookup(view, dict(object="list"))[3], (500, 550))
+        self.assertIsNone(self.lookup(view))
+        self.assertIsNone(self.lookup(view, dict(object="list")))
         self.memory._contradict(other)
         self.assertIsNone(self.lookup(view))
 
-    def test_confirmed_majority_resolves_same_page_tie_until_a_failure_offsets_it(self):
+    def test_popularity_is_not_a_route(self):
         page = np.maximum(menu("Open"), menu("Home", 900))
         for label, y in (("Open", 300), ("Home", 900)):
             tap = replace(self.tap, state="list", target=label, points=(500, y),
@@ -95,9 +95,62 @@ class GraphReplay(TestCase):
             self.memory.learn(self.goal, page, "tap", "battle", points=tap.points, edge=describe(tap, page))
         self.assertIsNone(self.lookup(page))
         extra = self.memory.learn(self.goal, page, "tap", "battle", points=(530, 310))
-        self.assertEqual(self.lookup(page)[3], (500, 300))
+        self.assertIsNone(self.lookup(page))
         self.memory._contradict(extra)
         self.assertIsNone(self.lookup(page))
+
+    def test_route_ignores_detour_even_when_more_popular(self):
+        self.learn("list", "OPEN", "detail")
+        self.learn("list", "HOME", "home")
+        self.learn("home", "BACK", "list")
+        self.learn("detail", "GO", "battle")
+        self.memory.flush()
+        self.memory.refresh()
+        view = np.maximum(menu("OPEN", 550), menu("HOME", 800))
+        prev = dict(object="list")
+        for k, edge in self.memory.edges.items():
+            if edge["target"] == "HOME":
+                self.memory.history[k].successes = 100
+        self.assertEqual(self.lookup(view, prev)[3], (500, 550))
+        prepared = self.memory.predict(self.goal, prev)
+        self.assertEqual(self.memory.match_prediction(prepared, view)[3], (500, 550))
+        # Invalidate the only path to battle. No coordinate fallback.
+        self.memory._contradict(self.lookup(menu("GO"))[-1])
+        self.assertIsNone(self.lookup(view, prev))
+
+    def test_missing_control_on_a_known_route_cannot_fall_through_to_permanent_footer(self):
+        page = np.maximum(menu("Open"), menu("Home", 900))
+        tap = replace(self.tap, state="list", target="Open")
+        key = self.memory.learn(self.goal, page, "tap", "battle", points=tap.points,
+                                edge=dict(describe(tap, page), object="battle"))
+        self.learn("other", "Home", "map")
+        changed = np.maximum(menu("Other"), menu("Home", 900))
+        # Isolate localization from recognition: the source was already identified.
+        observed = self.memory.confirmed[key]
+        self.assertIsNone(self.memory.recommend(self.goal, observed, screen=changed))
+        self.assertEqual(self.memory.last_miss, "target_missing")
+
+    def test_observed_frame_connects_shared_navigation_to_current_private_loadout_only(self):
+        public = "event_run:shared-v1"
+        self.memory.goals = (self.goal, public)
+        self.learn("detail", "GO", "battle")
+        from .visual_memory import menu_vector
+        for label, after in (("Open", "GO"), ("Back", "Other")):
+            image = menu(label)
+            tap = replace(self.tap, state="list", target=label)
+            self.memory.learn(public, image, "tap", "battle", points=tap.points,
+                              edge=describe(tap, image), after=menu_vector(menu(after)))
+        view = np.maximum(menu("Open", 550), menu("Back", 800))
+        self.assertEqual(self.memory.recommend(public, view, screen=view, previous=dict(object="list"))[3], (500, 550))
+        self.memory.goals = ("loadout:other", public)
+        self.assertIsNone(self.memory.recommend(public, view, screen=view, previous=dict(object="list")))
+
+    def test_equal_routes_remain_ambiguous(self):
+        self.learn("list", "OPEN", "detail")
+        self.learn("list", "OTHER", "detail")
+        self.learn("detail", "GO", "battle")
+        view = np.maximum(menu("OPEN", 550), menu("OTHER", 800))
+        self.assertIsNone(self.lookup(view, dict(object="list")))
 
     def test_parameter_votes_do_not_transfer_to_a_different_live_target(self):
         for name, label in (("$event", "OPEN"), ("$difficulty", "HOME")):
