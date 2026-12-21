@@ -403,6 +403,36 @@ class Memory:
         step, _ = self._match_targets(goal, screen, (keys,), timezone.now())
         return step
 
+    def _tap_consensus(self, matches, context):
+        """Verified taps vote for live controls, never for replaying a saved position."""
+        votes = []
+        for key in context:
+            edge = self.edges.get(key, {})
+            history = self.history[key]
+            weight = history.successes - history.failures
+            if (key[2] != "tap" or weight <= 0 or self.outcomes.get(key) is False
+                    or len(self.points.get(key, ())) != 2 or edge.get("template") and key not in matches):
+                continue
+            votes.append((self.points[key], edge.get("target", ""), weight))
+        total = sum(weight for _, _, weight in votes)
+        if total < 2:
+            return {}
+        supported = {}
+        for key, ((x, y), reason) in matches.items():
+            edge = self.edges[key]
+            h, w = cv.imdecode(np.frombuffer(edge["template"], np.uint8), cv.IMREAD_GRAYSCALE).shape
+            dx, dy = edge["offset"]
+            left, top = x*.54 - dx*w, y*1.2 - dy*h
+            support = 0
+            for (px, py), label, weight in votes:
+                if left <= px*.54 < left+w and top <= py*1.2 < top+h:
+                    if label and label != edge["target"] and (label.startswith("$") or edge["target"].startswith("$")):
+                        return {}
+                    support += weight
+            if support * 2 > total:
+                supported[key] = (x, y), reason
+        return supported
+
     def _match_targets(self, goal, screen, groups, now, *, context=()):
         gray = None
         locations = {}
@@ -434,7 +464,9 @@ class Memory:
             # Several taps inside one uniquely located label are demonstrations of one target.
             if (len(matches) > 1
                     and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
-                return None, "ambiguous"
+                matches = self._tap_consensus(matches, context)
+                if not matches or not same_control([(self.edges[k], m[0]) for k, m in matches.items()]):
+                    return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
             point, reason = matches[best]
             self.last_adaptive = best if reason == "adaptive" else None
@@ -472,7 +504,8 @@ class Memory:
             return best[2], best[3], None, points, best
         now = timezone.now()
         preferred = prepared[1] if prepared else self._next_steps(goal, previous, now)[0]
-        grounded = {k for k in keys if self.edges.get(k, {}).get("template")}
+        context = set(keys)
+        grounded = any(self.edges.get(k, {}).get("template") for k in context)
         keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
                 and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
         # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
@@ -482,7 +515,7 @@ class Memory:
         if screen is not None:
             # Ordinary visual lookup remains available when the predicted label is absent.
             groups = (preferred, (k for k in self.edges if k not in preferred))
-            step, miss = self._match_targets(goal, screen, groups, now, context=grounded)
+            step, miss = self._match_targets(goal, screen, groups, now, context=context)
             if step:
                 return step
             if miss == "ambiguous":

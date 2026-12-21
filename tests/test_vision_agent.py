@@ -106,6 +106,17 @@ class VisionAgentTests(TestCase):
                 self.recover(call, phase=phase)
             self.assertEqual(caught.exception.reason, "tool_args")
 
+    def test_public_event_label_guidance_keeps_the_box_optional(self):
+        plain = self.recover(tool("tap", x=150, y=300, target="$event"), phase="event_run")
+        system = json.loads(self.send.call_args.args[0].body)["messages"][0]["content"]
+        self.assertIn("$event", system)
+        self.assertIn("target_box", system)
+        self.assertIn("counters", system)
+        annotated = self.recover(tool("tap", x=150, y=300, target="$event",
+                                      target_box=[100, 275, 240, 325]), phase="event_run")
+        self.assertEqual(plain.gesture(), annotated.gesture())
+        self.assertEqual(annotated.target_box, (100, 275, 240, 325))
+
     def test_win_annotation_is_optional_and_scoped_to_results(self):
         tap = tool("tap", x=150, y=300, win_box=[100, 400, 800, 500])
         self.assertEqual(self.recover(tap, phase="results").win_box, (100, 400, 800, 500))

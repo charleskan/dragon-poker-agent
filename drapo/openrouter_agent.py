@@ -57,6 +57,8 @@ _EVENTS = _SAFE + (
 )
 _RUN = _COMMON + _SINGLE_CALL + (
     "Only enter the requested dungeon using available stamina within the stated budget. "
+    "For $event or $difficulty, when possible tap inside the public title and give target_box "
+    "around just that distinctive label, excluding adjacent counters, timers and player data. "
     "Never refill, revive, buy, spend other resources, enter data, change accounts, grant consent or leave the game. "
 )
 

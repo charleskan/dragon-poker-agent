@@ -72,6 +72,45 @@ class GraphReplay(TestCase):
             self.assertIsNone(self.lookup(page, previous))
             self.assertEqual(self.memory.last_miss, "ambiguous")
 
+    def test_unboxed_taps_resolve_live_ambiguity_but_never_supply_the_coordinates(self):
+        self.learn("list", "OPEN", "detail")
+        self.learn("list", "HOME", "home")
+        view = np.maximum(menu("OPEN", 550), menu("HOME", 800))
+        self.assertIsNone(self.lookup(view))
+        self.memory.learn(self.goal, view, "tap", "battle", points=(520, 555))
+        self.assertIsNone(self.lookup(view))
+        other = self.memory.learn(self.goal, view, "tap", "battle", points=(470, 545))
+        self.memory.flush()
+        self.memory.refresh()
+        self.assertEqual(self.lookup(view)[3], (500, 550))
+        self.assertEqual(self.lookup(view, dict(object="list"))[3], (500, 550))
+        self.memory._contradict(other)
+        self.assertIsNone(self.lookup(view))
+
+    def test_confirmed_majority_resolves_same_page_tie_until_a_failure_offsets_it(self):
+        page = np.maximum(menu("Open"), menu("Home", 900))
+        for label, y in (("Open", 300), ("Home", 900)):
+            tap = replace(self.tap, state="list", target=label, points=(500, y),
+                          target_box=(200, y-50, 800, y+50))
+            self.memory.learn(self.goal, page, "tap", "battle", points=tap.points, edge=describe(tap, page))
+        self.assertIsNone(self.lookup(page))
+        extra = self.memory.learn(self.goal, page, "tap", "battle", points=(530, 310))
+        self.assertEqual(self.lookup(page)[3], (500, 300))
+        self.memory._contradict(extra)
+        self.assertIsNone(self.lookup(page))
+
+    def test_parameter_votes_do_not_transfer_to_a_different_live_target(self):
+        for name, label in (("$event", "OPEN"), ("$difficulty", "HOME")):
+            tap = replace(self.tap, target=name)
+            image = menu(label)
+            self.memory.learn(self.goal, image, "tap", "battle", points=tap.points, edge=describe(tap, image))
+        view = np.maximum(menu("OPEN", 550), menu("HOME", 800))
+        for x in (510, 520):
+            self.memory.learn(self.goal, view, "tap", "battle", points=(x, 550),
+                              edge=dict(subject="list", target="$difficulty", relation="open"))
+        self.assertIsNone(self.lookup(view))
+        self.assertEqual(self.memory.last_miss, "ambiguous")
+
     def test_duplicate_targets_and_missing_labels(self):
         self.assertIsNone(self.lookup(menu("NEW")))
         self.assertEqual(self.memory.last_miss, "no_memory")
