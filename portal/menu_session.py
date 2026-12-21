@@ -519,7 +519,8 @@ class MenuSession:
                     edge = dict(prior.edge, object=dest, duration_ms=max(0, round(1000*(end-prior.sent_at))))
                 learned = self.memory.learn(prior.source, prior.vector, prior.action, cue,
                                             expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
-                                            after=after, edge=edge, replay=prior.replay)
+                                            after=after, edge=edge,
+                                            replay=None if prior.win_box else prior.replay)
                 if after is None and prior.win_box and cue == "menu" and learned:
                     from .settlement import remember_return
                     remember_return(self, learned, prior)
@@ -554,6 +555,8 @@ class MenuSession:
         if decision.choice in ("finish", "victory"):
             if decision.choice == "victory" and self.review_source == "local":
                 self.memory.count("result_replays")
+            if decision.choice == "victory" and getattr(decision, "win_box", ()) and self._needs_proof():
+                self.pending = replace(self.pending, win_box=decision.win_box)
             self.review_source = None
             self.predictions.clear()
             self.discard_frames(preserve_wait=True)
@@ -566,6 +569,10 @@ class MenuSession:
             self.wait_until = min(self.until, self.clock() + ms / 1000)
             return WAIT
         return decision
+
+    def _needs_proof(self):
+        return (self.phase == "results" and self.before and self.pending
+                and self.pending.action == "tap" and not self.pending.win_box)
 
     def recovery(self, deadline=None):
         """Freeze the request so a late reply cannot read a newer session's frames."""
@@ -589,6 +596,8 @@ class MenuSession:
         # A second inconclusive local read can need a motion comparison. Once
         # the agent takes over, report a stuck gesture without resending its image.
         frames = frames[-2:] if self.misses >= 2 else frames[-1:]
+        if self._needs_proof():
+            frames = (self.before, frames[-1])
         goal = self.goal
         if self.before and self.pending and self._unchanged(frames[-1].image, self.catalogue_screen):
             goal += " The previous gesture left the screen unchanged."

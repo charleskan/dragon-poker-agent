@@ -19,7 +19,8 @@ def replay_frame(job, quest, raw):
     goals = V08Route.goals(job.detail)
     memory = Memory(job.tenant, {}, quest, goals=goals)
     result = {}
-    for goal, name in ((V08Route.loadout_key(job.detail), "private"), (V08Route.shared_key, "shared")):
+    scopes = ((V08Route.loadout_key(job.detail), "private"), (V08Route.shared_key, "shared"))
+    for goal, name in scopes:
         step = memory.recommend(goal, vector, screen=image)
         now = timezone.now()
         context = set(memory._context(goal, vector, page=True)[2])
@@ -40,4 +41,12 @@ def replay_frame(job, quest, raw):
                             miss=memory.last_miss, source_count=len(context), route_count=len(route),
                             candidates=[dict(target=t, point=p, box=b, reason=r, source=s, route=g, count=n)
                                         for (t, p, b, r, s, g), n in candidates.most_common(32)])
+    # Exclude single demonstrations recorded since dispatch, including this
+    # frame's correction. Updated older rows are not a historical snapshot.
+    for key, history in memory.history.items():
+        if history.successes == 1 and history.verified >= job.created:
+            memory.confirmed.pop(key)
+    for goal, name in scopes:
+        step = memory.recommend(goal, vector, screen=image)
+        result[name]["without_new_examples"] = step[3] if step else memory.last_miss
     return result

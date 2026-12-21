@@ -90,11 +90,13 @@ def _tool(name, *, single=False, phase=None):
             intent=dict(type="string", maxLength=80, description="Reusable purpose of this tap, without specific names or numbers."),
             target=dict(type="string", maxLength=80, description="Use $event, $difficulty, $deck or $sp for a task "
                                                                "parameter, otherwise the stable public control label."))
-    if phase == "results" and name == "tap":
+    if phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
             description="Optional tight [left,top,right,bottom] around explicit victory text or earned "
                         "reward heading proving this win. Never the tap button, player data or a counter. "
                         "Omit if uncertain or also visible after a loss.")
+        if name == "victory":
+            props["win_box"]["description"] += " Use only the first, pre-tap image of a pair."
     parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
@@ -261,7 +263,7 @@ def _parse_call(call, tools, elapsed, tokens, cost):
             raise ValueError
         # Learning annotations are optional. A bad annotation never invalidates a gesture.
         annotations = {}
-        if "target_box" in fields:
+        if "target_box" in fields or "win_box" in fields:
             for name in ("state", "intent", "target"):
                 value = args.pop(name, "")
                 if type(value) is str and value.isprintable() and len(value) <= 80:

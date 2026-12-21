@@ -82,7 +82,10 @@ class VisionAgentTests(TestCase):
         self.send.assert_not_called()
 
     def test_only_results_can_report_victory_and_generic_finish_is_unavailable(self):
-        self.assertEqual(self.recover(tool("victory"), phase="results").choice, "victory")
+        proof = [100, 400, 800, 500]
+        victory = self.recover(tool("victory", win_box=proof), phase="results")
+        self.assertEqual(victory.choice, "victory")
+        self.assertEqual(victory.win_box, tuple(proof))
         system = json.loads(self.send.call_args.args[0].body)["messages"][0]["content"]
         self.assertIn("call victory", system)
         self.assertNotIn("finish", system)

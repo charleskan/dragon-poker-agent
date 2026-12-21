@@ -33,6 +33,27 @@ class TerminalEvidence(TestCase):
             session.acknowledge(self.read(route, self.reward, 5))
             self.assertEqual(self.read(route, self.menu, 6).choice, "victory")
 
+    def test_victory_can_teach_the_missing_proof_after_a_replayed_tap(self):
+        route = self.route()
+        session = route.menu_session
+        new_reward = self.reward.copy()
+        new_reward[360:480] = 255 - new_reward[360:480]
+        verdict = RecoveryDecision("victory", None, None, None, win_box=self.tap.win_box)
+        with patch("drapo.vision_agent.recover", return_value=verdict) as model:
+            session.acknowledge(self.read(route, new_reward, 1))
+            self.assertTrue(session.pending.replay)
+            self.assertEqual(self.read(route, self.menu, 2).choice, "victory")
+            self.assertEqual([f.seq for f in model.call_args.args[0]], [1, 2])
+            session.observed("menu")
+            session.progress()
+            session.acknowledge(self.read(route, new_reward, 3))
+            self.assertEqual(self.read(route, self.menu, 4).choice, "victory")
+            session.observed("menu")
+            session.progress()
+            session.acknowledge(self.read(route, self.reward, 5))
+            self.assertEqual(self.read(route, self.menu, 6).choice, "victory")
+            model.assert_called_once()
+
     def test_return_with_blank_band_still_requires_exact_informative_match(self):
         route = self.route()
         self.menu[96:366] = 0
