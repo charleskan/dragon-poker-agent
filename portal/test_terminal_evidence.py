@@ -46,3 +46,26 @@ class TerminalEvidence(TestCase):
         with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
             session.acknowledge(self.read(route, self.reward, 3))
             self.assertEqual(self.read(route, self.menu, 4).choice, "victory")
+
+    def test_model_tap_without_win_box_needs_matching_button_proof_and_return(self):
+        moved = self.reward.copy()
+        moved[900:1020, 216:324] = moved[780:900, 216:324]
+        moved[780:900] = 0
+        duplicate = moved.copy()
+        duplicate[780:900] = self.reward[780:900]
+        lost = moved.copy()
+        lost[360:480] = 0
+        for start, point, end, expected in (
+                (moved, (510, 800), self.menu, "victory"),
+                (moved, (500, 700), self.menu, "stop"),
+                (duplicate, (510, 800), self.menu, "stop"),
+                (lost, (510, 800), self.menu, "stop"),
+                (moved, (510, 800), self.unknown, "stop")):
+            with self.subTest(point=point, expected=expected):
+                route = self.route()
+                tap = replace(self.tap, points=point, win_box=(), target_box=())
+                with patch.object(route.memory, "recommend", return_value=None), patch(
+                        "drapo.vision_agent.recover", side_effect=[tap, RecoveryDecision("stop", None, None, None)]) as model:
+                    route.menu_session.acknowledge(self.read(route, start, 1))
+                    self.assertEqual(self.read(route, end, 2).choice, expected)
+                    self.assertEqual(model.call_count, 1 if expected == "victory" else 2)

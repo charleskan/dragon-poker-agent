@@ -101,13 +101,13 @@ class ScreenObserver:
                 return False
             if not battle:
                 memory.nav_miss("wait_expired")
-            if self.motion:
-                session.motion_timeout()
-                self.motion = False
 
+        # Reviewing motion is not its outcome. A model wait can span several
+        # reviews before a hand, a settled screen or an actual input arrives.
         session.wait_until = None
         self.anchor = frame
-        self.expected = 0
+        if not self.motion:
+            self.expected = 0
         self.reviewed = frame.pixels
         self.review_at = at + interval
         return True

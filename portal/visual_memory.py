@@ -429,7 +429,7 @@ class Memory:
             local = {k: p for k, p in matches.items() if k[0] in scopes}
             matches = local or matches
             # Several taps inside one uniquely located label are demonstrations of one target.
-            if (len({point for point, _ in matches.values()}) > 1
+            if (len(matches) > 1
                     and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
                 return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))

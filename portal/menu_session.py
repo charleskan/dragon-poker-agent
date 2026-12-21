@@ -186,13 +186,6 @@ class MenuSession:
             memory.wait_started()
         return ms
 
-    def motion_timeout(self):
-        """No transition was observed in the learned interval."""
-        wait = self.battle_wait
-        if wait and wait.replay is not None:
-            self.memory.wait_miss(wait.replay)
-        self.battle_wait = self.wait_until = None
-
     def finish_wait(self, cue):
         """An observed hand or return confirms a transition with no intervening gesture."""
         if self.battle_wait and cue in ("battle", "menu", "results"):
@@ -207,10 +200,10 @@ class MenuSession:
             ms = wait.elapsed_ms or round(1000 * (self.clock() - wait.at))
             self.memory.wait_result(wait.goal, wait.vector, ms, cue, None, wait.replay)
 
-    def _local(self, action, outcome, reason=""):
+    def _local(self, action, outcome, reason="", *, template_source=None):
         if self.log is not None:
             self.log.decision(model="local", action=action, outcome=outcome, reason=reason,
-                              called=False, **frame_evidence(tuple(self.frames)[-1:]))
+                              called=False, template_source=template_source, **frame_evidence(tuple(self.frames)[-1:]))
 
     def _nav_miss(self, reason):
         if self.phase == "event_run":
@@ -594,25 +587,33 @@ class MenuSession:
         from .targets import describe, infer_button
 
         edge = None
+        source = None
         if self.phase == "events" or (self.phase in ("event_run", "results") and decision.choice == "tap"):
             if self.replay is not None:
                 edge = self.memory.edges.get(self.replay)
                 if self.replay_variation:
                     edge = dict(edge, variation=self.replay_variation)
             elif isinstance(decision, RecoveryDecision):
-                if self.phase == "event_run":
-                    decision = infer_button(decision, self.frames[-1].image)
-                edge = describe(decision, self.frames[-1].image)
+                image = self.frames[-1].image
+                edge = describe(decision, image)
+                source = "model" if edge.get("template") else "none"
+                if self.phase == "event_run" and not edge.get("template"):
+                    decision = infer_button(decision, image)
+                    edge = describe(decision, image)
+                    if edge.get("template"):
+                        source = "inferred"
         if (self.replay is None and self.shared_key and getattr(decision, "shared", False)
                 and decision.target not in ("$deck", "$sp")
                 and (self.phase != "events" or not decision.target.startswith("$"))):
             self.key = self.shared_key
-        self._local(decision.choice, "acknowledged")
+        self._local(decision.choice, "acknowledged", template_source=source)
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
                     edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else ())
 
     def expect(self, action, gesture=None, *, edge=None, win_box=()):
         """Called only after the device accepted the input."""
+        if self.battle_wait and self.battle_wait.replay is not None:
+            self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
             if self.phase == "results":

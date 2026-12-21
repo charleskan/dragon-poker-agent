@@ -1,9 +1,11 @@
 """Exercise learned pauses with synthetic frames and a simulated monotonic clock."""
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 from django.test import SimpleTestCase, TestCase
 
+from drapo.stream_menu import ScreenObserver
 from drapo.vision import Board
 from drapo.vision_agent import RecoveryDecision
 from .menu_session import MenuSession, NavigationIncomplete
@@ -127,7 +129,40 @@ class PassiveWaitTests(TestCase):
         self.assertEqual({key[3]: data["duration_ms"] for key, data in self.memory.edges.items()},
                          {"stable": 1000, "battle": 4000})
 
-    def test_motion_timeout_downweights_and_reconnect_discards(self):
+    def test_review_during_motion_keeps_elapsed_time_until_hand_or_settlement(self):
+        for cue in ("battle", "results"):
+            with self.subTest(cue=cue):
+                memory = Mock()
+                key = ("results", "battle_motion", "wait", "hand")
+                memory.wait_for.return_value = key, 4000
+                session = MenuSession(clock=lambda: self.now)
+                observer = ScreenObserver()
+
+                def review(at, value):
+                    self.now = at
+                    frame = SimpleNamespace(at=at, pixels=np.full((193, 108, 3), value, np.uint8))
+                    return observer.ready(frame, session, memory)
+
+                self.assertFalse(review(1, 0))
+                self.assertFalse(review(2, 255))
+                self.assertTrue(review(35, 0))
+                memory.wait_miss.assert_not_called()
+                if cue == "battle":
+                    # A hand preempts even an outstanding review.
+                    self.now = 36
+                    session.finish_wait("battle")
+                else:
+                    session.until = 90
+                    session.accept(self.wait)
+                    self.assertFalse(review(36, 255))
+                    self.assertTrue(review(37, 255))
+                memory.wait_started.assert_called_once()
+                memory.wait_result.assert_called_once()
+                self.assertEqual(memory.wait_result.call_args.args[2:],
+                                 ((self.now - 1) * 1000, cue, None, key))
+                self.assertIsNone(session.battle_wait)
+
+    def test_motion_interrupted_by_input_downweights_and_reconnect_discards(self):
         self.session.begin_battle_wait(self.memory, 1)
         self.now = 5
         self.session.finish_wait("results")
@@ -138,9 +173,10 @@ class PassiveWaitTests(TestCase):
         self.session.finish_wait("battle")
         self.assertFalse(self.memory.changes)
         self.assertEqual(self.session.begin_battle_wait(self.memory, 7), 4000)
-        self.session.motion_timeout()
+        self.assertEqual(self.see(8), "unknown")
+        self.session.acknowledge(tool("tap", 100, 500))
         self.session.finish_wait("battle")
-        self.assertIsNone(self.session.begin_battle_wait(self.memory, 8))
+        self.assertIsNone(self.session.begin_battle_wait(self.memory, 9))
         self.assertNotIn("wait_success", self.memory.counts)
         self.assertEqual(next(iter(self.memory.changes.values())).failures, 1)
 

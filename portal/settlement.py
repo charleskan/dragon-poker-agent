@@ -3,7 +3,7 @@ import cv2 as cv
 from django.utils import timezone
 
 from drapo.vision_agent import RecoveryDecision
-from .targets import describe, locate
+from .targets import _decode, describe, locate
 from .visual_memory import similar
 
 # Separate scope keeps proof crops out of the pool of tappable targets.
@@ -55,15 +55,39 @@ def remember_return(session, learned, prior):
     memory._record(key, session.vector, None)
 
 
+def _contains(edge, match, tap):
+    h, w = _decode(edge["template"]).shape
+    dx, dy = edge["offset"]
+    x, y = tap
+    return (0 <= (x-match[0])*.54 + dx*w < w and
+            0 <= (y-match[1])*1.2 + dy*h < h)
+
+
 def verified_return(session):
-    """Require an acknowledged replay, independent reward evidence and its learned return."""
+    """Match an acknowledged tap, independent reward and return from one demonstration."""
     prior = session.pending
-    if not prior or not prior.replay or prior.replay[2:] != ("tap", "menu"):
+    if not prior or prior.action != "tap" or not any(session.vector) or _same_view(prior.vector, session.vector):
         return False
     memory = session.memory
-    key = (memory._scopes(RETURN_GOAL)[0], prior.replay[1], "victory", "menu")
-    if not memory._active_edge(RETURN_GOAL, key, timezone.now()):
-        return False
-    if not _same_view(memory.confirmed[key], session.vector) or _same_view(prior.vector, session.vector):
-        return False
-    return bool(locate(cv.cvtColor(session.before.image, cv.COLOR_BGR2GRAY), memory.edges[key]))
+    proof_scope = memory._scopes(RETURN_GOAL)[0]
+    tap_scope = memory._scopes(prior.source)[0]
+    now = timezone.now()
+    gray = cv.cvtColor(session.before.image, cv.COLOR_BGR2GRAY)
+    for key, proof in memory.edges.items():
+        if key[0] != proof_scope or not memory._active_edge(RETURN_GOAL, key, now):
+            continue
+        if not _same_view(memory.confirmed[key], session.vector):
+            continue
+        reward = locate(gray, proof)
+        if not reward or _contains(proof, reward, prior.points):
+            continue
+        terminal = (tap_scope, key[1], "tap", "menu")
+        if prior.replay == terminal:
+            return True
+        # Another cue or an agent tap can use this proof only on the same live button.
+        button = memory.edges.get(terminal)
+        if button and button.get("template") and memory._active_edge(prior.source, terminal, now):
+            match = locate(gray, button)
+            if match and _contains(button, match, prior.points):
+                return True
+    return False

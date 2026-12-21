@@ -19,8 +19,8 @@ def binding(target, quest):
 
 
 def infer_button(decision, image):
-    """Use a complete enclosing button when a navigation tap lacks a label box."""
-    if decision.target_box or decision.target.startswith("$"):
+    """Recover a private control when describe() could not extract a template."""
+    if decision.target.startswith("$"):
         return decision
     x, y = decision.points
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
@@ -56,9 +56,14 @@ def describe(decision, image):
     left, top, right, bottom = decision.target_box
     if not (left <= x < right and top <= y < bottom):
         return info
+    # A box around a bottom control may extend into the masked footer.
+    # Learn only the visible part, with the offset relative to that crop.
+    bottom = min(bottom, 980)
+    if y >= bottom:
+        return info
     l, r = round(left * .54), round(right * .54)
     t, b = round(top * 1.2), round(bottom * 1.2)
-    if r <= l or b <= t or t < 96 or b > 1176 or b - t > 540:
+    if r <= l or b <= t or t < 96 or b - t > 540:
         return info
     crop = cv.cvtColor(image[t:b, l:r], cv.COLOR_BGR2GRAY)
     if not np.ptp(crop):
@@ -126,11 +131,15 @@ def demonstrated_variation(info, prior):
 
 
 def same_control(matches):
-    """Different crops of one label must agree on where all demonstrated taps land."""
-    labels = {edge["target"] for edge, _ in matches}
-    if len(labels) != 1:
+    """Allow aliases only when the bindings and live tap regions agree."""
+    if len({edge.get("bound", "") for edge, _ in matches}) != 1:
         return False
-    if len({edge["template"] for edge, _ in matches}) == 1:
+    labels = {edge["target"] for edge, _ in matches}
+    if len(labels) > 1 and any(label.startswith("$") for label in labels):
+        return False
+    if len({point for _, point in matches}) == 1:
+        return True
+    if len(labels) == 1 and len({edge["template"] for edge, _ in matches}) == 1:
         return True
     if not all(labels):
         return False

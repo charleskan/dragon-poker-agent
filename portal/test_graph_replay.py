@@ -142,6 +142,32 @@ class GraphReplay(TestCase):
         prediction = self.memory.predict(self.goal, dict(object="list"))
         self.assertEqual(self.memory.match_prediction(prediction, view), step)
 
+    def demonstrate_button(self, cue, name, bound, x, box):
+        image = menu("OPEN")
+        tap = replace(self.tap, state="list", target=name, points=(x, 300), target_box=box)
+        edge = dict(describe(tap, image), object="detail", duration_ms=800, bound=bound)
+        self.memory.learn(self.goal, image, "tap", "battle", points=tap.points, edge=edge, landmark=cue)
+
+    def test_aliases_agree_only_when_all_taps_are_inside_every_live_crop(self):
+        self.demonstrate_button("a", "OPEN", "common", 500, (220, 235, 790, 370))
+        self.demonstrate_button("b", "Open menu", "common", 530, (200, 250, 800, 350))
+        self.memory.flush()
+        self.memory.refresh()
+        frame = menu("OPEN", 550)
+        self.assertIn(self.lookup(frame)[3], {(500, 550), (530, 550)})
+        self.demonstrate_button("c", "Other", "common", 380, (200, 250, 410, 350))
+        self.assertIsNone(self.lookup(frame))
+        self.assertEqual(self.memory.last_miss, "ambiguous")
+
+    def test_same_pixels_do_not_merge_different_parameters_or_bindings(self):
+        for name, bound in (("$deck", "tier"), ("$difficulty", "other"), ("Open", "common")):
+            with self.subTest(name=name):
+                self.memory = Memory(self.tenant, {})
+                self.demonstrate_button("a", "$difficulty", "tier", 500, (200, 250, 800, 350))
+                self.demonstrate_button("b", name, bound, 500, (200, 250, 800, 350))
+                self.assertIsNone(self.lookup(menu("OPEN")))
+                self.assertEqual(self.memory.last_miss, "ambiguous")
+
     def test_matching_names_on_different_controls_still_conflict(self):
         for label in ("ALPHA", "BETA"):
             image = menu(label)
