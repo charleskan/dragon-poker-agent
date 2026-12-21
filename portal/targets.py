@@ -130,28 +130,33 @@ def demonstrated_variation(info, prior):
         return _variation(crop, sample, info)
 
 
-def same_control(matches):
-    """Allow aliases only when the bindings and live tap regions agree."""
+def bounds(edge, point):
+    h, w = _decode(edge["template"]).shape
+    x, y = point
+    dx, dy = edge["offset"]
+    return (x - w*dx/.54, y - h*dy/1.2, x + w*(1-dx)/.54, y + h*(1-dy)/1.2)
+
+
+def contains(box, tap):
+    left, top, right, bottom = box
+    return left <= tap[0] < right and top <= tap[1] < bottom
+
+
+def common_taps(matches):
+    """Keep demonstrated taps supported by every live crop of the same target."""
     if len({edge.get("bound", "") for edge, _ in matches}) != 1:
-        return False
+        return set()
     labels = {edge["target"] for edge, _ in matches}
     if len(labels) > 1 and any(label.startswith("$") for label in labels):
-        return False
-    if len({point for _, point in matches}) == 1:
-        return True
-    if len(labels) == 1 and len({edge["template"] for edge, _ in matches}) == 1:
-        return True
+        return set()
+    points = {point for _, point in matches}
+    if len(points) == 1:
+        return points
     if not all(labels):
-        return False
-    xs, ys = zip(*[point for _, point in matches])
-    for edge, (x, y) in matches:
-        h, w = _decode(edge["template"]).shape
-        dx, dy = edge["offset"]
-        left, top = x*.54 - dx*w, y*1.2 - dy*h
-        if not (left <= min(xs)*.54 and max(xs)*.54 < left+w
-                and top <= min(ys)*1.2 and max(ys)*1.2 < top+h):
-            return False
-    return True
+        return set()
+    boxes = [bounds(edge, point) for edge, point in matches]
+    shared = {p for p in points if all(contains(box, p) for box in boxes)}
+    return shared if len(labels) == 1 or shared == points else set()
 
 
 def locate(gray, info):

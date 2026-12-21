@@ -3,7 +3,7 @@ import cv2 as cv
 from django.utils import timezone
 
 from drapo.vision_agent import RecoveryDecision
-from .targets import _decode, describe, locate
+from .targets import bounds, contains, describe, locate
 from .visual_memory import similar
 
 # Separate scope keeps proof crops out of the pool of tappable targets.
@@ -55,14 +55,6 @@ def remember_return(session, learned, prior):
     memory._record(key, session.vector, None)
 
 
-def _contains(edge, match, tap):
-    h, w = _decode(edge["template"]).shape
-    dx, dy = edge["offset"]
-    x, y = tap
-    return (0 <= (x-match[0])*.54 + dx*w < w and
-            0 <= (y-match[1])*1.2 + dy*h < h)
-
-
 def verified_return(session):
     """Match an acknowledged tap, independent reward and return from one demonstration."""
     prior = session.pending
@@ -79,7 +71,7 @@ def verified_return(session):
         if not _same_view(memory.confirmed[key], session.vector):
             continue
         reward = locate(gray, proof)
-        if not reward or _contains(proof, reward, prior.points):
+        if not reward or contains(bounds(proof, reward), prior.points):
             continue
         terminal = (tap_scope, key[1], "tap", "menu")
         if prior.replay == terminal:
@@ -88,6 +80,6 @@ def verified_return(session):
         button = memory.edges.get(terminal)
         if button and button.get("template") and memory._active_edge(prior.source, terminal, now):
             match = locate(gray, button)
-            if match and _contains(button, match, prior.points):
+            if match and contains(bounds(button, match), prior.points):
                 return True
     return False

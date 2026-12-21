@@ -118,6 +118,31 @@ class GraphReplay(TestCase):
         self.memory._contradict(self.lookup(menu("GO"))[-1])
         self.assertIsNone(self.lookup(view, prev))
 
+    def test_title_tap_supported_by_whole_row_keeps_its_own_edge(self):
+        page = menu("Title")
+        for y, bottom in ((300, 350), (380, 420)):
+            tap = replace(self.tap, target="$difficulty", points=(500, y),
+                          target_box=(200, 250, 800, bottom))
+            key = self.memory.learn(self.goal, page, "tap", "battle", points=tap.points,
+                                    edge=dict(describe(tap, page), object="battle"))
+            if y == 300:
+                title = key
+        self.memory.history[key].successes = 100
+        for _ in range(2):
+            step = self.lookup(page)
+            self.assertEqual((step[3], step[4]), ((500, 300), title))
+            self.memory.edges = dict(reversed(self.memory.edges.items()))
+
+    def test_missing_shortcut_can_use_another_demonstration_on_same_page(self):
+        page = np.maximum(menu("Fast"), menu("Open", 550))
+        for label, y, dest in (("Fast", 300, "battle"), ("Open", 550, "detail")):
+            tap = replace(self.tap, target=label, points=(500, y), target_box=(200, y-50, 800, y+50))
+            key = self.memory.learn(self.goal, page, "tap", "battle", points=tap.points,
+                                    edge=dict(describe(tap, page), object=dest))
+        self.learn("detail", "GO", "battle")
+        observed = self.memory.confirmed[key]
+        self.assertEqual(self.memory.recommend(self.goal, observed, screen=menu("Open", 550))[3], (500, 550))
+
     def test_missing_control_on_a_known_route_cannot_fall_through_to_permanent_footer(self):
         page = np.maximum(menu("Open"), menu("Home", 900))
         tap = replace(self.tap, state="list", target="Open")

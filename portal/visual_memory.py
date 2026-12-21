@@ -20,7 +20,7 @@ from drapo.registration import Unrecognized
 from drapo.vision_agent import GESTURES
 from .game_memory import hints_enabled, stage_key
 from .models import Knowledge, Tenant, VisualTransition
-from .targets import binding, demonstrated_variation, digest, match_target, same_control
+from .targets import binding, common_taps, demonstrated_variation, digest, match_target
 from .vmos_observer import _ACTIONS
 
 # Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
@@ -464,10 +464,11 @@ class Memory:
             # demonstrated on this page, retaining relocation when none qualify.
             contextual = {k: p for k, p in matches.items() if k in context}
             matches = contextual or local or matches
-            # Several taps inside one uniquely located label are demonstrations of one target.
-            if (len(matches) > 1
-                    and not same_control([(self.edges[k], m[0]) for k, m in matches.items()])):
-                return None, "ambiguous"
+            if len(matches) > 1:
+                shared = common_taps([(self.edges[k], m[0]) for k, m in matches.items()])
+                matches = {k: m for k, m in matches.items() if m[0] in shared}
+                if not matches:
+                    return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
             point, reason = matches[best]
             self.last_adaptive = best if reason == "adaptive" else None
@@ -519,10 +520,9 @@ class Memory:
         if screen is not None:
             source = (preferred & context) or context or preferred
             route = self._route(goal, source, now)
-            # If we know the page and route, a missing label calls for a
-            # fresh demonstration. A control on another page is not a substitute.
+            # If the shortest path is unavailable, try only this page's alternatives.
             if route and context:
-                groups = (route,)
+                groups = (route, context - route)
             else:
                 groups = (route, preferred - route, (k for k in self.edges if k not in preferred and k not in route))
             step, miss = self._match_targets(goal, screen, groups, now, context=context)

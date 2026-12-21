@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from .jev_menu import menu_image
 from .menus import normalize
-from .targets import match_target
+from .targets import bounds, match_target
 from .visual_memory import Memory, menu_vector
 from .vmos_route import V08Route
 
@@ -34,13 +34,7 @@ def replay_frame(job, quest, raw):
             label = edge.get("target")
             if label not in ("$event", "$difficulty", "$deck", "$sp"):
                 label = "named" if label else "unnamed"
-            box = None
-            if point:
-                h, w = cv.imdecode(np.frombuffer(edge["template"], np.uint8), cv.IMREAD_GRAYSCALE).shape
-                x, y = point
-                dx, dy = edge["offset"]
-                box = (round(x - w*dx/.54), round(y - h*dy/1.2),
-                       round(x + w*(1-dx)/.54), round(y + h*(1-dy)/1.2))
+            box = tuple(map(round, bounds(edge, point))) if point else None
             candidates[(label, point, box, reason, key in context, key in route)] += 1
         result[name] = dict(action=step[0] if step else None, point=step[3] if step else None,
                             miss=memory.last_miss, source_count=len(context), route_count=len(route),
