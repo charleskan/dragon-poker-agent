@@ -30,7 +30,7 @@ from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot")
+TEST_TOOLS = ("get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -263,6 +263,22 @@ def tools(*, test=False):
 
     service.state.test = test
     if test:
+        @service.get("/scope", operation_id="get_test_scope")
+        def scope(request: Request):
+            """Read allowed stages and current assignment availability without reserving a device."""
+            close_old_connections()
+            try:
+                grant = _grant(request)
+                t = grant.tenant
+                quests = catalogue_for(t)
+                stages = catalogue({k: quests[k] for k in grant.stage_ids if k in quests})
+                available = jobs.test_slots(t).exists() if t.pool else bool(t.device and jobs.lease_current(t))
+                return dict(rounds=grant.rounds, expires=grant.expires.isoformat(),
+                            original_device_available=available, stages=stages,
+                            missing=[k for k in grant.stage_ids if k not in quests])
+            finally:
+                close_old_connections()
+
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str):
             """Start a real paid batch on the granted game. Reuse its UUID nonce for retries."""

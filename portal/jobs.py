@@ -857,6 +857,15 @@ def launch(request, tid):
     return job_info(_launch(request, tid), request.user.is_superuser)
 
 
+def test_slots(t):
+    """The test grant covers an existing idle assignment only."""
+    from .models import PoolSlot
+    from .pool import DRAIN
+
+    return PoolSlot.objects.filter(tenant=t, device=t.device, state="idle", job=None,
+                                   expires__gt=timezone.now() + timedelta(seconds=DRAIN))
+
+
 def start_test_run(user, tid, stage_id, count, nonce, grant):
     """Called under the MCP grant lock. Only the existing phone may be used."""
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
@@ -991,11 +1000,7 @@ def _launch(request, tid, *, grant=None):
                 if not t.pool.get("automatic") or not t.pool.get("saved"):
                     raise Problem("請先保存引繼資料。", 409)
                 if grant:
-                    from .models import PoolSlot
-                    from .pool import DRAIN
-                    recovery = PoolSlot.objects.select_for_update().filter(
-                        tenant=t, device=t.device, state="idle", job=None,
-                        expires__gt=timezone.now() + timedelta(seconds=DRAIN)).first()
+                    recovery = test_slots(t).select_for_update().first()
                     if not recovery:
                         raise Problem("原機不可用，沒有另行租機。", 409)
                 initial = not t.pool["bound"]

@@ -50,10 +50,27 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot"})
+        self.assertEqual(names, {"get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot"})
         self.assertNotIn("start_test_run", self.rpc("/mcp", read).text)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
+
+    def test_scope_exposes_only_authorized_stages_without_starting(self):
+        self.grant.stage_ids = ["grass", "old-stage"]
+        self.grant.save()
+        self.t.provider = "vmos"
+        self.t.handover["pool"] = {"bound": True}
+        self.t.save()
+        with patch("portal.dispatch.wake") as wake:
+            result = self.call("get_test_scope")
+        self.assertEqual([s["id"] for s in result["stages"]], ["grass"])
+        self.assertEqual(result["missing"], ["old-stage"])
+        self.assertFalse(result["original_device_available"])
+        self.assertEqual(result["rounds"], 3)
+        self.assertNotIn("device", result)
+        wake.assert_not_called()
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.used_rounds, 0)
 
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))
