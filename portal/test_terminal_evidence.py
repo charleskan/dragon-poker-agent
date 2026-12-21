@@ -54,7 +54,7 @@ class TerminalEvidence(TestCase):
             self.assertEqual(self.read(route, self.menu, 6).choice, "victory")
             model.assert_called_once()
 
-    def test_return_with_blank_band_still_requires_exact_informative_match(self):
+    def test_return_with_blank_band_uses_the_informative_rest_of_the_menu(self):
         route = self.route()
         self.menu[96:366] = 0
         session = route.menu_session
@@ -66,7 +66,9 @@ class TerminalEvidence(TestCase):
             session.progress()
         with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
             session.acknowledge(self.read(route, self.reward, 3))
-            self.assertEqual(self.read(route, self.menu, 4).choice, "victory")
+            changed = self.menu.copy()
+            changed[620:660, 140:195] = 0
+            self.assertEqual(self.read(route, changed, 4).choice, "victory")
 
     def test_model_tap_without_win_box_needs_matching_button_proof_and_return(self):
         moved = self.reward.copy()

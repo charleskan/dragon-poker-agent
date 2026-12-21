@@ -11,8 +11,8 @@ RETURN_GOAL = "results:return-v1"
 
 
 def _same_view(left, right):
-    # A featureless band has undefined cosine even on identical menus.
-    return (left == right and any(left)) or similar(left, right)
+    # Recognize the return page the same way navigation recognizes its source.
+    return similar(left, right, whole=True)
 
 
 def terminal_tap(session):

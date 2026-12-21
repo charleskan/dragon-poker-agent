@@ -54,6 +54,20 @@ class SemanticMemory(TestCase):
         route.menu_session.observed("battle")
         route.memory.flush()
 
+    def test_preview_retrieval_requires_unique_original_control(self):
+        page = menu("OPEN")
+        self.demonstrate("A", [(page, replace(self.tap, target="Open"))])
+        route = self.route("A")
+        session = route.menu_session
+        session.memory = route.memory
+        replay = session._replay_preview
+        self.assertEqual(replay(route.shared_key, page, page)[3], self.tap.points)
+        self.assertIsNone(replay(route.shared_key, page, menu("OTHER")))
+        self.assertIsNone(replay(route.shared_key, page, np.maximum(page, menu("OPEN", 600))))
+        self.demonstrate("B", [(page, self.tap)])
+        session.memory = self.route("B").memory
+        self.assertIsNone(replay(route.shared_key, page, page))
+
     def test_two_independent_events_teach_relocation_but_do_not_substitute_parameters(self):
         for event in "AB":
             first = replace(self.tap, state="events", intent="open", target="$event")

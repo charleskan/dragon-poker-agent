@@ -360,6 +360,9 @@ class MenuSession:
                 for scope in self.scopes:
                     step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
                                             prepared=self.predictions.get(scope))
+                    miss = memory.last_miss
+                    if not step and phase == "event_run" and miss == "ambiguous":
+                        step = self._replay_preview(scope, image, safe)
                     if (phase == "event_run" and self.pending and isinstance(step, tuple)
                             and step[0] == "tap" and step[-1] != self.pending.replay
                             and not self._tried(step[-1])
@@ -371,7 +374,7 @@ class MenuSession:
                         replay_key = scope
                         break
                     if phase in ("event_run", "results"):
-                        misses.append(memory.last_miss)
+                        misses.append(miss)
                 if misses and not step:
                     # Keep the most specific evidence across private and shared lookups.
                     reasons = ("ambiguous", "target_missing", "visual_mismatch", "no_memory")
@@ -442,6 +445,25 @@ class MenuSession:
             return self._handoff(image)
         self.misses = 0
         return decision
+
+    def _replay_preview(self, scope, image, safe):
+        """Resolve conflicting navigation from the same view used in offline replay."""
+        import cv2 as cv
+        from .screen_log import _jpeg
+        from .targets import locate
+
+        raw = _jpeg(image)
+        if not raw:
+            return None
+        preview = menu_image(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR))
+        step = self.memory.recommend(scope, preview, screen=preview)
+        if not step or step[0] != "tap":
+            return None
+        edge = self.memory.edges.get(step[-1], {})
+        if not edge.get("template") or not edge.get("target") or edge["target"].startswith("$"):
+            return None
+        if locate(cv.cvtColor(safe, cv.COLOR_BGR2GRAY), edge) == step[3]:
+            return step
 
     def _tried(self, key):
         return any(prior.replay == key for prior, _ in self.completed)
