@@ -591,7 +591,7 @@ class MenuSession:
         return replace(decision, points=points)
 
     def acknowledge(self, decision):
-        from .targets import describe
+        from .targets import describe, infer_button
 
         edge = None
         if self.phase == "events" or (self.phase in ("event_run", "results") and decision.choice == "tap"):
@@ -600,6 +600,8 @@ class MenuSession:
                 if self.replay_variation:
                     edge = dict(edge, variation=self.replay_variation)
             elif isinstance(decision, RecoveryDecision):
+                if self.phase == "event_run":
+                    decision = infer_button(decision, self.frames[-1].image)
                 edge = describe(decision, self.frames[-1].image)
         if (self.replay is None and self.shared_key and getattr(decision, "shared", False)
                 and decision.target not in ("$deck", "$sp")
@@ -615,7 +617,7 @@ class MenuSession:
             self.memory.replayed(navigation=self.phase != 'results')
             if self.phase == "results":
                 self.memory.count("result_replays")
-            if any(self.replay in keys for _, keys in self.predictions.values()):
+            if any(self.replay in keys for _, keys, _ in self.predictions.values()):
                 self.memory.count("graph_hits")
         self.last_input = action
         if gesture:

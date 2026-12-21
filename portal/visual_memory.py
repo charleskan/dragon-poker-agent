@@ -353,7 +353,8 @@ class Memory:
     def _next_steps(self, goal, previous, now):
         """Follow the last demonstrated transition, including a fresh model action."""
         if not previous:
-            return set()
+            return set(), 0
+        durations = []
         subjects = {previous["object"]} if previous.get("object") else set()
         if not subjects and previous.get("relation") and previous.get("target"):
             for key in self.by_subject.get(previous.get("subject"), ()):
@@ -361,7 +362,10 @@ class Memory:
                 if (edge.get("object") and edge["relation"] == previous["relation"]
                         and edge["target"] == previous["target"] and self._active_edge(goal, key, now)):
                     subjects.add(edge["object"])
-        return {key for subject in subjects for key in self.by_subject.get(subject, ())}
+                    if edge.get("duration_ms"):
+                        durations.append(edge["duration_ms"])
+        keys = {key for subject in subjects for key in self.by_subject.get(subject, ())}
+        return keys, min(durations, default=0)
 
     def _active_edge(self, goal, key, now):
         if key not in self.confirmed or self.outcomes.get(key) is False:
@@ -386,15 +390,16 @@ class Memory:
         if not previous or not self.version or not hints_enabled() or goal.startswith("events"):
             return None
         now = timezone.now()
-        keys = frozenset(k for k in self._next_steps(goal, previous, now)
+        candidates, duration_ms = self._next_steps(goal, previous, now)
+        keys = frozenset(k for k in candidates
                          if self.edges[k].get("template") and self._active_edge(goal, k, now))
-        return (goal, keys) if keys else None
+        return (goal, keys, duration_ms) if keys else None
 
     def match_prediction(self, prepared, screen):
         """Probe only the expected successors, without HOG, full lookup or logging misses."""
         if not prepared or not hints_enabled():
             return None
-        goal, keys = prepared
+        goal, keys, _ = prepared
         step, _ = self._match_targets(goal, screen, (keys,), timezone.now())
         return step
 
@@ -463,7 +468,7 @@ class Memory:
                     return self._miss_reason(miss)
             return best[2], best[3], None, points, best
         now = timezone.now()
-        preferred = prepared[1] if prepared else self._next_steps(goal, previous, now)
+        preferred = prepared[1] if prepared else self._next_steps(goal, previous, now)[0]
         grounded = any(self.edges.get(k, {}).get("template") for k in keys)
         keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
                 and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]

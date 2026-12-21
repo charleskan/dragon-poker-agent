@@ -10,10 +10,39 @@ from .visual_memory import similar
 RETURN_GOAL = "results:return-v1"
 
 
+def _same_view(left, right):
+    # A featureless band has undefined cosine even on identical menus.
+    return (left == right and any(left)) or similar(left, right)
+
+
+def terminal_tap(session):
+    """Consecutive results can reuse one button. Look for newly visible win evidence."""
+    prior = session.pending
+    if not prior or not prior.replay or session.learned or session.review_source != "model":
+        return
+    memory = session.memory
+    scope = memory._scopes(RETURN_GOAL)[0]
+    now = timezone.now()
+    screen = session.frames[-1].image
+    gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
+    before = cv.cvtColor(session.before.image, cv.COLOR_BGR2GRAY)
+    keys = set()
+    for key, edge in memory.edges.items():
+        if key[0] != scope or not memory._active_edge(RETURN_GOAL, key, now):
+            continue
+        if locate(gray, edge) and not locate(before, edge):
+            keys.add((prior.replay[0], key[1], "tap", "menu"))
+    if keys:
+        step, _ = memory._match_targets(session.key, screen, (keys,), now)
+        if step:
+            session.replay = step[-1]
+            session.learned = RecoveryDecision("tap", None, None, None, points=step[3])
+
+
 def remember_return(session, learned, prior):
     left, top, right, bottom = prior.win_box
     x, y = prior.points
-    if left <= x <= right and top <= y <= bottom or similar(prior.vector, session.vector):
+    if left <= x <= right and top <= y <= bottom or _same_view(prior.vector, session.vector):
         return
     proof = RecoveryDecision("tap", None, None, None, target_box=prior.win_box,
                              points=((left+right)//2, (top+bottom)//2))
@@ -35,6 +64,6 @@ def verified_return(session):
     key = (memory._scopes(RETURN_GOAL)[0], prior.replay[1], "victory", "menu")
     if not memory._active_edge(RETURN_GOAL, key, timezone.now()):
         return False
-    if not similar(memory.confirmed[key], session.vector) or similar(prior.vector, session.vector):
+    if not _same_view(memory.confirmed[key], session.vector) or _same_view(prior.vector, session.vector):
         return False
     return bool(locate(cv.cvtColor(session.before.image, cv.COLOR_BGR2GRAY), memory.edges[key]))

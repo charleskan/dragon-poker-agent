@@ -35,6 +35,9 @@ class NavigationFeedback(SimpleTestCase):
             self.session.recovery()()
         entry = sanitize_decision(log.decision.call_args.kwargs)
         self.assertEqual(entry["memory_miss"], "target_missing")
+        self.assertIs(entry["target_box_supplied"], False)
+        self.assertNotIn("win_box_supplied", entry)
+        self.assertNotIn("target_box_supplied", sanitize_decision({"target_box_supplied": "private"}))
         self.assertNotIn("memory_miss", sanitize_decision({"memory_miss": "private"}))
         self.memory.nav_miss.assert_called_once_with("target_missing")
 

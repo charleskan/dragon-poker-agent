@@ -1,4 +1,5 @@
 """Locate the label demonstrated by an agent, in the normalized menu viewport."""
+from dataclasses import replace
 from hashlib import sha256
 
 import cv2 as cv
@@ -15,6 +16,33 @@ def binding(target, quest):
     if target == "$difficulty":
         return digest(target + quest.difficulty)
     return "" if target.startswith("$") or not target else "common"
+
+
+def infer_button(decision, image):
+    """Use a complete enclosing button when a navigation tap lacks a label box."""
+    if decision.target_box or decision.target.startswith("$"):
+        return decision
+    x, y = decision.points
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+    contours, _ = cv.findContours(cv.Canny(gray, 60, 150), cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
+    boxes = []
+    for contour in contours:
+        left, top, width, height = cv.boundingRect(contour)
+        if not (width >= 2 * height and height >= 24 and top >= 96 and top + height <= 1176):
+            continue
+        if not (left <= x*.54 < left+width and top <= y*1.2 < top+height):
+            continue
+        if cv.contourArea(contour) >= .9 * width * height:
+            boxes.append((width * height, (round(left/.54), round(top/1.2),
+                                           round((left+width)/.54), round((top+height)/1.2))))
+    if not boxes:
+        return decision
+    # The model did not specify which pixels were public. Keep this crop private.
+    inferred = replace(decision, target_box=min(boxes)[1], shared=False)
+    info = describe(inferred, image)
+    if info.get("template") and locate(gray, info) == decision.points:
+        return inferred
+    return decision
 
 
 def describe(decision, image):

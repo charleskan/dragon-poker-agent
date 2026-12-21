@@ -54,7 +54,7 @@ class MenuEvidence(SimpleTestCase):
         for i, image in enumerate((self.a, self.b, c), 1):
             self.see(image)
             self.tap(i * 100)
-        self.session.predictions = {"goal": ("goal", frozenset({"discarded"}))}
+        self.session.predictions = {"goal": ("goal", frozenset({"discarded"}), 0)}
         self.see(self.b)
         self.assertFalse(self.session.predictions)
         self.assertEqual([(c.args[0].points, c.args[1]) for c in self.memory.failed_step.call_args_list],

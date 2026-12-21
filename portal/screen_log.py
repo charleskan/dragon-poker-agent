@@ -76,6 +76,9 @@ def sanitize_decision(record):
                  timestamp=when, called=record.get("called") is True)
     if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous"):
         entry["memory_miss"] = record["memory_miss"]
+    for name in ("target_box_supplied", "win_box_supplied"):
+        if type(record.get(name)) is bool:
+            entry[name] = record[name]
     if entry["outcome"] == "failed":
         entry.update(details(record.get("http_status"), record.get("provider_code"), record.get("provider_message")))
     # Keep IDs and relative ages paired and ordered exactly as sent to the model.
@@ -262,12 +265,14 @@ class ScreenLog:
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
                  frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
-                 http_status=None, provider_code=None, provider_message=None, memory_miss=None):
+                 http_status=None, provider_code=None, provider_message=None, memory_miss=None,
+                 target_box_supplied=None, win_box_supplied=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
                                        span_ms=span_ms, input_tokens=input_tokens, cost=cost,
                                        http_status=http_status, provider_code=provider_code, provider_message=provider_message,
+                                       target_box_supplied=target_box_supplied, win_box_supplied=win_box_supplied,
                                        memory_miss=memory_miss, timestamp=timezone.now().isoformat()))
         # Count each response once, even when its screenshot or incident is discarded.
         if entry["called"] and entry["model"] == "google/gemini-4-neon":

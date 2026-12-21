@@ -58,9 +58,14 @@ class ScreenObserver:
         if self.anchor is None:
             self.anchor = frame
             self.review_at = at + interval
-            if not battle and session.pending and session.pending.replay is not None:
-                edge = memory.edges.get(session.pending.replay, {})
-                self.expected = edge.get("duration_ms", 0) / 1000
+            if not battle and session.pending:
+                replay = session.pending.replay
+                edge = memory.edges.get(replay, {}) if replay is not None else {}
+                # A fresh demonstration can still predict the next control.
+                # Use the shortest matching transition without claiming a replay.
+                duration = edge.get("duration_ms") or min(
+                    (ms for _, _, ms in session.predictions.values() if ms), default=0)
+                self.expected = duration / 1000
                 end = session.pending.sent_at + self.expected
                 self.review_at = max(self.review_at, end)
                 if session.predictions or edge.get("object") == "battle":

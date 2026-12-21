@@ -8,7 +8,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
-from .settlement import RETURN_GOAL, verified_return
+from .settlement import RETURN_GOAL, terminal_tap, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -123,4 +123,6 @@ class V08Route(CloudRoute):
             if in_battle and self.battle_seen and verified_return(session):
                 from drapo.vision_agent import RecoveryDecision
                 session.learned = RecoveryDecision("victory", None, None, None)
+            elif in_battle and self.battle_seen:
+                terminal_tap(session)
             return session.recovery()

@@ -82,6 +82,10 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
         called, outcome = exc.called, "failed"
         diagnostics = exc.diagnostics
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
+    if phase in ("event_run", "results") and isinstance(result, RecoveryDecision) and result.choice == "tap":
+        diagnostics = dict(diagnostics or {}, target_box_supplied=bool(result.target_box))
+        if phase == "results":
+            diagnostics["win_box_supplied"] = bool(result.win_box)
     if memory_miss:
         diagnostics = dict(diagnostics or {}, memory_miss=memory_miss)
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames,

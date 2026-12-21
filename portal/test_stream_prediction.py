@@ -89,7 +89,7 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
         self.memory.edges = {key: describe(next_tap, menu("ROW"))}
         self.memory.recommend.return_value = None
         self.memory.wait_for.return_value = None
-        self.memory.predict.return_value = ("goal", {key})
+        self.memory.predict.return_value = ("goal", {key}, 0)
         self.memory.match_prediction.return_value = ("tap", "battle", None, next_tap.points, key)
         return start
 
