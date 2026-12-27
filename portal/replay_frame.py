@@ -24,22 +24,29 @@ def scan_probe(entries, frame, *, inspect_miss=False):
     if not inspect_miss:
         return {}
     gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
-    view = np.frombuffer(vector, np.uint8).astype(np.float32)
-    aligned, matches, scores = set(), [], []
+    aligned, matches, windows, controls = set(), [], [], []
+    ambiguous = False
     for source, edge, _ in entries.values():
-        ref = np.frombuffer(source, np.uint8).astype(np.float32)
-        score = float(view @ ref / max(1., np.linalg.norm(view) * np.linalg.norm(ref)))
-        scores.append(score)
-        if similar(source, vector, whole=True):
+        whole = similar(source, vector, whole=True)
+        if whole:
             aligned.add(edge["example"])
-            point, reason = match_target(gray, edge)
-            if point:
-                matches.append((edge, point))
-            if reason == "ambiguous":
-                return dict(scan_ambiguous=True)
-    return dict(scan_sources=len(entries), scan_best=round(max(scores, default=0.), 4),
-                scan_aligned=len(aligned), scan_buttons=len({e["example"] for e, _ in matches}),
-                scan_agree=bool(matches and common_taps(matches)))
+        point, reason = match_target(gray, edge)
+        if reason == "ambiguous":
+            ambiguous = True
+        if not point:
+            continue
+        controls.append((edge, point))
+        if whole:
+            matches.append((edge, point))
+        if sum(similar(source[i:i+256], vector[i:i+256]) for i in range(0, len(vector), 256)) >= 3:
+            windows.append((edge, point))
+    result = dict(scan_sources=len(entries), scan_aligned=len(aligned), scan_ambiguous=ambiguous)
+    for label, rows in (("buttons", matches), ("unique", controls), ("three", windows)):
+        votes = len({edge["example"] for edge, _ in rows})
+        result["scan_" + label] = votes
+        if votes >= 2 and not ambiguous and (points := common_taps(rows)):
+            result["scan_" + label + "_point"] = min(points)
+    return result
 
 
 def _transfer(job, memory, gray, vector):

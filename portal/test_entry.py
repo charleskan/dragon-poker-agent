@@ -107,8 +107,15 @@ class EntryTransfer(TestCase):
         prior = scan_entries(self.a, "42", verified_before=cutoff)
         self.assertEqual(len(prior), 1)
         self.assertIsNone(entry_tap(prior, menu_vector(page), page))
-        self.assertEqual(scan_probe(prior, page, inspect_miss=True),
-                         dict(scan_sources=1, scan_best=1., scan_aligned=1, scan_buttons=1, scan_agree=True))
+        counters = scan_probe(prior, page, inspect_miss=True)
+        self.assertEqual((counters["scan_sources"], counters["scan_aligned"], counters["scan_unique"]), (1, 1, 1))
+        self.assertNotIn("scan_unique_point", counters)
+        changed = page.copy()
+        changed[660:850, 50:510] = 155
+        shadow = scan_probe(entries, changed, inspect_miss=True)
+        self.assertEqual(shadow["scan_unique_point"], (500, 300))
+        self.assertNotIn("scan_x", shadow)
+        self.assertNotIn("scan_three_point", shadow)
         self.assertEqual(scan_probe({}, page, inspect_miss=True)["scan_sources"], 0)
         self.assertFalse(scan_entries(self.b, "42"))
         self.assertFalse(scan_entries(self.a, "43"))
