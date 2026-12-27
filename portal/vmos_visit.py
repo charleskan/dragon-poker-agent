@@ -324,16 +324,18 @@ class VmosVisit(CloudVisit):
                     raise
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
-        tag, first, second = self.home_pair()
-        if self.identity is None:
+        enrolled = self.identity is not None
+        tag, first, fresh = self.home_pair()
+        if not enrolled:
             tenant = self.rental.t
             if tenant.character:
-                self.check_first_name(tag, first, second)
+                self.check_first_name(tag, first, fresh)
             elif not tenant.confirmed_personal_transfer or tenant.signature:
                 raise Unrecognized("未能核對引繼完成紀錄，沒有綁定角色。")
         self.identity = tag
         self.rental.update()
-        _, _, fresh = self.home_pair()
+        if not enrolled:
+            _, _, fresh = self.home_pair(retry=False)
         if self.runner.tenant.pool:
             self.rental.update(verified=True, event="已核對還原後的角色名牌")
         if memory := getattr(self.runner, "memory", None):
