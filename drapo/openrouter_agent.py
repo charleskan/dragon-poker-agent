@@ -106,7 +106,7 @@ def _event_tool():
     level = dict(name={"type": "string"}, stp={"type": ["integer", "null"]},
                  access={"type": "string", "enum": ["open", "locked", "unknown"]})
     fields = dict(title={"type": "string"}, until={"type": ["string", "null"],
-                  "description": "End time in ISO 8601 with timezone. Null if not visible or previously read."},
+                  "description": "Printed end date and time in ISO 8601 with timezone. Null for countdowns or missing dates or times."},
                   levels=dict(type="array", items=dict(type="object", properties=level, required=["name"],
                                                         additionalProperties=False)))
     return dict(type="function", function=dict(

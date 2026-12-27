@@ -61,7 +61,7 @@ class AgentScan(TestCase):
         scan(self.visit)
         self.assertEqual(self.visit.runner.screen_log.counts["title_reports"], 1)
         self.assertEqual(self.visit.runner.screen_log.counts["tier_reports"], 2)
-        self.assertIn("Already listed this visit", self.agent.call_args.kwargs["goal"])
+        self.assertIn('"checked"', self.agent.call_args.kwargs["goal"])
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["tap", "back"])
         self.assertIn("EX+", self.agent.call_args.kwargs["goal"])
         self.assertEqual(len(self.visit.activities["keys"]), 4)
@@ -276,8 +276,8 @@ class AgentScan(TestCase):
         self.agent.side_effect = [tool("tap", points=(300, 600), events=reports),
                                   self.report(tier("old", 10), title="A"), tool("finish")]
         scan(self.visit)
-        self.assertIn('still to check this visit: ["A", "B"]', self.agent.call_args_list[1].kwargs["goal"])
-        self.assertIn('still to check this visit: ["B"]', self.agent.call_args_list[2].kwargs["goal"])
+        self.assertIn('"pending":["A","B"]', self.agent.call_args_list[1].kwargs["goal"])
+        self.assertIn('"pending":["B"]', self.agent.call_args_list[2].kwargs["goal"])
         counts = self.visit.runner.screen_log.counts
         self.assertEqual((counts["checked_titles"], counts["checked_tiers"], counts["listed_pending"]), (1, 1, 1))
 
