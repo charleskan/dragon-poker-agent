@@ -641,7 +641,7 @@ class MenuSession:
         from .targets import locate, variation
         import cv2 as cv
 
-        if self.replay and self.replay[0] == "entry":
+        if self.replay and self.replay[0] in ("entry", "sibling"):
             from .entry import entry_tap
             from .visual_memory import menu_vector
 
@@ -687,7 +687,8 @@ class MenuSession:
                 and decision.target not in ("$deck", "$sp")
                 and (self.phase != "events" or not decision.target.startswith("$"))):
             self.key = self.shared_key
-        if self.phase == "event_run" and (self.key != self.shared_key or (edge or {}).get("target", "").startswith("$")):
+        if self.phase == "event_run" and (self.key != self.shared_key or (edge or {}).get("target", "").startswith("$")
+                                           or self.replay and self.replay[0] == "sibling"):
             self.opening = False
         self._local(decision.choice, "acknowledged", template_source=source)
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
@@ -698,8 +699,8 @@ class MenuSession:
             self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
-            if self.replay[0] == "entry":
-                self.memory.count("transfer_replays")
+            if self.replay[0] in ("entry", "sibling"):
+                self.memory.count("transfer_replays" if self.replay[0] == "entry" else "same_event_replays")
             if self.phase == "results":
                 self.memory.count("result_replays")
             if any(self.replay in keys for _, keys, _ in self.predictions.values()):

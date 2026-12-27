@@ -8,15 +8,11 @@ from .models import VisualTransition
 from .targets import binding, common_taps, digest, match_target
 
 
-def entry_examples(rows, tenant, quest, vector_size, *, same_event=False):
+def entry_examples(rows, tenant, quest, vector_size):
     paths, frontier = {}, set()
-    rows = rows.filter(tenant=tenant, scope__startswith="g:", action="tap", knowledge__example__gt="")
-    if same_event:
-        rows = rows.filter(knowledge__example=digest(quest.jp), expires_at=quest.until,
-                           knowledge__target__in=("$event", "$difficulty"))
-    else:
-        rows = rows.exclude(knowledge__example=digest(quest.jp)).filter(
-            Q(knowledge__target="$event") | Q(knowledge__bound="common"))
+    event = digest(quest.jp)
+    rows = rows.filter(tenant=tenant, scope__startswith="g:", action="tap", knowledge__example__gt="").filter(
+        Q(knowledge__target__in=("$event", "$difficulty")) | Q(knowledge__bound="common"))
     for row in rows.select_related("knowledge"):
         edge = row.knowledge
         scope = row.scope, edge.example
@@ -24,7 +20,9 @@ def entry_examples(rows, tenant, quest, vector_size, *, same_event=False):
         if len(vector) != vector_size + 4:
             continue
         source = (*scope, "#" + sha256(vector[:-4]).hexdigest()[:23])
-        if same_event:
+        if edge.example == event:
+            if row.expires_at != quest.until:
+                continue
             end = edge.target == "$difficulty" and edge.bound and edge.bound != binding("$difficulty", quest)
             step = edge.target == "$event" and edge.bound == binding("$event", quest)
         else:
@@ -37,12 +35,12 @@ def entry_examples(rows, tenant, quest, vector_size, *, same_event=False):
     examples = {}
     while frontier:
         for source, row in paths.pop(frontier.pop(), ()):
-            if not same_event:
-                frontier.add(source)
             edge = row.knowledge
+            if edge.target != "$event":
+                frontier.add(source)
             info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
                         target=edge.target, offset=edge.offset, bound=edge.bound, example=edge.example)
-            examples[("sibling" if same_event else "entry", row.pk)] = (bytes(row.vector)[:-4], info, row)
+            examples[("sibling" if edge.target == "$event" else "entry", row.pk)] = (bytes(row.vector)[:-4], info, row)
     return examples
 
 

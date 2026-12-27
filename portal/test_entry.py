@@ -91,3 +91,23 @@ class EntryTransfer(TestCase):
             info = replay_frame(job, target, raw)["shared"]["transfer"]
             self.assertEqual(info["sibling_match"], expected)
             self.assertEqual(info["sibling_links"], int(expected))
+
+    def test_borrowed_event_tap_cannot_choose_the_previous_difficulty_or_teach_itself(self):
+        page = fixture.menu("LIST")
+        tiers = fixture.menu("ONI")
+        self.demonstrate("A", [(page, replace(self.tap, target="$event")), (tiers, self.tap)])
+        route = self.route("A", "another")
+        session = route.menu_session
+        with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
+            action = fixture.read(route, page)
+            model.assert_not_called()
+            self.assertIsNone(session.live_tap(action, tiers))
+            session.acknowledge(session.live_tap(action, page))
+            self.assertFalse(session.opening)
+            self.assertEqual(route.memory.counts["same_event_replays"], 1)
+            fixture.read(route, tiers, 2)
+            model.assert_called_once()
+            session.observed("battle")
+        self.assertFalse(route.memory.changes)
+        self.assertEqual(route.memory.counts["same_event_success"], 1)
+        self.assertNotIn("transfer_success", route.memory.counts)

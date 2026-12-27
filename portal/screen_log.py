@@ -13,7 +13,8 @@ IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
-REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success")
+REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
+               "same_event_replays", "same_event_success")
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",

@@ -204,7 +204,7 @@ class Memory:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
         if self.quest and self.quest.event and any(g.startswith("event_run:") for g in self.goals):
-            self.entries = entry_examples(rows, self.tenant, self.quest, _SCREEN)
+            self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
         examples, candidates, relevant = {}, {}, {}
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
@@ -571,8 +571,8 @@ class Memory:
         self.count("replay_success" if verified else "replayed")
 
     def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None, edge=None, replay=None):
-        if replay and replay[0] == "entry":
-            self.count("transfer_success")
+        if replay and replay[0] in ("entry", "sibling"):
+            self.count("transfer_success" if replay[0] == "entry" else "same_event_success")
             return replay
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
