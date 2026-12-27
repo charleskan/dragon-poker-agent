@@ -7,6 +7,7 @@ from .cloud_vision import event_key
 from .menu_session import device_action
 from .scan_cache import ScanCache, fingerprint
 from .scan_context import scan_goal
+from .vmos_observer import same_menu
 
 
 def record(catalogue, report):
@@ -148,6 +149,9 @@ def scan(visit):
         goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title)
         if redirected:
             goal += f" The last {last[1]['op']} had no effect. Choose a different route or return home."
+        elif (not cached_change and session.before and session.pending and session.pending.action == "tap"
+              and last is None and same_menu(session.before.image[142:1098], frame.image[142:1098])):
+            goal += " The page still looks unchanged. Read any new data or try a different control."
         step = session.read(frame.image, goal=goal, options={}, seq=frame.seq, at=frame.captured,
                             phase="events", memory=visit.memory, reader=None, rows=[],
                             last_action=session.last_input.get("op") if session.last_input else None,
@@ -162,6 +166,8 @@ def scan(visit):
         if changed:
             last = None
             redirected = False
+        elif session.review_source == "model":
+            visit.update()
         if cached or changed:
             session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
         if proposal.choice == "finish":

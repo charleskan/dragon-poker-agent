@@ -257,6 +257,11 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
 
+    def test_scan_reports_model_cost_without_catalogue_changes(self):
+        self.agent.side_effect = [tool("tap", points=(300, 600)), tool("finish")]
+        scan(self.visit)
+        self.visit.update.assert_any_call()
+
     def test_same_stalled_gesture_prompts_a_different_route(self):
         self.visit.phone = Phone(*(screen(banner=100) for _ in range(12)))
         tap = tool("tap", points=(300, 600))
