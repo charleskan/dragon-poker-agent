@@ -678,6 +678,7 @@ class PoolTest(TestCase):
         from .models import MCPTestGrant
         self.link(self.t)
         self.u.is_superuser = True
+        self.u.set_password("Example-test-4513")
         self.u.save()
         PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))
         grant = MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
@@ -697,10 +698,23 @@ class PoolTest(TestCase):
         self.t.save()
         with self.assertRaises(Problem):
             jobs.start_test_operation(grant, "events", uuid4(), uuid4())
+        failed = Job.objects.create(actor=self.u, tenant=self.t, action="events", active=False,
+                                    execution="worker", detail={"phase": "paused", "done": 0}, result="incomplete")
+        grant.job_ids.append(str(failed.pk))
+        grant.save()
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "events", uuid4(), task.pk)
+        failed.execution = ""
+        failed.save()
         retry = jobs.start_test_operation(grant, "events", uuid4(), task.pk)
         grant.job_ids.append(str(retry.pk))
         grant.save()
-        again, original = self.claim()
+        with transaction.atomic():
+            MCPTestGrant.objects.filter(pk=grant.pk).delete()
+            self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
+            transaction.set_rollback(True)
+        with self.settings(SECRET_KEY="independent-worker" * 4):
+            again, original = self.claim()
         self.assertEqual(again.pk, retry.pk)
         self.assertFalse(again.options["rentVmos"] or again.options["vmosTransfer"])
         original.runner.same_slot = again.options["sameSlot"]

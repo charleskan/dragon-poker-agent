@@ -360,17 +360,20 @@ def _prepare_restore(t, slot, version, *, resume=False):
 def scan_retry_slot(t, user, previous, current=None):
     from .models import MCPTestGrant
     denied = RecoveryRequired("未能核對上次掃描的原機，沒有另租或重送引繼。")
-    source = t.jobs.exclude(pk=current).first()
-    if (not source or str(source.pk) != str(previous) or source.actor_id != user.pk or source.active
-            or source.action != "events" or source.result != "incomplete" or source.stop
-            or source.detail.get("phase") != "paused" or source.detail.get("done") != 0
-            or not t.pool.get("shared") or not t.pool.get("bound") or not t.signature or t.device
-            or t.handover.get("vmos") or not operator(t, user)):
+    if (not t.pool.get("shared") or not t.pool.get("bound") or not t.signature or t.device
+            or t.handover.get("vmos") or not operator(t, user) or not user.is_superuser
+            or not user.has_usable_password()):
         raise denied
     grant = MCPTestGrant.objects.filter(user=user, tenant=t, pool_grant=t.pool["grant"], scan_events=True).first()
     if (not grant or str(previous) not in grant.job_ids or (current and str(current) not in grant.job_ids)
-            or (grant.expires and grant.expires <= timezone.now()) or grant.auth_hash != user.get_session_auth_hash()
-            or not user.is_superuser):
+            or (grant.expires and grant.expires <= timezone.now())):
+        raise denied
+    source = t.jobs.exclude(pk=current).exclude(
+        pk__in=grant.job_ids, actor=user, action="events", active=False, execution="", result="incomplete",
+        stop="", detail__phase="paused", detail__done=0).first()
+    if (not source or not source.execution or str(source.pk) != str(previous) or source.actor_id != user.pk
+            or source.active or source.action != "events" or source.result != "incomplete" or source.stop
+            or source.detail.get("phase") != "paused" or source.detail.get("done") != 0):
         raise denied
     window = (source.created, source.updated)
     slots = list(PoolSlot.objects.select_for_update().filter(

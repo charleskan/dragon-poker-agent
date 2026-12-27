@@ -104,6 +104,12 @@ class TestGrantAccess(TestCase):
                 self.assertEqual(send(self.client, URL, {**self.data, **changes}).status_code, 400)
         self.assertIsNotNone(authenticate_test(token))
 
+    def test_password_change_revokes_before_dispatch(self):
+        self.issue()
+        response = send(self.client, "/api/password", dict(oldPassword=STRONG, password=STRONG + "new"))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(MCPTestGrant.objects.filter(user=self.admin).exists())
+
     def test_expiration_or_loss_of_authority(self):
         token = self.issue()
         MCPTestGrant.objects.update(expires=timezone.now()-timedelta(seconds=1))

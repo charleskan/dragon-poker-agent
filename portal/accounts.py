@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
 from .http import Problem, api
-from .models import Audit, Job, Membership, Tenant, Ticket, Throttle
+from .models import Audit, Job, MCPTestGrant, Membership, Tenant, Ticket, Throttle
 
 
 def text(value, max_length=48):
@@ -184,6 +184,7 @@ def change_password(request):
     with transaction.atomic():
         user.save(update_fields=["password"])
         Ticket.objects.filter(user=user).delete()
+        MCPTestGrant.objects.filter(user=user).delete()
         audit(user, "設定登入密碼")
     update_session_auth_hash(request, user)
     return auth_state(request)
@@ -276,6 +277,8 @@ def save_user(request):
             u.set_unusable_password()
         u.save()
         replace_all = changing_role or not u.is_active or d.get("reset") is True
+        if replace_all:
+            MCPTestGrant.objects.filter(user=u).delete()
         existing = Membership.objects.filter(user=u)
         keep = []
         if not replace_all:
