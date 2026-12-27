@@ -49,13 +49,28 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
+        self.assertEqual(names, {"compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
+
+    def test_home_diagnostics_only_for_granted_paused_jobs(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 result="incomplete", detail={"phase": "paused"})
+        frame = ScreenIncident.objects.create(job=job, phase="download", screenshot=b"\xff\xd8\xffabc\xff\xd9")
+        args = dict(job_id=str(job.pk), incident_id=frame.pk)
+        self.call("compare_test_home", error=True, **args)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        self.assertEqual(self.call("compare_test_home", **args), {"evidence": "insufficient"})
+        frame.phase = "event_run"
+        frame.save()
+        self.call("compare_test_home", error=True, **args)
 
     def test_cloud_diagnostics_are_scoped_and_read_only(self):
         from .models import VisualTransition

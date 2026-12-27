@@ -47,3 +47,22 @@ def replay_frame(job, quest, raw):
         step = memory.recommend(goal, vector, screen=image)
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
     return result
+
+
+def compare_home(signature, raw):
+    from .vmos_panels import name_strip, seen
+    from .vmos_route import V08Identity
+    from .vmos_visit import _blocked
+
+    image = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+    if image is None or not signature or not seen(image, "home") or _blocked(image):
+        return {"evidence": "insufficient"}
+    try:
+        tag = V08Identity(signature)
+    except ValueError:
+        return {"evidence": "insufficient"}
+    crop = cv.cvtColor(name_strip(image), cv.COLOR_BGR2GRAY)
+    score, error, dx, dy = tag.comparison(crop)
+    return dict(evidence="single_jpeg_current_reference", correlation=round(score, 4),
+                mean_error=round(error, 2), dx=dx, dy=dy,
+                correlation_ok=score >= .916, error_ok=error < 17)

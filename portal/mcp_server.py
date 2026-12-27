@@ -29,7 +29,7 @@ from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
+TEST_TOOLS = ("compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
               "replay_test_frame", "get_test_diagnostics")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
@@ -339,6 +339,21 @@ def tools(*, test=False):
                 return dict(web_code_version=worker_version(), blockers=blockers,
                             master={k: master[k] for k in ("state", "gameVersion", "versionCode", "updateRequired")},
                             recent=recent)
+            finally:
+                close_old_connections()
+
+        @service.get("/runs/{job_id}/home/{incident_id}", operation_id="compare_test_home")
+        def compare(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
+            close_old_connections()
+            try:
+                rows = _jobs(request, job_id).filter(active=False, result="incomplete", detail__phase="paused",
+                                                     tenant__provider="vmos")
+                job = rows.select_related("tenant").first()
+                if not job:
+                    raise HTTPException(404, "Unknown paused job")
+                raw = _retained_jpeg(_incidents(rows).filter(phase__in=["login", "download"]), incident_id)
+                from .replay_frame import compare_home
+                return compare_home(job.tenant.signature, raw)
             finally:
                 close_old_connections()
 

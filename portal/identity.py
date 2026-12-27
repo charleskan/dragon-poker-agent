@@ -50,11 +50,16 @@ class Identity:
     def sora(cls):
         return cls.from_home(read(ROOT / "home.png"))
 
-    def matches(self, crop):
+    def comparison(self, crop):
         h, w = self.label.shape
         band = cv.copyMakeBorder(crop, 2, 2, 2, 2, cv.BORDER_REPLICATE)
         _, best, _, (x, y) = cv.minMaxLoc(cv.matchTemplate(band, self.label, cv.TM_CCOEFF_NORMED))
-        return best >= 0.916 and cv.absdiff(band[y : y + h, x : x + w], self.label).mean() < 17
+        error = cv.absdiff(band[y : y + h, x : x + w], self.label).mean()
+        return best, float(error), x - 2, y - 2
+
+    def matches(self, crop):
+        best, error, _, _ = self.comparison(crop)
+        return best >= 0.916 and error < 17
 
     def owns(self, image):
         return self.matches(tag(image))

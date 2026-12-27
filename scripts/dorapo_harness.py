@@ -103,9 +103,17 @@ def dorapo_stop(job_id: UUID) -> dict:
 def dorapo_job(job_id: UUID) -> dict:
     data = request("get_job_log", job_id=str(job_id))
     usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation outcome wait nav_replays replayed replay_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
-    frames = [row["id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
-              and row.get("has_image") and type(row.get("id")) is int]
-    return bounded(dict(job(data), usage=usage, replay_ids=frames[:16]))
+    frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
+              and row.get("has_image") and type(row.get("incident_id")) is int]
+    home = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") in ("login", "download")
+            and row.get("has_image") and type(row.get("incident_id")) is int] if data.get("phase") == "paused" else []
+    return bounded(dict(job(data), usage=usage, replay_ids=frames[:16], home_ids=home[:4]))
+
+
+@server.tool(description="Read-only comparison of a paused job's retained home JPEG with the current reference. Cannot verify identity.")
+def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
+    data = request("compare_test_home", job_id=str(job_id), incident_id=incident_id)
+    return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
 @server.tool(description="Replay a retained real navigation frame in the cloud. No image, source code or raw log is returned.")
