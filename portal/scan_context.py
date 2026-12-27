@@ -17,6 +17,7 @@ _GOAL = (
     "Include identifying badges printed beside the name, such as weekday restrictions. Never guess from today's date. "
     "Only for repeated labels without distinct written ranks, append visible star counts and colors. "
     "For star icons write each color followed by ★ and its count in screen order without spaces. "
+    "If otherwise identical tiers are distinguished by their banner colors, include each visible banner color in its tier name. "
     "Never infer a tier from STP. "
     "Keep the full banner title including category across pages of the same event. "
     "Reuse a known title only when the banner matches, never from matching tiers or costs alone. "

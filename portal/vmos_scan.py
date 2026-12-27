@@ -7,6 +7,7 @@ from .cloud_vision import event_key
 from .menu_session import device_action
 from .scan_cache import ScanCache, conflicting_tiers, fingerprint, tier_key, tier_name
 from .scan_context import scan_goal
+from .scan_stars import star_conflict
 from .vmos_observer import same_menu
 
 
@@ -161,10 +162,14 @@ def scan(visit):
     last = None
     redirected = False
     retried = set()
+    unverified = set()
     while monotonic() < deadline:
         frame = visit.capture()
         screen = fingerprint(frame.image)
         cached = progress.cache.lookup(screen)
+        if cached and any(star_conflict(report, frame.image) for report in cached):
+            progress.cache.reread(screen)
+            cached = None
         cached_change = False
         if cached:
             if progress.cache.is_public(screen):
@@ -198,6 +203,10 @@ def scan(visit):
                 else:
                     progress.count("title_reports", 1)
         conflicts = conflicting_tiers(reports) if reports else set()
+        badge = star_conflict(reports[0], frame.image) if len(reports) == 1 and not conflicts else None
+        if badge:
+            conflicts.add(badge[0])
+            unverified.add(badge[1])
         if conflicts:
             progress.count("tier_conflicts", len(conflicts))
             reports = tuple(dict(r, levels=[
@@ -205,6 +214,8 @@ def scan(visit):
                 if tier_key(r, level) not in conflicts
             ]) for r in reports)
         changed = reports and progress.merge(screen, reports)
+        if unverified:
+            unverified.difference_update((title, tier_name(name)) for title, name in progress.checked_tiers)
         if changed:
             last = None
             redirected = False
@@ -213,18 +224,22 @@ def scan(visit):
         if cached or changed:
             session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
         if conflicts:
-            if conflicts - retried and proposal.choice != "stop":
-                retried.update(conflicts)
-                progress.feedback = ("Different STP values share one tier name. Re-read visible distinguishing marks "
+            issues = {badge[1]} if badge else conflicts
+            if issues - retried and proposal.choice != "stop":
+                retried.update(issues)
+                progress.feedback = ("Recount each color of star icons in visible row order. Skip unclear rows." if badge else
+                                     "Different STP values share one tier name. Re-read visible distinguishing marks "
                                      "before leaving. Skip ambiguous rows if still unclear.")
                 session.stale_screen = screen
                 continue
-            visit.scan_error = "部分同名難度的 STP 不一致，尚未核實。"
+            visit.scan_error = "部分難度的星數尚未核實。" if badge else "部分同名難度的 STP 不一致，尚未核實。"
         if proposal.choice == "finish":
             session.observed("home")
         decision = session.resolve(proposal)
         if decision.choice == "finish":
-            if not conflicts:
+            if unverified:
+                visit.scan_error = "部分難度的星數尚未核實。"
+            if not conflicts and not unverified:
                 progress.cache.finish_screen(screen)
             session.progress()
             progress.finish()
@@ -254,7 +269,7 @@ def scan(visit):
             last = (fingerprint(fresh.image), gesture)
             redirected = False
             session.acknowledge(decision)
-            if not conflicts:
+            if not conflicts and not unverified:
                 progress.cache.finish_screen(screen)
             progress.feedback = ""
             visit.pause(1)

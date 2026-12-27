@@ -1,7 +1,11 @@
 from itertools import groupby
+import re
 
 import cv2 as cv
 import numpy as np
+
+from .menus import normalize
+from .scan_cache import tier_key, tier_name
 
 
 def _star(radius):
@@ -52,3 +56,25 @@ def star_rows(frame):
             starts.append(xs[line[0]])
             rows.append("".join(f"{color}★{len(list(run))}" for color, run in groupby(colors)))
     return rows if len(rows) > 1 and np.ptp(starts) <= 3 else []
+
+
+def star_conflict(report, image):
+    levels = report["levels"]
+    if len(levels) < 2:
+        return
+    names = [tier_name(level["name"]).rpartition(" ") for level in levels]
+    if len({base for base, _, _ in names}) != 1 or not names[0][0]:
+        return
+    badges = [rank for _, _, rank in names]
+    if not all(re.fullmatch(r"(?:[金銀]★[1-9][0-9]?)+", rank) for rank in badges):
+        return
+    rows = star_rows(normalize(image))
+    if len(rows) != len(badges) or len(set(rows)) != len(rows):
+        return
+    wrong = [i for i, badge in enumerate(badges) if rows[i] != badge]
+    if len(wrong) != 1:
+        return
+    index = wrong[0]
+    if sum(map(int, re.findall("[0-9]+", rows[index]))) != sum(map(int, re.findall("[0-9]+", badges[index]))):
+        return
+    return tier_key(report, levels[index]), (report["title"].strip(), names[index][0] + " " + rows[index])

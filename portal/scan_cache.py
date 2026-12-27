@@ -98,6 +98,11 @@ class ScanCache:
         if key not in self.pending:
             return deepcopy(self.local.get(key, self.shared.get(key)))
 
+    def reread(self, key):
+        self.visited.discard(key)
+        self.local.pop(key, None)
+        self.pending[key] = []
+
     def observe(self, key, report=None):
         if key not in self.pending:
             self.pending[key] = self.local.pop(key) if key in self.visited else []

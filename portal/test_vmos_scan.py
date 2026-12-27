@@ -11,6 +11,8 @@ from .jobs import Runner, catalogue_for, validate_choice
 from .menu_session import NavigationIncomplete
 from .models import Job, Tenant
 from .menus import UnsafeMenu
+from .scan_cache import fingerprint
+from .scan_stars import star_conflict
 from .test_vmos_navigation import Phone, screen
 from .vmos_scan import activity_snapshot, record, scan
 from .vmos_visit import VmosVisit
@@ -304,6 +306,49 @@ class AgentScan(TestCase):
                 tier("月 (金★2銀★8)", None), tier("月 （金★2 銀★8）", 114, "locked")]
         record(data, self.report(*rows).event)
         self.assertEqual(list(data[self.title, None].values()), rows)
+
+    @patch("portal.scan_stars.star_rows")
+    def test_only_one_isolated_disagreement_on_a_uniquely_aligned_badge_list_is_actionable(self, rows):
+        image = screen()
+        for names in [("森【初】 銀★4", "森【上】 金★3銀★7"), ("赤 森 銀★4", "青 森 金★3銀★7"),
+                      ("森 銀★4", "森 緑★3銀★7"), ("森", "森")]:
+            self.assertIsNone(star_conflict(self.report(*(tier(n, 20) for n in names)).event, image))
+        rows.assert_not_called()
+        report = self.report(tier("森 銀★4", 10), tier("森 金★3銀★7", 20)).event
+        for sighting in [[], ["銀★4"], ["銀★4", "銀★4"], ["銀★4", "金★2銀★7"],
+                         ["銀★4", "金★3銀★7"], ["銀★8", "金★2銀★8"]]:
+            rows.return_value = sighting
+            self.assertIsNone(star_conflict(report, image))
+
+    @patch("portal.scan_stars.star_rows", return_value=["銀★4", "金★2銀★8", "金★6銀★4"])
+    def test_bad_cached_badges_do_not_count_as_a_read_or_use_the_model_retry(self, rows):
+        valid = [tier("森 銀★4", 12), tier("森 金★2銀★8", 20), tier("森 金★6銀★4", 30)]
+        wrong = self.report(valid[0], tier("森 金★3銀★7", 20), valid[2]).event
+        key = fingerprint(screen(banner=90))
+        self.a.activities = dict(build="12", scanCache=dict(pages={key: [wrong]}, visited=[key]))
+        self.visit.runner.screen_log.counts = {}
+        self.agent.side_effect = [tool("tap", points=(300, 600), events=(wrong,)),
+                                  tool("finish", events=(self.report(*valid).event,))]
+        scan(self.visit)
+        self.assertGreaterEqual(rows.call_count, 3)
+        self.assertIn("Recount each color", self.agent.call_args_list[1].kwargs["goal"])
+        self.assertEqual(self.visit.runner.screen_log.counts["checked_tiers"], 3)
+        self.assertNotIn("金★3", str(self.visit.activities))
+        self.assertFalse(self.visit.phone.actions)
+        self.assertFalse(self.visit.scan_error)
+
+    @patch("portal.scan_stars.star_rows", return_value=["銀★4", "金★2銀★8"])
+    def test_changing_the_reported_count_or_skipping_does_not_hide_an_unresolved_badge(self, rows):
+        def read(gold):
+            return self.report(tier("森 銀★4", 12), tier(f"森 金★{gold}銀★{10-gold}", 20)).event
+
+        for reply in (tool("finish"), tool("finish", events=(read(4),))):
+            self.agent.reset_mock()
+            self.agent.side_effect = [tool("finish", events=(read(3),)), reply]
+            scan(self.visit)
+            self.assertEqual(self.agent.call_count, 2)
+            self.assertEqual(self.visit.activities["observations"][0]["levels"], [tier("森 銀★4", 12)])
+            self.assertTrue(self.visit.scan_error)
 
     def test_same_name_different_costs_rechecks_only_conflicting_tiers_before_moving(self):
         self.visit.runner.screen_log.counts = {}
