@@ -68,6 +68,27 @@ def dorapo_status() -> dict:
                             "original_device_unavailable", "order_pending", "order_review", "management_paused"}]))
 
 
+@server.tool(description="Review the last ten authorized jobs across stages and builds, three per page. Scan coverage may be partial.")
+def dorapo_progress(page: int = 0) -> dict:
+    history = request("get_test_diagnostics")
+    if "error" in history:
+        return fields(history, "error status")
+    scope = request("get_test_scope")
+    stages = {row["id"]: row for row in scope.get("stages", [])}
+    start = max(0, page) * 3
+    recent = history.get("recent", [])
+    rows = []
+    for item in recent[start:start + 3]:
+        row = job(item)
+        if item.get("action") == "run":
+            row.update(fields(stages.get(item.get("id"), {}), "title level"))
+        else:
+            row.pop("id", None)
+            row.pop("count", None)
+        rows.append(row)
+    return bounded(dict(page=page, available=len(recent), jobs=rows))
+
+
 @server.tool(description="List up to eight authorized real game stages and stamina costs per page.")
 def dorapo_stages(page: int = 0) -> dict:
     scope = request("get_test_scope")
@@ -112,7 +133,20 @@ def dorapo_job(job_id: UUID) -> dict:
               and row.get("has_image") and type(row.get("incident_id")) is int]
     home = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") in ("login", "download")
             and row.get("has_image") and type(row.get("incident_id")) is int] if data.get("phase") == "paused" else []
-    return bounded(dict(job(data), usage=usage, replay_ids=frames[:16], home_ids=home[:4]))
+    rounds = {}
+    if data.get("action") == "run":
+        for number, row in sorted(data.get("usage", {}).items(), key=lambda item: int(item[0]))[:11]:
+            if not row:
+                continue
+            cost = row.get("micro_usd") if row.get("unpriced") == 0 else None
+            if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
+                cost = 0
+            counts = {k: v for k, v in fields(row, "calls replayed replay_success graph_hits").items() if v}
+            misses = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
+            if misses:
+                counts["nav_misses"] = misses
+            rounds["setup" if number == "0" else number] = dict(micro_usd=cost, **counts)
+    return bounded(dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4]))
 
 
 @server.tool(description="Read-only comparison of a paused job's retained home JPEG with the current reference. Cannot verify identity.")
