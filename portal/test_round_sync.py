@@ -90,15 +90,17 @@ class RoundSync(TransactionTestCase):
         self.assertFalse(b.borrowed)
 
     def test_only_general_matching_targets_cross_stages(self):
+        destination = replace(self.quest, jp="target", vmos_event=True)
+
         def teach(event, tier):
-            quest = replace(self.quest, jp=event, difficulty=tier)
+            quest = replace(destination, jp=event, difficulty=tier)
             memory = Memory(self.a.tenant, {}, quest)
             memory.learn(self.shared, self.vector, "tap", "battle", points=(300, 400),
                          edge=dict(subject="menu", relation="open", object="list",
                                    target="$difficulty", template=b"target"))
             memory.flush()
 
-        b = self.b.memory
+        b = Memory(self.b.tenant, {}, destination, goals=V08Route.goals(self.groups))
         teach("festival", self.quest.difficulty)
         teach("festival", "another")
         b.refresh()
@@ -108,6 +110,8 @@ class RoundSync(TransactionTestCase):
         b.refresh()
         self.assertEqual(len(b.general), 1)
         self.assertEqual(len(b.cache), 1)
+        self.b.memory.refresh()
+        self.assertFalse(self.b.memory.general)
         for event, expected in (("new", {"festival", "new"}), ("third", {"new", "third"})):
             teach(event, self.quest.difficulty)
             b.refresh()

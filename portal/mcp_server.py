@@ -518,8 +518,7 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        if tool_name == "start_test_run" and "rounds" not in arguments:
-            expected.discard("rounds")
+        expected.difference_update({"rounds", "inspect_frames"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -530,6 +529,9 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
+            elif key == "inspect_frames":
+                if type(value) is not bool:
+                    raise ValueError("Invalid frame option")
             elif key == "incident_id":
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid incident ID")
