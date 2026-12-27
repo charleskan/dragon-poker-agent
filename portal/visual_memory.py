@@ -192,10 +192,12 @@ class Memory:
             self.refresh()
         return not stop.is_set()
 
-    def refresh(self):
+    def refresh(self, *, verified_before=None):
         rows = VisualTransition.active(self.tenant, version=self.version)
         if self.game:
             rows = rows | VisualTransition.active(None, version=self.version, shared=True)
+        if verified_before is not None:
+            rows = rows.filter(verified__lt=verified_before)
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))

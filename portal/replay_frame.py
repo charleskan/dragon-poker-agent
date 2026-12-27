@@ -40,11 +40,11 @@ def replay_frame(job, quest, raw):
                             miss=memory.last_miss, source_count=len(context), route_count=len(route),
                             candidates=[dict(target=t, point=p, box=b, reason=r, source=s, route=g, count=n)
                                         for (t, p, b, r, s, g), n in candidates.most_common(32)])
-    for key, history in memory.history.items():
-        if history.successes == 1 and history.verified >= job.created:
-            memory.confirmed.pop(key)
+    memory.refresh(verified_before=job.created)
     for goal, name in scopes:
         step = memory.recommend(goal, vector, screen=image)
+        result[name]["prior_action"] = step[0] if step else None
+        result[name]["prior_miss"] = memory.last_miss
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
     return result
 
