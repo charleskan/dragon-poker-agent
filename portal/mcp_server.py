@@ -304,6 +304,17 @@ def tools(*, test=False):
                 if tenant.pool and master["updateRequired"]:
                     blockers.append("master_update_required")
                 if grant.pool_grant:
+                    if tenant.pool.get("paused"):
+                        blockers.append("management_paused")
+                    if tenant.pool.get("shared") and grant.pool_grant == tenant.pool.get("grant"):
+                        from . import pool
+                        from .models import PoolSlot
+                        from django.utils import timezone
+                        try:
+                            if pool._pending_order(PoolSlot.objects.all(), grant.user, timezone.now()):
+                                blockers.append("order_pending")
+                        except pool.RecoveryRequired:
+                            blockers.append("order_review")
                     if grant.pool_grant != jobs.test_pool_grant(tenant, grant.user):
                         blockers.append("dispatch_consent_changed")
                 elif not (jobs.test_slots(tenant).exists() if tenant.pool else tenant.device and jobs.lease_current(tenant)):

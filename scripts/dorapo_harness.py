@@ -65,7 +65,7 @@ def dorapo_status() -> dict:
                         diagnostics=fields(status, "error status web_code_version"),
                         blockers=[s for s in status.get("blockers", []) if s in {
                             "master_update_required", "dispatch_consent_changed", "account_busy",
-                            "original_device_unavailable"}]))
+                            "original_device_unavailable", "order_pending", "order_review", "management_paused"}]))
 
 
 @server.tool(description="List up to eight authorized real game stages and stamina costs per page.")

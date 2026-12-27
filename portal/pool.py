@@ -313,12 +313,41 @@ def _idle_slot(slots, now, actor):
         raise RecoveryRequired("閒置位置未能安全交接，沒有還原或新租。請聯絡管理員。")
 
 
-def _prepare_restore(t, slot, version):
+def unassigned_order(slot):
+    lease = slot.receipt
+    return (slot.state == "quarantined" and not any((slot.owner_id, slot.job_id, slot.tenant_id,
+            slot.device, slot.expires, slot.approved_until)) and slot.days == 1 and isinstance(lease, dict)
+            and lease.get("order") == "dp" + slot.pk.hex and lease.get("submitted") is True
+            and lease.get("template") == slot.template and lease.get("days") == slot.days
+            and lease.get("sku") == slot.sku and lease.get("price") == slot.price
+            and type(lease.get("requested")) is int and isinstance(lease.get("prior"), dict)
+            and all(isinstance(lease["prior"].get(k), list) for k in ("padCode", "equipmentId"))
+            and not any(k in lease for k in ("assigned", "expires", "imported", "clone_sent", "batch",
+                                              "restored", "transfer_sent", "transfer_confirmed", "verified")))
+
+
+def _pending_order(slots, actor, now):
+    from .vmos_runtime import PRICE, SKU
+    candidates = slots.filter(state="quarantined", sponsor=actor, owner=None, device=None,
+                              receipt__submitted=True, receipt__requested__gt=int(now.timestamp()) - 86400)
+    pending = [slot for slot in candidates if unassigned_order(slot)]
+    if not pending:
+        return None
+    slot = pending[0]
+    remaining = slot.receipt["requested"] + 86400 - now.timestamp()
+    if len(pending) != 1 or not SETUP < remaining <= 86400 or slot.sku != SKU or slot.price != PRICE:
+        raise RecoveryRequired("原訂單不唯一、規格或剩餘租期不符，沒有另租。")
+    return slot
+
+
+def _prepare_restore(t, slot, version, *, resume=False):
     lease = dict(order="dp" + slot.pk.hex, template=slot.template, days=slot.days,
                  price=slot.price, sku=slot.sku)
     if version:
         slot.template = version["template"]
         lease.update(version)
+    if resume:
+        lease.update(submitted=True, requested=slot.receipt["requested"], prior=slot.receipt["prior"])
     if slot.device:
         lease.update(assigned=slot.device, expires=slot.expires.isoformat(), submitted=True)
     t.handover["vmos"] = lease
@@ -337,6 +366,7 @@ def allocate(job, offer=None):
     slots = PoolSlot.objects.select_for_update().filter(owner_id=scope(t))
     own = PoolSlot.objects.select_for_update().filter(tenant=t).first()
     minimum = now + timedelta(seconds=DRAIN if job.action == "run" else 1200)
+    resume = False
     pinned = job.options.get("sameSlot")
     if not _can_transfer(t):
         raise RecoveryRequired()
@@ -369,7 +399,12 @@ def allocate(job, offer=None):
             own.save()
             detach(t)
             job.options["revision"] = t.revision
-        slot = _idle_slot(slots, now, job.actor)
+        slot = None
+        if t.pool.get("shared") and t.pool.get("automatic") and t.pool.get("saved"):
+            slot = _pending_order(slots, job.actor, now)
+            resume = slot is not None
+        if not slot:
+            slot = _idle_slot(slots, now, job.actor)
         if not slot and t.pool.get("automatic") and t.pool.get("saved"):
             from .vmos_runtime import PRICE, SKU
             if (offer and offer.get("available") is True and offer.get("price") == PRICE
@@ -383,13 +418,15 @@ def allocate(job, offer=None):
                 job.detail.update(phase="waiting", message=WAIT)
                 job.save(update_fields=["detail", "options", "updated"])
             return False
-        _prepare_restore(t, slot, version)
+        _prepare_restore(t, slot, version, resume=resume)
     slot.state, slot.job, slot.tenant = "busy", job, t
     slot.save()
-    job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device,
+    job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device and not resume,
                        vmosTransfer=not own or slot.pk != own.pk, vmosDownload=True)
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
     event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
+    if resume:
+        event = "只核對已提交的原訂單，不再租機"
     audit(job.actor, "接續原機，禁止新租及還原" if pinned else event, t, slot.pk.hex[:6])
     return True
 

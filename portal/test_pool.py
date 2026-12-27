@@ -104,6 +104,30 @@ class PoolTest(TestCase):
         t.refresh_from_db()
         return t.device
 
+    def test_reconcile_unassigned_order_without_another_purchase(self):
+        from . import pool
+        self.launch(self.t)
+        job, rental = self.claim()
+        rental.buy()
+        order = rental.lease["order"]
+        pool.quarantine(job)
+        job.active = False
+        job.save()
+        slot = PoolSlot.objects.get(pk=job.options["slot"])
+        self.assertTrue(pool.unassigned_order(slot))
+        self.assertIsNone(pool._pending_order(PoolSlot.objects.all(), User.objects.create_user("outsider"), timezone.now()))
+        slot.receipt["clone_sent"] = True
+        self.assertFalse(pool.unassigned_order(slot))
+        self.t.refresh_from_db()
+        self.t.pool["paused"] = False
+        pool.update(self.t)
+        self.launch(self.t)
+        retry, rental = self.claim()
+        self.assertFalse(retry.options["rentVmos"])
+        self.assertEqual(rental.lease["order"], order)
+        rental.prepare()
+        self.assertEqual(sum(name == "createMoneyOrder" for name, _ in self.cloud.submissions), 1)
+
     def test_one_web_request_saves_directly_without_worker_job_or_leaking_credentials(self):
         with self.settings(COMPONENT="web"), patch.dict(os.environ, DRAPO_COMPONENT="web", VMOS_CREDENTIALS=""), \
                 patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")):
