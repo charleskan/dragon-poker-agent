@@ -1,3 +1,5 @@
+from itertools import groupby
+
 import cv2 as cv
 import numpy as np
 
@@ -21,10 +23,6 @@ def _color(crop):
         return "金"
     if max(b, g, r) - min(b, g, r) < 55:
         return "銀"
-    if r - max(g, b) > 50:
-        return "赤"
-    if g - max(r, b) > 50:
-        return "緑"
     return "?"
 
 
@@ -34,9 +32,9 @@ def star_rows(frame):
     body = frame[142:1098]
     gray = cv.cvtColor(body, cv.COLOR_BGR2GRAY)
     scores = np.maximum.reduce([cv.matchTemplate(gray, star, cv.TM_CCOEFF_NORMED) for star in _SHAPES])
-    peaks = (scores >= .5) & (scores == cv.dilate(scores, np.ones((11, 11), np.uint8)))
+    peaks = (scores >= .60) & (scores == cv.dilate(scores, np.ones((11, 11), np.uint8)))
     ys, xs = np.nonzero(peaks)
-    rows = []
+    rows, starts = [], []
     first = 0
     while first < len(ys):
         end = np.searchsorted(ys, ys[first] + 3)
@@ -46,7 +44,11 @@ def star_rows(frame):
         for line in np.split(group, np.flatnonzero((gaps < 15) | (gaps > 25)) + 1):
             if len(line) < 3:
                 continue
+            if np.ptp(np.diff(xs[line])) > 2:
+                return []
             colors = "".join(_color(body[y+9:y+14, x+8:x+15]) for x, y in zip(xs[line], ys[line]))
-            strengths = np.rint(scores[ys[line], xs[line]] * 100).astype(int).tolist()
-            rows.append([colors, strengths, np.diff(xs[line]).tolist()])
-    return rows
+            if "?" in colors:
+                return []
+            starts.append(xs[line[0]])
+            rows.append("".join(f"{color}★{len(list(run))}" for color, run in groupby(colors)))
+    return rows if len(rows) > 1 and np.ptp(starts) <= 3 else []

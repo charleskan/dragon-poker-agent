@@ -6,6 +6,7 @@ import cv2 as cv
 from django.test import TestCase
 from django.utils import timezone
 
+from drapo.quests import CATALOGUE
 from .replay_frame import replay_frame
 from . import test_semantic_memory as fixture
 from .models import VisualTransition
@@ -49,3 +50,5 @@ class TestFrameReplay(TestCase):
             prior_same_event=False, sibling_links=0, sibling_match=False,
             linked_matches=0, linked_anchors=0, linked_agree=False))
         self.assertNotIn("open-B", str(result))
+        normal = replay_frame(job, CATALOGUE["grass"], cv.imencode(".jpg", image)[1].tobytes())
+        self.assertEqual(normal["shared"]["transfer"]["page_events"], 0)

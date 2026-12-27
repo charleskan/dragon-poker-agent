@@ -4,12 +4,13 @@ import cv2 as cv
 import numpy as np
 from django.utils import timezone
 
+from drapo.quests import CATALOGUE
 from .entry import entry_tap
 from .jev_menu import menu_image
 from .menus import normalize
 from .models import VisualTransition
 from .screen_log import MAX_IMAGE_BYTES
-from .targets import bounds, common_taps, match_target
+from .targets import bounds, common_taps, digest, match_target
 from .visual_memory import Memory, menu_vector, similar
 from .vmos_observer import same_menu
 from .vmos_route import V08Route
@@ -22,11 +23,18 @@ def _transfer(job, memory, gray, vector):
     totals = Counter()
     events, matches, pages = set(), set(), []
     linked = []
+    ordinary = {memory._scopes(V08Route.shared_key, quest=q)[0]: digest(q.jp)
+                for q in CATALOGUE.values() if not q.event}
     for row in rows.select_related("knowledge"):
+        edge = row.knowledge
+        if memory.quest.event:
+            if row.scope in ordinary or edge.example in ordinary.values():
+                continue
+        elif ordinary.get(row.scope) != edge.example:
+            continue
         if row.verified >= job.created:
             totals["updated_since_start"] += 1
             continue
-        edge = row.knowledge
         if not edge.template:
             continue
         events.add(edge.example)
