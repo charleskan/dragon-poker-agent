@@ -2,6 +2,7 @@ import asyncio
 
 from portal.menu_session import device_action
 from portal.vmos_observer import same_menu
+from .window import black_playfield
 
 
 class MenuStep:
@@ -33,6 +34,19 @@ class ScreenObserver:
         self.transition_until = 0
 
     async def review(self, frame, image, session, memory, *, battle):
+        if (not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
+                and black_playfield(frame.pixels)):
+            if session.black_until is None:
+                session.black_until = frame.at + self.NAV_REVIEW
+                memory.count("black_waits")
+            if frame.at < session.black_until:
+                if self.anchor is None:
+                    self.ready(frame, session, memory, battle=False)
+                return False
+            if session.black_until:
+                session.black_until = 0.
+                memory.count("black_expiries")
+            return self.ready(frame, session, memory, battle=False)
         if self.ready(frame, session, memory, battle=battle):
             return True
         if not session.predictions or frame.at < self.next_probe:

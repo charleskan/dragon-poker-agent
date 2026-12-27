@@ -29,6 +29,31 @@ class PredictionObserver(SimpleTestCase):
         frame = SimpleNamespace(at=at, pixels=image)
         return await self.observer.review(frame, image, self.session, self.memory, battle=battle)
 
+    async def test_black_loading_defers_both_prediction_and_review_once_per_tap(self):
+        self.session.phase = "event_run"
+        self.session.pending = Step("goal", "tap", sent_at=1)
+        self.session.predictions = {"goal": ("goal", (), 0)}
+        self.session.wait_until = None
+        self.session.predict.return_value = True
+        self.assertFalse(await self.review(1, 0))
+        self.assertFalse(await self.review(2, 0))
+        self.observer = ScreenObserver()
+        self.assertFalse(await self.review(2.2, 0))
+        self.assertTrue(await self.review(4, 0))
+        self.session.predict.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["black_waits", "black_expiries"])
+        self.assertTrue(await self.review(4.1, 45))
+        self.assertFalse(await self.review(4.2, 0))
+        self.assertEqual(self.memory.count.call_count, 2)
+
+    async def test_new_content_resumes_prediction_immediately_and_battle_is_unaffected(self):
+        self.session.phase = "event_run"
+        self.session.predict.return_value = True
+        self.assertFalse(await self.review(10, 0))
+        self.assertTrue(await self.review(10.1, 18))
+        self.assertTrue(await self.review(10.5, 0, battle=True))
+        self.memory.count.assert_called_once_with("black_waits")
+
     async def test_target_interrupts_animation_and_wait_before_learned_duration(self):
         self.session.predict.side_effect = lambda image: image[0, 0, 0] == 150
         self.assertFalse(await self.review(0, 0))

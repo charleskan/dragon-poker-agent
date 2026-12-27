@@ -142,6 +142,7 @@ class MenuSession:
         self.catalogue_screen = None
         self.stale_screen = None
         self.pending = None
+        self.black_until = None
         self.predictions = {}
         self.before = None
         self.completed = []
@@ -727,6 +728,7 @@ class MenuSession:
             if wait.replay is not None:
                 self.memory.wait_miss(wait.replay)
             wait = None
+        self.black_until = None
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
                             sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box)

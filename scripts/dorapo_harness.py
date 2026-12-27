@@ -86,7 +86,7 @@ def dorapo_progress(page: int = 0) -> dict:
             row.update(fields(stages.get(item.get("id"), {}), "title level"))
             row["first_round"] = fields(item.get("first_round", {}),
                                         "navigation nav_replays transfer_replays transfer_success same_event_replays "
-                                        "same_event_success micro_usd navigation_micro_usd unpriced")
+                                        "same_event_success black_waits black_expiries micro_usd navigation_micro_usd unpriced")
         else:
             row.pop("id", None)
             row.pop("count", None)
@@ -135,6 +135,7 @@ def dorapo_stop(job_id: UUID) -> dict:
 def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
     usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait public_hits new_tiers nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
+    usage.update(fields(data.get("usage_total", {}), "black_waits black_expiries"))
     if data.get("action") == "events":
         usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves tier_reports reported_rows"))
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
@@ -150,6 +151,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
                 cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
+            counts.update({k: v for k, v in fields(row, "black_waits black_expiries").items() if v})
             misses = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
             if misses:
                 counts["nav_misses"] = misses

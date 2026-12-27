@@ -370,7 +370,7 @@ def tools(*, test=False):
                                                 "tierCount", "runnableTierCount") if k in log}
                     if job.action == "run" and (first := log.get("usage", {}).get("1")):
                         snapshot = _counts(first, ("navigation", "nav_replays", "transfer_replays", "transfer_success",
-                                                   "same_event_replays", "same_event_success", "unpriced"))
+                                                   "same_event_replays", "same_event_success", "black_waits", "black_expiries", "unpriced"))
                         if first.get("unpriced") == 0:
                             snapshot.update(_counts(first, ("micro_usd", "navigation_micro_usd")))
                         metrics["first_round"] = snapshot
