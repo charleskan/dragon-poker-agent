@@ -91,9 +91,12 @@ class TestRunTransport(TransactionTestCase):
             row, = result["recent"]
             self.assertEqual(row["replay_ids"], [frame.pk])
             self.assertEqual(row["usd_per_win"], .006)
+            self.assertEqual(row["first_round"], {"micro_usd": 12000, "unpriced": 0})
             job.detail["usage"]["1"]["unpriced"] = 1
             job.save()
-            self.assertIsNone(self.call("get_test_diagnostics")["recent"][0]["usd_per_win"])
+            unpriced = self.call("get_test_diagnostics")["recent"][0]
+            self.assertIsNone(unpriced["usd_per_win"])
+            self.assertNotIn("micro_usd", unpriced["first_round"])
             self.assertNotIn("private", str(result))
             self.assertNotIn(str(other.pk), str(result))
             self.assertEqual(VisualTransition.objects.count(), before)

@@ -684,6 +684,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                  battle=in_round):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
+                    if screen_log is not None and in_round:
+                        screen_log.review_motion = observer.motion
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
                         menu_step = MenuStep(seq, request)

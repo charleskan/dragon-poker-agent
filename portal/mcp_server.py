@@ -126,6 +126,7 @@ def _log(job):
                                **_counts(route, ("frames", "span", "epoch", "dropped")))
     if isinstance(data.get("usage"), dict):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
+                  "navigation_micro_usd", "wait_micro_usd", "outcome_micro_usd",
                   "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
                   "nav_replays", "battle_ms", "local_observe_ms", *REPLAY_KEYS, *NAV_MISS_KEYS)
@@ -334,9 +335,15 @@ def tools(*, test=False):
                     wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
-                    scan = {k: log[k] for k in ("scanPartial", "scanStage", "scanTimeout", "activityCount",
+                    metrics = {k: log[k] for k in ("scanPartial", "scanStage", "scanTimeout", "activityCount",
                                                 "tierCount", "runnableTierCount") if k in log}
-                    recent.append(dict(_summary(job), **scan, worker_version=log.get("worker_version"),
+                    if job.action == "run" and (first := log.get("usage", {}).get("1")):
+                        snapshot = _counts(first, ("navigation", "nav_replays", "transfer_replays", "transfer_success",
+                                                   "same_event_replays", "same_event_success", "unpriced"))
+                        if first.get("unpriced") == 0:
+                            snapshot.update(_counts(first, ("micro_usd", "navigation_micro_usd")))
+                        metrics["first_round"] = snapshot
+                    recent.append(dict(_summary(job), **metrics, worker_version=log.get("worker_version"),
                                        victories=wins, replay_ids=list(frames),
                                        micro_usd=usage.get("micro_usd") if priced else None,
                                        usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))

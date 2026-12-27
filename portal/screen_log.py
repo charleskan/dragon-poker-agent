@@ -77,7 +77,7 @@ def sanitize_decision(record):
         entry["memory_miss"] = record["memory_miss"]
     if record.get("template_source") in ("none", "model", "inferred"):
         entry["template_source"] = record["template_source"]
-    for name in ("target_box_supplied", "win_box_supplied"):
+    for name in ("target_box_supplied", "win_box_supplied", "review_motion"):
         if type(record.get(name)) is bool:
             entry[name] = record[name]
     if entry["outcome"] == "failed":
@@ -157,6 +157,7 @@ class ScreenLog:
         self.counts = {}
         self.usage = {}
         self._sent_frames = set()
+        self.review_motion = None
         self._battle_at = None
         self.round = "0"
         self.baseline = {}
@@ -263,6 +264,11 @@ class ScreenLog:
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"
             row = self.usage.setdefault(self.round, {})
+            if phase == "results" and self.review_motion is not None:
+                entry["review_motion"] = self.review_motion
+            cost_key = kind + "_micro_usd"
+            if "cost" in entry:
+                row[cost_key] = row.get(cost_key, 0) + round(entry["cost"] * 1_000_000)
             frames = entry.get("frame_ids", ())
             before = len(self._sent_frames)
             self._sent_frames.update(frames)
