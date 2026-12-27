@@ -308,7 +308,9 @@ def tools(*, test=False):
                     log = _log(job)
                     usage = log.get("usage_total", {})
                     priced = bool(log.get("usage")) and usage.get("unpriced") == 0 and all(
-                        "micro_usd" in row and row.get("unpriced") == 0 for row in log["usage"].values())
+                        ("micro_usd" in row and row.get("unpriced") == 0)
+                        or (bool(row) and not any(row.get(k) for k in ("calls", "navigation", "outcome", "wait", "micro_usd")))
+                        for row in log["usage"].values())
                     wins = log.get("victories")
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]

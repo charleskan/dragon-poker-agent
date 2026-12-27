@@ -62,7 +62,7 @@ class TestRunTransport(TransactionTestCase):
         self.t.provider = "vmos"
         self.t.device = None
         self.t.save()
-        detail = dict(id="grass", victories=2, done=2, usage={"1": dict(unpriced=0, micro_usd=12000)})
+        detail = dict(id="grass", victories=2, done=2, usage={"0": dict(nav_replays=2), "1": dict(calls=1, unpriced=0, micro_usd=12000)})
         job, other = [Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                          detail=detail) for _ in range(2)]
         self.grant.job_ids = [str(job.pk)]
@@ -76,6 +76,9 @@ class TestRunTransport(TransactionTestCase):
             row, = result["recent"]
             self.assertEqual(row["replay_ids"], [frame.pk])
             self.assertEqual(row["usd_per_win"], .006)
+            job.detail["usage"]["1"]["unpriced"] = 1
+            job.save()
+            self.assertIsNone(self.call("get_test_diagnostics")["recent"][0]["usd_per_win"])
             self.assertNotIn("private", str(result))
             self.assertNotIn(str(other.pk), str(result))
             self.assertEqual(VisualTransition.objects.count(), before)

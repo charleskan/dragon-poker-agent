@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-server = FastMCP("Dorapo")
+server = FastMCP("Dorapo", log_level="WARNING")
 endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
