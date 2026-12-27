@@ -6,9 +6,41 @@ from django.utils import timezone
 
 from .jev_menu import menu_image
 from .menus import normalize
-from .targets import bounds, match_target
-from .visual_memory import Memory, menu_vector
+from .models import VisualTransition
+from .targets import bounds, common_taps, match_target
+from .visual_memory import Memory, menu_vector, similar
 from .vmos_route import V08Route
+
+
+def _transfer(job, memory, gray, vector):
+    rows = VisualTransition.active(job.tenant, version=memory.version).filter(
+        scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",
+    ).exclude(scope__in=memory._scopes(V08Route.shared_key))
+    totals = Counter()
+    events, matches, pages = set(), set(), []
+    for row in rows.select_related("knowledge"):
+        if row.verified >= job.created:
+            totals["updated_since_start"] += 1
+            continue
+        edge = row.knowledge
+        if not edge.template:
+            continue
+        events.add(edge.example)
+        totals["templates"] += 1
+        info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
+                    target=edge.target, offset=edge.offset, bound=edge.bound)
+        point, reason = match_target(gray, info)
+        if not point:
+            continue
+        matches.add(edge.example)
+        if similar(vector, bytes(row.vector)[:len(vector)], whole=True):
+            pages.append((info, point, edge))
+    aligned = common_taps([(info, point) for info, point, _ in pages]) if pages else set()
+    return dict(totals, events=len(events), matched_events=len(matches),
+                page_events=len({e.example for _, _, e in pages}),
+                labels=len({e.target for _, _, e in pages}),
+                descriptions=len({(e.subject, e.relation, e.target, e.object) for _, _, e in pages}),
+                agrees=bool(aligned))
 
 
 def replay_frame(job, quest, raw):
@@ -46,6 +78,7 @@ def replay_frame(job, quest, raw):
         result[name]["prior_action"] = step[0] if step else None
         result[name]["prior_miss"] = memory.last_miss
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
+    result["shared"]["transfer"] = _transfer(job, memory, gray, vector)
     return result
 
 

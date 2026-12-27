@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -32,3 +33,17 @@ class TestFrameReplay(TestCase):
         self.assertTrue(result["shared"]["prior_miss"])
         self.assertNotIn("tiers", str(result))
         self.assertEqual(before, list(VisualTransition.objects.values()))
+
+    def test_transfer_counts_only_earlier_public_controls_without_exposing_labels(self):
+        image = fixture.menu("OPEN")
+        for name in "BC":
+            self.demonstrate(name, [(image, replace(self.tap, target="open-" + name))])
+        self.demonstrate("D", [(image, self.tap)])
+        self.demonstrate("E", [(image, replace(self.tap, shared=False, target="private"))])
+        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
+        self.demonstrate("F", [(image, replace(self.tap, target="late"))])
+        result = replay_frame(job, self.quest, cv.imencode(".jpg", image)[1].tobytes())
+        self.assertEqual(result["shared"]["transfer"], dict(
+            templates=2, events=2, matched_events=2, page_events=2, labels=2,
+            descriptions=2, agrees=True, updated_since_start=1))
+        self.assertNotIn("open-B", str(result))

@@ -160,8 +160,11 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id)
     if "error" in data:
         return fields(data, "error status")
-    return bounded({name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count")
-                    for name in ("private", "shared")})
+    result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count")
+              for name in ("private", "shared")}
+    result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
+                                "events templates matched_events page_events labels descriptions agrees updated_since_start")
+    return bounded(result)
 
 
 if __name__ == "__main__":
