@@ -475,7 +475,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     menu_step = None
                 session = learning.menu_session
                 if board:
-                    observer.end_hud(learning.memory, "hud_hands")
+                    observer.end_hud(learning.memory, "hands", battle=runs.in_battle)
                     observer = ScreenObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
@@ -683,7 +683,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         continue
                     discarded_request = None
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
-                                                 battle=in_round, hud=battle_indicators if runs.in_battle else None):
+                                                 battle=in_round, hud=battle_indicators if entry_session is None else None):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     if screen_log is not None and in_round:

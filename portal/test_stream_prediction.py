@@ -85,6 +85,52 @@ class PredictionObserver(SimpleTestCase):
         self.assertTrue(await self.review(3, 90, True, hud))
         self.memory.count.assert_not_called()
 
+    def prepare_entry(self):
+        self.session.phase = "event_run"
+        self.session.pending = Step("goal", "tap", sent_at=0)
+        self.session.predictions = {}
+        self.session.wait_until = None
+        return Mock(return_value={"sp_label": .95, "cpu_seats": 3})
+
+    async def test_entry_hud_is_bounded_by_the_existing_review_even_after_reconnecting(self):
+        hud = self.prepare_entry()
+        self.assertFalse(await self.review(0, 0, hud=hud))
+        self.assertFalse(await self.review(.3, 90, hud=hud))
+        self.assertFalse(await self.review(1.1, 90, hud=hud))
+        self.assertEqual(self.observer.hud_until, 3.3)
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(1.4, 90, hud=hud))
+        self.assertFalse(await self.review(2.5, 90, hud=hud))
+        self.assertTrue(await self.review(3.3, 90, hud=hud))
+        self.assertTrue(await self.review(3.4, 90, hud=hud))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
+                         ["black_waits", "entry_waits", "entry_expiries"])
+
+    async def test_entry_hud_loss_resumes_and_sp_alone_never_defers(self):
+        hud = self.prepare_entry()
+        self.assertFalse(await self.review(0, 0, hud=hud))
+        self.assertFalse(await self.review(.1, 90, hud=hud))
+        self.assertFalse(await self.review(1, 90, hud=hud))
+        hud.return_value = {"sp_label": .99, "cpu_seats": 0}
+        self.assertTrue(await self.review(1.1, 90, hud=hud))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
+                         ["black_waits", "entry_waits", "entry_resumed"])
+        self.observer = ScreenObserver()
+        self.assertFalse(await self.review(2, 90, hud=hud))
+        self.assertTrue(await self.review(3, 90, hud=hud))
+        self.assertIsNone(self.observer.hud_until)
+
+    async def test_entry_without_a_fade_or_after_black_timeout_does_not_defer(self):
+        hud = self.prepare_entry()
+        self.assertFalse(await self.review(0, 90, hud=hud))
+        self.assertTrue(await self.review(1, 90, hud=hud))
+        self.observer = ScreenObserver()
+        self.assertFalse(await self.review(2, 0, hud=hud))
+        self.assertTrue(await self.review(5, 0, hud=hud))
+        self.assertFalse(await self.review(5.2, 90, hud=hud))
+        self.assertTrue(await self.review(6, 90, hud=hud))
+        hud.assert_not_called()
+
     async def test_black_loading_defers_both_prediction_and_review_once_per_tap(self):
         self.session.phase = "event_run"
         self.session.pending = Step("goal", "tap", sent_at=1)
@@ -173,6 +219,41 @@ class PredictionObserver(SimpleTestCase):
 
 
 class AnimatedNavigation(OfflineStream, SimpleTestCase):
+    async def test_first_hand_preempts_a_passive_entry_wait_without_model_finish(self):
+        self.memory.recommend.return_value = self.memory.wait_for.return_value = None
+        self.memory.predict.return_value = None
+        reader = Mock(detail={})
+        reader.played.return_value = False
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        initial_get = self.get
+        frames = 0
+
+        async def transition(*args):
+            nonlocal frames
+            if self.phone.act.called:
+                frames += 1
+                self.frame.image[:] = 0 if frames <= 2 else 100
+            return await initial_get(*args)
+
+        def read(_):
+            playing = labels.called and self.phone.act.call_count == 1
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        def indicators(_):
+            return {"sp_label": .98, "cpu_seats": 3} if self.phone.act.call_count == 1 else {}
+
+        self.frame.image[:] = 70
+        self.get = transition
+        reader.read.side_effect = read
+        with patch("drapo.skills.SkillReader.battle_indicators", side_effect=indicators) as labels, \
+             patch("drapo.vision_agent.recover", side_effect=[tool("tap", 300, 400), tool("victory")]) as model:
+            self.assertEqual(await self.run_stream(reader=reader, limit=8), 1)
+        self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results"])
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("entry_")],
+                         ["entry_waits", "entry_hands"])
+        self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe"])
+
     def prepare(self):
         start = RecoveryDecision("tap", None, None, None, points=(400, 400),
                                  state="home", target="open", intent="open list")

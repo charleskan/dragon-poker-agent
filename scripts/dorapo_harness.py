@@ -12,7 +12,8 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
-DEFER_KEYS = "black_waits black_expiries hud_waits hud_hands hud_resumed hud_expiries"
+DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
+              "hud_waits hud_hands hud_resumed hud_expiries")
 
 
 def request(name, *, token=None, **params):

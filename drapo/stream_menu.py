@@ -34,14 +34,15 @@ class ScreenObserver:
         self.transition_until = 0
         self.hud_until = hud_until
 
-    def end_hud(self, memory, reason):
+    def end_hud(self, memory, reason, *, battle):
         if self.hud_until:
-            memory.count(reason)
+            memory.count(("hud_" if battle else "entry_") + reason)
             self.hud_until = 0.
 
     async def review(self, frame, image, session, memory, *, battle, hud=None):
         if (not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
                 and black_playfield(frame.pixels)):
+            session.black_faded = False
             if session.black_until is None:
                 session.black_until = frame.at + self.NAV_REVIEW
                 memory.count("black_waits")
@@ -54,6 +55,7 @@ class ScreenObserver:
                 memory.count("black_expiries")
             return self.ready(frame, session, memory, battle=False)
         if not battle and session.black_until:
+            session.black_faded = frame.at < session.black_until
             session.black_until = 0.
             if self.anchor is not None:
                 self.anchor = frame
@@ -65,7 +67,7 @@ class ScreenObserver:
         self.next_probe = frame.at + self.PROBE_INTERVAL
         if not await asyncio.to_thread(session.predict, image):
             return False
-        self.end_hud(memory, "hud_resumed")
+        self.end_hud(memory, "resumed", battle=battle)
         if self.motion:
             session.finish_wait("results")
             self.motion = False
@@ -106,13 +108,14 @@ class ScreenObserver:
         if self.hud_until:
             review = min(review, self.hud_until)
             if at >= self.hud_until:
-                self.end_hud(memory, "hud_expiries")
-        if battle and stable and not waiting and hud and self.hud_until != 0. and at < review:
+                self.end_hud(memory, "expiries", battle=battle)
+        entry = not battle and session.phase == "event_run" and session.pending and session.black_faded
+        if (battle or entry) and stable and not waiting and hud and self.hud_until != 0. and at < review:
             labels = hud(image)
             if labels.get("sp_label", 0) >= .90 and labels.get("cpu_seats", 0) >= 2:
                 if self.hud_until is None:
-                    self.hud_until = review
-                    memory.count("hud_waits")
+                    self.hud_until = min(review, at + self.NAV_REVIEW) if entry else review
+                    memory.count("entry_waits" if entry else "hud_waits")
                 return False
         if stable and self.motion:
             session.finish_wait('results')
@@ -124,7 +127,7 @@ class ScreenObserver:
             if not battle:
                 memory.nav_miss("wait_expired")
 
-        self.end_hud(memory, "hud_resumed")
+        self.end_hud(memory, "resumed", battle=battle)
         session.wait_until = None
         self.anchor = frame
         if not self.motion:
