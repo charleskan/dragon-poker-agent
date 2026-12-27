@@ -160,7 +160,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(latest["special"]["later"]["rows"], 1)
         self.assertNotIn("first", latest["special"])
         self.assertNotIn(event, str(full))
-        self.call("get_test_diagnostics", evidence="unknown", error=True)
+        self.assertTrue(self.rpc(name="get_test_diagnostics", evidence="unknown").json()["result"]["isError"])
 
     def test_optional_frame_check_is_scoped_and_does_not_return_pixels(self):
         import cv2 as cv
