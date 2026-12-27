@@ -24,10 +24,48 @@ class PredictionObserver(SimpleTestCase):
         self.session.wait_until = 20
         self.observer = ScreenObserver()
 
-    async def review(self, at, value, battle=False):
+    async def review(self, at, value, battle=False, hud=None):
         image = np.full((193, 108, 3), value, np.uint8)
         frame = SimpleNamespace(at=at, pixels=image)
-        return await self.observer.review(frame, image, self.session, self.memory, battle=battle)
+        return await self.observer.review(frame, image, self.session, self.memory, battle=battle, hud=hud)
+
+    async def test_hud_wait_uses_the_existing_deadline_without_extending_on_motion(self):
+        hud = Mock(return_value={"sp_label": .90, "cpu_seats": 2})
+        self.memory.wait_for.return_value = ("motion", 4000)
+        self.assertFalse(await self.review(0, 30, True, hud))
+        self.assertFalse(await self.review(1, 30, True, hud))
+        self.assertIsNone(self.observer.reviewed)
+        self.assertFalse(await self.review(20, 90, True, hud))
+        self.assertFalse(await self.review(29, 90, True, hud))
+        self.assertTrue(await self.review(30, 90, True, hud))
+        self.assertTrue(await self.review(31, 90, True, hud))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["hud_waits", "hud_expiries"])
+
+    async def test_hud_loss_or_prediction_wakes_without_a_new_wait(self):
+        hud = Mock(return_value={"sp_label": .97, "cpu_seats": 3})
+        self.assertFalse(await self.review(0, 90, True, hud))
+        self.assertFalse(await self.review(1, 90, True, hud))
+        hud.return_value = {"sp_label": .97, "cpu_seats": 1}
+        self.assertTrue(await self.review(1.1, 90, True, hud))
+        hud.return_value = {"sp_label": .97, "cpu_seats": 3}
+        self.assertTrue(await self.review(2, 90, True, hud))
+        self.observer = ScreenObserver()
+        self.assertFalse(await self.review(3, 90, True, hud))
+        self.session.predict.return_value = True
+        self.assertTrue(await self.review(4, 90, True, hud))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["hud_waits", "hud_resumed"] * 2)
+
+    async def test_weak_or_unavailable_battle_evidence_does_not_defer(self):
+        self.session.pending = self.session.wait_until = None
+        self.session.predictions = {}
+        hud = Mock(return_value={"sp_label": .89, "cpu_seats": 4})
+        self.assertFalse(await self.review(0, 90, False, hud))
+        self.assertTrue(await self.review(1, 90, False, hud))
+        hud.assert_not_called()
+        self.assertTrue(await self.review(2, 90, True, hud))
+        hud.return_value = {}
+        self.assertTrue(await self.review(3, 90, True, hud))
+        self.memory.count.assert_not_called()
 
     async def test_black_loading_defers_both_prediction_and_review_once_per_tap(self):
         self.session.phase = "event_run"

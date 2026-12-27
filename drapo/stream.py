@@ -291,6 +291,7 @@ def _failure_phase(runs, reason, cue, victory):
 
 async def process(phone, latest, initial, args, stop, *, reopen=None):
     from .vision import Reader
+    from .skills import SkillReader
     from .runtime import event as default_event, analyze, Gate, Runs
     from .route import Route
     reader,gate=Reader(),Gate()
@@ -305,7 +306,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             Runs=Journey
     skills=None
     if getattr(args,'grassland',False) and getattr(args,'skills',True):
-        from .skills import SkillReader
         skills=SkillReader()
         if getattr(args,'equipped',None):
             skills.set_equipped(args.equipped)
@@ -315,6 +315,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .stream_menu import ScreenObserver, MenuStep
         from portal.menu_session import MenuSession, NavigationIncomplete
         observer = ScreenObserver()
+        battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
@@ -474,6 +475,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     menu_step = None
                 session = learning.menu_session
                 if board:
+                    observer.end_hud(learning.memory, "hud_hands")
                     observer = ScreenObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
@@ -681,7 +683,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         continue
                     discarded_request = None
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
-                                                 battle=in_round):
+                                                 battle=in_round, hud=battle_indicators if runs.in_battle else None):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     if screen_log is not None and in_round:

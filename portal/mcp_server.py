@@ -26,7 +26,7 @@ from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -382,7 +382,7 @@ def tools(*, test=False):
                                                 "tierCount", "runnableTierCount") if k in log}
                     if job.action == "run" and (first := log.get("usage", {}).get("1")):
                         snapshot = _counts(first, ("navigation", "nav_replays", "transfer_replays", "transfer_success",
-                                                   "same_event_replays", "same_event_success", "black_waits", "black_expiries", "unpriced"))
+                                                   "same_event_replays", "same_event_success", *DEFER_KEYS, "unpriced"))
                         if first.get("unpriced") == 0:
                             snapshot.update(_counts(first, ("micro_usd", "navigation_micro_usd")))
                         metrics["first_round"] = snapshot

@@ -32,8 +32,14 @@ class ScreenObserver:
         self.expected = 0
         self.next_probe = 0
         self.transition_until = 0
+        self.hud_until = None
 
-    async def review(self, frame, image, session, memory, *, battle):
+    def end_hud(self, memory, reason):
+        if self.hud_until:
+            memory.count(reason)
+            self.hud_until = 0.
+
+    async def review(self, frame, image, session, memory, *, battle, hud=None):
         if (not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
                 and black_playfield(frame.pixels)):
             if session.black_until is None:
@@ -52,13 +58,14 @@ class ScreenObserver:
             if self.anchor is not None:
                 self.anchor = frame
                 self.review_at = max(self.review_at, frame.at + self.NAV_REVIEW)
-        if self.ready(frame, session, memory, battle=battle):
+        if self.ready(frame, session, memory, battle=battle, hud=hud, image=image):
             return True
         if not session.predictions or frame.at < self.next_probe:
             return False
         self.next_probe = frame.at + self.PROBE_INTERVAL
         if not await asyncio.to_thread(session.predict, image):
             return False
+        self.end_hud(memory, "hud_resumed")
         if self.motion:
             session.finish_wait("results")
             self.motion = False
@@ -66,7 +73,7 @@ class ScreenObserver:
         self.reviewed = frame.pixels
         return True
 
-    def ready(self, frame, session, memory, *, battle=True):
+    def ready(self, frame, session, memory, *, battle=True, hud=None, image=None):
         at = frame.at
         interval = self.REVIEW if battle else self.NAV_REVIEW
         if self.anchor is None:
@@ -93,19 +100,31 @@ class ScreenObserver:
         if not battle and at < self.transition_until:
             return False
         stable = at - self.anchor.at >= self.SETTLE
+        waiting = ((session.wait_until is not None or self.expected and not battle)
+                   and self.reviewed is not None and same_menu(self.reviewed, frame.pixels))
+        review = self.review_at + self.expected if battle else self.review_at
+        if self.hud_until:
+            review = min(review, self.hud_until)
+            if at >= self.hud_until:
+                self.end_hud(memory, "hud_expiries")
+        if battle and stable and not waiting and hud and self.hud_until != 0. and at < review:
+            labels = hud(image)
+            if labels.get("sp_label", 0) >= .90 and labels.get("cpu_seats", 0) >= 2:
+                if self.hud_until is None:
+                    self.hud_until = review
+                    memory.count("hud_waits")
+                return False
         if stable and self.motion:
             session.finish_wait('results')
             self.motion = False
 
-        waiting = ((session.wait_until is not None or self.expected and not battle)
-                   and self.reviewed is not None and same_menu(self.reviewed, frame.pixels))
         if not stable or waiting:
-            review = self.review_at + self.expected if battle else self.review_at
             if at < max(review, session.wait_until or 0):
                 return False
             if not battle:
                 memory.nav_miss("wait_expired")
 
+        self.end_hud(memory, "hud_resumed")
         session.wait_until = None
         self.anchor = frame
         if not self.motion:

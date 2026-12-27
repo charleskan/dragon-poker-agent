@@ -192,6 +192,31 @@ class PassiveWaitTests(TestCase):
 
 
 class StreamWaitTests(OfflineStream, SimpleTestCase):
+    async def test_hud_only_defers_after_an_actual_hand_and_a_new_hand_preempts_it(self):
+        reader = Mock(detail={})
+        reader.played.return_value = False
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        self.memory.recommend.return_value = self.memory.wait_for.return_value = None
+
+        def read(_):
+            playing = self.number in (1, 12)
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        def labels(_):
+            return {"sp_label": .97, "cpu_seats": 3} if self.number < 12 else {}
+
+        reader.read.side_effect = read
+        with patch("drapo.skills.SkillReader.battle_indicators", side_effect=labels), \
+             patch("drapo.vision_agent.recover", return_value=tool("stop")) as model, \
+             self.assertRaises(NavigationIncomplete):
+            await self.run_stream(reader=reader)
+        model.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("hud_")],
+                         ["hud_waits", "hud_hands"])
+        self.phone.act.assert_not_called()
+        self.assertEqual(self.events[-1]["completed"], 0)
+
     async def test_hand_between_turns_preempts_wait_without_granting_victory(self):
         reader = Mock(detail={})
         reader.played.return_value = False
