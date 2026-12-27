@@ -258,8 +258,9 @@ class Memory:
             self.history[key] = _History(row.success_count, row.failure_count, row.consecutive_failures,
                                          row.verified, row.expires_at)
 
-    def _scopes(self, goal):
-        stage = stage_key(self.quest) if self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT else ""
+    def _scopes(self, goal, *, quest=None):
+        quest = quest or self.quest
+        stage = stage_key(quest) if quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT else ""
         context = f"menu-v1\0{self.version}\0{stage}\0{goal}\0".encode()
         private = sha256(context + bytes(self.signature or b"")).hexdigest()
         scope = private

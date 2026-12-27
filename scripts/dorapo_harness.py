@@ -171,7 +171,8 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count")
               for name in ("private", "shared")}
     result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
-                                "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match corroborated_point")
+                                "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match "
+                                "linked_matches linked_anchors linked_agree ambiguous_prefix wait_stages wait_matches wait_ms")
     return bounded(result)
 
 
