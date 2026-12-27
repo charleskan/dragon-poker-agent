@@ -447,7 +447,11 @@ def tools(*, test=False):
                 grant = _grant(request)
                 campaign = _grant_jobs(grant)
                 if evidence:
-                    return dict(evidence=_evidence(campaign, evidence))
+                    result = dict(evidence=_evidence(campaign, evidence))
+                    if evidence == "grant" and grant.all_stages and grant.scan_events:
+                        from .replay_frame import scan_sources
+                        result["scan_sources"] = scan_sources(grant.tenant)
+                    return result
                 tenant = grant.tenant
                 master = summary()
                 blockers = []

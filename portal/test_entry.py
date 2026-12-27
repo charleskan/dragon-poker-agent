@@ -172,6 +172,22 @@ class EntryTransfer(TestCase):
         self.assertEqual(len(memory.entries), 1)
         self.assertIsNone(memory.recommend(shared, opening, screen=opening))
 
+    def test_public_scan_sources_count_only_the_same_tenants_empty_pages_reaching_a_list(self):
+        from .replay_frame import scan_sources
+        from .targets import describe
+        from .visual_memory import menu_vector
+        opening, menu = fixture.menu("OPEN"), fixture.menu("LIST")
+        for tenant in (self.a, self.b):
+            tenant.activities = dict(build="42", scanCache=dict(pages={"a": [], "b": [], "c": [{}]}))
+            memory = Memory(tenant, {})
+            edge = describe(replace(self.tap, target="public"), menu)
+            memory.learn("events:public:b:0", menu, "tap", "event_list", points=self.tap.points, edge=edge)
+            memory.learn("events:public:c:0", menu, "tap", "event_list", points=self.tap.points, edge=edge)
+            memory.learn("events:public:a:0", opening, "tap", "event_list", after=menu_vector(menu),
+                         points=self.tap.points, edge=describe(replace(self.tap, target="first"), opening))
+            memory.flush()
+        self.assertEqual(scan_sources(self.a), dict(empty=2, tap=2, list=1, named=2, direct=1, connected=2))
+
     def test_two_verified_normal_routes_can_share_only_the_region_entrance(self):
         from drapo.quests import CATALOGUE
         from .targets import describe

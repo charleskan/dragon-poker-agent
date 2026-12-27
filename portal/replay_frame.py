@@ -16,6 +16,40 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
+def scan_sources(tenant):
+    from hashlib import sha256
+    from .game_memory import game_version
+    from .visual_memory import _SCREEN
+
+    version = game_version(tenant)
+    data = tenant.activities
+    if tenant.provider != "vmos" or not version or not isinstance(data, dict) or data.get("build") != version:
+        return {}
+    cache = data.get("scanCache")
+    if not isinstance(cache, dict) or not isinstance(cache.get("pages"), dict):
+        return {}
+    memory = Memory(tenant, {}, goals=("events",))
+    scopes = {memory._scopes(f"events:public:{key}:0")[0] for key, reports in cache["pages"].items() if reports == []}
+    rows = VisualTransition.active(tenant, version=version).filter(
+        scope__in=scopes, scope__startswith="g:", action="tap", consecutive_failures=0)
+    links, frontier = {}, {"event_list"}
+    counts = Counter(empty=len(scopes))
+    for data, target, template, dest in rows.values_list("vector", "knowledge__target", "knowledge__template", "successor"):
+        counts["tap"] += 1
+        counts["list"] += dest == "event_list"
+        if len(data) != _SCREEN + 4 or not template or not target or target.startswith("$"):
+            continue
+        counts["named"] += 1
+        source = "#" + sha256(bytes(data)[:-4]).hexdigest()[:23]
+        links.setdefault(dest, set()).add(source)
+    counts["direct"] = len(links.get("event_list", ()))
+    while frontier:
+        sources = links.pop(frontier.pop(), ())
+        counts["connected"] += len(sources)
+        frontier.update(sources)
+    return dict(counts)
+
+
 def _transfer(job, memory, gray, vector):
     rows = VisualTransition.active(job.tenant, version=memory.version).filter(
         scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",
