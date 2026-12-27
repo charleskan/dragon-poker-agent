@@ -35,6 +35,18 @@ class ScanContextTests(TestCase):
         self.assertNotIn("old", goal)
         self.assertNotIn("other", goal)
 
+    def test_inherited_single_title_does_not_imply_this_scan_has_explored(self):
+        key = ("天空", None)
+        catalogue = {key: {"初": {}}}
+        seen = {key: {"初"}}
+        initial = scan_goal(catalogue, seen, "", "")
+        self.assertIn("earlier scans", initial)
+        self.assertNotIn("instead of restarting", initial)
+        resumed = scan_goal(catalogue, seen, "", "天空")
+        self.assertIn("instead of restarting", resumed)
+        self.assertIn("unread pages", resumed)
+        self.assertIn("possibly cached", resumed)
+
     def test_repeated_titles_keep_distinct_dates(self):
         old = ("天空", "2030-03-02T00:00:00+00:00")
         new = ("天空", "2030-04-02T00:00:00+00:00")

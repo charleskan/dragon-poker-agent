@@ -16,6 +16,7 @@ _GOAL = (
 
 def scan_goal(catalogue, seen, feedback, previous_title):
     counts = Counter(title for title, _ in catalogue)
+    observed = bool(previous_title)
     if not previous_title and len(counts) == 1:
         previous_title = next(iter(counts))
     progress = {}
@@ -37,6 +38,13 @@ def scan_goal(catalogue, seen, feedback, previous_title):
                     prior = [name for name in levels if name not in seen.get(key, ())]
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
+    if observed:
+        parts.append("This scan has collected records, possibly cached. Reviewed may cover only some tiers. "
+                     "Check new entries and unread pages. Once the Special list is exhausted with no remaining "
+                     "entrances or pages to check, return home and call finish on the visible home screen "
+                     "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
+    elif progress:
+        parts.append("All records so far are from earlier scans. Inspect Special for new entries before finishing.")
     if prior:
         parts.append("For " + json.dumps(previous_title, ensure_ascii=False) +
                      " reuse these names only for visibly identical tiers. Report only visible rows and read "
