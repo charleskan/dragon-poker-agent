@@ -28,6 +28,21 @@ class TestGrantAccess(TestCase):
         self.assertTrue(response.json()["endpoint"].endswith("/mcp/test"))
         return "Bearer " + response.json()["token"]
 
+    def test_persistent_scope_requires_explicit_consent(self):
+        old = authenticate_test(self.issue())
+        self.assertIsNotNone(old.expires)
+        self.assertEqual(old.actions, ["run"])
+        self.assertFalse(old.all_stages)
+        self.data.update(persistent=True, all_stages=True, stage_ids=[], scan_events=True, sync_role=True)
+        self.data.pop("hours")
+        token = self.issue()
+        row = authenticate_test(token)
+        self.assertIsNone(row.expires)
+        self.assertTrue(row.all_stages)
+        self.assertEqual(row.actions, ["run", "events", "sync"])
+        send(self.client, URL, {"action": "revoke"})
+        self.assertIsNone(authenticate_test(token))
+
     def test_separate_credentials_rotation_revocation_and_submitted_rounds(self):
         read = "Bearer " + send(self.client, "/api/mcp/token", {"action": "issue"}).json()["token"]
         token = self.issue()

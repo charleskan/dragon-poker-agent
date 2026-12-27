@@ -49,7 +49,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
+        self.assertEqual(names, {"scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
@@ -145,6 +145,26 @@ class TestRunTransport(TransactionTestCase):
         self.t.pool["grant"] = "changed"
         self.t.save()
         self.assertFalse(self.call("get_test_scope")["automatic_pool"])
+
+    def test_explicit_operation_scope(self):
+        nonce = str(uuid4())
+        self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
+        self.t.save()
+        self.call("scan_test_events", error=True, nonce=nonce)
+        self.grant.scan_events = self.grant.all_stages = True
+        self.grant.stage_ids = []
+        self.grant.expires = None
+        self.grant.save()
+        self.assertTrue(self.call("get_test_scope")["stages"])
+        self.call("sync_test_role", error=True, nonce=nonce)
+        with patch("portal.dispatch.check_heartbeat"), patch("portal.dispatch.wake"), patch(
+                "portal.jobs.lease_current", return_value=True):
+            result = self.call("scan_test_events", nonce=nonce)
+            self.assertEqual(result, self.call("scan_test_events", nonce=nonce))
+            self.call("start_test_run", error=True, nonce=nonce, stage_id="grass")
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.used_rounds, 0)
+        self.assertEqual(self.grant.job_ids, [result["job_id"]])
 
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))

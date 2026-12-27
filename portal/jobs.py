@@ -855,10 +855,17 @@ def test_slots(t):
 
 def start_test_run(user, tid, stage_id, count, nonce, grant):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
-            or stage_id not in grant.stage_ids or count != grant.rounds):
+            or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False)) or count != grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant)
+
+
+def start_test_operation(grant, action, nonce):
+    if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
+        raise Problem("不在測試授權範圍內。", 403)
+    data = dict(action=action, nonce=nonce, confirmed=True)
+    return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant)
 
 
 def _launch(request, tid, *, grant=None):
@@ -948,8 +955,8 @@ def _launch(request, tid, *, grant=None):
                 if (previous.actor_id != request.user.pk or
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
-                if grant and (str(previous.pk) not in grant.job_ids or previous.detail.get("id") != data["id"]
-                              or previous.detail.get("count") != data["count"]):
+                if grant and (str(previous.pk) not in grant.job_ids or action == "run" and (previous.detail.get("id") != data["id"]
+                              or previous.detail.get("count") != data["count"])):
                     raise Problem("此請求編號已用於其他工作。", 409)
                 return previous
             if t.provider == "vmos" and action in dispatch.GAME_ACTIONS and MasterImage.blocked():
@@ -1252,7 +1259,7 @@ def stop_test_run(user, tid, job_id, grant):
     with transaction.atomic():
         dispatch.lock()
         t = tenant_for(SimpleNamespace(user=user), tid, operate=True)
-        job = Job.objects.select_for_update().filter(pk=job_id, tenant=t, actor=user, action="run").first()
+        job = Job.objects.select_for_update().filter(pk=job_id, tenant=t, actor=user, action__in=getattr(grant, "actions", ["run"])).first()
         if not job:
             raise Problem("找不到此測試工作。", 404)
         if job.active and job.stop != "stop":

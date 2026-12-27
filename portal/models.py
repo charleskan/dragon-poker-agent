@@ -169,11 +169,21 @@ class MCPTestGrant(models.Model):
     rounds = models.PositiveSmallIntegerField()
     budget_micro_usd = models.PositiveBigIntegerField(null=True)
     pool_grant = models.CharField(max_length=32, null=True, editable=False)
-    expires = models.DateTimeField()
+    expires = models.DateTimeField(null=True)
+    all_stages = models.BooleanField(default=False, db_default=False)
+    scan_events = models.BooleanField(default=False, db_default=False)
+    sync_role = models.BooleanField(default=False, db_default=False)
     job_ids = models.JSONField(default=list)
 
     @property
+    def actions(self):
+        return ["run"] + (["events"] if self.scan_events else []) + (["sync"] if self.sync_role else [])
+
+    @property
     def used_rounds(self):
+        if self.scan_events or self.sync_role:
+            return self.rounds * Job.objects.filter(pk__in=self.job_ids, action="run", tenant_id=self.tenant_id,
+                                                   actor_id=self.user_id).count()
         return self.rounds * len(self.job_ids)
 
 

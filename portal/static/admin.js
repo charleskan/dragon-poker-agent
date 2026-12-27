@@ -103,7 +103,8 @@ async function testGrant(action='status',payload={}){
   const account=g=>g.name===g.character?g.name:g.name+' · '+g.character
   const summary=grant?`<section class="stack">
     <b>${Date.parse(grant.expires)<=Date.now()?'已到期':'已授權'} · ${e(game?account(game):grant.game_id)}</b>
-    <p>每批 ${grant.rounds} 輪。到期時間 ${date(grant.expires,true)}。</p>
+    <p>每批 ${grant.rounds} 輪。${grant.expires?"到期時間 "+date(grant.expires,true):"長期有效，可隨時撤銷"}。</p>
+    <p>${[grant.all_stages&&"所有開放關卡",grant.scan_events&&"掃描活動",grant.sync_role&&"同步角色"].filter(Boolean).join(" · ")}</p>
     <p>${grant.automatic_pool?'自動派機，可能產生日租及引繼':'只用原機'}</p>
     <p>${grant.budget_micro_usd==null?'未設定 Gemini 費用門檻':'Gemini 費用門檻 US$ '+grant.budget_micro_usd/1e6}</p>
     <details><summary>授權關卡 ID（${grant.stage_ids.length}）</summary>${grant.stage_ids.map(id=>`<p><code>${e(id)}</code></p>`).join('')}</details>
@@ -121,6 +122,10 @@ async function testGrant(action='status',payload={}){
   popup('MCP 實機測試',`${summary}
     ${choices?`${hint('允許用戶端啟動及停止指定關卡的實機測試，會消耗體力和 Gemini 費用。產生新測試權杖會撤銷舊測試權杖，唯讀權杖不受影響。','warn')}
     ${label('測試帳號',`<select id="test-game" name="game_id" required><option value="">請選擇帳號</option>${choices}</select>`)}
+    <label class="tick"><input type="checkbox" name="persistent">長期有效，忽略有效時數。可隨時撤銷。</label>
+    <label class="tick"><input type="checkbox" name="all_stages">此帳號現在及日後所有已解鎖且開放的關卡</label>
+    <label class="tick"><input type="checkbox" name="scan_events">允許掃描活動</label>
+    <label class="tick"><input type="checkbox" name="sync_role">允許同步角色</label>
     <div id="test-stages" role="group" aria-label="可測試關卡" aria-live="polite"></div>
     <div class="inputgrid">
       ${label('每批輪數','<input type="number" name="rounds" min="1" max="10" value="3" required>')}
@@ -131,6 +136,11 @@ async function testGrant(action='status',payload={}){
       允許自動派機及引繼。無可用手機時可租用 V08（每部每日 US$1），日租另計，不受 Gemini 費用門檻限制。未勾選只用原機。</label>
     <small>授權期間不限批次。若設定費用門檻，每批開始前會檢查累計費用。最後一批可能超過門檻。</small>`:
     '<p>目前沒有可操作且已綁定的 VMOS 帳號。</p>'}`,choices?'產生測試權杖':'','test-grant')
+  if(choices){
+    const fields=$('#test-game').form.elements
+    fields.persistent.onchange=()=>{fields.hours.disabled=fields.persistent.checked}
+    fields.all_stages.onchange=()=>{$('#test-stages').hidden=fields.all_stages.checked}
+  }
   if(games.length===1){
     $('#test-game').value=games[0].id
     await testStages($('#test-game'))
@@ -139,6 +149,8 @@ async function testGrant(action='status',payload={}){
 async function testStages(select){
   const id=select.value,box=$('#test-stages')
   const automatic=select.form.elements.automatic_pool
+  for(const name of ['all_stages','scan_events','sync_role'])select.form.elements[name].checked=false
+  box.hidden=false
   automatic.checked=false
   automatic.disabled=true
   box.textContent=id?'正在載入可測試關卡…':''
@@ -805,9 +817,10 @@ async function provider(t,source){
 async function submitAdmin(op,fd,d,tid,revision){
   if(!isAdmin()||op==='estimate')return
   if(op==='test-grant'){
-    const stage_ids=fd.getAll('stage_ids')
-    if(!stage_ids.length)throw new Error('請選擇至少一個測試關卡。')
+    const all_stages=fd.has('all_stages'),stage_ids=all_stages?[]:fd.getAll('stage_ids')
+    if(!all_stages&&!stage_ids.length)throw new Error('請選擇至少一個測試關卡。')
     return testGrant('issue',{game_id:d.game_id,stage_ids,rounds:Number(d.rounds),
+      persistent:fd.has('persistent'),all_stages,scan_events:fd.has('scan_events'),sync_role:fd.has('sync_role'),
       hours:Number(d.hours),automatic_pool:fd.has('automatic_pool'),budget_micro_usd:d.budget?Math.round(Number(d.budget)*1e6):null})
   }
   if(op==='pool-master')return submitMaster(fd,revision)

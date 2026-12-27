@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -9,9 +10,13 @@ server = FastMCP("Dorapo", log_level="WARNING")
 endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
-def request(name, **params):
+token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+
+
+def request(name, *, token=None, **params):
     try:
-        token = (Path.home() / ".config/dragon-poker-agent/test.token").read_text().strip()
+        if token is None:
+            token = token_path.read_text().strip()
         response = httpx.post(endpoint, timeout=45, trust_env=False, follow_redirects=False,
                               headers={"Authorization": "Bearer " + token,
                                        "Accept": "application/json, text/event-stream"},
@@ -41,7 +46,7 @@ def bounded(data):
 
 
 def job(data):
-    return fields(data, "error status job_id id active result phase count done victories worker_version seconds micro_usd usd_per_win")
+    return fields(data, "error status job_id id action active result phase count done victories worker_version seconds micro_usd usd_per_win")
 
 
 @server.tool(description="Dorapo live status, real test grant, active build, blockers, recent job IDs and costs. Start here.")
@@ -54,7 +59,7 @@ def dorapo_status() -> dict:
     for item in status.get("recent", [])[:3]:
         frames = [n for n in item.get("replay_ids", []) if type(n) is int][:4]
         rows.append(dict(job(item), replay_ids=frames))
-    return bounded(dict(fields(scope, "expires rounds automatic_pool original_device_available"),
+    return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
                         stage_count=len(scope.get("stages", [])), recent=rows,
                         master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
                         diagnostics=fields(status, "error status web_code_version"),
@@ -77,6 +82,16 @@ def dorapo_stages(page: int = 0) -> dict:
 @server.tool(description="Launch a paid real Dorapo batch only within the current grant. Reuse the same UUID nonce on retry.")
 def dorapo_start(stage_id: str, nonce: UUID) -> dict:
     return bounded(dict(job(request("start_test_run", stage_id=stage_id, nonce=str(nonce))), nonce=str(nonce)))
+
+
+@server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")
+def dorapo_scan(nonce: UUID) -> dict:
+    return dict(job(request("scan_test_events", nonce=str(nonce))), nonce=str(nonce))
+
+
+@server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
+def dorapo_sync(nonce: UUID) -> dict:
+    return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))
 
 
 @server.tool(description="Stop a single real test job in the current grant.")
@@ -103,4 +118,20 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
 
 
 if __name__ == "__main__":
-    server.run()
+    if sys.argv[1:] == ["--install"]:
+        from getpass import getpass
+        from tempfile import NamedTemporaryFile
+
+        if not sys.stdin.isatty():
+            sys.exit("請使用互動終端機。")
+        value = getpass("Drapo 測試權杖（輸入不會顯示） ").strip()
+        scope = request("get_test_scope", token=value)
+        if not value.startswith("drapo_test_") or "stages" not in scope:
+            sys.exit("雲端未確認授權，原設定保持不變。")
+        token_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", dir=token_path.parent, delete=False) as temp:
+            temp.write(value)
+        Path(temp.name).replace(token_path)
+        print("已安裝，長期有效。" if scope["expires"] is None else "已安裝，有效至 " + scope["expires"])
+    else:
+        server.run()

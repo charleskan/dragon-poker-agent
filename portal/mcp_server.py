@@ -29,7 +29,7 @@ from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
+TEST_TOOLS = ("scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
               "replay_test_frame", "get_test_diagnostics")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
@@ -206,7 +206,7 @@ def _grant(request, *, lock=False):
 
 
 def _grant_jobs(grant):
-    return Job.objects.filter(tenant_id=grant.tenant_id, actor_id=grant.user_id, action="run", pk__in=grant.job_ids)
+    return Job.objects.filter(tenant_id=grant.tenant_id, actor_id=grant.user_id, action__in=grant.actions, pk__in=grant.job_ids)
 
 
 def _jobs(request, job_id):
@@ -216,13 +216,14 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _start(grant, stage_id, nonce):
-    if stage_id not in grant.stage_ids:
+def _start(grant, stage_id, nonce, action="run"):
+    if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     history = _grant_jobs(grant)
     prior = history.filter(request_key=nonce).first()
     if prior:
-        if prior.detail.get("id") != stage_id or prior.detail.get("count") != grant.rounds:
+        if prior.action != action or (action == "run" and (
+                prior.detail.get("id") != stage_id or prior.detail.get("count") != grant.rounds)):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -236,7 +237,10 @@ def _start(grant, stage_id, nonce):
                 spent += row.get("micro_usd", 0)
         if spent >= grant.budget_micro_usd:
             raise HTTPException(409, "Test cost threshold reached")
-    job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, grant.rounds, nonce, grant)
+    if action == "run":
+        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, grant.rounds, nonce, grant)
+    else:
+        job = jobs.start_test_operation(grant, action, nonce)
     grant.job_ids.append(str(job.pk))
     grant.save(update_fields=["job_ids"])
     return job
@@ -272,10 +276,13 @@ def tools(*, test=False):
                 grant = _grant(request)
                 t = grant.tenant
                 quests = catalogue_for(t)
-                stages = catalogue({k: quests[k] for k in grant.stage_ids if k in quests})
+                stages = catalogue({k: q for k, q in quests.items() if not q.unlock and not q.expired()}
+                                   if grant.all_stages else {k: quests[k] for k in grant.stage_ids if k in quests})
                 available = jobs.test_slots(t).exists() if t.pool else bool(t.device and jobs.lease_current(t))
                 automatic = bool(grant.pool_grant and grant.pool_grant == jobs.test_pool_grant(t, grant.user))
-                return dict(rounds=grant.rounds, expires=grant.expires.isoformat(), automatic_pool=automatic,
+                return dict(rounds=grant.rounds, expires=grant.expires.isoformat() if grant.expires else None,
+                            automatic_pool=automatic, all_stages=grant.all_stages,
+                            scan_events=grant.scan_events, sync_role=grant.sync_role,
                             original_device_available=available, stages=stages,
                             missing=[k for k in grant.stage_ids if k not in quests])
             finally:
@@ -311,7 +318,7 @@ def tools(*, test=False):
                         ("micro_usd" in row and row.get("unpriced") == 0)
                         or (bool(row) and not any(row.get(k) for k in ("calls", "navigation", "outcome", "wait", "micro_usd")))
                         for row in log["usage"].values())
-                    wins = log.get("victories")
+                    wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
                     recent.append(dict(_summary(job), worker_version=log.get("worker_version"),
@@ -341,6 +348,14 @@ def tools(*, test=False):
                 return replay_frame(job, quest, raw)
             finally:
                 close_old_connections()
+
+        @service.post("/events/{nonce}", operation_id="scan_test_events")
+        def scan_events(request: Request, nonce: UUID):
+            return _mutate(request, _start, None, nonce, "events")
+
+        @service.post("/sync/{nonce}", operation_id="sync_test_role")
+        def sync_role(request: Request, nonce: UUID):
+            return _mutate(request, _start, None, nonce, "sync")
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str):
