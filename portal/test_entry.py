@@ -33,6 +33,8 @@ class EntryTransfer(TestCase):
             action = fixture.read(route, page)
             self.assertEqual(action.points, (500, 300))
             self.assertIsNone(session.live_tap(action, fixture.menu("CLOSED")))
+            with patch("portal.entry.match_target", side_effect=[(action.points, ""), (None, "target_missing")]):
+                self.assertIsNone(session.live_tap(action, page))
             self.assertEqual(session.live_tap(action, page).points, action.points)
             session.acknowledge(action)
             self.assertEqual(route.memory.counts["transfer_replays"], 1)
@@ -53,7 +55,10 @@ class EntryTransfer(TestCase):
         image = fixture.menu("OPEN")
         shared = V08Route.shared_key
         route = self.route("C")
-        self.assertIsNone(route.memory.recommend(shared, image, screen=image, opening=False))
+        with patch("drapo.vision_agent.recover", return_value=replace(self.tap, target="$event")) as model:
+            route.menu_session.acknowledge(fixture.read(route, fixture.menu("CHOOSE")))
+            fixture.read(route, image, 2)
+            self.assertEqual(model.call_count, 2)
         self.assertFalse(Memory(self.a, {}, replace(self.quest, until=None), goals=V08Route.goals({})).entries)
         self.assertFalse(self.route("C", tenant=self.b).memory.entries)
         self.assertIsNone(self.route("B", "next").memory.recommend(shared, image, screen=image))

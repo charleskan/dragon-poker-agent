@@ -45,5 +45,5 @@ class TestFrameReplay(TestCase):
         result = replay_frame(job, self.quest, cv.imencode(".jpg", image)[1].tobytes())
         self.assertEqual(result["shared"]["transfer"], dict(
             templates=2, events=2, matched_events=2, page_events=2, labels=2,
-            descriptions=2, agrees=True, updated_since_start=1))
+            descriptions=2, agrees=True, updated_since_start=1, prefix_events=0, prior_transfer=False))
         self.assertNotIn("open-B", str(result))
