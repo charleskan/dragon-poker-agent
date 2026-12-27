@@ -84,6 +84,8 @@ def replay_frame(job, quest, raw):
     transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
     transfer["prior_same_event"] = bool(step and step[-1][0] in ("related", "sibling"))
     if quest.event:
+        proposal = memory.recommend(V08Route.shared_key, vector, screen=image, corroborate=True) if not step else None
+        transfer["corroborated_point"] = proposal[3] if proposal and proposal[-1][0] in ("entry", "related") else None
         siblings = {k: v for k, v in memory.entries.items() if k[0] == "sibling"}
         transfer["sibling_links"] = len(siblings)
         transfer["sibling_match"] = bool(entry_tap(siblings, vector, image))

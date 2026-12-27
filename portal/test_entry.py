@@ -79,6 +79,25 @@ class EntryTransfer(TestCase):
         with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
             self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))
 
+    def test_only_a_unique_second_example_may_support_an_existing_anchor(self):
+        from .entry import entry_tap
+        self.teach("A")
+        self.teach("B")
+        entries = self.route("C").memory.entries
+        first, second = entries
+        vector, edge, row = entries[second]
+        entries[second] = bytes(len(vector)), edge, row
+        page = fixture.menu("OPEN")
+        self.assertIsNone(entry_tap(entries, vector, page))
+        step = entry_tap(entries, vector, page, corroborate=True)
+        self.assertEqual(step[3:], ((500, 300), first))
+        self.assertIsNone(entry_tap(entries, bytes(len(vector)), page, corroborate=True))
+        for response in ((None, "ambiguous"), ((500, 700), ""), (None, "target_missing")):
+            with patch("portal.entry.match_target", side_effect=[((500, 300), ""), response]):
+                self.assertIsNone(entry_tap(entries, vector, page, corroborate=True))
+        entries[second] = bytes(len(vector)), dict(edge, example=entries[first][1]["example"]), row
+        self.assertIsNone(entry_tap(entries, vector, page, corroborate=True))
+
     def test_only_direct_same_event_entrance_to_a_different_tier_is_a_candidate(self):
         page = fixture.menu("LIST")
         self.demonstrate("A", [(page, replace(self.tap, target="$event")), (fixture.menu("ONI"), self.tap)])

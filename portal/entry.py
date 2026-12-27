@@ -53,16 +53,19 @@ def entry_examples(rows, tenant, quest, vector_size):
     return examples
 
 
-def entry_tap(examples, vector, screen, *, preferred=None):
+def entry_tap(examples, vector, screen, *, preferred=None, corroborate=False):
     from .visual_memory import similar
 
     now = timezone.now()
     gray = None
     matches = {}
+    support = []
     for key, (source, edge, row) in examples.items():
         if row.verified <= now - VisualTransition.FRESH_FOR or row.expires_at and row.expires_at <= now:
             continue
         if not similar(source, vector, whole=True):
+            if corroborate and key[0] == "entry":
+                support.append(edge)
             continue
         if gray is None:
             gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
@@ -78,9 +81,23 @@ def entry_tap(examples, vector, screen, *, preferred=None):
         return None
     kind = "sibling"
     if all(k[0] == "entry" for k in matches):
-        if len({e["example"] for e, _ in matches.values()}) < 2:
-            return None
-        other = {e["example"] for e, _ in matches.values() if not e["same"]}
+        votes = list(matches.values())
+        anchors = {e["example"] for e, _ in votes}
+        if len(anchors) < 2:
+            for edge in support:
+                if edge["example"] in anchors:
+                    continue
+                point, reason = match_target(gray, edge)
+                if reason == "ambiguous":
+                    return None
+                if point:
+                    votes.append((edge, point))
+            if len(votes) == len(matches):
+                return None
+            points &= common_taps(votes)
+            if not points:
+                return None
+        other = {e["example"] for e, _ in votes if not e["same"]}
         kind = "entry" if len(other) >= 2 else "related"
     best = max((k for k, (_, p) in matches.items() if p in points),
                key=lambda k: ((kind, k[1]) == preferred, examples[k][2].verified, k))

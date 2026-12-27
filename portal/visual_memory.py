@@ -479,7 +479,8 @@ class Memory:
             return (best[2], best[3], None, point, best), ""
         return None, miss
 
-    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True):
+    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True,
+                  corroborate=False):
         self.last_miss = ""
         self.last_adaptive = None
         if not self.version or not (self.confirmed or self.entries) or not hints_enabled():
@@ -528,7 +529,7 @@ class Memory:
                 return self._miss_reason(miss or "target_missing")
         if not keys:
             if opening and self.entries and screen is not None and goal.startswith("event_run:"):
-                entry = entry_tap(self.entries, vector, screen)
+                entry = entry_tap(self.entries, vector, screen, corroborate=corroborate)
                 if entry:
                     return entry
             if not miss:
