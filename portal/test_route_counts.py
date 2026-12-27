@@ -7,6 +7,7 @@ from drapo.registration import Unrecognized
 from drapo.window import FrameWindow
 from .jobs import Runner
 from .models import Tenant
+from .screen_log import ScreenLog
 from .tests import synthetic_identity
 from .visual_memory import Memory, embedding, scope_for
 
@@ -33,6 +34,26 @@ class RouteCounts(TestCase):
         self.assertEqual([row["text"] for row in runner.history[0]["events"] if row["text"].startswith("第 ")],
                          ["第 2 / 3 輪 · 正在選擇關卡", "第 2 / 3 輪 · 戰鬥中", "第 2 / 3 輪 · 已通關並完成結算",
                           "第 3 / 3 輪 · 正在選擇關卡"])
+
+    def test_navigation_updates_real_cost_before_departure(self):
+        runner = Runner(Tenant.objects.create(name="live", provider="vmos"), "run")
+        runner.screen_log = log = ScreenLog(None, "")
+
+        def play(*_):
+            runner.report(round_start=1)
+            log.usage["1"] = dict(calls=1, micro_usd=4000)
+            log.counts["transfer_replays"] = 1
+            runner.report(navigation="tap", sent=True)
+            return "stopped", "已停止"
+
+        with patch.object(runner, "live", side_effect=play):
+            runner.work("run", "grass", 1, "off")
+        rows = []
+        while not runner.updates.empty():
+            kind, detail, *_ = runner.updates.get_nowait()
+            if kind == "progress" and detail.get("phase") == "navigate":
+                rows.append(detail.get("usage", {}).get("1", {}))
+        self.assertTrue(any(r.get("micro_usd") == 4000 and r.get("transfer_replays") == 1 for r in rows))
 
     def test_menu_veto_after_classification(self):
         self.check_veto("vision")

@@ -390,6 +390,8 @@ class Runner(Panel):
                 ),
                 tone="warn",
             )
+        if data.get("navigation") and data.get("sent") and getattr(self, "screen_log", None):
+            self.update()
         if "stamina" in data:
             self.profile = record(
                 self.profile, dict(stp=data["stamina"], capacity=data["capacity"]), "device"

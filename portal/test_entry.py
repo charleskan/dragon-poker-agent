@@ -78,3 +78,16 @@ class EntryTransfer(TestCase):
         from .entry import entry_tap
         with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
             self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))
+
+    def test_only_direct_same_event_entrance_to_a_different_tier_is_a_candidate(self):
+        page = fixture.menu("LIST")
+        self.demonstrate("A", [(page, replace(self.tap, target="$event")), (fixture.menu("ONI"), self.tap)])
+        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
+        raw = cv.imencode(".jpg", page)[1].tobytes()
+        for target, expected in [(replace(self.quest, difficulty="another"), True),
+                                 (replace(self.quest, jp="Other", difficulty="another"), False),
+                                 (replace(self.quest, until=None, vmos_event=True, difficulty="another"), False),
+                                 (self.quest, False)]:
+            info = replay_frame(job, target, raw)["shared"]["transfer"]
+            self.assertEqual(info["sibling_match"], expected)
+            self.assertEqual(info["sibling_links"], int(expected))

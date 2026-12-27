@@ -4,6 +4,7 @@ import cv2 as cv
 import numpy as np
 from django.utils import timezone
 
+from .entry import entry_examples, entry_tap
 from .jev_menu import menu_image
 from .menus import normalize
 from .models import VisualTransition
@@ -81,6 +82,11 @@ def replay_frame(job, quest, raw):
     transfer = _transfer(job, memory, gray, vector)
     transfer["prefix_events"] = len({edge["example"] for _, edge, _ in memory.entries.values()})
     transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
+    if quest.event:
+        rows = VisualTransition.active(job.tenant, version=memory.version).filter(verified__lt=job.created)
+        siblings = entry_examples(rows, job.tenant, quest, len(vector), same_event=True)
+        transfer["sibling_links"] = len(siblings)
+        transfer["sibling_match"] = bool(entry_tap(siblings, vector, image))
     result["shared"]["transfer"] = transfer
     return result
 
