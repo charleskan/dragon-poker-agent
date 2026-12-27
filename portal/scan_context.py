@@ -5,14 +5,16 @@ import json
 
 _JST = timezone(timedelta(hours=9))
 _GOAL = (
-    "Explore Special. Scroll through all events and difficulty lists. Never select a level or depart. "
+    "Find special dungeons with selectable difficulties or STP. Prefer Dungeon and adventure menus. "
+    "Home's Special banners can lead to promotions, rankings or rewards. Follow actual dungeon entrances. "
+    "Scroll through all dungeon events and difficulty lists. Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
     "Keep the full banner title including category across pages of the same event. "
     "Reuse a known title only when the banner matches, never from matching tiers or costs alone. "
     "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "
     "Save partial rows with null for unread times or costs and unknown for unclear access. "
-    "If a page is only for rewards or exchange with no dungeon entrance, leave it and skip revisiting it. "
+    "Leave promotions, rankings, rewards and exchanges without a dungeon entrance and skip revisiting them. "
     "Do not revisit for missing metadata. If stuck, change approach. Return home and finish after exploring."
 )
 
@@ -43,11 +45,11 @@ def scan_goal(catalogue, seen, feedback, previous_title):
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
     if observed:
         parts.append("Resume saved exploration, possibly cached. Reported titles may have unread tiers. "
-                     "Prioritize new entries and unread pages. Once the Special list is exhausted with no remaining "
+                     "Prioritize new entries and unread pages. Once the special dungeon list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:
-        parts.append("All records so far are from earlier scans. Inspect Special for new entries before finishing.")
+        parts.append("All records so far are from earlier scans. Inspect the special dungeon list for new entries before finishing.")
     if prior:
         parts.append("For " + json.dumps(previous_title, ensure_ascii=False) +
                      " reuse these names only for visibly identical tiers. Report only visible rows and read "
