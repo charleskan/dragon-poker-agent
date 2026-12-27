@@ -8,13 +8,24 @@ from .models import VisualTransition
 from .targets import binding, common_taps, digest, match_target
 
 
-def entry_examples(rows, tenant, quest, vector_size):
+def entry_examples(rows, tenant, quest, vector_size, *, scroll_scopes=None):
     paths, frontier, tiers, siblings = {}, set(), set(), []
     event = digest(quest.jp)
+    if scroll_scopes:
+        moves = rows.filter(tenant=tenant, scope__in=scroll_scopes, action="swipe", consecutive_failures=0,
+                            successor__startswith="#").values_list("scope", "vector", "successor")
+        for name, data, successor in moves:
+            if len(data) != vector_size + 8:
+                continue
+            source = "#" + sha256(bytes(data)[:-8]).hexdigest()[:23]
+            scope = name, scroll_scopes[name]
+            paths.setdefault((*scope, successor), []).append(((*scope, source), None))
     rows = rows.filter(tenant=tenant, scope__startswith="g:", action="tap", knowledge__example__gt="").filter(
         Q(knowledge__target__in=("$event", "$difficulty")) | Q(knowledge__bound="common"))
     for row in rows.select_related("knowledge"):
         edge = row.knowledge
+        if scroll_scopes is not None and scroll_scopes.get(row.scope) != edge.example:
+            continue
         scope = row.scope, edge.example
         vector = bytes(row.vector)
         if len(vector) != vector_size + 4:
@@ -42,7 +53,8 @@ def entry_examples(rows, tenant, quest, vector_size):
     while frontier:
         for source, row in paths.pop(frontier.pop(), ()):
             frontier.add(source)
-            accepted.append(row)
+            if row is not None:
+                accepted.append(row)
     examples = {}
     for row in accepted:
         edge = row.knowledge

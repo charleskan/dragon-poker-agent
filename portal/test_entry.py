@@ -145,6 +145,31 @@ class EntryTransfer(TestCase):
             self.assertEqual(info["sibling_match"], expected)
             self.assertEqual(info["sibling_links"], int(expected))
 
+    def test_scroll_connects_ordinary_examples_only_for_historical_review(self):
+        from drapo.quests import CATALOGUE
+        from .targets import describe
+        from .visual_memory import menu_vector
+        opening, scroll, listing = (fixture.menu(s) for s in ("OPEN", "TOUCH", "NORMAL"))
+        shared = V08Route.shared_key
+        for name in ("green", "blue"):
+            memory = Memory(self.a, {}, CATALOGUE[name], goals=V08Route.goals({}))
+            edge = describe(replace(self.tap, target="entry " + name), opening)
+            memory.learn(shared, opening, "tap", "battle", after=menu_vector(scroll), points=self.tap.points, edge=edge)
+            memory.learn(shared, scroll, "swipe", "battle", after=menu_vector(listing), points=(500, 800, 500, 300))
+            row = describe(replace(self.tap, target="$event"), listing)
+            memory.learn(shared, listing, "tap", "battle", points=self.tap.points, edge=row)
+            memory.flush()
+        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
+        raw = cv.imencode(".jpg", opening)[1].tobytes()
+        def probe():
+            return replay_frame(job, CATALOGUE["grass"], raw)["shared"]["transfer"]
+        info = probe()
+        self.assertEqual(info["via_scroll"], 2)
+        self.assertFalse(info["prior_transfer"])
+        self.assertEqual(info["scroll_entry"], (500, 300))
+        VisualTransition.objects.filter(action="swipe").update(verified=timezone.now())
+        self.assertEqual(probe()["via_scroll"], 0)
+
     def test_two_verified_normal_routes_can_share_only_the_region_entrance(self):
         from drapo.quests import CATALOGUE
         from .targets import describe
