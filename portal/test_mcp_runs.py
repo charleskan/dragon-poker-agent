@@ -111,7 +111,7 @@ class TestRunTransport(TransactionTestCase):
             self.grant.all_stages, self.grant.scan_events = all_stages, scan_events
             self.grant.save()
             info = self.call("get_test_diagnostics")["coverage"]
-            self.assertEqual(info, dict(titles=2, titles_without_tiers=1, tiers=2, exploring=False,
+            self.assertEqual(info, dict(titles=2, titles_without_tiers=1, tiers=2, partial_titles=0, exploring=False,
                                        reported_tiers=2, unreviewed_tiers=0, reached_home=True, cached_pages=2, empty_pages=1)
                              if all_stages and scan_events else {})
         self.t.activities = dict(observations=[dict(title="old", levels=[dict(name="A"), dict(name="B")]),
@@ -120,6 +120,7 @@ class TestRunTransport(TransactionTestCase):
         self.t.save()
         info = self.call("get_test_diagnostics")["coverage"]
         self.assertEqual((info["tiers"], info["reported_tiers"], info["unreviewed_tiers"]), (3, 1, 2))
+        self.assertEqual(info["partial_titles"], 1)
 
     def test_optional_frame_check_is_scoped_and_does_not_return_pixels(self):
         import cv2 as cv

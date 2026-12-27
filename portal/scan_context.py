@@ -19,7 +19,7 @@ _GOAL = (
 )
 
 
-def scan_goal(catalogue, seen, feedback, previous_title):
+def scan_goal(catalogue, seen, feedback, previous_title, listed=()):
     counts = Counter(title for title, _ in catalogue)
     observed = bool(seen)
     if not previous_title and len(counts) == 1:
@@ -28,24 +28,34 @@ def scan_goal(catalogue, seen, feedback, previous_title):
     prior = []
     for key, levels in catalogue.items():
         title, until = key
+        unread = len(levels.keys() - seen.get(key, set()))
         if key not in seen:
             group = "recheck"
         elif not seen[key]:
             group = "incomplete"
+        elif unread:
+            group = "partial"
         else:
             group = "reported"
         entry = title
-        if title == previous_title or counts[title] > 1:
+        if title == previous_title or counts[title] > 1 or group == "partial":
             entry = dict(title=title, until=until)
+            if group == "partial":
+                entry["unreviewed"] = unread
             if title == previous_title:
                 entry["levels"] = [name for name in levels if name in seen.get(key, ())]
                 if counts[title] == 1:
                     prior = [name for name in levels if name not in seen.get(key, ())]
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
+    if listed:
+        parts.append("Already listed this visit: " + json.dumps(sorted(listed), ensure_ascii=False))
+    else:
+        parts.append("No titles listed this visit. Batch all visible dungeon titles with your next gesture from the list.")
     if observed:
         parts.append("Resume saved exploration, possibly cached. Reported titles may have unread tiers. "
-                     "Prioritize new entries and unread pages. Once the special dungeon list is exhausted with no remaining "
+                     "Prioritize new entries and unread pages including partial titles. Old rows may be gone. "
+                     "Once the special dungeon list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:

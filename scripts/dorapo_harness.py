@@ -63,7 +63,7 @@ def dorapo_status() -> dict:
         rows.append(dict(job(item), replay_ids=frames))
     return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
                         stage_count=len(scope.get("stages", [])), recent=rows,
-                        coverage=fields(status.get("coverage", {}), "titles titles_without_tiers tiers reported_tiers unreviewed_tiers exploring reached_home cached_pages empty_pages"),
+                        coverage=fields(status.get("coverage", {}), "titles titles_without_tiers tiers reported_tiers unreviewed_tiers partial_titles exploring reached_home cached_pages empty_pages"),
                         master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
                         diagnostics=fields(status, "error status web_code_version"),
                         blockers=[s for s in status.get("blockers", []) if s in {
@@ -140,7 +140,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     usage.update({k: v for k, v in fields(data.get("usage_total", {}),
                   "nav_miss_similar_page nav_miss_unchanged nav_miss_loop nav_miss_repeat_pending").items() if v})
     if data.get("action") == "events":
-        usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves tier_reports reported_rows"))
+        usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves title_reports tier_reports reported_rows"))
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
               and row.get("has_image") and type(row.get("incident_id")) is int]
     home = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") in ("login", "download")

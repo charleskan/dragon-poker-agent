@@ -49,6 +49,7 @@ class AgentScan(TestCase):
         return tool("record_event", event=dict(title=title or self.title, until=until, levels=list(levels)))
 
     def test_no_ocr_free_navigation_reordering_and_cross_account_visibility(self):
+        self.visit.runner.screen_log.counts = {}
         self.agent.side_effect = [
             tool("tap", points=(300, 600)), tool("wait"), self.report(until=self.until),
             self.report(tier("EX+", 120), tier("初", 5), tier("VIP", 9, "locked")),
@@ -56,6 +57,9 @@ class AgentScan(TestCase):
             tool("back"), tool("finish"),
         ]
         scan(self.visit)
+        self.assertEqual(self.visit.runner.screen_log.counts["title_reports"], 1)
+        self.assertEqual(self.visit.runner.screen_log.counts["tier_reports"], 2)
+        self.assertIn("Already listed this visit", self.agent.call_args.kwargs["goal"])
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["tap", "back"])
         self.assertIn("EX+", self.agent.call_args.kwargs["goal"])
         self.assertEqual(len(self.visit.activities["keys"]), 4)

@@ -49,7 +49,8 @@ _SAFE = _COMMON + "Never enter data, change accounts, grant consent, pay, spend 
 _SYSTEM = _SAFE + _SINGLE_CALL
 _EVENTS = _SAFE + (
     "Never claim rewards or exchange points while scanning. "
-    "Call record_event once per visible event with new information or visible difficulty rows. "
+    "On a dungeon list call record_event for each visible dungeon not listed this visit, even if previously known. "
+    "Use levels=[] when only a dungeon title is shown. Report visible difficulty pages with record_event. "
     "Include all readable visible tiers in order, even if already reported. Batch reports in this response. "
     "Then optionally call at most one other tool (gesture, wait, screenshot, finish or stop). "
     "With no reports, call exactly one other tool. "

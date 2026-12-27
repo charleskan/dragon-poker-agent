@@ -58,6 +58,7 @@ class Exploration:
         for report in prior.get("observations", []):
             record(self.catalogue, report)
         self.seen = {}
+        self.listed = set()
         for title, until, *names in prior.get("exploring", ()):
             key = (title, until)
             if key in self.catalogue:
@@ -80,6 +81,8 @@ class Exploration:
                 key = record(self.catalogue, dict(report, until=None))
                 invalid_date = True
             self.title, until = key
+            if not report["levels"]:
+                self.listed.add(self.title)
             self.cache.observe(screen, dict(report, until=until))
             if until and (self.title, None) in self.seen:
                 self.seen.setdefault(key, set()).update(self.seen.pop((self.title, None)))
@@ -146,7 +149,7 @@ def scan(visit):
         if cached_change or last and last[0] != screen:
             last = None
             redirected = False
-        goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title)
+        goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title, progress.listed)
         if redirected:
             goal += f" The last {last[1]['op']} had no effect. Choose a different route or return home."
         elif (not cached_change and session.before and session.pending and session.pending.action == "tap"
@@ -168,6 +171,8 @@ def scan(visit):
                 if report["levels"]:
                     progress.count("tier_reports", 1)
                     progress.count("reported_rows", len(report["levels"]))
+                else:
+                    progress.count("title_reports", 1)
         changed = reports and progress.merge(screen, reports)
         if changed:
             last = None

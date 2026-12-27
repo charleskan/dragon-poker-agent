@@ -55,6 +55,19 @@ class ScanContextTests(TestCase):
         self.assertIn("unread pages", resumed)
         self.assertIn("possibly cached", resumed)
 
+    def test_partial_titles_are_distinct_from_known_and_newly_listed_titles(self):
+        a, b = ("天空", None), ("森", None)
+        catalogue = {a: {"初": {}, "竜": {}}, b: {"上": {}}}
+        seen = {a: {"初"}, b: {"上"}}
+        first = scan_goal(catalogue, seen, "", "森")
+        self.assertIn('"partial":[{"title":"天空","until":null,"unreviewed":1}]', first)
+        self.assertIn("No titles listed this visit", first)
+        self.assertNotIn("竜", first)
+        listed = scan_goal(catalogue, seen, "", "森", {"天空"})
+        self.assertIn('Already listed this visit: ["天空"]', listed)
+        self.assertIn("Old rows may be gone", listed)
+        self.assertNotIn("No titles listed this visit", listed)
+
     def test_repeated_titles_keep_distinct_dates(self):
         old = ("天空", "2030-03-02T00:00:00+00:00")
         new = ("天空", "2030-04-02T00:00:00+00:00")
@@ -72,3 +85,4 @@ class ScanContextTests(TestCase):
             self.assertEqual("at most one other tool" in system, phase == "events")
             self.assertEqual("record_event" in system, phase == "events")
             self.assertEqual("all readable visible tiers" in system, phase == "events")
+            self.assertEqual("levels=[]" in system, phase == "events")
