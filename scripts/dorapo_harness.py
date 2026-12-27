@@ -71,6 +71,29 @@ def dorapo_status() -> dict:
                             "original_device_unavailable", "order_pending", "order_review", "management_paused"}]))
 
 
+@server.tool(description="Summarize closed runs and scans in the grant, optionally only its latest tagged worker. First means round one of the first granted job for a stage ID. Known costs include failed jobs. Setup is separate from round counts.")
+def dorapo_evidence(latest_worker: bool = False) -> dict:
+    data = request("get_test_diagnostics", evidence="latest" if latest_worker else "grant")
+    report = data.get("evidence")
+    if not isinstance(report, dict):
+        return fields(data, "error status") or {"error": "no_evidence"}
+    summary = fields(report, "scope selected_worker active since through worker_count")
+    for key in ("special", "ordinary", "unclassified", "scans"):
+        if key not in report:
+            continue
+        group = report[key]
+        detail = fields(group, "jobs successful_jobs missing_worker incomplete_cost_jobs known_micro_usd unpriced calls "
+                        "partial timeouts complete victories missing_wins setup_micro_usd first_stage_ids "
+                        "missing_first_round usd_per_win")
+        for cohort in ("first", "later"):
+            if cohort in group:
+                detail[cohort] = fields(group[cohort], "rows incomplete_cost_rows known_micro_usd navigation nav_replays "
+                                        "replayed replay_success transfer_replays transfer_success "
+                                        "same_event_replays same_event_success")
+        summary[key] = detail
+    return bounded(summary)
+
+
 @server.tool(description="Review the last ten authorized jobs across stages and builds, three per page. Scan coverage may be partial.")
 def dorapo_progress(page: int = 0) -> dict:
     history = request("get_test_diagnostics")

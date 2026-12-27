@@ -122,6 +122,46 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual((info["tiers"], info["reported_tiers"], info["unreviewed_tiers"]), (3, 1, 2))
         self.assertEqual(info["partial_titles"], 1)
 
+    def test_evidence_uses_scope_history_before_worker_filter_and_counts_unsuccessful_costs(self):
+        event = "scan-" + "c"*24
+        keys = []
+
+        def add(action="run", result="success", **detail):
+            job = Job.objects.create(tenant=self.t, actor=self.owner, action=action, active=False, result=result,
+                                     detail=detail, created=timezone.now()+timedelta(seconds=len(keys)))
+            keys.append(str(job.pk))
+
+        add(id=event, victories=2, worker_version="a"*64, usage={
+            "0": dict(calls=1, unpriced=0, micro_usd=1000),
+            "1": dict(calls=1, navigation=1, transfer_replays=2, transfer_success=2, unpriced=0, micro_usd=12000),
+            "2": dict(nav_replays=4)})
+        add(id=event, result="error", victories=0, worker_version="b"*64,
+            usage={"1": dict(calls=1, navigation=1, unpriced=0, micro_usd=3000)})
+        add(id="grass", victories=1, worker_version="b"*64,
+            usage={"1": dict(calls=2, micro_usd=7000, unpriced=1)})
+        add(action="events", scanStage="done", scanPartial=True, worker_version="b"*64)
+        self.grant.job_ids = keys.copy()
+        self.grant.all_stages = self.grant.scan_events = True
+        self.grant.save()
+        add(id=event, victories=90, worker_version="d"*64)
+        full = self.call("get_test_diagnostics", evidence="grant")["evidence"]
+        self.assertEqual(full["worker_count"], 2)
+        special = full["special"]
+        self.assertEqual((special["jobs"], special["successful_jobs"], special["victories"]), (2, 1, 2))
+        self.assertEqual((special["known_micro_usd"], special["setup_micro_usd"], special["usd_per_win"]),
+                         (16000, 1000, .008))
+        self.assertEqual((special["first"]["rows"], special["first"]["transfer_success"]), (1, 2))
+        self.assertEqual((special["later"]["rows"], special["later"]["known_micro_usd"]), (2, 3000))
+        self.assertIsNone(full["ordinary"]["usd_per_win"])
+        self.assertEqual(full["ordinary"]["unpriced"], 1)
+        self.assertEqual((full["scans"]["partial"], full["scans"]["incomplete_cost_jobs"]), (1, 1))
+        latest = self.call("get_test_diagnostics", evidence="latest")["evidence"]
+        self.assertEqual(latest["selected_worker"], "b"*64)
+        self.assertEqual(latest["special"]["later"]["rows"], 1)
+        self.assertNotIn("first", latest["special"])
+        self.assertNotIn(event, str(full))
+        self.call("get_test_diagnostics", evidence="unknown", error=True)
+
     def test_optional_frame_check_is_scoped_and_does_not_return_pixels(self):
         import cv2 as cv
         import numpy as np

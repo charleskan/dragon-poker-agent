@@ -1,4 +1,5 @@
 from base64 import b64encode
+from collections import Counter
 import re
 from uuid import UUID
 
@@ -158,6 +159,72 @@ def _log(job):
     result["routes"] = _counts(data.get("routes"), (
         "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified",
         "local_waits", "wait_success", "public_hits", "new_tiers", *REPLAY_KEYS))
+    return result
+
+
+def _priced(rows):
+    return bool(rows) and all(
+        not row.get("unpriced") and (
+            ("micro_usd" in row and row.get("unpriced") == 0)
+            or (bool(row) and not any(row.get(k) for k in ("calls", "navigation", "outcome", "wait", "micro_usd")))
+        ) for row in rows.values())
+
+
+def _evidence(campaign, scope):
+    history = campaign.filter(action__in=["run", "events"])
+    closed = history.filter(active=False)
+    selected = None
+    if scope == "latest":
+        selected = closed.filter(detail__worker_version__regex="^[0-9a-f]{64}$").order_by(
+            "-created", "-pk").values_list("detail__worker_version", flat=True).first()
+    result = dict(scope=scope, selected_worker=selected, active=history.filter(active=True).count())
+    seen, versions = set(), set()
+    groups, rounds = {}, {}
+    for job in closed.only("created", "updated", "detail", "action", "result", "active").order_by("created", "pk").iterator():
+        log = _log(job)
+        stage = log.get("id") if job.action == "run" else None
+        first = bool(stage and stage not in seen)
+        if stage:
+            seen.add(stage)
+        version = log.get("worker_version")
+        if scope == "latest" and (not selected or version != selected):
+            continue
+        if version:
+            versions.add(version)
+        result.setdefault("since", job.created)
+        result["through"] = job.created
+        category = "scans" if job.action == "events" else (
+            "ordinary" if stage in CATALOGUE else "special" if stage else "unclassified")
+        group = groups.setdefault(category, Counter())
+        rows, total = log.get("usage", {}), log.get("usage_total", {})
+        group.update(jobs=1, successful_jobs=int(job.result == "success"), missing_worker=int(not version),
+                     incomplete_cost_jobs=int(not _priced(rows)), known_micro_usd=total.get("micro_usd", 0),
+                     unpriced=total.get("unpriced", 0), calls=total.get("calls", 0))
+        if job.action == "events":
+            group.update(partial=int(bool(log.get("scanPartial"))), timeouts=int(bool(log.get("scanTimeout"))),
+                         complete=int(job.result == "success" and log.get("scanStage") == "done"
+                                      and log.get("scanPartial") is False))
+            continue
+        group.update(victories=log.get("victories", 0), missing_wins=int("victories" not in log),
+                     setup_micro_usd=rows.get("0", {}).get("micro_usd", 0),
+                     first_stage_ids=int(first), missing_first_round=int(first and not rows.get("1")))
+        for number, row in rows.items():
+            if number == "0" or not row:
+                continue
+            bucket = "first" if first and number == "1" else "later"
+            stats = rounds.setdefault(category, {}).setdefault(bucket, Counter())
+            stats.update(rows=1, incomplete_cost_rows=int(not _priced({number: row})),
+                         known_micro_usd=row.get("micro_usd", 0))
+            stats.update(_counts(row, ("navigation", "nav_replays", "replayed", "replay_success",
+                                       "transfer_replays", "transfer_success", "same_event_replays", "same_event_success")))
+    for category, group in groups.items():
+        record = result[category] = dict(group)
+        if category != "scans":
+            record.update(rounds.get(category, {}))
+            record["usd_per_win"] = (group["known_micro_usd"] / (1e6 * group["victories"])
+                                     if group["victories"] and not group["missing_wins"]
+                                     and not group["incomplete_cost_jobs"] else None)
+    result["worker_count"] = len(versions)
     return result
 
 
@@ -347,16 +414,18 @@ def tools(*, test=False):
 
         @service.get("/diagnostics", operation_id="get_test_diagnostics",
                      description="Read dispatch blockers, active backup, recent granted jobs, Gemini cost and replayable frame IDs.")
-        def diagnostics(request: Request):
+        def diagnostics(request: Request, evidence: str = ""):
             from .master_api import summary
             from .worker_version import worker_version
 
             close_old_connections()
             try:
                 grant = _grant(request)
+                campaign = _grant_jobs(grant)
+                if evidence:
+                    return dict(evidence=_evidence(campaign, evidence))
                 tenant = grant.tenant
                 master = summary()
-                campaign = _grant_jobs(grant)
                 blockers = []
                 if tenant.pool and master["updateRequired"]:
                     blockers.append("master_update_required")
@@ -382,10 +451,7 @@ def tools(*, test=False):
                 for job in campaign.order_by("-created")[:10]:
                     log = _log(job)
                     usage = log.get("usage_total", {})
-                    priced = bool(log.get("usage")) and usage.get("unpriced") == 0 and all(
-                        ("micro_usd" in row and row.get("unpriced") == 0)
-                        or (bool(row) and not any(row.get(k) for k in ("calls", "navigation", "outcome", "wait", "micro_usd")))
-                        for row in log["usage"].values())
+                    priced = _priced(log.get("usage", {}))
                     wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
@@ -542,7 +608,7 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames"} - arguments.keys())
+        expected.difference_update({"rounds", "inspect_frames", "evidence"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -556,6 +622,9 @@ class _DrapoMCP(FastApiMCP):
             elif key == "inspect_frames":
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
+            elif key == "evidence":
+                if value not in ("grant", "latest"):
+                    raise ValueError("Invalid evidence scope")
             elif key == "incident_id":
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid incident ID")

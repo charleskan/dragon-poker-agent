@@ -651,7 +651,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
 
 
 def persist(job, runner, kind, detail, device, profile):
-    if settings.CLOUD and job.action == "run":
+    if settings.CLOUD and job.action in ("run", "events"):
         from .worker_version import worker_version
         version = worker_version()
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
