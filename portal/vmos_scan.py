@@ -162,7 +162,7 @@ def scan(visit):
     last = None
     redirected = False
     retried = set()
-    unverified = set()
+    unverified = {}
     while monotonic() < deadline:
         frame = visit.capture()
         screen = fingerprint(frame.image)
@@ -206,7 +206,7 @@ def scan(visit):
         badge = star_conflict(reports[0], frame.image) if len(reports) == 1 and not conflicts else None
         if badge:
             conflicts.add(badge[0])
-            unverified.add(badge[1])
+            unverified[badge[1]] = screen
         if conflicts:
             progress.count("tier_conflicts", len(conflicts))
             reports = tuple(dict(r, levels=[
@@ -215,7 +215,8 @@ def scan(visit):
             ]) for r in reports)
         changed = reports and progress.merge(screen, reports)
         if unverified:
-            unverified.difference_update((title, tier_name(name)) for title, name in progress.checked_tiers)
+            for title, name in progress.checked_tiers:
+                unverified.pop((title, tier_name(name)), None)
         if changed:
             last = None
             redirected = False
@@ -239,7 +240,7 @@ def scan(visit):
         if decision.choice == "finish":
             if unverified:
                 visit.scan_error = "部分難度的星數尚未核實。"
-            if not conflicts and not unverified:
+            if not conflicts and screen not in unverified.values():
                 progress.cache.finish_screen(screen)
             session.progress()
             progress.finish()
@@ -269,7 +270,7 @@ def scan(visit):
             last = (fingerprint(fresh.image), gesture)
             redirected = False
             session.acknowledge(decision)
-            if not conflicts and not unverified:
+            if not conflicts and screen not in unverified.values():
                 progress.cache.finish_screen(screen)
             progress.feedback = ""
             visit.pause(1)
