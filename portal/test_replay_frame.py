@@ -46,5 +46,5 @@ class TestFrameReplay(TestCase):
         self.assertEqual(result["shared"]["transfer"], dict(
             templates=2, events=2, matched_events=2, page_events=2, labels=2,
             descriptions=2, agrees=True, updated_since_start=1, prefix_events=0, prior_transfer=False,
-            sibling_links=0, sibling_match=False))
+            prior_same_event=False, sibling_links=0, sibling_match=False))
         self.assertNotIn("open-B", str(result))

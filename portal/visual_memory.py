@@ -571,7 +571,7 @@ class Memory:
         self.count("replay_success" if verified else "replayed")
 
     def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None, edge=None, replay=None):
-        if replay and replay[0] in ("entry", "sibling"):
+        if replay and replay[0] in ("entry", "related", "sibling"):
             self.count("transfer_success" if replay[0] == "entry" else "same_event_success")
             return replay
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:

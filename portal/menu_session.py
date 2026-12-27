@@ -641,12 +641,12 @@ class MenuSession:
         from .targets import locate, variation
         import cv2 as cv
 
-        if self.replay and self.replay[0] in ("entry", "sibling"):
+        if self.replay and self.replay[0] in ("entry", "related", "sibling"):
             from .entry import entry_tap
             from .visual_memory import menu_vector
 
             safe = menu_image(normalize(image))
-            step = entry_tap(self.memory.entries, menu_vector(safe), safe)
+            step = entry_tap(self.memory.entries, menu_vector(safe), safe, preferred=self.replay)
             if step and step[-1] == self.replay:
                 return replace(decision, points=step[3])
             self._nav_miss("stale_frame")
@@ -699,7 +699,7 @@ class MenuSession:
             self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
-            if self.replay[0] in ("entry", "sibling"):
+            if self.replay[0] in ("entry", "related", "sibling"):
                 self.memory.count("transfer_replays" if self.replay[0] == "entry" else "same_event_replays")
             if self.phase == "results":
                 self.memory.count("result_replays")

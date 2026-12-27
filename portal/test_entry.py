@@ -111,3 +111,23 @@ class EntryTransfer(TestCase):
         self.assertFalse(route.memory.changes)
         self.assertEqual(route.memory.counts["same_event_success"], 1)
         self.assertNotIn("transfer_success", route.memory.counts)
+
+    def test_old_difficulty_prefix_needs_an_independent_event_and_does_not_replace_its_entrance(self):
+        page, listing = fixture.menu("OPEN"), fixture.menu("LIST")
+        self.demonstrate("A", [(page, replace(self.tap, target="Open")), (listing, replace(self.tap, target="$event")),
+                               (fixture.menu("TIER"), self.tap)])
+        self.assertIsNone(self.route("A", "new").memory.recommend(V08Route.shared_key, page, screen=page))
+        self.teach("B")
+        route = self.route("A", "new")
+        session = route.menu_session
+        with patch("drapo.vision_agent.recover", side_effect=AssertionError):
+            action = fixture.read(route, page)
+            self.assertEqual(session.replay[0], "related")
+            session.acknowledge(session.live_tap(action, page))
+            self.assertTrue(session.opening)
+            target = fixture.read(route, listing, 2)
+            self.assertEqual(session.replay[0], "sibling")
+            session.acknowledge(session.live_tap(target, listing))
+            self.assertFalse(session.opening)
+        self.assertEqual(route.memory.counts["same_event_replays"], 2)
+        self.assertNotIn("transfer_replays", route.memory.counts)

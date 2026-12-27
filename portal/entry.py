@@ -9,7 +9,7 @@ from .targets import binding, common_taps, digest, match_target
 
 
 def entry_examples(rows, tenant, quest, vector_size):
-    paths, frontier = {}, set()
+    paths, frontier, tiers, siblings = {}, set(), set(), []
     event = digest(quest.jp)
     rows = rows.filter(tenant=tenant, scope__startswith="g:", action="tap", knowledge__example__gt="").filter(
         Q(knowledge__target__in=("$event", "$difficulty")) | Q(knowledge__bound="common"))
@@ -20,31 +20,40 @@ def entry_examples(rows, tenant, quest, vector_size):
         if len(vector) != vector_size + 4:
             continue
         source = (*scope, "#" + sha256(vector[:-4]).hexdigest()[:23])
-        if edge.example == event:
-            if row.expires_at != quest.until:
-                continue
-            end = edge.target == "$difficulty" and edge.bound and edge.bound != binding("$difficulty", quest)
-            step = edge.target == "$event" and edge.bound == binding("$event", quest)
-        else:
-            end = edge.target == "$event" and edge.bound
-            step = edge.bound == "common" and edge.target and not edge.target.startswith("$")
-        if end:
+        same = edge.example == event
+        if same and row.expires_at != quest.until:
+            continue
+        if edge.target == "$difficulty" and same and edge.bound and edge.bound != binding("$difficulty", quest):
+            tiers.add(source)
+        if edge.target == "$event" and not same and edge.bound:
             frontier.add(source)
-        elif step and edge.template and row.successor.startswith("#"):
-            paths.setdefault((*scope, row.successor), []).append((source, row))
-    examples = {}
+        if not edge.template or not row.successor.startswith("#"):
+            continue
+        dest = (*scope, row.successor)
+        if same and edge.target == "$event" and edge.bound == binding("$event", quest):
+            siblings.append((source, dest, row))
+        elif edge.bound == "common" and edge.target and not edge.target.startswith("$"):
+            paths.setdefault(dest, []).append((source, row))
+    accepted = []
+    for source, dest, row in siblings:
+        if dest in tiers:
+            frontier.add(source)
+            accepted.append(row)
     while frontier:
         for source, row in paths.pop(frontier.pop(), ()):
-            edge = row.knowledge
-            if edge.target != "$event":
-                frontier.add(source)
-            info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
-                        target=edge.target, offset=edge.offset, bound=edge.bound, example=edge.example)
-            examples[("sibling" if edge.target == "$event" else "entry", row.pk)] = (bytes(row.vector)[:-4], info, row)
+            frontier.add(source)
+            accepted.append(row)
+    examples = {}
+    for row in accepted:
+        edge = row.knowledge
+        info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
+                    target=edge.target, offset=edge.offset, bound=edge.bound, example=edge.example,
+                    same=edge.example == event)
+        examples[("sibling" if edge.target == "$event" else "entry", row.pk)] = (bytes(row.vector)[:-4], info, row)
     return examples
 
 
-def entry_tap(examples, vector, screen):
+def entry_tap(examples, vector, screen, *, preferred=None):
     from .visual_memory import similar
 
     now = timezone.now()
@@ -64,9 +73,15 @@ def entry_tap(examples, vector, screen):
             matches[key] = edge, point
     if not matches:
         return None
-    if all(k[0] == "entry" for k in matches) and len({edge["example"] for edge, _ in matches.values()}) < 2:
-        return None
     points = common_taps(matches.values())
-    if points:
-        best = max((k for k, (_, p) in matches.items() if p in points), key=lambda k: (examples[k][2].verified, k))
-        return "tap", examples[best][2].successor, None, matches[best][1], best
+    if not points:
+        return None
+    kind = "sibling"
+    if all(k[0] == "entry" for k in matches):
+        if len({e["example"] for e, _ in matches.values()}) < 2:
+            return None
+        other = {e["example"] for e, _ in matches.values() if not e["same"]}
+        kind = "entry" if len(other) >= 2 else "related"
+    best = max((k for k, (_, p) in matches.items() if p in points),
+               key=lambda k: ((kind, k[1]) == preferred, examples[k][2].verified, k))
+    return "tap", examples[best][2].successor, None, matches[best][1], (kind, best[1])
