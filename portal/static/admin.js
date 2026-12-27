@@ -998,7 +998,7 @@ function showPool(summary){
 const masterForms=new WeakMap()
 const masterStates={idle:'可更新',queued:'排隊中',running:'更新中',ready:'已啟用',failed:'更新失敗',review:'待核對',cleanup_pending:'待清理舊備份'}
 const masterSteps={drain:'等候現有工作完成',verify:'核對母機及備份',version:'核對遊戲版本',calculate:'估算備份容量',submitting:'提交備份',
-  backup:'建立備份',publish:'驗證並啟用備份',cleanup:'清理更早的備份',done:'完成',source:'核對來源',interrupted:'工作中斷',blocked:'暫時無法更新',
+  backup:'建立備份',publish:'驗證並啟用備份',cleanup:'清理舊備份',done:'完成',source:'核對來源',interrupted:'工作中斷',blocked:'暫時無法更新',
   outdated:'遊戲版本過舊',changed_version:'無法核對備份的遊戲版本'}
 const masterGeneration=n=>n?'第 '+number(n)+' 版':'初始備份'
 const masterGame=(version,code)=>version?`${e(version)}${Number.isSafeInteger(code)?'（'+code+'）':''}`:'未記錄'
@@ -1030,7 +1030,7 @@ function paintMaster(form,summary,remaining){
     <div class="master-meta">
       <span><small>目前備份</small><b>${masterGeneration(m.generation)}</b></span>
       <span><small>Dragon Poker（版本代碼）</small><b>${masterGame(m.gameVersion,m.versionCode)}</b></span>
-      <span><small>保留的上一版</small><b>${previous?masterGeneration(m.previousGeneration):'尚無'}</b>
+      <span><small>待清理的上一版</small><b>${previous?masterGeneration(m.previousGeneration):'尚無'}</b>
         ${previous?`<small>Dragon Poker ${masterGame(m.previousGameVersion,m.previousVersionCode)}</small>`:''}</span>
       <span><small>更新時間</small><b>${m.updated?e(date(m.updated,true)):'尚未更新'}</b></span>
     </div>
@@ -1068,9 +1068,9 @@ function confirmMaster(b){
   }
   const resume=action==='resume',cleanup=m.state==='cleanup_pending'
   const title=cleanup?'繼續清理舊備份':resume?'繼續核對備份':'更新母機備份'
-  const detail=cleanup?'新備份已啟用。系統會保留上一版，只清理更早由 Drapo 管理的備份。':
-    (resume?'系統會繼續核對上一次的備份，不會再建立一份。':'系統會等現有任務完成，從指定母機建立新備份。')+'核對遊戲版本及備份後才會啟用，保留上一版，只清理更早由 Drapo 管理的備份。'
-  const confirm=cleanup?'我已核對目前及保留的備份，確認繼續清理。':
+  const detail=cleanup?'新備份已啟用。系統只保留現役備份，並清理舊的受管備份。':
+    (resume?'系統會繼續核對上一次的備份，不會再建立一份。':'系統會等現有任務完成，從指定母機建立新備份。')+'核對遊戲版本及備份後才會啟用，再刪除舊的受管備份，僅保留現役版本。'
+  const confirm=cleanup?'我已核對現役備份，確認刪除舊的受管備份。':
     '我已在指定母機更新 Dragon Poker。遊戲已清除資料或從未啟動，沒有玩家登入或引繼資料，通知提示已停用。母機已開機且在線。'
   popup(title,`<p>${e(detail)}</p>
     ${cleanup?'':hint('備份期間請勿操作母機。共用機會在下次派發任務時核對版本，需要時才還原及重新引繼。')}

@@ -67,12 +67,15 @@ def check_source():
 
 
 def _unused(template):
+    from .pool import unassigned_order
     require(not Job.objects.filter(active=True).exclude(execution="").exclude(action="credentials").exists())
     now = timezone.now()
     for slot in PoolSlot.objects.exclude(state="retired").filter(template=template):
         if slot.expires and slot.expires <= now:
             continue
         require(not slot.job_id and slot.state != "busy")
+        if unassigned_order(slot):
+            continue
         require(not (slot.receipt.get("submitted") or slot.receipt.get("clone_sent"))
                 or slot.receipt.get("restored"))
     for t in Tenant.objects.filter(provider="vmos", handover__vmos__template=template).only("handover", "provider"):
@@ -221,58 +224,75 @@ class Rotation:
                 _predecessor(old, image.previous)
             _unused(old["template"])
             self.check_version(image, old, game)
-            image.cleanup, image.previous = image.previous, _seal("image", old)
+            retired = _seal("image", old)
+            image.cleanup, image.previous = (image.previous, retired) if image.previous else (retired, {})
             image.current, image.pending = _seal("image", new), {}
             image.update_required, image.blocked_version = False, None
             dispatch._clear_catalogue(dispatch.lock())
             audit(image.actor, "已啟用新母機備份", note=f'{new["generation"]} DP {game[0]} ({game[1]})')
-            if not image.cleanup:
-                _done(image)
-        if image.cleanup:
-            self.clean()
+        self.clean()
 
     def clean(self):
-        with self.change("cleanup") as image:
-            current = _check("image", image.current)
-            previous = _predecessor(current, image.previous)
-            require(not image.pending)
-            legacy = image.cleanup == {"legacy": True}
-            if not legacy:
-                retired = _predecessor(previous, image.cleanup)
-                require(retired["template"] != current["template"])
-                _unused(retired["template"])
+        while True:
+            with self.change("cleanup") as image:
+                current = _check("image", image.current)
+                previous = _predecessor(current, image.previous) if image.previous else None
+                require(not image.pending)
+                legacy = image.cleanup == {"legacy": True}
+                if legacy:
+                    require(previous)
+                else:
+                    retired = _predecessor(previous or current, image.cleanup)
+                    require(retired["template"] != current["template"])
+                    _unused(retired["template"])
+            if legacy:
+                self.reconcile_legacy(current, previous)
+                return
+            self.retire(current, previous, retired)
+            if not previous:
+                return
+
+    def reconcile_legacy(self, current, previous):
         active = _available(self.client, current)
         inventory = self.provider.available()
         require(active in inventory)
-        if legacy:
-            missing = not any(fingerprint(key) == previous["template"] for key in inventory)
-            if not missing:
-                _available(self.client, previous)
-            with self.change("cleanup") as image:
-                if missing:
-                    image.previous = {}
-                _done(image)
-            return
-        retained = _available(self.client, previous)
-        require(retained in inventory)
+        missing = not any(fingerprint(key) == previous["template"] for key in inventory)
+        if not missing:
+            _available(self.client, previous)
+        with self.change("cleanup") as image:
+            if missing:
+                image.previous = {}
+            _done(image)
+
+    def retire(self, current, previous, retired):
+        def check_receipt(image):
+            require(_current(image.current) == current and not image.pending
+                    and (_check("image", image.previous) if image.previous else None) == previous
+                    and _check("image", image.cleanup) == retired)
+
+        def protected():
+            return {_available(self.client, item) for item in (current, previous) if item}
+
+        keep = protected()
+        inventory = self.provider.available()
+        require(keep.issubset(inventory))
         if any(fingerprint(key) == retired["template"] for key in inventory):
             target = _available(self.client, retired)
-            require(target in inventory and active == _available(self.client, current)
-                    and retained == _available(self.client, previous))
+            require(target in inventory and target not in keep and keep == protected())
             with self.change("cleanup") as image:
-                require(_current(image.current) == current and _check("image", image.previous) == previous
-                        and _check("image", image.cleanup) == retired and not image.pending)
+                check_receipt(image)
                 _unused(retired["template"])
             self.provider.delete(target)
             inventory = self.provider.available()
-        require(active in inventory and retained in inventory
+        require(keep.issubset(inventory) and keep == protected()
                 and all(fingerprint(key) != retired["template"] for key in inventory))
-        require(active == _available(self.client, current) and retained == _available(self.client, previous))
-        with self.change("done") as image:
-            require(_current(image.current) == current and _check("image", image.previous) == previous
-                    and _check("image", image.cleanup) == retired and not image.pending)
-            _done(image)
-            audit(image.actor, "已保留上一版並清理更早的母機備份", note=str(current["generation"]))
+        with self.change("cleanup" if previous else "done") as image:
+            check_receipt(image)
+            if previous:
+                image.cleanup, image.previous = image.previous, {}
+            else:
+                _done(image)
+            audit(image.actor, "已清理舊母機備份", note=str(retired["generation"]))
 
 
 def run(execution, stop):

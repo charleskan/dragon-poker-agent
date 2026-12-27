@@ -99,7 +99,7 @@ class MasterRotationTests(TestCase):
         self.assertEqual((active["generation"], active.get("name"), active["template"]),
                          (generation, name if generation else None, fingerprint(backup_id)))
 
-    def test_seed_and_successful_rotation_keep_one_previous_backup(self):
+    def test_seed_and_successful_rotation_keep_only_active_backup(self):
         self.assert_active(0, MASTER, "seed-id")
         self.rotate()
         self.assertEqual(self.image.state, "ready")
@@ -113,20 +113,24 @@ class MasterRotationTests(TestCase):
         self.assert_active(1, name, "rotated-id")
         self.assertEqual(self.game.call_count, 3)
         self.assertEqual((self.image.current["game_version"], self.image.current["version_code"]), GAME)
-        self.assertEqual(master._check("image", self.image.previous), master._current({}))
-        self.delete.assert_not_called()
-        self.assertEqual(self.remote, {name: "rotated-id", "unrelated": "other-id", MASTER: "seed-id"})
-        self.assertFalse(self.image.pending or self.image.cleanup)
+        self.assertFalse(self.image.previous or self.image.pending or self.image.cleanup)
+        self.delete.assert_called_once_with("seed-id")
+        self.assertEqual(self.remote, {name: "rotated-id", "unrelated": "other-id"})
         self.publish_again()
         self.assert_active(2, self.batch[1], "second-id")
-        self.delete.assert_called_once_with("seed-id")
-        self.assertEqual(self.published_at_delete, [fingerprint("second-id")])
-        self.assertEqual(self.image.previous["version_code"], GAME[1])
         self.publish_again(("7.25.0", 323), "third-id")
         self.assert_active(3, self.batch[1], "third-id")
-        self.assertEqual(self.delete.call_args_list, [call("seed-id"), call("rotated-id")])
-        self.assertEqual(set(self.remote.values()), {"second-id", "third-id", "other-id"})
-        self.assertFalse(self.image.pending or self.image.cleanup)
+        self.assertEqual(self.delete.call_args_list, [call("seed-id"), call("rotated-id"), call("second-id")])
+        self.assertEqual(self.published_at_delete, list(map(fingerprint, ["rotated-id", "second-id", "third-id"])))
+        self.assertEqual(set(self.remote.values()), {"third-id", "other-id"})
+        self.assertFalse(self.image.pending or self.image.cleanup or self.image.previous)
+
+    def existing_pair(self):
+        self.rotate()
+        self.remote[MASTER] = "seed-id"
+        self.image.previous = master._seal("image", master._current({}))
+        self.image.save()
+        self.delete.reset_mock()
 
     def test_source_probe_is_read_only(self):
         with patch("builtins.print"):
@@ -147,12 +151,12 @@ class MasterRotationTests(TestCase):
         self.assertEqual((self.image.state, self.image.step), ("failed", "outdated"))
         self.assertTrue(self.image.update_required)
         self.assertEqual(self.image.blocked_version, GAME[1])
-        self.assertEqual(self.image.previous["generation"], 0)
+        self.assertFalse(self.image.previous)
         self.calculate.assert_called_once()
         self.create.assert_called_once()
-        self.delete.assert_not_called()
+        self.delete.assert_called_once_with("seed-id")
 
-    def test_only_verified_newer_image_reopens_gate_and_retains_prior_release(self):
+    def test_only_verified_newer_image_reopens_gate_and_retires_prior_release(self):
         self.rotate()
         prior = self.image.current
         self.image.update_required, self.image.blocked_version = True, GAME[1]
@@ -161,13 +165,14 @@ class MasterRotationTests(TestCase):
         self.assertEqual((self.image.state, self.image.step), ("review", "backup"))
         self.assertTrue(self.image.update_required)
         self.assertEqual(self.image.current, prior)
-        self.assertEqual(self.image.previous["generation"], 0)
+        self.assertFalse(self.image.previous)
         self.verify.side_effect = self.complete
         self.resume()
         self.assertEqual(self.image.state, "ready")
         self.assertFalse(self.image.update_required)
         self.assertIsNone(self.image.blocked_version)
-        self.assertEqual(self.image.previous, prior)
+        self.assertFalse(self.image.previous)
+        self.assertNotIn("rotated-id", self.remote.values())
         self.assertEqual(self.image.current["version_code"], 322)
 
     def test_gate_rechecked_atomically_if_blocked_build_changes_during_verification(self):
@@ -223,7 +228,7 @@ class MasterRotationTests(TestCase):
 
     def test_legacy_cleanup_preserves_previous_or_reconciles_lost_ack(self):
         migrate = import_module("portal.migrations.0013_master_ota").preserve_legacy_cleanup
-        self.rotate()
+        self.existing_pair()
         previous = master._seal("image", dict(master._current({}), name=MASTER))
         current = master._current(self.image.current)
         del current["game_version"], current["version_code"]
@@ -283,7 +288,7 @@ class MasterRotationTests(TestCase):
         self.create.assert_called_once()
         self.assertEqual(self.verify.call_args_list, [call(*self.batch, self.stop)] * 2)
         self.assert_active(1, self.batch[1], "rotated-id")
-        self.delete.assert_not_called()
+        self.delete.assert_called_once_with("seed-id")
 
     def test_stop_during_create_preserves_receipt_for_verify_only_retry(self):
         def stop_after_submit(pad, name):
@@ -341,9 +346,46 @@ class MasterRotationTests(TestCase):
         self.delete.assert_not_called()
         self.assert_active(0, MASTER, "seed-id")
 
-    def test_cleanup_retry_does_not_rotate_or_delete_the_active_backup(self):
-        self.delete.side_effect = InventoryError("delete unavailable")
+    def test_missing_new_image_blocks_old_backup_deletion_until_reverified(self):
+        self.delete.side_effect = InventoryError("temporarily unavailable")
         self.rotate()
+        self.assertEqual(self.image.state, "cleanup_pending")
+        name = self.batch[1]
+        active = self.remote.pop(name)
+        self.delete.side_effect = self.drop
+        self.resume()
+        self.assertEqual(self.image.state, "cleanup_pending")
+        self.assertEqual(self.remote[MASTER], "seed-id")
+        self.delete.assert_called_once_with("seed-id")
+        self.remote[name] = active
+        self.resume()
+        self.assertEqual(self.image.state, "ready")
+        self.assertEqual(self.remote, {name: active, "unrelated": "other-id"})
+        self.create.assert_called_once()
+
+    def test_second_cleanup_retry_does_not_repeat_first_deletion(self):
+        self.existing_pair()
+
+        def drop_first(key):
+            if key == "rotated-id":
+                raise InventoryError("temporarily unavailable")
+            self.drop(key)
+
+        self.delete.side_effect = drop_first
+        self.publish_again()
+        self.assertEqual(self.image.state, "cleanup_pending")
+        self.assertFalse(self.image.previous)
+        self.assertEqual(self.image.cleanup["template"], fingerprint("rotated-id"))
+        self.assertNotIn("seed-id", self.remote.values())
+        self.delete.side_effect = self.drop
+        self.resume()
+        self.assertEqual(self.image.state, "ready")
+        self.assertEqual(self.delete.call_args_list, [call("seed-id"), call("rotated-id"), call("rotated-id")])
+        self.assertEqual(set(self.remote.values()), {"second-id", "other-id"})
+
+    def test_cleanup_retry_does_not_rotate_or_delete_the_active_backup(self):
+        self.existing_pair()
+        self.delete.side_effect = InventoryError("delete unavailable")
         self.publish_again()
         self.assertEqual(self.image.state, "cleanup_pending")
         self.assert_active(2, self.batch[1], "second-id")
@@ -353,24 +395,25 @@ class MasterRotationTests(TestCase):
         self.resume()
         self.assertEqual(self.image.state, "ready")
         self.assertEqual(self.create.call_count, 2)
-        self.assertEqual(self.delete.call_args_list, [call("seed-id")] * 2)
+        self.assertEqual(self.delete.call_args_list, [call("seed-id")] * 2 + [call("rotated-id")])
         self.assertNotIn("seed-id", self.remote.values())
         self.assertEqual(self.remote["unrelated"], "other-id")
         self.assert_active(2, self.batch[1], "second-id")
-        self.assertIn("rotated-id", self.remote.values())
+        self.assertNotIn("rotated-id", self.remote.values())
 
     def test_lost_delete_ack_is_reconciled_without_repeating_delete(self):
         def lost_ack(backup_id):
             self.drop(backup_id)
             raise InventoryError("response lost")
 
+        self.existing_pair()
         self.delete.side_effect = lost_ack
-        self.rotate()
         self.publish_again()
         self.assertEqual(self.image.state, "cleanup_pending")
+        self.delete.side_effect = self.drop
         self.resume()
         self.assertEqual(self.image.state, "ready")
-        self.delete.assert_called_once_with("seed-id")
+        self.assertEqual(self.delete.call_args_list, [call("seed-id"), call("rotated-id")])
         self.assertEqual(self.create.call_count, 2)
         self.assert_active(2, self.batch[1], "second-id")
 
@@ -383,8 +426,8 @@ class MasterRotationTests(TestCase):
             master.active_image()
 
     def test_tampered_cleanup_target_cannot_delete_an_unrelated_backup(self):
+        self.existing_pair()
         self.delete.side_effect = InventoryError("temporary failure")
-        self.rotate()
         self.publish_again()
         self.assertEqual(self.image.state, "cleanup_pending")
         self.image.cleanup.update(name="unrelated", template=fingerprint("other-id"))
