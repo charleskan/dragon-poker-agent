@@ -48,6 +48,7 @@ _SINGLE_CALL = "Call exactly one offered tool. "
 _SAFE = _COMMON + "Never enter data, change accounts, grant consent, pay, spend resources, leave the game or start a battle. "
 _SYSTEM = _SAFE + _SINGLE_CALL
 _EVENTS = _SAFE + (
+    "Never claim rewards or exchange points while scanning. "
     "Call record_event once per visible event needing updates, batching all reports in this response. "
     "Then optionally call at most one other tool (gesture, wait, screenshot, finish or stop). "
     "With no reports, call exactly one other tool. "

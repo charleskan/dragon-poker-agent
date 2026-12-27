@@ -9,6 +9,7 @@ _GOAL = (
     "Report each new or rechecked visible title once, then add further levels under the same title. "
     "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "
     "Save partial rows with null for unread times or costs and unknown for unclear access. "
+    "If a page is only for rewards or exchange with no dungeon entrance, leave it and skip revisiting it. "
     "Do not revisit for missing metadata. Skip duplicates. If stuck, change approach. Return home and finish after exploring."
 )
 

@@ -586,6 +586,11 @@ class MenuSession:
         if self._needs_proof():
             frames = (self.before, frames[-1])
         goal = self.goal
+        if self.phase == "events" and self.catalogue_screen:
+            moves = sorted((action, points) for action, points in self.catalogue_moves.get(self.catalogue_screen, ())
+                           if action in ("tap", "swipe") and points)
+            if moves:
+                goal += f" Already tried here: {moves[:4]}. Prefer unexplored paths. Backtracking is allowed."
         if self.before and self.pending and self._unchanged(frames[-1].image, self.catalogue_screen):
             goal += " The previous gesture left the screen unchanged."
         if self.retry:

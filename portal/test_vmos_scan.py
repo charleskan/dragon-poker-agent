@@ -268,6 +268,8 @@ class AgentScan(TestCase):
         self.agent.side_effect = [tap, tap, tool("back"), tool("finish")]
         scan(self.visit)
         self.assertIn("different route", self.agent.call_args_list[2].kwargs["goal"])
+        self.assertNotIn("Already tried here", self.agent.call_args_list[0].kwargs["goal"])
+        self.assertIn("Already tried here", self.agent.call_args_list[2].kwargs["goal"])
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["tap", "back"])
 
     def test_stalled_gesture_preserves_partial_results(self):
