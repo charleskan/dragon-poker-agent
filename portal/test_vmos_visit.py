@@ -31,6 +31,18 @@ FINISH = RecoveryDecision("finish", None, None, None)
 
 
 class VisitTests(TestCase):
+    async def test_event_exploration_uses_long_visit_budget_within_the_lease(self):
+        for events, enrol, remaining, expected in [(True, None, 3000, 2200), (False, None, 3000, 820),
+                                                    (True, None, 400, 400), (False, Mock(), 3000, 2200)]:
+            visit = VmosVisit(Mock(), Mock(), events_only=events, enrol=enrol)
+            stop = Event()
+            with patch("portal.vmos_visit.time.monotonic", return_value=100), patch("portal.vmos_visit.asyncio.to_thread"):
+                await visit(Mock(), SimpleNamespace(vmos_until=100+remaining), stop)
+                self.assertEqual(visit.guard.seconds, expected)
+                self.assertEqual(visit.navigation_deadline, 100+expected)
+                stop.set()
+                self.assertTrue(visit.guard.is_set())
+
     def setUp(self):
         self.v = v = VmosVisit(None, Mock())
         tenant = SimpleNamespace(pool={"bound": False, "saved": True})

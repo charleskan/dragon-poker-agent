@@ -19,7 +19,7 @@ _GOAL = (
 
 def scan_goal(catalogue, seen, feedback, previous_title):
     counts = Counter(title for title, _ in catalogue)
-    observed = bool(previous_title)
+    observed = bool(seen)
     if not previous_title and len(counts) == 1:
         previous_title = next(iter(counts))
     progress = {}
@@ -42,8 +42,8 @@ def scan_goal(catalogue, seen, feedback, previous_title):
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
     if observed:
-        parts.append("This scan has collected records, possibly cached. Reported titles may have unread tiers. "
-                     "Check new entries and unread pages. Once the Special list is exhausted with no remaining "
+        parts.append("Resume saved exploration, possibly cached. Reported titles may have unread tiers. "
+                     "Prioritize new entries and unread pages. Once the Special list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:

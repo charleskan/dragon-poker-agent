@@ -38,14 +38,16 @@ class ScanContextTests(TestCase):
         self.assertNotIn("old", goal)
         self.assertNotIn("other", goal)
 
-    def test_inherited_single_title_does_not_imply_this_scan_has_explored(self):
+    def test_resuming_saved_exploration_is_distinct_from_only_having_a_prior_catalogue(self):
         key = ("天空", None)
         catalogue = {key: {"初": {}}}
         seen = {key: {"初"}}
-        initial = scan_goal(catalogue, seen, "", "")
+        initial = scan_goal(catalogue, {}, "", "")
         self.assertIn("earlier scans", initial)
         self.assertNotIn("instead of restarting", initial)
-        resumed = scan_goal(catalogue, seen, "", "天空")
+        resumed = scan_goal(catalogue, seen, "", "")
+        self.assertIn("Resume saved exploration", resumed)
+        self.assertNotIn("earlier scans. Inspect", resumed)
         self.assertIn("instead of restarting", resumed)
         self.assertIn("unread pages", resumed)
         self.assertIn("possibly cached", resumed)

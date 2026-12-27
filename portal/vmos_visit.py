@@ -55,7 +55,7 @@ class VmosVisit(CloudVisit):
         self.menu_session = MenuSession(clock=lambda: time.monotonic())
 
     async def __call__(self, phone, args, stop):
-        budget = min(2200 if self.enrol is not None else 820, args.vmos_until - time.monotonic())
+        budget = min(2200 if self.enrol is not None or self.events_only else 820, args.vmos_until - time.monotonic())
         self.guard = SessionGuard(stop, budget)
         self.cancel, self.phone, self.args = stop, phone, args
         self.sequence = None
