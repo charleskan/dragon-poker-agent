@@ -5,6 +5,7 @@ import numpy as np
 from .jev_menu import menu_image
 from .models import Tenant
 from .scan_cache import ScanCache, fingerprint
+from .scan_stars import star_rows
 from .views import _detail
 
 
@@ -20,6 +21,10 @@ class CatalogueCache(TestCase):
     def save(self):
         self.a.activities = dict(build="12", **self.cache.snapshot(complete=True))
         self.a.save()
+
+    def test_scan_badges_ignore_other_resolutions_and_featureless_frames(self):
+        self.assertEqual(star_rows(np.zeros((128, 128, 3), np.uint8)), [])
+        self.assertEqual(star_rows(np.full((1200, 540, 3), 150, np.uint8)), [])
 
     def test_masked_hud_resolution_noise_and_small_label(self):
         image = np.full((1200, 540, 3), 128, np.uint8)

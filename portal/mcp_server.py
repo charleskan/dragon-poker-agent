@@ -242,7 +242,7 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
-def _history(jobs, *, inspect_frames=False):
+def _history(jobs, *, inspect_frames=False, scan=False):
     rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
     inspected = {}
@@ -260,6 +260,9 @@ def _history(jobs, *, inspect_frames=False):
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
                 inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
+                if scan:
+                    from .scan_stars import star_rows
+                    inspected[pk]["star_rows"] = star_rows(frame)
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
@@ -605,7 +608,7 @@ def tools(*, test=False):
             job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
-            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames)}
+            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events")}
         finally:
             close_old_connections()
 

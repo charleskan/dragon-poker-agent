@@ -1,0 +1,51 @@
+import cv2 as cv
+import numpy as np
+
+
+def _star(radius):
+    mask = np.zeros((23, 23), np.uint8)
+    angles = np.arange(10) * np.pi / 5
+    radii = np.tile([radius, radius * .41], 5)
+    points = 11 + radii[:, None] * np.column_stack((np.sin(angles), -np.cos(angles)))
+    return cv.fillPoly(mask, [np.rint(points).astype(np.int32)], 255)
+
+
+_SHAPES = tuple(_star(size) for size in (8, 10, 11))
+
+
+def _color(crop):
+    b, g, r = np.median(crop.reshape(-1, 3), axis=0)
+    if max(b, g, r) < 120:
+        return "?"
+    if r - b > 50 and g - b > 35:
+        return "金"
+    if max(b, g, r) - min(b, g, r) < 55:
+        return "銀"
+    if r - max(g, b) > 50:
+        return "赤"
+    if g - max(r, b) > 50:
+        return "緑"
+    return "?"
+
+
+def star_rows(frame):
+    if frame.shape[:2] != (1200, 540):
+        return []
+    body = frame[142:1098]
+    gray = cv.cvtColor(body, cv.COLOR_BGR2GRAY)
+    scores = np.maximum.reduce([cv.matchTemplate(gray, star, cv.TM_CCOEFF_NORMED) for star in _SHAPES])
+    peaks = (scores >= .38) & (scores == cv.dilate(scores, np.ones((11, 11), np.uint8)))
+    ys, xs = np.nonzero(peaks)
+    rows = []
+    first = 0
+    while first < len(ys):
+        end = np.searchsorted(ys, ys[first] + 3)
+        group = first + np.argsort(xs[first:end])
+        first = end
+        gaps = np.diff(xs[group])
+        for line in np.split(group, np.flatnonzero((gaps < 15) | (gaps > 25)) + 1):
+            if len(line) < 3 or np.ptp(np.diff(xs[line])) > 3:
+                continue
+            colors = "".join(_color(body[y+9:y+14, x+8:x+15]) for x, y in zip(xs[line], ys[line]))
+            rows.append([colors, round(float(scores[ys[line], xs[line]].min()), 2)])
+    return rows
