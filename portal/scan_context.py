@@ -16,6 +16,7 @@ _GOAL = (
     "Use the complete written tier name alone when it identifies the row. "
     "Include identifying badges printed beside the name, such as weekday restrictions. Never guess from today's date. "
     "Only for repeated labels without distinct written ranks, append visible star counts and colors. "
+    "For star icons write each color followed by ★ and its count in screen order without spaces. "
     "Never infer a tier from STP. "
     "Keep the full banner title including category across pages of the same event. "
     "Reuse a known title only when the banner matches, never from matching tiers or costs alone. "
@@ -59,7 +60,9 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
             parts.append("All listed entrances checked this visit. Look for new entries further down the list or return home if at the end.")
         parts.append("Already listed this visit: " + json.dumps(sorted(listed), ensure_ascii=False))
     else:
-        parts.append("No titles listed this visit. Batch all visible dungeon titles with your next gesture from the list.")
+        parts.append("No titles listed this visit. On the dungeon list, report all visible dungeon banners and "
+                     "in the same response open one clearly accessible entrance to inspect its tiers. "
+                     "Never select a difficulty or depart. If no entrance is clear, keep exploring safely.")
     if checked:
         parts.append("Tiers read this visit: " + json.dumps(sorted(checked), ensure_ascii=False))
     if observed:
@@ -70,7 +73,7 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:
-        parts.append("All records so far are from earlier scans. Inspect the special dungeon list for new entries before finishing.")
+        parts.append("All records so far are from earlier scans. Check current tiers even for familiar banners.")
     if prior:
         parts.append("For " + json.dumps(previous_title, ensure_ascii=False) +
                      " reuse these names only for visibly identical tiers. Report only visible rows and read "
