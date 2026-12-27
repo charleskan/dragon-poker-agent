@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -42,14 +43,22 @@ def fields(data, keys):
              isinstance(data[k], str) and len(data[k]) <= 80)}
 
 
-def bounded(data):
-    if len(json.dumps(data, ensure_ascii=False).encode()) > 4096:
-        return {"error": "summary_too_large"}
+def bounded(data, optional=()):
+    removable = iter(optional)
+    while len(json.dumps(data, ensure_ascii=False).encode()) > 4096:
+        key = next((k for k in removable if k in data), None)
+        if key is None:
+            return {"error": "summary_too_large"}
+        data.pop(key)
+        data["details_truncated"] = True
     return data
 
 
 def job(data):
-    return fields(data, "error status job_id id action active result phase count done victories worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
+    summary = fields(data, "error status job_id action active result phase count done victories worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
+    if data.get("action") == "run":
+        summary.update(fields(data, "id"))
+    return summary
 
 
 @server.tool(description="Dorapo live status, grant, build, blockers, recent jobs and costs. last_stamina is a dated observation and can predate battle costs. Start here.")
@@ -157,15 +166,18 @@ def dorapo_stop(job_id: UUID) -> dict:
     return job(request("stop_test_run", job_id=str(job_id)))
 
 
-@server.tool(description="Inspect a real Dorapo run. Only counters, current progress, and retained frame IDs are returned.")
+@server.tool(description="Inspect a real job. Totals cover the job. Optional Gemini action and miss IDs, badge groups and battle signals cover retained frames only.")
 def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
-    usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait public_hits new_tiers nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
-    usage.update(fields(data.get("usage_total", {}), DEFER_KEYS))
-    usage.update({k: v for k, v in fields(data.get("usage_total", {}),
-                  "nav_miss_similar_page nav_miss_unchanged nav_miss_loop nav_miss_repeat_pending").items() if v})
+    totals = data.get("usage_total", {})
+    usage = fields(totals, "micro_usd unpriced input_tokens navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait nav_replays replayed replay_success")
+    misses = ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "stale_frame", "no_progress",
+              "wait_expired", "similar_page", "unchanged", "loop", "repeat_pending")
+    usage.update({k: v for k, v in fields(totals, " ".join("nav_miss_" + s for s in misses)).items() if v})
+    if data.get("action") == "run":
+        usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions " + DEFER_KEYS))
     if data.get("action") == "events":
-        usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
+        usage.update(fields(totals, "public_hits new_tiers cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
         usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
               and row.get("has_image") and type(row.get("incident_id")) is int]
@@ -181,18 +193,40 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
             counts.update({k: v for k, v in fields(row, DEFER_KEYS).items() if v})
-            misses = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
-            if misses:
-                counts["nav_misses"] = misses
+            missed = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
+            if missed:
+                counts["nav_misses"] = missed
             rounds["setup" if number == "0" else number] = dict(micro_usd=cost, **counts)
     result = dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4])
     if inspect_frames:
-        rows = [row for row in data.get("incidents", []) if type(row.get("black_playfield")) is bool]
+        rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
         result["inspected_frames"] = len(rows)
-        result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"] and type(r.get("incident_id")) is int]
-        result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
-                                       if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
-    return bounded(result)
+        calls, reasons, badges = {}, {}, {}
+        for row in reversed(rows):
+            index = row["incident_id"]
+            for decision in row.get("decisions", []):
+                if not decision.get("called") or decision.get("model") != "google/gemini-4-neon":
+                    continue
+                action, miss = decision.get("action"), decision.get("memory_miss")
+                if action in ("tap", "swipe", "back", "wait", "stop", "finish", "record_event", "screenshot", "victory"):
+                    calls.setdefault(action, []).append(index)
+                if miss in misses:
+                    reasons.setdefault(miss, []).append(index)
+            stars = row.get("star_rows")
+            if (stars and isinstance(stars, list) and
+                    all(isinstance(s, str) and re.fullmatch(r"(?:[金銀]★[0-9]+)+", s) for s in stars)):
+                badges[str(index)] = stars
+        if calls:
+            result["retained_calls"] = calls
+        if reasons:
+            result["retained_misses"] = reasons
+        if badges:
+            result["retained_star_rows"] = badges
+        if data.get("action") == "run":
+            result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"]]
+            result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
+                                           if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
+    return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds"))
 
 
 @server.tool(description="Read-only comparison of a paused job's retained home JPEG with the current reference. Cannot verify identity.")
