@@ -71,6 +71,17 @@ class V08Navigation(SimpleTestCase):
         visit.pause = self.pause
         return visit
 
+    def test_home_mismatch_requires_two_new_matching_frames_without_tapping(self):
+        with patch("portal.vmos_visit.seen", side_effect=lambda image, cue: cue == "home"):
+            visit = self.visit(screen(), screen(role=2), screen(), screen())
+            visit.home_pair()
+            self.assertEqual(visit.phone.seq, 4)
+            self.assertFalse(visit.phone.actions)
+            visit = self.visit(screen(role=2), screen(), screen(), screen(role=2))
+            with self.assertRaises(UnsafeMenu):
+                visit.home_pair()
+            self.assertFalse(visit.phone.actions)
+
     def test_one_home_observation_completes_login_without_checking_special(self):
         visit = self.visit(screen())
         self.read.return_value = decision("home")

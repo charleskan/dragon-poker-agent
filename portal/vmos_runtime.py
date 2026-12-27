@@ -362,7 +362,7 @@ class Rental:
                     and self.lease.get("batch") and self.lease.get("clone_sent")
                     and not self.lease.get("imported") and self.t.device not in self.client.imports)
             self.client.resolve(self.t.device, self.lease)
-            if self.runner.action == "link":
+            if self.runner.action == "link" or not self.lease.get("verified"):
                 batch = self.client.post("queryBackupBatch", batchId=self.lease["batch"])
                 item, = batch["items"]
                 require(batch["taskStatus"] == 2 and not batch.get("failCount")
@@ -537,7 +537,11 @@ class VMOS:
             from .vmos_visit import VmosVisit
             from drapo.stream import SessionGuard
             if not rental.lease.get("verified"):
-                require(runner.vmos_transfer and rental.just_restored and args.identity)
+                recheck = (runner.action == "events" and getattr(runner, "same_slot", None)
+                           and not runner.vmos_transfer and not runner.vmos_download
+                           and rental.lease.get("transfer_sent") is True
+                           and rental.lease.get("transfer_confirmed") is True)
+                require(args.identity and (recheck or runner.vmos_transfer and rental.just_restored))
                 visit = VmosVisit(args.identity, runner.update, character=self.t.character)
                 visit.runner, visit.rental = runner, rental
                 visit.phone, visit.args, visit.cancel = phone, args, stop

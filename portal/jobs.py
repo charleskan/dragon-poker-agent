@@ -861,14 +861,14 @@ def start_test_run(user, tid, stage_id, count, nonce, grant):
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant)
 
 
-def start_test_operation(grant, action, nonce):
+def start_test_operation(grant, action, nonce, previous=None):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action=action, nonce=nonce, confirmed=True)
-    return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant)
+    return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous)
 
 
-def _launch(request, tid, *, grant=None):
+def _launch(request, tid, *, grant=None, recheck=None):
     data = request.data
     action = data.get("action")
     if action not in ("refresh", "sync", "run", "preview", "link", "events"):
@@ -977,6 +977,11 @@ def _launch(request, tid, *, grant=None):
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
             recovery = None
+            if recheck:
+                from .pool import scan_retry_slot
+                if not automatic_pool or action != "events" or not pooled:
+                    raise Problem("未授權接續掃描。", 403)
+                recovery = scan_retry_slot(t, request.user, recheck)
             if "recover" in data:
                 from .pool import retry_slot, update
                 if (not pooled or data["recover"] is not True or action not in ("sync", "run")
@@ -1073,6 +1078,7 @@ def _launch(request, tid, *, grant=None):
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
+                             **({"recheckScan": str(recheck)} if recheck else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},

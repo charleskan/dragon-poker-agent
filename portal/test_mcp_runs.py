@@ -49,7 +49,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
+        self.assertEqual(names, {"retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
@@ -165,6 +165,7 @@ class TestRunTransport(TransactionTestCase):
         nonce = str(uuid4())
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
         self.t.save()
+        self.call("retry_test_scan", error=True, job_id=str(uuid4()), nonce=nonce)
         self.call("scan_test_events", error=True, nonce=nonce)
         self.grant.scan_events = self.grant.all_stages = True
         self.grant.stage_ids = []

@@ -89,6 +89,11 @@ def dorapo_scan(nonce: UUID) -> dict:
     return dict(job(request("scan_test_events", nonce=str(nonce))), nonce=str(nonce))
 
 
+@server.tool(description="Retry a confirmed transfer on the original paused scan device. No rental, restore or transfer.")
+def dorapo_retry_scan(job_id: UUID, nonce: UUID) -> dict:
+    return dict(job(request("retry_test_scan", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
+
+
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_sync(nonce: UUID) -> dict:
     return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))

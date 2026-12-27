@@ -674,6 +674,40 @@ class PoolTest(TestCase):
         self.assertEqual(launch().pk, task.pk)
         self.assertEqual([s for s, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"] * 2)
 
+    def test_scan_recheck_only_uses_confirmed_original_device(self):
+        from .models import MCPTestGrant
+        self.link(self.t)
+        self.u.is_superuser = True
+        self.u.save()
+        PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))
+        grant = MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
+            pool_grant=self.t.pool["grant"], scan_events=True, stage_ids=["grass"], rounds=1)
+        task = jobs.start_test_operation(grant, "events", uuid4())
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        self.cloud.created = pad("replacement")
+        job, rental = self.claim()
+        rental.prepare()
+        rental.update(transfer_sent=True, event="向日版遊戲送出一次 VMOS 引繼")
+        rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        detail = dict(job.detail, phase="off", result="incomplete", done=0)
+        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+        self.t.refresh_from_db()
+        self.t.pool["paused"] = False
+        self.t.save()
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "events", uuid4(), uuid4())
+        retry = jobs.start_test_operation(grant, "events", uuid4(), task.pk)
+        grant.job_ids.append(str(retry.pk))
+        grant.save()
+        again, original = self.claim()
+        self.assertEqual(again.pk, retry.pk)
+        self.assertFalse(again.options["rentVmos"] or again.options["vmosTransfer"])
+        original.runner.same_slot = again.options["sameSlot"]
+        original.prepare()
+        self.assertEqual(original.t.device, rental.t.device)
+        self.assertEqual(len(self.cloud.submissions), 4)
+
     def test_mcp_dispatch_checks_current_owner_consent_even_on_existing_phone(self):
         self.link(self.t)
         grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"],

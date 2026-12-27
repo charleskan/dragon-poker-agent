@@ -29,7 +29,7 @@ from .screen_api import _has_image
 from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
+TEST_TOOLS = ("retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
               "replay_test_frame", "get_test_diagnostics")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
@@ -216,7 +216,7 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _start(grant, stage_id, nonce, action="run"):
+def _start(grant, stage_id, nonce, action="run", previous=None):
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     history = _grant_jobs(grant)
@@ -240,7 +240,7 @@ def _start(grant, stage_id, nonce, action="run"):
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, grant.rounds, nonce, grant)
     else:
-        job = jobs.start_test_operation(grant, action, nonce)
+        job = jobs.start_test_operation(grant, action, nonce, previous)
     grant.job_ids.append(str(job.pk))
     grant.save(update_fields=["job_ids"])
     return job
@@ -374,6 +374,10 @@ def tools(*, test=False):
                 return replay_frame(job, quest, raw)
             finally:
                 close_old_connections()
+
+        @service.post("/events/{job_id}/retry/{nonce}", operation_id="retry_test_scan")
+        def retry_scan(request: Request, job_id: UUID, nonce: UUID):
+            return _mutate(request, _start, None, nonce, "events", job_id)
 
         @service.post("/events/{nonce}", operation_id="scan_test_events")
         def scan_events(request: Request, nonce: UUID):

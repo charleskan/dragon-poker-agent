@@ -260,7 +260,7 @@ class VmosVisit(CloudVisit):
                 if job and job.options.pop("roleCheck", None):
                     job.save(update_fields=["options"])
 
-    def home_pair(self, first=None):
+    def home_pair(self, first=None, *, retry=True):
         if first is None:
             first = self.capture()
         self.pause(.35)
@@ -275,6 +275,9 @@ class VmosVisit(CloudVisit):
                     raise Unrecognized("未能確認遊戲首頁，未完成綁定。")
         tag = self.identity or V08Identity.capture(first.image)
         if not all(tag.owns(f.image) for f in (first, second)):
+            if retry and self.identity is not None:
+                self.pause(.6)
+                return self.home_pair(retry=False)
             raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
         return tag, first, second
 
