@@ -70,8 +70,10 @@ class SkillReader:
         if image.shape != (1200, 540, 3):
             return {}
         gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
-        label = max(similarity(gray, t, 468, 46) for t in self.labels)
-        seats = sum(similarity(gray, self.cpu, x, 834 - 70) >= .88 for x in SEATS)
+        label = max(similarity(gray, t, 468, 46, radius=t.shape[0]) for t in self.labels)
+        extent = 2 * self.cpu.shape[0]
+        seats = max(sum(similarity(gray, self.cpu, x, 834-70+shift) >= .88 for x in SEATS)
+                    for shift in range(-extent, extent+1, 8))
         return dict(sp_label=round(label, 4), cpu_seats=seats)
 
     def slot_skill(self, gray, x, y):

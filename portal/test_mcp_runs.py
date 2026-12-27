@@ -143,6 +143,21 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn("screenshot", str(rows))
         self.call("get_job_log", job_id=str(jobs[1].pk), inspect_frames=True, error=True)
 
+    def test_battle_indicators_require_a_common_seat_band(self):
+        import numpy as np
+        from drapo.skills import SEATS, SkillReader
+        reader = SkillReader()
+        image = np.zeros((1200, 540, 3), np.uint8)
+        h, w = reader.cpu.shape
+        for x, shift in zip(SEATS, (-21, -21, 23, 23)):
+            top, left = 834-70+shift-h//2, x-w//2
+            image[top:top+h, left:left+w] = reader.cpu[:, :, None]
+        self.assertEqual(reader.battle_indicators(image)["cpu_seats"], 2)
+        h, w = reader.sp.shape
+        top, left = 46+9-h//2, 468-w//2
+        image[top:top+h, left:left+w] = reader.sp[:, :, None]
+        self.assertGreaterEqual(reader.battle_indicators(image)["sp_label"], .90)
+
     def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
         def create():
             return Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
