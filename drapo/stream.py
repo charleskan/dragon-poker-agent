@@ -434,7 +434,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         discarded_request = menu_step.discard()
                         menu_step = None
                     if navigating:
-                        observer = ScreenObserver()
+                        observer = ScreenObserver(hud_until=observer.hud_until)
                         if battle_tick:
                             battle_tick(None)
                         learning.menu_session.discard_frames()

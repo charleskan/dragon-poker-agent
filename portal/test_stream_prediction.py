@@ -55,6 +55,24 @@ class PredictionObserver(SimpleTestCase):
         self.assertTrue(await self.review(4, 90, True, hud))
         self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["hud_waits", "hud_resumed"] * 2)
 
+    async def test_reconnection_cannot_refresh_a_running_or_spent_hud_wait(self):
+        self.session.predictions = {}
+        self.session.wait_until = None
+        hud = Mock(return_value={"sp_label": .96, "cpu_seats": 3})
+        self.assertFalse(await self.review(1, 90, True, hud))
+        self.assertFalse(await self.review(2, 90, True, hud))
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(20, 90, True, hud))
+        self.assertFalse(await self.review(21, 90, True, hud))
+        self.assertEqual(self.observer.hud_until, 31)
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(32, 90, True, hud))
+        self.assertTrue(await self.review(32.1, 90, True, hud))
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(40, 90, True, hud))
+        self.assertTrue(await self.review(41, 90, True, hud))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["hud_waits", "hud_expiries"])
+
     async def test_weak_or_unavailable_battle_evidence_does_not_defer(self):
         self.session.pending = self.session.wait_until = None
         self.session.predictions = {}

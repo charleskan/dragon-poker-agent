@@ -25,14 +25,14 @@ class ScreenObserver:
     NAV_REVIEW = 3.
     PROBE_INTERVAL = .25
 
-    def __init__(self, previous=None):
+    def __init__(self, previous=None, *, hud_until=None):
         self.anchor = None
         self.reviewed = previous
         self.motion = False
         self.expected = 0
         self.next_probe = 0
         self.transition_until = 0
-        self.hud_until = None
+        self.hud_until = hud_until
 
     def end_hud(self, memory, reason):
         if self.hud_until:

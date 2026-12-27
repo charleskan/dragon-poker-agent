@@ -193,6 +193,20 @@ class PassiveWaitTests(TestCase):
 
 class StreamWaitTests(OfflineStream, SimpleTestCase):
     async def test_hud_only_defers_after_an_actual_hand_and_a_new_hand_preempts_it(self):
+        from drapo.stream import VideoLost
+
+        original = self.get
+
+        async def disconnect(*args):
+            if self.number == 8:
+                self.get = original
+                raise VideoLost()
+            return await original(*args)
+
+        async def reopen():
+            return self
+
+        self.get = disconnect
         reader = Mock(detail={})
         reader.played.return_value = False
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
@@ -210,7 +224,8 @@ class StreamWaitTests(OfflineStream, SimpleTestCase):
         with patch("drapo.skills.SkillReader.battle_indicators", side_effect=labels), \
              patch("drapo.vision_agent.recover", return_value=tool("stop")) as model, \
              self.assertRaises(NavigationIncomplete):
-            await self.run_stream(reader=reader)
+            await self.run_stream(reader=reader, reopen=reopen)
+        self.assertTrue(any(e.get("reconnect") for e in self.events))
         model.assert_called_once()
         self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("hud_")],
                          ["hud_waits", "hud_hands"])
