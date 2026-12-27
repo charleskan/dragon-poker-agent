@@ -27,10 +27,10 @@ def _waits(job, memory, vector):
     ).values_list("scope", "vector", "knowledge__duration_ms")
     available, matched = set(), {}
     for scope, source, ms in prior:
-        if not source or len(source) != len(vector):
+        if not source or len(source) != len(vector) or not any(bytes(source)):
             continue
         available.add(scope)
-        if similar(bytes(source), vector):
+        if bytes(source) == vector or similar(bytes(source), vector):
             matched[scope] = min(ms, matched.get(scope, ms))
     return dict(wait_stages=len(available), wait_matches=len(matched), wait_ms=min(matched.values(), default=None))
 

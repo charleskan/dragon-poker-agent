@@ -161,6 +161,7 @@ def scan(visit):
             continue
         proposal = session.recovery()()
         visit.check()
+        from_cache = session.review_source == "local" and cached is not None
         reports = getattr(proposal, "events", ()) or ((proposal.event,) if proposal.choice == "record_event" else ())
         if reports and session.review_source == "model":
             for report in reports:
@@ -201,7 +202,7 @@ def scan(visit):
                 session.stale_screen = screen
                 continue
             visit._act(fresh, gesture, visit.menu_max_age)
-            if session.review_source == "local" and cached is not None:
+            if from_cache:
                 progress.count("cache_moves", 1)
                 if not cached:
                     progress.count("empty_cache_moves", 1)
