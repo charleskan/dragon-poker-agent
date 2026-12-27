@@ -23,6 +23,18 @@ class ScanContextTests(TestCase):
         self.assertIn('"incomplete":["森"]', goal)
         self.assertNotIn("unrelated", goal)
 
+    def test_prior_names_only_for_unambiguous_current_activity(self):
+        key = ("天空", None)
+        catalogue = {key: {"old": {}, "verified": {}}, ("海", None): {"unrelated": {}}}
+        seen = {key: {"verified"}}
+        goal = scan_goal(catalogue, seen, "", "天空")
+        self.assertIn('["old"]', goal)
+        self.assertNotIn("unrelated", goal)
+        catalogue[("天空", "2030-03-02T00:00:00+00:00")] = {"other": {}}
+        goal = scan_goal(catalogue, seen, "", "天空")
+        self.assertNotIn("old", goal)
+        self.assertNotIn("other", goal)
+
     def test_repeated_titles_keep_distinct_dates(self):
         old = ("天空", "2030-03-02T00:00:00+00:00")
         new = ("天空", "2030-04-02T00:00:00+00:00")

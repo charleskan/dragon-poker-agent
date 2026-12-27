@@ -46,7 +46,7 @@ def bounded(data):
 
 
 def job(data):
-    return fields(data, "error status job_id id action active result phase count done victories worker_version seconds micro_usd usd_per_win")
+    return fields(data, "error status job_id id action active result phase count done victories worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
 
 
 @server.tool(description="Dorapo live status, real test grant, active build, blockers, recent job IDs and costs. Start here.")
@@ -76,7 +76,7 @@ def dorapo_stages(page: int = 0) -> dict:
     start = max(0, page) * 8
     stages = scope.get("stages", [])
     return bounded(dict(rounds=scope.get("rounds"), total=len(stages),
-                        stages=[fields(s, "id level stp expired unlock") for s in stages[start:start+8]]))
+                        stages=[fields(s, "id title level stp expired unlock") for s in stages[start:start+8]]))
 
 
 @server.tool(description="Launch a paid real Dorapo batch only within the current grant. Reuse the same UUID nonce on retry.")
@@ -107,7 +107,7 @@ def dorapo_stop(job_id: UUID) -> dict:
 @server.tool(description="Inspect a real Dorapo run. Only counters, current progress, and retained frame IDs are returned.")
 def dorapo_job(job_id: UUID) -> dict:
     data = request("get_job_log", job_id=str(job_id))
-    usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation outcome wait nav_replays replayed replay_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
+    usage = fields(data.get("usage_total", {}), "micro_usd unpriced calls navigation outcome wait public_hits new_tiers nav_replays replayed replay_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
               and row.get("has_image") and type(row.get("incident_id")) is int]
     home = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") in ("login", "download")

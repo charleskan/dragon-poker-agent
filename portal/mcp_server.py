@@ -107,6 +107,8 @@ def _log(job):
         result["worker_version"] = version
     if type(data.get("scanPartial")) is bool:
         result["scanPartial"] = data["scanPartial"]
+        if data["scanPartial"] and result["message"] and result["message"].endswith("活動掃描已達工作時限。"):
+            result["scanTimeout"] = True
     if "scanStage" in data:
         result["scanStage"] = _choice(data["scanStage"], {
             "home", "event_list", "collab", "difficulty", "return_home", "done"})
@@ -332,7 +334,9 @@ def tools(*, test=False):
                     wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
-                    recent.append(dict(_summary(job), worker_version=log.get("worker_version"),
+                    scan = {k: log[k] for k in ("scanPartial", "scanStage", "scanTimeout", "activityCount",
+                                                "tierCount", "runnableTierCount") if k in log}
+                    recent.append(dict(_summary(job), **scan, worker_version=log.get("worker_version"),
                                        victories=wins, replay_ids=list(frames),
                                        micro_usd=usage.get("micro_usd") if priced else None,
                                        usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))

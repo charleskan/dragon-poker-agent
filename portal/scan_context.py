@@ -18,6 +18,7 @@ def scan_goal(catalogue, seen, feedback, previous_title):
     if not previous_title and len(counts) == 1:
         previous_title = next(iter(counts))
     progress = {}
+    prior = []
     for key, levels in catalogue.items():
         title, until = key
         if key not in seen:
@@ -31,8 +32,14 @@ def scan_goal(catalogue, seen, feedback, previous_title):
             entry = dict(title=title, until=until)
             if title == previous_title:
                 entry["levels"] = [name for name in levels if name in seen.get(key, ())]
+                if counts[title] == 1:
+                    prior = [name for name in levels if name not in seen.get(key, ())]
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
+    if prior:
+        parts.append("For " + json.dumps(previous_title, ensure_ascii=False) +
+                     " reuse these names only for visibly identical tiers. Report only visible rows and read "
+                     "current STP and access from the screen. " + json.dumps(prior, ensure_ascii=False))
     if feedback:
         parts.append(feedback)
     if progress:

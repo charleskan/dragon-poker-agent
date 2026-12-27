@@ -181,6 +181,13 @@ class TestRunTransport(TransactionTestCase):
         self.grant.refresh_from_db()
         self.assertEqual(self.grant.used_rounds, 0)
         self.assertEqual(self.grant.job_ids, [result["job_id"]])
+        job = Job.objects.get(pk=result["job_id"])
+        job.detail.update(scanPartial=True, scanStage="difficulty", message="已同步角色首頁。已記錄 9 個活動、48 個難度，其中 48 個可選。活動掃描已達工作時限。")
+        job.save()
+        recent, = self.call("get_test_diagnostics")["recent"]
+        self.assertTrue(recent["scanPartial"])
+        self.assertTrue(recent["scanTimeout"])
+        self.assertEqual(recent["scanStage"], "difficulty")
 
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))
