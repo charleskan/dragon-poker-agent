@@ -258,7 +258,7 @@ class AgentScan(TestCase):
         self.assertFalse(self.visit.phone.actions)
 
     def test_same_stalled_gesture_prompts_a_different_route(self):
-        self.visit.phone = Phone(*(screen(banner=100) for _ in range(7)))
+        self.visit.phone = Phone(*(screen(banner=100) for _ in range(12)))
         tap = tool("tap", points=(300, 600))
         self.agent.side_effect = [tap, tap, tool("back"), tool("finish")]
         scan(self.visit)
@@ -266,7 +266,7 @@ class AgentScan(TestCase):
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["tap", "back"])
 
     def test_stalled_gesture_preserves_partial_results(self):
-        self.visit.phone = Phone(*(screen(banner=100) for _ in range(7)))
+        self.visit.phone = Phone(*(screen(banner=100) for _ in range(12)))
         tap = tool("tap", points=(300, 600))
         self.agent.side_effect = [self.report(tier("EX", 24)), tap, tap, tap]
         with self.assertRaises(Unrecognized):
