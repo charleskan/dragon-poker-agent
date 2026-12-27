@@ -21,7 +21,7 @@ def entry_examples(rows, tenant, quest, vector_size):
             continue
         source = (*scope, "#" + sha256(vector[:-4]).hexdigest()[:23])
         same = edge.example == event
-        if same and row.expires_at != quest.until:
+        if same and (not quest.event or row.expires_at != quest.until):
             continue
         if edge.target == "$difficulty" and same and edge.bound and edge.bound != binding("$difficulty", quest):
             tiers.add(source)

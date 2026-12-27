@@ -110,6 +110,33 @@ class EntryTransfer(TestCase):
             self.assertEqual(info["sibling_match"], expected)
             self.assertEqual(info["sibling_links"], int(expected))
 
+    def test_two_verified_normal_routes_can_share_only_the_region_entrance(self):
+        from drapo.quests import CATALOGUE
+        from .targets import describe
+        from .visual_memory import menu_vector
+        region = fixture.menu("REGION")
+        listing = fixture.menu("NORMAL")
+        shared = V08Route.shared_key
+        goals = V08Route.goals({})
+        for name in ("green", "blue"):
+            quest = CATALOGUE[name]
+            memory = Memory(self.a, {}, quest, goals=goals)
+            edge = describe(replace(self.tap, target="region " + name), region)
+            memory.learn(shared, region, "tap", "battle", after=menu_vector(listing), points=self.tap.points, edge=edge)
+            row = describe(replace(self.tap, target="$event"), listing)
+            memory.learn(shared, listing, "tap", "battle", points=self.tap.points, edge=row)
+            memory.flush()
+        target = CATALOGUE["red"]
+        memory = Memory(self.a, {}, target, goals=goals)
+        self.assertEqual(len(memory.entries), 2)
+        step = memory.recommend(shared, region, screen=region)
+        self.assertEqual(step[-1][0], "entry")
+        self.assertIsNone(memory.recommend(shared, listing, screen=listing))
+        self.assertIsNone(memory.recommend(shared, region, screen=region, opening=False))
+        for other in (replace(target, jp="unknown"), replace(target, difficulty="other"),
+                      replace(target, key="unknown"), replace(target, vmos_event=True)):
+            self.assertFalse(Memory(self.a, {}, other, goals=goals).entries)
+
     def test_borrowed_event_tap_cannot_choose_the_previous_difficulty_or_teach_itself(self):
         page = fixture.menu("LIST")
         tiers = fixture.menu("ONI")

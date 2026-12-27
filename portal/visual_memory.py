@@ -202,21 +202,22 @@ class Memory:
             rows = rows | VisualTransition.active(None, version=self.version, shared=True)
         if verified_before is not None:
             rows = rows.filter(verified__lt=verified_before)
+        self.entries = {}
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             foreign = Q(scope__startswith="g:", knowledge__example__gt="")
             navigation = [g for g in self.goals if g.startswith("event_run:")]
             if self.quest and navigation:
                 normal = [q for q in CATALOGUE.values() if not q.event]
-                normal_scopes = {self._scopes(g, quest=q)[0] for q in normal for g in navigation}
-                normal_titles = {digest(q.jp) for q in normal}
+                known = {self._scopes(g, quest=q)[0]: digest(q.jp) for q in normal for g in navigation}
                 if self.quest.event:
-                    foreign &= ~Q(scope__in=normal_scopes) & ~Q(knowledge__example__in=normal_titles)
+                    foreign &= ~Q(scope__in=known.keys()) & ~Q(knowledge__example__in=known.values())
+                elif self.quest in normal:
+                    foreign &= Q(*(Q(scope=s, knowledge__example=t) for s, t in known.items()), _connector=Q.OR)
                 else:
-                    foreign &= Q(scope__in=normal_scopes, knowledge__example__in=normal_titles)
+                    foreign = Q(pk__in=[])
+                self.entries = entry_examples(rows.filter(foreign).exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
             rows = rows.filter(Q(scope__in=scopes) | foreign)
-        if self.quest and self.quest.event and any(g.startswith("event_run:") for g in self.goals):
-            self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
         examples, candidates, relevant = {}, {}, {}
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
