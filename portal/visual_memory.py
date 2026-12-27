@@ -1,8 +1,3 @@
-"""Task-scoped visual memory for the Cloud Run worker.
-
-Only confirmed transitions survive a session. The feature extraction, lookup and
-candidate checks are offline. On a miss, the shared vision agent may classify the label strips.
-"""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -23,12 +18,10 @@ from .models import Knowledge, Tenant, VisualTransition
 from .targets import binding, common_taps, demonstrated_variation, digest, match_target
 from .vmos_observer import _ACTIONS
 
-# Four 256-byte HOG bands. New gesture rows append 0, 2 or 4 unsigned coordinates.
 _SCREEN = 4 * 256
 _CATALOGUE = ("events:catalogue:", "events:public:")
 _STAGE_INDEPENDENT = {"events", "login", "results", "home"}
 _SHARED_PHASES = {"results", "event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
-# A hard ceiling on distinct, billable classifications within one session.
 MAX_REQUESTS = 24
 PAGES = {
     "start": "game title with Tap Screen",
@@ -55,7 +48,6 @@ _DESTINATIONS = frozenset(("battle", "depart", "home", "event_list", "collab", "
 
 
 def classify(crops):
-    """Only a recognized page can inform a subsequent local check."""
     if os.environ.get("DRAPO_COMPONENT") != "worker":
         raise Unrecognized("視覺服務未啟用。")
     from drapo.vision_agent import VisionError, get_agent
@@ -68,7 +60,6 @@ def classify(crops):
 
 
 def embedding(crops):
-    """Quantized gradient-orientation histograms, 4 x 8 cells per UI fragment."""
     features = []
     for crop in crops:
         gray = cv.cvtColor(cv.resize(crop, (128, 48), interpolation=cv.INTER_AREA), cv.COLOR_BGR2GRAY)
@@ -83,7 +74,6 @@ def embedding(crops):
 
 
 def menu_vector(image):
-    """Represent each band independently, omitting the changing HUD."""
     return embedding(np.split(image[96:1176], 4))
 
 
@@ -127,7 +117,6 @@ class _History:
     expires_at: datetime | None = None
 
     def rank(self):
-        # A single success should not outrank a long, consistently verified route.
         return (self.successes + 1) / (self.successes + self.failures + 2)
 
 
@@ -153,7 +142,6 @@ class Memory:
         self.set_version(game_version(tenant))
 
     def set_version(self, version):
-        """Bind to the actual installation before the first observation."""
         if version == self.version:
             return
         self.version = version
@@ -183,7 +171,6 @@ class Memory:
         self.refresh()
 
     def checkpoint(self, job_id, execution, stop):
-        """Publish this round only while the same worker still owns the assignment."""
         from .game_memory import game_version
         from .models import Job
         from .vmos_access import authorized
@@ -206,7 +193,6 @@ class Memory:
         return not stop.is_set()
 
     def refresh(self):
-        """Read active IDs and revisions. Fetch only new or changed payloads, drop retired rows."""
         rows = VisualTransition.active(self.tenant, version=self.version)
         if self.game:
             rows = rows | VisualTransition.active(None, version=self.version, shared=True)
@@ -214,8 +200,6 @@ class Memory:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
         examples, candidates, relevant = {}, {}, {}
-        # Only read labels outside the requested scopes. A general relation needs
-        # different events, even when their views are identical.
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
                 "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound", "cue"):
@@ -230,8 +214,6 @@ class Memory:
                     by_event[example] = max((stamp, pk, failures, cue), by_event.get(example, ()))
         self.general = {edge for edge, events in examples.items() if len(events) >= 2}
         for edge in self.general & candidates.keys():
-            # Prefer a different screen/tap cue for the second slot. Fall back
-            # to the next event when all cues coincide (a cue is not a crop).
             ranked = sorted(candidates[edge].values(), reverse=True)
             if len(ranked) > 2 and ranked[0][3] == ranked[1][3]:
                 ranked[1] = next((row for row in ranked[2:] if row[3] != ranked[0][3]), ranked[1])
@@ -287,7 +269,6 @@ class Memory:
         for key, saved in self.confirmed.items():
             if key[0] not in (scope, private):
                 continue
-            # The catalogue scope already binds the content, excluding the changing player HUD.
             if not goal.startswith(_CATALOGUE) and vector != saved and not similar(vector, saved, whole=page):
                 continue
             entry = self.history[key]
@@ -296,7 +277,6 @@ class Memory:
         return scope, vector, keys
 
     def _result(self, key):
-        # Intermediate frames vary even when the same gesture reached the verified goal.
         if key[3].startswith("#"):
             return key[2], self.points.get(key, ())
         return key[3]
@@ -323,8 +303,6 @@ class Memory:
         if replay is not None:
             self.count("wait_success")
         if not vector:
-            # Motion is an observed state, independent of the particular animation.
-            # A new hand and a settled view are distinct outcomes of the same pause.
             if self.version:
                 scope, _ = self._scopes(goal)
                 dest = {"battle": "hand", "results": "stable", "menu": "menu"}[cue]
@@ -357,7 +335,6 @@ class Memory:
             self.by_subject.setdefault(edge["subject"], set()).add(key)
 
     def _next_steps(self, goal, previous, now):
-        """Follow the last demonstrated transition, including a fresh model action."""
         if not previous:
             return set(), 0
         durations = []
@@ -392,7 +369,6 @@ class Memory:
         return " | ".join(dict.fromkeys(f"{s} -> {r} {t} -> {d}" for s, r, t, d in hints))[:600]
 
     def predict(self, goal, previous):
-        """Resolve the last action once. Only live targets can wake a moving screen."""
         if not previous or not self.version or not hints_enabled() or goal.startswith("events"):
             return None
         now = timezone.now()
@@ -402,7 +378,6 @@ class Memory:
         return (goal, self._route(goal, keys, now) or keys, duration_ms) if keys else None
 
     def match_prediction(self, prepared, screen):
-        """Probe only the expected successors, without HOG, full lookup or logging misses."""
         if not prepared or not hints_enabled():
             return None
         goal, keys, _ = prepared
@@ -410,11 +385,8 @@ class Memory:
         return step
 
     def _route(self, goal, candidates, now):
-        """Walk verified transitions backwards from battle, inside this task's scopes."""
         if not goal.startswith(("event_run:", "loadout:")) or not candidates:
             return set()
-        # Shared navigation can end at this player's private loadout. Join via
-        # observed frames in memory only, never publish the player's choice.
         goals = {goal}
         if goal in self.goals:
             goals.update(g for g in self.goals if g.startswith(("event_run:", "loadout:")))
@@ -432,7 +404,6 @@ class Memory:
         frontier, seen = {"battle"}, set()
         while frontier:
             steps = {k for state in frontier for k in incoming.get(state, ())}
-            # Only choose between actions available at the recognized source.
             choices = steps & candidates
             if choices:
                 return choices
@@ -443,7 +414,6 @@ class Memory:
         return set()
 
     def consistent_target(self, goal, key, gray, point, *, locations=None):
-        """Reject different live positions for the same verified, bound control."""
         edge = self.edges[key]
         if not edge.get("bound") or not goal.startswith("event_run:"):
             return True
@@ -488,8 +458,6 @@ class Memory:
             if not matches:
                 continue
             local = {k: p for k, p in matches.items() if k[0] in scopes}
-            # A persistent control can match on several pages. Prefer live labels
-            # demonstrated on this page, retaining relocation when none qualify.
             contextual = {k: p for k, p in matches.items() if k in context}
             matches = contextual or local or matches
             if len(matches) > 1:
@@ -506,25 +474,19 @@ class Memory:
         return None, miss
 
     def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None):
-        """Prefer a live landmark and fall back to the verified screen-relative gesture."""
         self.last_miss = ""
         self.last_adaptive = None
         if not self.version or not self.confirmed or not hints_enabled():
             return self._miss_reason("no_memory")
-        # Use the whole menu for page recognition. The live control is
-        # localized separately; a page match alone never authorizes a tap.
         navigation = screen is not None and goal.startswith(("loadout:", "event_run:"))
         _, vector, keys = self._context(goal, image, page=navigation)
         if goal in ("events", "events:public", "events:catalogue"):
-            # Legacy exploration records lack a content fingerprint.
             return self._miss_reason("no_memory")
         if goal.startswith(_CATALOGUE):
             from .scan_cache import fingerprint
 
             if screen is None or fingerprint(screen) != goal.split(":")[2]:
                 return self._miss_reason("visual_mismatch")
-            # The scope includes the previously read content and visit number.
-            # A contradictory demonstration leaves the choice to the model.
             keys = [k for k in keys if k[2] in GESTURES and self.outcomes.get(k) is not False
                     and len(self.points.get(k, ())) == len(GESTURES[k[2]])]
             if len({(k[2], self.points.get(k, ())) for k in keys}) != 1:
@@ -543,14 +505,12 @@ class Memory:
         grounded = any(self.edges.get(k, {}).get("template") for k in context)
         keys = [k for k in keys if k[2] != "wait" and not self.edges.get(k, {}).get("template")
                 and (self.outcomes.get(k) is not False or k[2] not in GESTURES)]
-        # Only exact views may reuse an ungrounded coordinate in a dynamic dungeon menu.
         if screen is not None:
             keys = [k for k in keys if k[2] != "tap" or (not grounded and vector == self.confirmed[k])]
         miss = ""
         if screen is not None:
             source = (preferred & context) or context or preferred
             route = self._route(goal, source, now)
-            # If the shortest path is unavailable, try only this page's alternatives.
             if route and context:
                 groups = (route, context - route)
             else:
@@ -601,10 +561,8 @@ class Memory:
         self.count("replay_success" if verified else "replayed")
 
     def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None, edge=None, replay=None):
-        """The phone acknowledged the input and a fresh observation confirmed its destination."""
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
-        # A global results screen has no task parameters to bind to a future run.
         if edge and goal.startswith("results:") and edge.get("target", "").startswith("$"):
             return
         if expires_at is None and self.quest and goal.partition(":")[0] not in _STAGE_INDEPENDENT:
@@ -612,8 +570,6 @@ class Memory:
         if expires_at and expires_at <= timezone.now():
             return
         if replay in self.confirmed and replay in self.edges:
-            # A relocated replay confirms the original evidence. It cannot create
-            # a second independent demonstration of the same semantic relation.
             if self.outcomes.get(replay) is None:
                 old = self.edges[replay]
                 if edge and edge.get("variation"):
@@ -633,14 +589,12 @@ class Memory:
             successor = "#" + sha256(after).hexdigest()[:23]
         cue = landmark or sha256(vector + str(points).encode()).hexdigest()[:24]
         key = (scope, cue, action, successor)
-        # Re-observing the same result on consecutive frames adds no evidence.
         if not self.outcomes.get(key):
             self.points[key] = points
             if edge:
                 if goal.startswith("event_run:") and self.quest and action == "tap":
                     edge.update(example=digest(self.quest.jp), bound=binding(edge["target"], self.quest))
                 if action == "tap" and edge.get("template") and edge.get("target") and not goal.startswith("events:"):
-                    # New model demonstrations can teach a target even when its replay missed.
                     now = timezone.now()
                     previous = self.by_subject.get(edge.get("subject"), ())
                     for prior in sorted(previous, key=lambda k: self.history[k].verified, reverse=True):
@@ -660,7 +614,6 @@ class Memory:
         return key
 
     def failed_step(self, step, outcome):
-        """A stalled input or a loop is evidence against this particular gesture."""
         if step.replay is not None:
             if step.replay in self.confirmed:
                 self._contradict(step.replay)
@@ -675,7 +628,6 @@ class Memory:
         self.changes[key] = _Update(failures=1, vector=vector)
 
     def contradict(self, goal, image, action, successor):
-        """A stable, different destination disproved the expected successor."""
         if self.version:
             _, _, keys = self._context(goal, image)
             for key in keys:
@@ -688,7 +640,6 @@ class Memory:
             self._miss(key)
 
     def classify_menu(self, identity, context, crops):
-        """Predict a page independently of the eventual action and local OCR result."""
         if not identity or not 1 <= len(crops) <= 5:
             raise Unrecognized("選單未通過本地核對。")
         if any(c.ndim != 3 or c.shape[2] != 3 or not 8 <= len(c) <= 130 or
@@ -696,7 +647,6 @@ class Memory:
             raise Unrecognized("選單標籤不清楚。")
         scope = scope_for(identity, context)
         vector = embedding(crops)
-        # A quest can expire during battle. Still classify the return path from fresh evidence.
         expired = self.quest and context == self.quest.key and self.quest.expired()
         matches = {key[1] for key, saved in self.confirmed.items()
                    if not expired and key[0] == scope and key[1] in PAGES and similar(vector, saved)}
@@ -705,7 +655,6 @@ class Memory:
         if matches:
             self.count("memory")
             return matches.pop(), vector
-        # Session memoization is classification-only. It grants no action or durable memory.
         for prior, result in self.session.get(scope, []):
             if not expired and similar(vector, prior):
                 return result, vector
@@ -729,7 +678,6 @@ class Memory:
         self.pending = (evidence, monotonic()) if evidence and evidence.expected else None
 
     def observe(self, cue):
-        """Called only after a distinct, stable re-observation after acknowledged input."""
         if not self.pending:
             return
         evidence, sent = self.pending
@@ -737,7 +685,6 @@ class Memory:
         if monotonic() - sent > 60 or (evidence.expires_at and evidence.expires_at <= timezone.now()):
             return
         if cue not in evidence.expected:
-            # Only a different, stable, known destination contradicts a learned step.
             if cue in (evidence.cue, "unknown") or (cue not in PAGES and cue != "hand"):
                 return
             for expected in evidence.expected:
@@ -749,12 +696,9 @@ class Memory:
         self._record(key, evidence.vector, evidence.expires_at)
 
     def record(self, cue, action, successor):
-        """An acknowledged V08 menu action reached a verified game page."""
-        # A named page may have several valid paths. Only matched screens can disprove one.
         self._record(("vmos-menu", cue, action, successor), b"", None)
 
     def miss(self, cue, action):
-        """A verified contradiction of a V08 step, never an unknown or timeout."""
         for key in list(self.confirmed):
             if key[:3] == ("vmos-menu", cue, action):
                 self._miss(key)
@@ -806,7 +750,6 @@ class Memory:
                     if change.successes and key in self.edges:
                         Knowledge.objects.update_or_create(transition=row, defaults=self.edges[key])
                 else:
-                    # update() leaves auto_now untouched on failed observations.
                     rows = tenant.transitions
                     if key in self.borrowed:
                         rows = VisualTransition.objects.filter(pk=self.borrowed[key], scope__startswith="g:")

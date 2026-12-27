@@ -1,5 +1,3 @@
-"""Owned game accounts and legacy role assignments share one task and profile model."""
-
 from datetime import timedelta
 from uuid import uuid4
 
@@ -16,18 +14,14 @@ class Tenant(models.Model):
                               on_delete=models.PROTECT, related_name="game_accounts")
     alias = models.CharField(max_length=48, null=True, blank=True)
     enabled = models.BooleanField(default=True)
-    # Current assignment only. A device cannot serve two roles concurrently.
     device = models.CharField(max_length=100, null=True, unique=True)
     label = models.CharField(max_length=128, blank=True)
     original = models.BooleanField(default=False)
-    # Full left HUD character name strip only, never an account screenshot.
     signature = models.BinaryField(null=True)
     profile = models.JSONField(default=dict)
     provider = models.CharField(
         max_length=16, default="clousd", choices=(("clousd", "Clousd"), ("vmos", "VMOSCloud"), ("adb", "ADB"))
     )
-    # A device may be reserved for one operator to finish the official login.
-    # No game credentials or screen recordings are attached to this record.
     enrollee = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -36,8 +30,6 @@ class Tenant(models.Model):
         related_name="pending_phones",
     )
     activities = models.JSONField(default=dict)
-    # Server-only replacement metadata. Former handsets stay excluded from the
-    # available pool until an operator has dealt with the original game data.
     handover = models.JSONField(default=dict)
     preferences = models.JSONField(default=dict)
     revision = models.PositiveIntegerField(default=1)
@@ -47,7 +39,6 @@ class Tenant(models.Model):
 
     @property
     def display_character(self):
-        """Aliases label new personal accounts, never supply an expected in-game name."""
         return self.character or self.alias or ""
 
     @property
@@ -56,7 +47,6 @@ class Tenant(models.Model):
 
     @property
     def cloud_setup(self):
-        """A new role has a reservation before Clousd assigns a device ID."""
         if (
             self.provider != "clousd"
             or self.original
@@ -79,7 +69,6 @@ class Tenant(models.Model):
 
     @property
     def confirmed_personal_transfer(self):
-        """First binding without a registered name requires the owner's completed transfer."""
         lease = self.handover.get("vmos", {})
         return bool(self.owner_id and self.owner_id == self.pool.get("owner")
                     and self.pool.get("automatic") and self.pool.get("saved")
@@ -107,7 +96,6 @@ class Tenant(models.Model):
 
     @property
     def can_switch_vmos(self):
-        """Only park an unlinked Clousd reservation. Never release an old device into the pool."""
         return bool(self.provider == "clousd" and self.reserved and not self.signature and
                     not self.original and not self.handover.get("previous") and
                     (self.can_release and not self.handover.get("submitted") or
@@ -120,8 +108,6 @@ class Tenant(models.Model):
 
     @property
     def managed_play(self):
-        # Older, manually operated devices may already have a human operator
-        # in Clousd Team. Never apply a shared login to those reservations.
         return bool(self.cloud_setup and self.handover.get("managed_play") is True)
 
     @property
@@ -162,7 +148,6 @@ class Membership(models.Model):
 
 
 class Ticket(models.Model):
-    # Single-use account setup. The actual secret is never stored.
     digest = models.CharField(max_length=64, primary_key=True)
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     expires = models.DateTimeField()
@@ -170,14 +155,12 @@ class Ticket(models.Model):
 
 
 class MCPToken(models.Model):
-    """One revocable read-only credential per administrator, independent of login sessions."""
     user = models.OneToOneField(settings.AUTH_USER_MODEL, primary_key=True, on_delete=models.CASCADE)
     digest = models.CharField(max_length=64, unique=True, editable=False)
     auth_hash = models.CharField(max_length=64, editable=False)
 
 
 class MCPTestGrant(models.Model):
-    """One bounded test campaign per administrator, isolated from read tokens."""
     user = models.OneToOneField(settings.AUTH_USER_MODEL, primary_key=True, on_delete=models.CASCADE)
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE)
     digest = models.CharField(max_length=64, unique=True, editable=False)
@@ -185,7 +168,6 @@ class MCPTestGrant(models.Model):
     stage_ids = models.JSONField()
     rounds = models.PositiveSmallIntegerField()
     budget_micro_usd = models.PositiveBigIntegerField(null=True)
-    # A null grant pins this campaign to the original phone, including existing rows.
     pool_grant = models.CharField(max_length=32, null=True, editable=False)
     expires = models.DateTimeField()
     job_ids = models.JSONField(default=list)
@@ -211,7 +193,6 @@ class Job(models.Model):
     result = models.CharField(max_length=20, default="pending")
     detail = models.JSONField(default=dict)
     stop = models.CharField(max_length=12, blank=True)
-    # Web and Cloud Run Jobs live in separate processes. These fields are server-only.
     options = models.JSONField(default=dict)
     command = models.CharField(max_length=12, blank=True)
     execution = models.CharField(max_length=128, blank=True)
@@ -241,7 +222,6 @@ class Audit(models.Model):
 
 
 class Dispatch(models.Model):
-    """One row coordinates job admission and read-only device inventory across web replicas."""
     execution = models.CharField(max_length=128, blank=True)
     updated = models.DateTimeField(default=timezone.now)
     inventory_pending = models.BooleanField(default=False)
@@ -253,7 +233,6 @@ class Dispatch(models.Model):
 
 
 class VisualTransition(models.Model):
-    """Menu observations with visual features and optional normalized gesture points."""
 
     MAX_FAILURES = 2
     FRESH_FOR = timedelta(days=30)
@@ -299,13 +278,11 @@ class VisualTransition(models.Model):
 
 
 class PoolSlot(models.Model):
-    """One immutable rental. For automated orders sponsor records the initiating actor."""
     id = models.UUIDField(primary_key=True, editable=False)
     sponsor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
-    # New rentals are shared. Never circulate historical private slots across owners.
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT,
                               related_name="private_slots")
-    approved_until = models.DateTimeField(null=True)  # Historical approvals only.
+    approved_until = models.DateTimeField(null=True)
     days = models.PositiveSmallIntegerField()
     sku = models.PositiveIntegerField()
     price = models.PositiveIntegerField()
@@ -320,13 +297,11 @@ class PoolSlot(models.Model):
 
 
 class PoolCredential(models.Model):
-    """Personal DP credentials. Never include these fields in any console or job projection."""
     tenant = models.OneToOneField(Tenant, primary_key=True, on_delete=models.CASCADE)
     lookup_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
     transfer_code = models.CharField(max_length=96, null=True, editable=False)
     transfer_password = models.CharField(max_length=96, null=True, editable=False)
     grant = models.CharField(max_length=32, null=True, editable=False)
-    # Read-only compatibility until the owner explicitly replaces or revokes the prior grant.
     account_tag = models.CharField(max_length=64, unique=True, null=True, editable=False)
     sealed = models.BinaryField(null=True)
 
@@ -366,7 +341,6 @@ class MasterImage(models.Model):
 
 
 class ScreenIncident(models.Model):
-    """One unrecognized screen and its bounded, public preview."""
     job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="screen_incidents")
     phase = models.SlugField(max_length=32, db_index=False)
     created = models.DateTimeField(default=timezone.now)
@@ -385,7 +359,6 @@ class ScreenIncident(models.Model):
 
 
 class Knowledge(models.Model):
-    """One grounded graph edge. Its transition owns scope, version, expiry and outcome counts."""
     transition = models.OneToOneField(VisualTransition, on_delete=models.CASCADE, related_name="knowledge")
     subject = models.CharField(max_length=80, blank=True)
     relation = models.CharField(max_length=80, blank=True)
@@ -400,7 +373,6 @@ class Knowledge(models.Model):
 
 
 class StageKnowledge(models.Model):
-    """One public STP observation per game build and stage, independent of its row."""
     game_version = models.CharField(max_length=64)
     stage = models.CharField(max_length=64)
     stp = models.PositiveSmallIntegerField(null=True)

@@ -1,5 +1,4 @@
 'use strict'
-// The single-order trial has its own session bootstrap and no production controllers.
 const panel = document.getElementById('trial')
 const message = document.getElementById('message')
 let csrf, stream
@@ -116,7 +115,6 @@ async function trial(offer) {
     try {
       progress(await api('/api/trial/start', data))
     } catch {
-      // The operation may have started. Never submit again without rechecking the offer.
       panel.replaceChildren()
       show('未收到確認。請重新載入查看工作狀態，不要重複提交。')
     }

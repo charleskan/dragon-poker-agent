@@ -1,5 +1,4 @@
 'use strict'
-// Loaded only for authenticated administrators. Server permissions are authoritative.
 const adminPhases={boot:'啟動手機',rent:'核對 VMOS 日租',restore:'還原 VMOS 備份',provision:'建立 Clousd 手機',play:'設定 Google Play',shutdown:'關機中',off:'已結束連線'}
 groups.diagnostics=['任務診斷','book']
 groups.incidents=['未知畫面','eye']
@@ -207,7 +206,6 @@ function roundUsage(j){
   const total=Object.fromEntries(['calls','unpriced','micro_usd','navigation','wait','images_sent','images_repeated',
     'graph_predictions','graph_hits','adaptive_hits','result_replays','outcome',
     'nav_replays','replayed','replay_success','local_observe_ms','battle_ms'].map(k=>[k,sum(k)]))
-  // Jobs may span releases. A missing counter is unknown for any contributing round.
   if(!rows.some(([,r])=>r.graph_predictions!=null))total.graph_predictions=null
   if(rows.some(([,r])=>r.outcome&&r.result_replays==null))total.result_replays=null
   if(rows.some(([,r])=>r.navigation&&r.nav_replays==null))total.nav_replays=null
@@ -539,7 +537,6 @@ const incidentReason={risk:'操作有風險',protected:'受保護畫面',timeout
   stream_error:'畫面串流異常',setup_error:'準備工作失敗',worker_error:'Worker 執行失敗',profile_unverified:'未能核對角色資料',unknown:'原因不明'}
 const incidentLabel=(labels,key,fallback)=>Object.hasOwn(labels,key)?labels[key]:fallback
 function decisionRow(d){
-  // Show only known decision codes. Provider text can contain sensitive data.
   const model=incidentLabel(incidentModels,d.model,'模型')
   const meta=[date(d.timestamp),d.called||d.model==='local'?model:'未呼叫模型']
   if(Number.isFinite(d.confidence))meta.push('信心 '+Math.round(d.confidence*100)+'%')
@@ -611,7 +608,6 @@ async function showIncidentImage(item){
   popup('未知畫面 · '+date(item.created,true),'<p role="status">正在載入截圖…</p><img class="incident-image" alt="未知畫面截圖" hidden>')
   const img=modal.querySelector('.incident-image'),status=modal.querySelector('[role="status"]')
   const unavailable=()=>{status.textContent='截圖已過期或暫時無法讀取。'}
-  // Even a no-store <img> may be reused within one document. Recheck access on every click.
   try{
     const response=await fetch(item.image,{credentials:'same-origin',cache:'no-store',redirect:'error'})
     if(!img.isConnected)return
@@ -750,8 +746,6 @@ async function refreshProfile(){
     <div class="actions">${info.canConfigure?button('open-play-settings',ready?'更改或移除帳戶':'在 Mac 設定帳戶','settings','narrow',dis(info.window)):''}
     ${button('check-play-settings','重新核對','refresh','narrow')}</div>`
 }
-// Returning from the local sign-in window refreshes its status once. The
-// dedicated refresh button also works when the operating system keeps focus.
 window.addEventListener('focus',()=>{
   if(isAdmin()&&!store.cloud&&modal.open&&$('[data-profile=play]'))refreshProfile().catch(message)
 })
@@ -796,7 +790,7 @@ async function provider(t,source){
   const response=await api('/api/admin/devices?provider='+source)
   if(seq!==serial||form!==$('#dialog-form'))return
   if(!response.devices.length){
-    popup('暫時沒有可用裝置',`<p>${local?'請由管理員用 scripts.register_android 登記已授權的自管 Android 裝置。詳見 WEB.md。':'需要名稱唯一、已關機且未分配的 Clousd 手機。這次查詢沒有開機或租用新裝置。'}</p>${button('link-phone','返回裝置來源','arrow','',pick('id',t.id))}`)
+    popup('暫時沒有可用裝置',`<p>${local?'請由管理員用 scripts.register_android 登記已授權的自管 Android 裝置。':'需要名稱唯一、已關機且未分配的 Clousd 手機。這次查詢沒有開機或租用新裝置。'}</p>${button('link-phone','返回裝置來源','arrow','',pick('id',t.id))}`)
     return
   }
   const users=store.admin.users.filter(u=>u.active&&(store.cloud?u.id===store.u.id:u.role==='admin'||u.tenants.some(x=>x.id===t.id&&x.operate)))
@@ -1034,7 +1028,6 @@ function paintMaster(form,summary,remaining){
   if(!busy)return
   const note=box.querySelector('[data-master-poll]')
   if(!remaining){note.textContent='已暫停自動更新，請按「重新整理」查看進度。';return}
-  // dismiss() clears modal.expiry. Never let a late response replace a newer dialog.
   modal.expiry=setTimeout(async()=>{
     if(!box.isConnected||!store.cloud||!isAdmin())return
     try{

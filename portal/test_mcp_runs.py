@@ -1,4 +1,3 @@
-"""Exercise the real stateless test endpoint, substituting only the device dispatcher."""
 from contextlib import nullcontext
 from datetime import timedelta
 from hashlib import sha256

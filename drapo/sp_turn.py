@@ -1,4 +1,3 @@
-"""Bounded pre-card actions for the visually verified, all-CPU grassland route."""
 from dataclasses import dataclass, replace
 import time
 
@@ -10,7 +9,6 @@ from .vision import Board
 
 @dataclass
 class Turn:
-    """Track the last acknowledged sequence even when no card may be sent."""
     number: int
     frame: Frame
     board: Board
@@ -21,7 +19,6 @@ class Turn:
 
 @dataclass
 class AbsoluteWatch:
-    """Link a short-lived banner to the verified play. Never initiate input."""
     slot: int
     sent_at: float
     seen: bool = False
@@ -38,7 +35,6 @@ class AbsoluteWatch:
 
 
 async def apply_sp(turn,kind,trigger,*,phone,latest,skills,reader,event,end,stop):
-    """Open, re-read, select, re-read. The caller sends at most one final swipe."""
     if kind not in ('absolute','shuffle3','wcombo'):
         raise ValueError('Unknown SP')
     from .strategies import double_fusion
@@ -63,11 +59,8 @@ async def apply_sp(turn,kind,trigger,*,phone,latest,skills,reader,event,end,stop
         return first
 
     if not ready(5):
-        # No input yet. The caller can use its checked, still-current hand.
         return True
     await tap('open',trigger)
-    # The beginner pointer sweeps across the third button for a few frames
-    # as the menu opens. Wait for the target name AND cost to become visible.
     first=await refresh(accept=lambda frame,_: bool(skills.selection(frame.image,kind)))
     if not first or not ready(2):
         event(device=phone.name,sp='menu_unconfirmed')
@@ -80,8 +73,6 @@ async def apply_sp(turn,kind,trigger,*,phone,latest,skills,reader,event,end,stop
             or kind=='absolute' and before.skills[slot-1]!='attack'
             or kind=='wcombo' and not double_fusion(turn.board,before,slot) or not ready(4)):
         event(device=phone.name,sp='menu_unconfirmed')
-        # Swiping while the menu is open merely closes it. Do not repeat
-        # the tap, close an unknown prompt or swipe through a menu.
         return False
     await tap(kind,menu)
     first=await refresh(redraw=kind=='shuffle3',
@@ -107,7 +98,6 @@ async def apply_sp(turn,kind,trigger,*,phone,latest,skills,reader,event,end,stop
         checked=skills.armed(a) and skills.armed(b)
         turn.info['absolute_armed']=checked
         event(device=phone.name,sp='armed' if checked else 'selection_unconfirmed')
-    # Re-anchor the swipe to the current drag marker, even on a retained hand.
     turn.info['time_bars']=skills.ticks(b,turn.board)
     turn.info['action']=turn.board.swipe(turn.info['pick']['slot'],turn.frame.width,turn.frame.height)
     return ready(2)

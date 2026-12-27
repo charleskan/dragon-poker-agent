@@ -42,7 +42,6 @@ def save(path, state):
 
 
 def run(plan, path, call, pause=sleep):
-    """Restart with the same plan and journal after network loss or interruption."""
     if not plan or any(b["cohort"] not in ("cold", "warm", "holdout") or not b["stage"] for b in plan):
         raise ValueError("Declare the stage and cohort for each batch")
     for batch in plan:
@@ -62,8 +61,6 @@ def run(plan, path, call, pause=sleep):
             last = summary["batches"][-1]
             if summary["accepted"] or not last["complete"] or not last["version"]:
                 break
-            # Keep legacy performance thresholds in the report. A successful
-            # exploratory route can require more reasoning than a familiar one.
             if last["system2_usd_per_win"] is None or "missing_experiment_labels" in last["reasons"]:
                 break
         batch = plan[len(records)]
@@ -82,7 +79,6 @@ def run(plan, path, call, pause=sleep):
             if not job["active"]:
                 break
             pause(15)
-        # No incident frames, raw decisions, or bearer tokens in the ledger.
         job = {k: job[k] for k in ("job_id", "created", "active", "action", "id", "result", "count", "done",
                                    "victories", "seconds", "usage", "usage_total", "worker_version") if k in job}
         records.append(dict(cohort=batch["cohort"], version=job.get("worker_version"), job=job,

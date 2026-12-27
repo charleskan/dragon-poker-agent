@@ -1,4 +1,3 @@
-"""Cloud admin controls for the shared VMOS restoration image."""
 from django.contrib.auth.models import User
 from django.db import transaction
 
@@ -58,7 +57,6 @@ def _release(record):
 
 
 def summary(image=None):
-    """Expose only known progress labels, never provider responses or identifiers."""
     if image is None:
         image = MasterImage.objects.filter(pk=1).first() or MasterImage()
     state = image.state if image.state in STATES else "review"
@@ -111,7 +109,6 @@ def schedule(request):
             return {"master": summary(image)}
         if data["action"] == "resume":
             if image.state == "cleanup_pending" and image.previous and not image.pending:
-                # Old workers used previous as the delete target. Reconcile it without deleting.
                 if not image.cleanup:
                     image.cleanup = {"legacy": True}
             elif (image.state != "review" or not image.pending.get("batch") or image.cleanup

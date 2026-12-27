@@ -1,5 +1,3 @@
-# Secrets, OIDC trust, IAM, state and the immutable repository are owned by
-# the project owner. CI may change only these two Cloud Run resources.
 variable "release" {
   type = object({
     digest             = string

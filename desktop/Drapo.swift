@@ -3,8 +3,6 @@ import WebKit
 import Foundation
 import UniformTypeIdentifiers
 
-// The window loads only its bundled files. One private pipe is shared with
-// the current Python process. There is no HTTP server and no remote page.
 final class Drapo: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     let root = Bundle.main.bundleURL.deletingLastPathComponent()
     let engine = Process()
@@ -133,8 +131,6 @@ final class Drapo: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMe
         guard !quitting, msg.name=="drapo", msg.frameInfo.isMainFrame,
               msg.frameInfo.request.url?.standardizedFileURL==entry.standardizedFileURL,
               let body=msg.body as? [String:Any], let action=body["action"] as? String else {return}
-        // Paths never come from JavaScript. Only the native picker supplies
-        // the four files, and it passes them directly to the local reader.
         guard action != "import" else {return}
         if action == "pickActivity" {
             let picker=NSOpenPanel()
@@ -163,7 +159,6 @@ final class Drapo: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
-        // A renderer crash must also unwind any managed phone lease.
         if !quitting {NSApp.terminate(nil)}
     }
 

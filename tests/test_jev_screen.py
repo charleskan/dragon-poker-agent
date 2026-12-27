@@ -1,5 +1,3 @@
-"""Exercise the real Android sequence and coordinate scaling with in-memory screens."""
-
 from collections import namedtuple
 from threading import Event
 from unittest import TestCase
@@ -79,7 +77,7 @@ class ScreenTests(TestCase):
 
         screen = Screen(self.phone, self.stop, 150, check_frame=require_owner)
         frame = screen.capture()
-        self.phone.pixels[0, 0] = 20  # Outside the target and below the global change threshold.
+        self.phone.pixels[0, 0] = 20
         with self.assertRaisesRegex(Unrecognized, "wrong role"):
             screen.execute(frame, BUTTON, "tap")
         with self.assertRaisesRegex(Unrecognized, "wrong role"):
@@ -189,7 +187,7 @@ class ScreenTests(TestCase):
         with self.assertRaises(Unrecognized):
             self.screen.execute(current, BUTTON, "tap")
         current = self.screen.capture()
-        self.phone.observe()  # a second controller
+        self.phone.observe()
         with self.assertRaises(Unrecognized):
             self.screen.execute(current, BUTTON, "tap")
         self.phone.act.assert_called_once()

@@ -1,5 +1,3 @@
-"""Server-owned, composable SP decisions. No user programs or action coordinates."""
-
 from dataclasses import dataclass
 from typing import Callable
 
@@ -16,7 +14,6 @@ SKILL_NAMES = {
 
 
 def double_fusion(board, state, slot):
-    """Only use W on a known fusion with two compatible, participating allies."""
     if (
         state.sp_points != 100
         or slot not in board.enabled

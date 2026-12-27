@@ -1,4 +1,3 @@
-"""Authority for a single sponsored setup. No browser-supplied spending flags are trusted."""
 from django.contrib.auth.models import User
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -6,12 +5,10 @@ from django.utils.dateparse import parse_datetime
 from .accounts import allowed
 from .models import Membership
 
-PRICE = 100  # USD cents, one day. Renewal is never authorized.
+PRICE = 100
 
 
 def _operator_id(user, tenant):
-    # Only the user-specific, read-only console projections annotate this field.
-    # Dispatch, lease changes and credential handoff always load fresh Tenant rows.
     if hasattr(tenant, "_operator_membership_id"):
         return tenant._operator_membership_id
     return (Membership.objects.filter(tenant=tenant, user=user, operate=True)
@@ -29,7 +26,7 @@ def _deadline(value):
 def lease_current(tenant):
     lease = tenant.handover.get("vmos", {})
     if not tenant.device and "expires" not in lease:
-        return True  # Not yet assigned. Spend still requires a live approval.
+        return True
     deadline = _deadline(lease.get("expires"))
     return bool(deadline and deadline > timezone.now())
 
@@ -40,7 +37,6 @@ def lease_ended(tenant):
 
 
 def can_link(user, tenant, *, current_job=None):
-    """The enrollee may only resume the exact reservation for which authority still exists."""
     if tenant.pool:
         from .pool import operator
         return bool(not tenant.pool["bound"] and not tenant.pool["paused"]
@@ -50,9 +46,6 @@ def can_link(user, tenant, *, current_job=None):
         return False
     lease = tenant.handover["vmos"]
     if tenant.vmos_setup == "uncertain":
-        # The clone intent commits before the batch ID arrives. During that
-        # interval only the read projection of the same running job may keep
-        # the player's encrypted form alive. Writes never pass current_job.
         if (not current_job or current_job.tenant_id != tenant.pk or current_job.actor_id != user.pk
                 or current_job.action != "link" or not current_job.active or not current_job.execution
                 or current_job.result != "running" or current_job.stop or current_job.command
@@ -68,8 +61,6 @@ def can_link(user, tenant, *, current_job=None):
             or grant.get("price") != PRICE or not grant.get("membership")
             or grant["membership"] != _operator_id(user, tenant)):
         return False
-    # A lost order response can only be looked up. A committed purchase never
-    # needs permission to spend again and remains recoverable for its exact lease.
     if lease.get("submitted"):
         return True
     deadline = _deadline(grant.get("until"))
@@ -82,7 +73,6 @@ def can_link(user, tenant, *, current_job=None):
 
 
 def authorized(job, tenant):
-    """Bind worker authorization to the tenant, enrollee, job and assigned order."""
     if (tenant.provider != "vmos" or job.tenant_id != tenant.pk or not job.actor or not job.actor.is_active):
         return False
     if tenant.pool:

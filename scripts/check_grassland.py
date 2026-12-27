@@ -1,4 +1,3 @@
-"""Check local navigation samples, including two colours of the unrelated friend button."""
 from pathlib import Path
 import cv2 as cv
 

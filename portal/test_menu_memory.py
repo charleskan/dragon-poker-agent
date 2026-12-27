@@ -1,4 +1,3 @@
-"""Replay verified navigation across jobs, roles and versions without a live model."""
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
@@ -213,7 +212,6 @@ class MenuMemoryTests(TestCase):
         self.assertEqual(self.t.transitions.get().successor, "home")
 
     def test_repeated_evidence_counts_once_per_job_even_after_a_flush(self):
-        # A sparse dialog can have uniform strips at both ends of the screen.
         sparse = np.zeros_like(self.screen)
         sparse[400:800] = self.modal[400:800]
         for n in (1, 2):

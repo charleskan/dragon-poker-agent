@@ -1,6 +1,5 @@
 import AppKit
 
-// One restrained two-card mark at every Finder size, including Retina.
 let folder=URL(fileURLWithPath:CommandLine.arguments[1])
 func draw(_ size:Int) -> Data {
     let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:size,pixelsHigh:size,bitsPerSample:8,

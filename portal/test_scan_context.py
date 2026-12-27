@@ -1,4 +1,3 @@
-"""Offline checks for the scanner's progress summary and action instructions."""
 from types import SimpleNamespace
 from unittest import TestCase
 

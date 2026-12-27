@@ -1,4 +1,3 @@
-"""No external accounts, recordings or network. Runs on both PostgreSQL and SQLite."""
 from datetime import timedelta
 import os
 from threading import Barrier, Event
@@ -295,7 +294,6 @@ class ClassifierTests(TestCase):
         jobs.validate_choice(t, dict(id=quests[-1].key, count=1, sp="off"), live=True)
         self.assertEqual(len(t.activities["keys"]), 5)
 
-        # A complete refresh must retire older reports from other players.
         Tenant.objects.create(name="B", provider="vmos", activities=dict(
             build="12", at=old, public=dict(keys=list(events), events=events)))
         t.activities = dict(build="12", at="2021-01-01T00:00:00+00:00", complete=True)

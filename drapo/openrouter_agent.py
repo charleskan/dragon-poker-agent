@@ -1,4 +1,3 @@
-"""Worker-only OpenRouter adapter for redacted screenshots and menu label strips."""
 import base64
 import json
 import math
@@ -18,13 +17,11 @@ from .vision_agent import GESTURES, MODEL, RecoveryDecision, VisionError, comple
 
 
 API = "https://openrouter.ai/api/v1/chat/completions"
-# The caller also checks the age of the original observation before acting.
 _TIMEOUT = (2, 6)
 _PHASES = {
     "transfer", "login", "download", "home", "everyone", "areas", "stage", "confirm",
     "battle", "results", "return", "menu", "sync", "events", "unknown",
 }
-# Pre-transfer and passive observations never get device control.
 _SINGLE = {
     "transfer": "Open the blank form via 機種変更はこちら. Never enter or submit anything.",
     "notice": "Close a visible information overlay.",
@@ -237,7 +234,6 @@ def _parse(payload, body, elapsed):
     tokens, cost = usage.get("prompt_tokens"), usage.get("cost")
     tokens = tokens if type(tokens) is int and tokens >= 0 else 0
     cost = cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None
-    # Validate the entire response before handing any reports or action to the worker.
     decisions = [_parse_call(call, tools, elapsed, tokens, cost) for call in calls]
     if len(decisions) == 1:
         return decisions[0]
@@ -261,7 +257,6 @@ def _parse_call(call, tools, elapsed, tokens, cost):
         shared = args.pop("shared", False)
         if type(shared) is not bool:
             raise ValueError
-        # Learning annotations are optional. A bad annotation never invalidates a gesture.
         annotations = {}
         if "target_box" in fields or "win_box" in fields:
             for name in ("state", "intent", "target"):
@@ -335,14 +330,12 @@ class OpenRouterAgent:
         return _worker_key() is not None
 
     def decide(self, image, actions, *, phase="unknown") -> Decision:
-        """The caller checks the actual control before executing an input."""
         return self._call(_request, image, actions, phase=phase)
 
     def recover(self, history, *, timeout, **context) -> RecoveryDecision:
         return self._call(_recovery_request, history, timeout=_history_timeout(timeout), **context)
 
     def classify(self, crops, pages: dict[str, str]) -> str:
-        """Classify prepared menu patches without accepting gestures or free text."""
         return self._call(_menu_request, crops, pages)
 
     def _call(self, build, *args, timeout=_TIMEOUT, **kwargs):
@@ -388,5 +381,4 @@ class OpenRouterAgent:
             reason = "unavailable"
         except Exception:
             reason = "invalid"
-        # Raise outside exception handlers to avoid chaining response text or headers.
         raise VisionError(reason, called=called, diagnostics=diagnostics)

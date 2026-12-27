@@ -1,4 +1,3 @@
-"""Exercise the VMOS preview request with a simulated provider."""
 import hashlib
 import os
 from unittest import TestCase

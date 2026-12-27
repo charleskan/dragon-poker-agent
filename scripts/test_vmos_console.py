@@ -1,4 +1,3 @@
-"""Local trial event lifecycle without sockets, credentials or a handset."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 from threading import Event

@@ -1,5 +1,3 @@
-"""One Jev observation per proposal. A second, local ADB capture can only veto it."""
-
 import re
 from time import monotonic
 
@@ -12,7 +10,6 @@ from .registration import Unrecognized
 
 
 def _gesture(frame, box, gesture):
-    # Bound the size of a single button/card or a scrollable viewport, never its location.
     edges = tuple(getattr(box, k, None) for k in ("left", "top", "right", "bottom"))
     if any(type(n) not in (int, float) or not 0 <= n <= 1 for n in edges):
         raise Unrecognized("Jev 目標超出畫面。")
@@ -27,7 +24,6 @@ def _gesture(frame, box, gesture):
         y2 = round((top + h * .15) * frame.height)
         return dict(op="swipe", x=x, y=y, x2=x, y2=y2, ms=375)
     if gesture == "play" and .06 <= w <= .32 and .04 <= h <= .25:
-        # Match the existing hand swipe travel, relative to the detected card centre.
         y2 = y - round(.15 * frame.height)
         if y2 > 0:
             return dict(op="swipe", x=x, y=y, x2=x, y2=y2, ms=165)
@@ -35,7 +31,6 @@ def _gesture(frame, box, gesture):
 
 
 def _still(before, after, box):
-    """Allow small animations elsewhere, veto changed buttons and large overlays."""
     diff = cv.absdiff(before, after)
     if diff.mean() >= 12 or (diff > 36).mean() >= .10:
         return False
@@ -49,11 +44,10 @@ def _still(before, after, box):
 
 
 class _Expired(Exception):
-    """The final ADB checks ran out the clock before any gesture was sent."""
+    pass
 
 
 class Screen:
-    """Only the most recent full-screen observation can authorize one proposal."""
 
     def __init__(self, phone, stop, deadline, *, check_frame=None):
         self.phone, self.stop, self.deadline = phone, stop, deadline
@@ -91,7 +85,6 @@ class Screen:
         return frame
 
     def _check_editor(self):
-        # Never log the input method's editor details.
         try:
             self.phone.check_game()
             states = re.findall(rb"\bmInputShown=(\S+)", self.phone.cmd("shell", "dumpsys", "input_method"))
@@ -104,13 +97,11 @@ class Screen:
     def capture(self):
         self._pending = None
         frame = self._observe()
-        # Android.observe checks focus before screencap. Recheck after it.
         self._check_editor()
         self._pending = frame
         return self._pending
 
     def confirm_return(self, frame):
-        """An unacknowledged or stale final observation never credits the round."""
         if frame is not self._pending:
             return False
         self._pending = None
@@ -118,12 +109,10 @@ class Screen:
         return self._check() - frame.captured <= 10 and _still(frame.image, fresh.image, None)
 
     def execute(self, frame, box, gesture, *, check_editor=False):
-        """Return False only when a fresh proposal is needed and nothing was sent."""
         if frame is None or frame is not self._pending or frame.seq != self._seq:
             raise Unrecognized("畫面已被取代或已經使用。")
         self._pending = None
         action = _gesture(frame, box, gesture)
-        # Both budgets include the ADB round trip. Card turns expire faster than menus.
         total, latest = (3.6, 1.25) if gesture == "play" else (10, 5)
         if not 0 <= self._check() - frame.captured <= total:
             return False
@@ -142,7 +131,6 @@ class Screen:
             return False
 
         def before_input():
-            # Android.act has now finished its final device and foreground round trips.
             if self._check() > expires:
                 raise _Expired
             self._uncertain = True

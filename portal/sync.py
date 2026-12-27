@@ -1,5 +1,3 @@
-"""Read-only game menu visit with a short, verified sequence of gestures."""
-
 import asyncio
 import time
 
@@ -17,8 +15,6 @@ from .identity import Identity
 from .game import sample, page, markers, observe, stamp, header, stamina, record
 from .update import PACKS, download_error, download_progress, resource_prompt
 
-# Targets are checked in a narrow region after a separate page + character
-# check. No purchase, claim, move-card, save, replace, battle or generic OK.
 LINKS = {
     "special": ("home", "home", (204, 918, 132, 47)),
     "cards": ("home", "home", (197, 1105, 52, 26)),
@@ -40,7 +36,6 @@ def locate(image, key):
 
 
 class Visit:
-    """No method takes user coordinates. Unrecognized pages cause a stop."""
 
     menu_max_age = 10
 
@@ -84,8 +79,6 @@ class Visit:
             self.router.window = self.window
 
     async def __call__(self, phone, args, stop):
-        # Inventory has no timed poker turns. Use sparse guarded observations
-        # from launch to the SP screen and leave the video transport disabled.
         self.guard = SessionGuard(stop, 820 if self.enrol is None else 1000)
         self.cancel = stop
         self.phone = phone
@@ -119,7 +112,6 @@ class Visit:
         return 1
 
     def game_installed(self):
-        # Discard the package list immediately. Never examine a login screen.
         try:
             result = self.phone.call("POST", self.phone.path + "/action", {"op": "installed"})
         except (RuntimeError, OSError, ValueError):
@@ -165,8 +157,6 @@ class Visit:
         self.check()
         if self.enrol.is_set() or not self.game_installed():
             return False
-        # Leave time for the read-only package query before checking Play
-        # and, at most once, opening the game in a two-request burst.
         self.pause(0.6)
         if self.enrol.is_set():
             return True
@@ -174,7 +164,6 @@ class Visit:
             self.installation(False)
         message = "已偵測到遊戲，請在專屬手機開啟並完成引繼。"
         try:
-            # Avoid interrupting a different foreground app or a sign-in flow.
             active = self.phone.call(
                 "POST", self.phone.path + "/action", {"op": "app_info", "package": PLAY}
             )
@@ -194,8 +183,6 @@ class Visit:
     def wait_for_home(self):
         until = time.monotonic() + 600
         if self.prepare_play:
-            # Account setup ends at verified foreground. During the actual
-            # game transfer, no observations are taken before home confirmation.
             self.prepare_play(self, until)
             installing = False
             self.update("請管理員在遊戲內完成引繼，到達指定角色首頁後確認。", phase="handoff")
@@ -213,8 +200,6 @@ class Visit:
                 and self.store_requested.is_set()
                 and time.monotonic() >= reopen_at
             ):
-                # Recover a store page lost during Google sign-in. Do not extend
-                # the paid waiting period or accept arbitrary packages/URLs.
                 self.open_play()
                 self.store_requested.clear()
                 reopen_at = time.monotonic() + 1.2
@@ -351,8 +336,6 @@ class Visit:
                 return
             if not name:
                 if percent is not None and percent > high:
-                    # A progressing transfer is not a stalled menu. Never
-                    # reset on a frozen bar, a backward jump or a blank frame.
                     high = percent
                     progress = now
                     loading = True
@@ -392,7 +375,6 @@ class Visit:
                 if now - first < (22, 45)[retries]:
                     self.pause(3)
                     continue
-            # The title can appear before the game's network is usable.
             if name == "start" and now - began < 43:
                 self.pause(3)
                 continue
@@ -410,8 +392,6 @@ class Visit:
             if time.monotonic() - before > 10:
                 raise Unrecognized("核對登入畫面逾時，沒有送出操作。")
             if name == "download_error":
-                # A loading overlay can cover the error button. Only restart
-                # the verified game once, when explicitly enabled by an admin.
                 self.update("遊戲資料下載失敗，依設定重新開啟遊戲一次", phase="login", tone="warn")
                 if hasattr(type(self.phone), "close_game"):
                     self.phone.close_game()
@@ -472,7 +452,6 @@ class Visit:
             )
         if plan == "wait":
             self.pause(3)
-        # Any resumed operation must collect fresh evidence after a stall.
         if plan != "stop":
             self.window.reset(time.monotonic())
         return plan, sequence
@@ -505,7 +484,6 @@ class Visit:
             time.sleep(0.1)
         last = self.see(want, first.seq)
         if self.router and self.window.epoch != epoch:
-            # An intervening overlay invalidates every pre-overlay observation.
             first, begin = last, time.monotonic()
             self.pause(0.12)
             last = self.see(want, first.seq)
@@ -581,7 +559,6 @@ class Visit:
         raise Unrecognized("讀取卡組已達操作上限。")
 
     def read(self):
-        # Run text recognition after power-down, outside the paid lease.
         try:
             return observe(self.images, self.identity)
         except Unrecognized:
@@ -592,7 +569,6 @@ class Visit:
 
 
 class Snapshot:
-    """Keep only the first home and most recent menu, in memory, off the turn path."""
 
     def __init__(self, identity, *, verified=False):
         self.identity = identity

@@ -1,4 +1,3 @@
-"""Optional post-game Jev comparison. No connection to input, devices or live screens."""
 import argparse
 import json
 import math
@@ -16,7 +15,6 @@ API='https://api.typesafe.ai/v1/systemone'
 
 
 def prepare(record):
-    """Rebuild an allowlisted request, never serialize a log line or screenshot."""
     field,hand=(tuple(LABELS.index(x) for x in record[key]) for key in ('field','hand'))
     state=Situation(**record.get('situation',{}))
     team=record.get('team','mixed')

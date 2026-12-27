@@ -1,4 +1,3 @@
-"""Prepare a local, phone-specific profile. Never upload anything or open a device."""
 import argparse
 import json
 from pathlib import Path
@@ -17,8 +16,6 @@ def personalize(route, base, image):
             or abs(image.shape[0]-image.shape[1]*20/9)>1):
         raise ValueError('請使用完整的 20:9 直向遊戲首頁原圖，寬度至少 540 像素。')
     frame=Frame(image,PACKAGE,1080,2400)
-    # Reject the source character and previously enrolled names. Nothing
-    # from this image except the small name mask is written to disk.
     if route.match(frame):
         raise ValueError('此畫面對應原有角色或其他已知頁面，沒有登記。')
     for folder in base.iterdir():
@@ -32,7 +29,6 @@ def personalize(route, base, image):
         raise ValueError('無法確認首頁左上角的名稱。')
     route.pages['dungeon']=(*route.pages['dungeon'][:3],label)
     route.anchors['dungeon'][3]=(34,44)
-    # All three original menu labels must still match, and no other page.
     hit=route.match(frame)
     if not hit or hit[0]!='dungeon':
         raise ValueError('未能同時確認首頁的三個按鈕和名稱，沒有登記。')
@@ -49,8 +45,6 @@ def stage(src, base, name, *, home=None):
         dest=Path(folder)/name
         dest.mkdir(mode=0o700)
         for key,labels in route.pages.items():
-            # Re-encode only the classifier arrays. This rejects unexpected
-            # data from a source archive, even if its filename looks correct.
             np.savez_compressed(dest/(key+'.npz'),heading=labels[0],button=labels[1],
                                 anchors=route.anchors[key],
                                 **{f'context{i}':v for i,v in enumerate(labels[2:])})

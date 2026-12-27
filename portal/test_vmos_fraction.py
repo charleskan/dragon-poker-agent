@@ -1,4 +1,3 @@
-"""STP checks on the 4.14.0 gauge, using synthetic digits only."""
 from unittest import TestCase
 from unittest.mock import patch
 

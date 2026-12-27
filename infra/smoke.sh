@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Disposable TLS PostgreSQL and the production image. No published ports or cloud credentials.
 set -euo pipefail
 umask 077
 tmp=$(mktemp -d)
@@ -18,7 +17,7 @@ docker network create --internal "$network" >/dev/null
 trap clean EXIT
 openssl req -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
   -subj '/CN=postgres' -addext subjectAltName=DNS:postgres -x509 -days 1 2>/dev/null
-chmod 644 "$tmp/cert.pem"  # only the disposable CA certificate, never the server key
+chmod 644 "$tmp/cert.pem"
 docker run -d --name "$network-db" --network "$network" --network-alias postgres \
   -e POSTGRES_USER=drapo_test -e POSTGRES_DB=drapo -e POSTGRES_PASSWORD=isolated-ci-test \
   -v "$tmp:/tls:ro" postgres:17-alpine sh -ec '

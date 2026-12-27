@@ -114,7 +114,6 @@ class GraphReplay(TestCase):
         self.assertEqual(self.lookup(view, prev)[3], (500, 550))
         prepared = self.memory.predict(self.goal, prev)
         self.assertEqual(self.memory.match_prediction(prepared, view)[3], (500, 550))
-        # Invalidate the only path to battle. No coordinate fallback.
         self.memory._contradict(self.lookup(menu("GO"))[-1])
         self.assertIsNone(self.lookup(view, prev))
 
@@ -150,7 +149,6 @@ class GraphReplay(TestCase):
                                 edge=dict(describe(tap, page), object="battle"))
         self.learn("other", "Home", "map")
         changed = np.maximum(menu("Other"), menu("Home", 900))
-        # Isolate localization from recognition: the source was already identified.
         observed = self.memory.confirmed[key]
         self.assertIsNone(self.memory.recommend(self.goal, observed, screen=changed))
         self.assertEqual(self.memory.last_miss, "target_missing")
@@ -241,7 +239,6 @@ class GraphReplay(TestCase):
                     screen[100:410] = level
                     step = memory.match_prediction(prepared, screen)
                     self.assertEqual(step[3], (500, 450))
-            # Ordinary review can still find a different target if the prediction missed.
             fallback = memory.recommend(self.goal, other, screen=other, previous=previous, prepared=prepared)
             self.assertEqual(fallback[3], (500, 700))
             walk.assert_called_once()

@@ -1,8 +1,3 @@
-"""Local allowlist for the Japanese game. All positions use a 540 x 1200 viewport.
-
-An accepted proposal requires labels, context, geometry and the selected quest.
-No generic OK, retry or shop action.
-"""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
@@ -12,7 +7,6 @@ from drapo.discovery import candidate, detail_controls, detail_header, listing
 from drapo.registration import DATE, Unrecognized, active_period, clean, title
 
 SESSION_CONFLICT = re.compile(r"別の端末|他の端末|ほかの端末|他のデバイス|重複ログイン")
-# A stone balance and the stage's separate STP cost can appear on the same screen.
 CHARGE = re.compile(
     r"購入|課金|支払|決済|(?:有償(?:竜石)?|竜石)[をで]?(?:[0-9]+個?を?)?(?:使|消費|回復)|"
     r"コンティニュー|purchase|payment|checkout", re.I)
@@ -26,7 +20,6 @@ CREDENTIALS = re.compile(
 
 
 def protected_game(rows):
-    """Withhold private data before sending a frame to a model."""
     text = "".join(clean(row["text"]) for row in rows)
     return bool(CREDENTIALS.search(text) or re.search(
         r"機種変更|引き?継ぎ|ログインID|ユーザー?ID|loginid|[\w.+-]+@[\w.-]+\.\w+", text, re.I))
@@ -40,7 +33,7 @@ OK = (350, 628, 120, 68)
 
 
 class UnsafeMenu(Unrecognized):
-    """A protected screen, role mismatch or unacknowledged input must stop the visit."""
+    pass
 
 
 def normalize(image):
@@ -59,7 +52,6 @@ def patch(image, box):
 
 
 def label_box(row, pad=6):
-    """Keep the visible label itself for rechecking after the model returns."""
     x, y = max(0, row["x"] - pad), max(96, row["y"] - pad)
     return (x, y, min(540, row["x"] + row["w"] + pad) - x,
             min(1150, row["y"] + row["h"] + pad) - y)
@@ -86,7 +78,6 @@ class Menu:
 
 
 def cloud_labels(image, rows):
-    """The legacy cloud reader screens unmasked menus before classification."""
     if protected_game(rows):
         raise UnsafeMenu("畫面涉及私人資料，已停止辨認。")
     return Labels(image, rows)
@@ -114,7 +105,6 @@ class Labels:
     tier_offset = 0
 
     def fragments(self, quest):
-        """Partial text may identify safe label areas even if the action is unknown."""
         if self.ambiguous:
             return ()
         normal = self.find(r".*(?:ダンジョン|ノーマル).*", (4, 902, 167, 78))
@@ -157,7 +147,6 @@ class Labels:
             return "sp"
 
     def event_page(self, cue, context):
-        """Identify a read-only event page independently of its navigation controls."""
         if cue == "event_list":
             return bool(listing(self.clear, datetime.now(timezone.utc)))
         if cue == "collab" and context:
@@ -168,7 +157,6 @@ class Labels:
         return False
 
     def period_matches(self, quest, selected):
-        """A tier can follow the acknowledged dated banner or show its own period."""
         periods = [r["text"] for r in self.clear if DATE.search(r["text"])]
         if not periods:
             return selected
@@ -228,7 +216,6 @@ class Labels:
                 (title(r) == (quest.jp, quest.difficulty) if quest.event else r["text"] == clean(quest.jp))]
 
     def stage(self, quest, on_cost_change=None):
-        """Use the current title to locate its price. A scanned row is never a VMOS locator."""
         matches = self.stage_headings(quest)
         if len(matches) != 1:
             return None

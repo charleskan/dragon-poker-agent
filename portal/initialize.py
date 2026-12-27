@@ -1,5 +1,3 @@
-"""Initialize the private web database from the original test account once."""
-
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
@@ -29,7 +27,6 @@ def seed_original():
     identity = Identity.sora()
     profile = {}
     if (SAMPLES / "home.png").exists():
-        # No network or live lease at first launch.
         at = datetime.fromtimestamp((SAMPLES / "home.png").stat().st_mtime, timezone.utc).isoformat(
             timespec="seconds"
         )
@@ -86,7 +83,6 @@ def seed_original():
 
 
 def load_recorded_menu():
-    """Bootstrap this one test role only. The timestamp is the capture's, never today's."""
     from drapo.discovery import listing, compile_menu, candidate, snapshot
     from drapo.quests import ROOT, read
     from drapo.registration import recognize
@@ -140,7 +136,6 @@ def initialize():
 
 
 def local_start():
-    """Only the Mac launcher may bootstrap its first local owner, never HTTP."""
     if not settings.LOCAL:
         return settings.ORIGIN + "/"
     with transaction.atomic():

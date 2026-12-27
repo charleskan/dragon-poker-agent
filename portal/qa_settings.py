@@ -1,4 +1,3 @@
-"""Explicit opt-in for the PostgreSQL test matrix, never loaded by the service."""
 import os
 
 from .settings import *  # noqa: F403

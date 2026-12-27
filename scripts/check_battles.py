@@ -1,4 +1,3 @@
-"""Cross-check each dispatched rank with private, chronologically sampled game frames."""
 from pathlib import Path
 import argparse
 import json
@@ -17,7 +16,6 @@ REGIONS={
 
 
 def compact(folder,log,dest):
-    """Keep only the observations needed for the before/after assertions."""
     rows=list(verify(folder,log))
     if not rows or not all(r['before'] and r['after'] for r in rows):
         raise ValueError('Incomplete recording')

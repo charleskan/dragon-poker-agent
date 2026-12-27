@@ -1,4 +1,3 @@
-"""A missing annotation should not prevent learning a visible private control."""
 from dataclasses import replace
 from unittest.mock import patch
 

@@ -1,5 +1,3 @@
-"""Operator-only local registration. Never pair, connect a network address or open the game."""
-
 import argparse
 import fcntl
 import json

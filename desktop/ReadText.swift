@@ -1,5 +1,3 @@
-// Private on-device recognition. The parent supplies only the chosen game
-// menu (a PNG on stdin). No images, preferences or requests are persisted.
 import Foundation
 import Vision
 

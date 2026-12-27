@@ -41,7 +41,6 @@ const hint=(text,tone='')=>`<p class="note ${tone}">${ico('info',17)}<span>${e(t
 const cardHead=(title,rest='')=>`<div class="section-head"><h2>${e(title)}</h2>${rest}</div>`
 const navLink=(to,title)=>`<button type="button" class="txtlink" data-act="tab" data-tab="${to}">${e(title)}${ico('next',14)}</button>`
 
-// Player views hide provider. Only VMOS exposes canTransfer, even when it is false.
 const usesVmos=g=>store.cloud&&g&&(g.provider?g.provider==='vmos':g.pooled||'canTransfer' in g)
 const updateMessage='Dragon Poker 需要更新，受影響的帳號暫停提交新任務。已排隊的任務會在更新後繼續。'
 function taskAttrs(g,disabled=false){
@@ -222,7 +221,6 @@ async function enter(tid=current()?.id,tab=store.tab,opts={}){
   if(key!==sessionId)return
   clearTransfer()
   dismiss()
-  // Never show another game's launch form after losing access to the selected account.
   if(store.cloud&&accountPage(tab)&&(!info.detail||tid&&tid!==info.detail.id))tab='accounts'
   Object.assign(store,{games:info.games,mcpEndpoint:info.mcpEndpoint||'',billing:info.billing,admin:null,tab:safeTab(tab),updateRequired:!!info.updateRequired})
   setDetail(info.detail,opts)
@@ -279,15 +277,11 @@ async function start(){
       try{session(await api('/api/activate',{token}))}
       catch(err){if(!store.u)return authScreen(err.message)}
     }
-    // The visitor can type while the anonymous session is being created.
-    // A returning browser keeps the splash until the session is verified.
     if(!token&&(store.invite||document.body.hasAttribute('data-guest')))authScreen()
     await enter(undefined,null,{firstForm:root.querySelector('.loginform')})
   }catch(err){if(err.name!=='AbortError')splash(err)}
 }
 
-// EventSource supplies authoritative snapshots on initial connect, network recovery,
-// permission changes and job activity. Only a running clock needs a local timer.
 function paintConnection(){
   const badge=$('#connection')
   if(badge){
@@ -313,7 +307,6 @@ function disconnect(keepPreview=false){
 function revoke(){
   reset()
   authScreen('登入已失效，請重新登入。')
-  // The session that signed the old CSRF token is no longer valid.
   api('/api/console').then(d=>{if(!store.u)store.csrf=d.csrf}).catch(()=>{})
 }
 function connect(keepPreview=false){
@@ -351,8 +344,6 @@ function connect(keepPreview=false){
   source.onerror=()=>{
     if(source!==stream)return
     if(source.readyState===EventSource.CLOSED){
-      // EventSource does not retry non-200 responses. Check the session once,
-      // then retry the event stream with bounded exponential backoff.
       if(reconnectCount===0)api('/api/session').then(info=>{
         if(source===stream&&(!info.user||info.user.id!==store.u?.id||info.user.role!==store.u?.role))revoke()
       }).catch(()=>{})
@@ -369,7 +360,6 @@ async function applySnapshot(data,source){
   const {games,selected,progress:info}=data
   const updateChanged=typeof data.updateRequired==='boolean'&&store.updateRequired!==data.updateRequired
   if(updateChanged){
-    // Preserve unsent private fields and leave unrelated disabled controls alone.
     store.updateRequired=data.updateRequired
     for(const el of $$('[data-update-notice]'))el.hidden=!store.updateRequired
     for(const el of $$('[data-game-task]'))el.disabled=store.updateRequired
@@ -390,7 +380,6 @@ async function applySnapshot(data,source){
   }
   const card=games.find(t=>t.id===g.id)
   if(!card||selected!==g.id||!info){
-    // Authorization is gone. Never leave a stale deck or credential form visible.
     clearTransfer()
     dismiss()
     setDetail(null)
@@ -405,10 +394,7 @@ async function applySnapshot(data,source){
   const watchChanged=!!g.canWatch!==!!info.canWatch||info.revision!==g.revision
   const waitingForEdit=modal.querySelector('[data-form=wait-edit]')
   const edited=card.character!==g.character||!!card.removing!==!!g.removing
-  // An SSE frame can predate a successful launch and arrive with the previous
-  // job still marked as the latest. It cannot represent this job finishing.
   if(before&&!j&&!access&&!edited&&info.last===(g.history[0]?.job||null)&&info.revision<=g.revision)return
-  // Do not leave the old frame or its control visible while detail reloads.
   if(switched||edited||!canViewScreen(info)){
     closeLiveScreen()
     $('#live .screen-panel')?.replaceChildren()
@@ -445,8 +431,6 @@ async function applySnapshot(data,source){
   const changed=!same(j,before)
   const listOpen=cardsChanged&&modal.querySelector('.listbox')
   if(j){
-    // A lease may change during preparation. Keep the pending form bound to this
-    // job, and defer bulky inventory data until the task has completed.
     Object.assign(g,card,info,{canWatch:info.canWatch===true})
     if(switched){
       if(modal.open)dismiss()
@@ -470,7 +454,6 @@ document.addEventListener('visibilitychange',()=>{
   }
 })
 
-// A preview belongs to one mounted panel and one job. Requests never overlap.
 let liveScreen=null
 function canViewScreen(g){
   return store.cloud&&g?.canWatch===true&&!!g.active&&!g.removing
@@ -515,7 +498,6 @@ function scheduleLiveScreen(){
   if(!view.request&&!view.timer)view.timer=setTimeout(()=>readLiveScreen(view),Math.ceil(view.next-performance.now()))
 }
 function screenDataURL(file){
-  // Keep preview media in this document only. CSP allows data images.
   return new Promise((resolve,reject)=>{
     const reader=new FileReader()
     reader.onload=()=>resolve(reader.result)
@@ -552,7 +534,6 @@ async function readLiveScreen(view){
   }
 }
 
-// Private inputs have no names and are never part of a native form submission.
 function transferFields(form){
   const fields=[...form.querySelectorAll('[data-private]')]
   if(fields.length!==2||fields.some(f=>!/^[!-~]{1,96}$/.test(f.value))){
@@ -572,7 +553,6 @@ async function saveCredentials(form,create=false){
   form.querySelector('[data-credential-warning]')?.remove()
   const url=create?'/api/my-games':path(tid,'pool')
   const body=create?{alias:form.elements.alias.value,nonce:form.elements.nonce.value}:{action:'save',revision}
-  // Defer a racing snapshot until the response, never the submission itself.
   const request=launching={g}
   try{
     let posted
@@ -605,8 +585,6 @@ async function saveCredentials(form,create=false){
   }
 }
 
-// Dedicated phones still use a one-time worker key. Only this legacy binding
-// flow seals inputs locally while the phone gets ready.
 function canTransfer(g,job){
   return store.cloud&&g?.canTransfer&&g.canLink&&!g.pooled&&!g.removing&&g.active?.action==='link'&&
     g.active.job===job&&!g.active.stopping&&g.active.phase==='transfer'&&g.active.transferStep==='input'
@@ -628,7 +606,6 @@ async function sealTransfer(form){
   if(!window.isSecureContext||!crypto.subtle)throw new Error('請用支援加密的瀏覽器，以 HTTPS 開啟 Drapo。')
   const data=new TextEncoder().encode(JSON.stringify(transferFields(form).map(f=>f.value)))
   wipe(form)
-  // RSA-OAEP with a 3072-bit key and SHA-256 accepts at most 318 bytes.
   if(data.byteLength>318){
     data.fill(0)
     throw new Error('引繼資料過長，請核對遊戲提供的內容。')
@@ -872,7 +849,6 @@ async function submitForm(form){
     const tab=store.tab==='tenants'?'tenants':'accounts'
     const retained=current()?.id===tid?null:current()?.id
     const kind=op==='remove-tenant'?'租戶':'遊戲帳號'
-    // The removal can invalidate the selected game before its POST returns.
     disconnect()
     try{
       const result=await api(path(tid,'pool'),{revision,action:'remove'})

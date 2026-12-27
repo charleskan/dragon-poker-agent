@@ -1,4 +1,3 @@
-"""Administrator-scoped MCP credentials using only isolated test users."""
 from hashlib import sha256
 from types import SimpleNamespace
 

@@ -1,4 +1,3 @@
-"""Round boundaries publish verified transitions and refresh scoped memory."""
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace

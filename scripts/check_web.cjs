@@ -1,4 +1,3 @@
-/* Exercise the real web UI and API with independent browser sessions. */
 'use strict'
 const {chromium}=require('playwright')
 const assert=require('node:assert/strict')
@@ -181,7 +180,6 @@ async function createPersonal(p,alias,privateValues,{duplicateId,reloadBeforeRep
   await form.locator('input[type=password][aria-label=引繼密碼]').fill(privateValues[1])
   await form.locator('.tick input').check()
   if(reloadBeforeReply){
-    // Allow the real POST to finish, but withhold its response from the app until navigation.
     await p.evaluate(()=>{
       const send=window.fetch
       window.fetch=async(...args)=>{
@@ -251,8 +249,6 @@ async function duplicateTransfer(p,owned,privateValues,sent){
   console.log('Duplicate code opened the original edit dialog without a second account or worker launch.')
 }
 async function slowStart(page,pwd,art){
-  // Hold the session handshake. The form must be usable immediately, preserve
-  // both inputs and wait for a real CSRF token before posting exactly once.
   let release
   const wait=new Promise(resolve=>{release=resolve})
   const requests=[],images=[]
@@ -408,7 +404,6 @@ async function masterBackup(owner){
   const update=owner.locator('#pool-master [data-act=master-update]')
   const resume=owner.locator('#pool-master [data-act=master-resume]')
   const shown=(state,generation)=>owner.waitForSelector(`#pool-master[data-master-state="${state}"][data-master-generation="${generation}"]`)
-  // Only the administrator's writes and subsequent status polls are simulated.
   let master=summary.master
   await owner.route(base+post,route=>{
     const r=route.request()
@@ -461,7 +456,6 @@ async function masterBackup(owner){
     master={...master,state,step,generation,revision:revision===0?3:revision+5}
     if(state==='cleanup_pending')Object.assign(master,{gameVersion:'3.7.5',versionCode:375,previousGeneration:1,
       previousGameVersion:'3.7.4',previousVersionCode:374,updateRequired:false,blockedVersion:null})
-    // Check automatic polling once, then exercise manual refresh for both resumptions.
     if(action==='resume')await owner.locator('dialog [data-act=pool]').click()
     await shown(state,generation)
   }
@@ -499,7 +493,6 @@ async function copyLogId(p,expected){
   await p.evaluate(()=>{delete navigator.clipboard;delete window.__copiedLogId})
 }
 async function scanFeedback(p,game){
-  // Simulate completed scans using the real snapshot listener and the detail response it reads.
   const url='/api/games/'+game,detail=(await call(p,url))[1],viewport=p.viewportSize()
   const scan={at:'2026-01-01T12:00:01Z',rows:[{title:'活動 A',until:null,locked:[],levels:[]}],keys:[]}
   const levels=[{name:'初級',access:'open',stp:10},{name:'上級',access:'open',stp:null},
@@ -585,7 +578,6 @@ async function scanFeedback(p,game){
   console.log('Completed, partial and failed scans, legacy warnings and mobile log ID copy passed.')
 }
 async function simulateGameUpdate(p,updateRequired){
-  // Inject a change through the snapshot listener without touching the shared test database.
   await p.evaluate(updateRequired=>{
     const g=current(),progress={...g,last:g.history[0]?.job||null}
     if(updateRequired)stream.close()
@@ -626,7 +618,6 @@ async function liveScreen(p,admin,viewer,id,logs){
   assert.match(frame.headers()['cache-control'],/no-store/)
   assert.equal(frame.status(),200)
   assert.equal(frame.headers()['content-type'],'image/jpeg')
-  // Chromium may discard the network body after the page consumes it as a Blob.
   await image.waitFor()
   const src=await image.getAttribute('src')
   assert.ok(src.startsWith('data:image/jpeg;base64,/9j/'))
@@ -703,7 +694,6 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   p.on('request',r=>{
     if(r.method()!=='POST')return
     let body=r.postData()||''
-    // Only direct save requests carry these two fields. Never keep them in the trace.
     if(r.url()===base+'/api/my-games'||r.url().endsWith('/pool')&&r.postDataJSON().action==='save'){
       const {code,password,...publicFields}=r.postDataJSON()
       body=JSON.stringify(publicFields)
@@ -892,7 +882,6 @@ async function cloud(owner,p,viewer,id,logs,inviteURL){
   await p.locator('[data-act=count][data-n="1"]').click()
   await p.locator('[data-act=stage][data-id=grass]').click()
   await clean(p)
-  // Preview recovery confirmations for a paused account without submitting a task.
   await p.evaluate(()=>{Object.assign(current(),{paused:true,recoverable:true});render()})
   for(const action of ['recover-sync','recover-grass']){
     await click(p,action)
@@ -1097,7 +1086,6 @@ async function removeRunning(p,owner,target,otherId,sent){
   const url='/api/games/'+target.id,other='/api/games/'+otherId
   const before=(await call(p,other))[1]
   assert.ok(before.linked&&!before.active)
-  // Rebind with the edited password, then wait for a running battle, not just a queued job.
   await click(p,'sync')
   await p.waitForSelector('#live')
   await p.waitForSelector('.farm-grid')

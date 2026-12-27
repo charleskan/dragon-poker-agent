@@ -1,4 +1,3 @@
-"""Read-only inventory and activity discovery without Mac calibration files."""
 import asyncio
 from datetime import datetime, timezone
 import time
@@ -16,7 +15,7 @@ from .sync import Visit
 
 
 class _NoEventLink(Unrecognized):
-    """An event entry could not be located on the current screen."""
+    pass
 
 
 def _event_link(labels, jp, until, cue):
@@ -27,7 +26,6 @@ def _event_link(labels, jp, until, cue):
 
 
 def live_markers(image):
-    """Align repeated row controls against one another and the live scrollbar."""
     offset = deck_offset(image)
     if offset is None or active_tab(image) is None:
         return {}
@@ -98,7 +96,6 @@ class CloudVisit(Visit):
         require_foreground(self.phone)
         proof = inspect(self.memory, self.identity, menu, crops)
         self.check()
-        # No model response can authorize a tap on a pre-response frame.
         self.window.reset(time.monotonic())
         first, last = self.pair(menu, crops, reference)
         if menu.action == "scroll":
@@ -243,7 +240,6 @@ class CloudVisit(Visit):
         results, events, remaining = [], {}, []
 
         def retain():
-            # Only this visit's verified tiers belong to the new list.
             self.activities = {**snapshot(results), "events": events.copy()}
 
         def event_list(first, banner):
@@ -259,7 +255,6 @@ class CloudVisit(Visit):
             except _NoEventLink:
                 if not labels.event_page("collab", jp):
                     raise
-                # We can recognize the detail page without a supported dungeon.
                 return None
 
         def difficulty(frame, labels):
@@ -284,7 +279,6 @@ class CloudVisit(Visit):
                 retain()
                 self.update(f"已讀取 {len(results)} 個活動。")
 
-            # A later visit may only open an original, still-unique dated banner.
             while remaining:
                 item = remaining.pop(0)
                 jp, until = item["title"], item["until"]
@@ -332,7 +326,6 @@ class CloudVisit(Visit):
                 item.update(levels=list(found), locked=locked(levels.clear),
                             status="ready" if found else "unverified")
                 retain()
-                # No tier selection or departure. Save the reading before the return gesture.
                 go_home(third, levels, "difficulty", jp)
             if not remaining:
                 break
@@ -372,7 +365,6 @@ class CloudVisit(Visit):
                     "模型與本地選單核對結果不一致，沒有送出操作。": "model_disagreement",
                 }.get(str(exc), "menu_unverified"))
             self.check()
-            # Do not forward arbitrary OCR text, account identifiers or upstream errors.
             self.scan_error = {
                 "home": "未能從首頁開啟特別地下城。",
                 "event_list": "未能核對活動清單或橫幅。",

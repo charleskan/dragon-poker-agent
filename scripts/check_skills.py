@@ -1,4 +1,3 @@
-"""Check labelled turns and the real SP menu. No networking or live inputs."""
 from pathlib import Path
 import cv2 as cv
 from drapo.skills import SkillReader
@@ -63,7 +62,6 @@ def verify(root=Path('private')):
         if matches:
             assert b and s.read(image,b).cpu_only and not s.trigger(image,1080,2400)
             assert not any(s.selection(image,name) for name in ('fifty','card_up'))
-            # Swapping two rows must not turn a targeted skill into a blind tap.
             wrong=image.copy()
             wrong[196:256]=image[136:196]
             assert s.selection(wrong,'absolute') is None

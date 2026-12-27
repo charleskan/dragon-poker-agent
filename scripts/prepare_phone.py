@@ -1,4 +1,3 @@
-"""Install the verified split release on the already provisioned phone and run a short smoke test."""
 import argparse
 import base64
 import secrets
@@ -112,8 +111,6 @@ def install(phone,ip,parts):
     try:
         transfer(phone,ip,parts)
     except SourceAddressMismatch as mismatch:
-        # Trusted Clousd API identified the peer for our own authenticated session.
-        # Only use the one peer address and never expand to a network.
         peer=ipaddress.IPv4Address(mismatch.address)
         if peer.is_loopback or peer.is_unspecified or peer.is_multicast or peer.is_link_local or str(peer)==ip:
             print('Peer address unusable for public relay',flush=True)
@@ -124,7 +121,6 @@ def install(phone,ip,parts):
 
 
 def native_install(relay,parts):
-    # Standard authenticated ADB on the same short-lived relay.
     cfg=relay.get('adb',relay)
     host,port=cfg['host'],int(cfg['port'])
     code=relay.get('code',cfg.get('code',''))
@@ -139,7 +135,6 @@ def native_install(relay,parts):
             result=subprocess.run([binary,*args],text=True,capture_output=True,timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError('ADB operation timed out') from None
-        # ADB may print its status on stderr. Never log the one-time code.
         detail = (result.stdout+' '+result.stderr).replace(code,'[private]').strip()
         return result.returncode, detail
     try:
@@ -158,7 +153,6 @@ def native_install(relay,parts):
         if rc or re.search('unauthori|failed|denied|invalid|wrong|expired|error:|offline',msg,re.I):
             reason=next((k for k in ('offline','unauthorized','failed','denied','invalid','expired','not found','closed','timeout') if k in msg.lower()),'status error')
             raise RuntimeError(f'Clousd login did not complete ({rc}, {reason})')
-        # Zero exit may have no message. A successful, authorized device query confirms access.
         rc,msg=command('-s',serial,'shell','getprop','ro.product.cpu.abilist')
         if rc or 'arm64-v8a' not in msg:
             raise RuntimeError('ARM64 compatibility not confirmed after relay login')
@@ -176,7 +170,6 @@ def native_install(relay,parts):
 
 
 def transfer(phone,ip,parts):
-    # Use Clousd HTTPS file transfer plus the Android package manager for split APKs.
     with temporary_relay(phone, ip) as relay:
         try:
             abis=android(phone,'getprop','ro.product.cpu.abilist')

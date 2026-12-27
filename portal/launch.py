@@ -1,5 +1,3 @@
-"""Loopback-only local service. No daemon installation, cloud calls or scheduled work."""
-
 import argparse
 import fcntl
 import hmac
@@ -46,8 +44,6 @@ def serve():
         pidfile.write_text(str(os.getpid()))
         print("Drapo 已啟動", settings.ORIGIN, flush=True)
         logging.disable(logging.WARNING)
-        # Uvicorn restores the previous handler and re-raises a captured signal
-        # after shutdown. SIG_DFL would terminate before the cleanup below.
         signal.signal(signal.SIGTERM, lambda *_: None)
         try:
             serve_api(HOST, port)
@@ -116,7 +112,6 @@ def open_local(*, stop=False, no_browser=False):
     if not no_browser:
         from .initialize import local_start
 
-        # Never print a first-login token, including when LaunchServices fails.
         opened = subprocess.run(["/usr/bin/open", local_start()], capture_output=True)
         if opened.returncode:
             raise SystemExit("無法開啟預設瀏覽器，請再開 Web.command。")

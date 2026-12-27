@@ -1,4 +1,3 @@
-"""Only a legible STP price for the selected stage can contradict its recorded cost."""
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock, patch

@@ -1,4 +1,3 @@
-"""Exercise the stateless MCP transport with synthetic historical jobs."""
 from base64 import b64encode
 from datetime import timedelta
 import json

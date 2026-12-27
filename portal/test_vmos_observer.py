@@ -1,4 +1,3 @@
-"""Offline passive observer tests at the HTTP adapter boundary."""
 import base64
 import json
 import os

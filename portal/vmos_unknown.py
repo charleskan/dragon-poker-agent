@@ -1,4 +1,3 @@
-"""Passive observation and agent tools for owned VMOS menus."""
 import re
 from time import monotonic
 
@@ -18,7 +17,6 @@ from .vmos_panels import seen
 
 
 def game_visible(phone):
-    """Check foreground and keyboard without requesting another screenshot."""
     phone.check_game()
     return keyboard_hidden(phone)
 
@@ -34,10 +32,8 @@ def _public(image, identity):
 
 
 def _public_content(image):
-    """Check a normalized frame only after the caller has established ownership."""
     if rectangles(image) or seen(image, "title") or seen(image, "download"):
         return None
-    # Inspect only on device. No label text is a prompt, trace or screenshot caption.
     rows = recognize(image)
     if protected_game(rows):
         return None
@@ -49,7 +45,6 @@ def _public_content(image):
 
 
 def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, memory_miss=None):
-    """One turn of the device agent. Only MenuSession may start or resume control."""
     frames = tuple(history)
     if not frames or not all(_masked(f.image) for f in frames):
         if screen_log is not None:
@@ -101,7 +96,6 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
 
 def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, elapsed_ms=0, last_action=None,
             after_jev=False):
-    """Classify a short observation window. A wait can only request fresh local frames."""
     if screen_log is None:
         return "unknown" if after_jev else "stop"
     safe = prior = None
@@ -115,7 +109,6 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
                     safe = None
             phone.check_game()
     except Unrecognized:
-        # A local OCR failure is not evidence of an account conflict.
         screen_log.unknown(phase)
         screen_log.decision(model="local", action="unknown", outcome="failed", reason="unavailable", called=False)
         return "unknown"
@@ -124,8 +117,6 @@ def consult(phone, frame, identity, screen_log, phase="menu", *, previous=None, 
     if isinstance(safe, str):
         screen_log.known()
         return "wait"
-    # Retain the checked gameplay frame for the administrator. Only the masked
-    # copies above may reach the external observer or model.
     screen_log.unknown(phase, image=frame.image if safe is not None else None)
     if safe is None:
         screen_log.decision(model="local", action="stop", outcome="rejected", reason="protected", called=False)

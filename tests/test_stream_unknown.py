@@ -1,4 +1,3 @@
-"""Passive assistance on a synthetic VMOS stream. No device or model traffic."""
 import asyncio
 from threading import Event
 from types import SimpleNamespace
@@ -24,7 +23,7 @@ class Stream:
 
     async def get(self, number, timeout):
         self.requested.append(number)
-        await asyncio.sleep(.001)  # Let the asynchronous local outcome reader finish.
+        await asyncio.sleep(.001)
         self.number += 1
         self.now += .25
         return self.number, self.image, self.now
@@ -67,7 +66,6 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
             return await process(self.phone, self.live, initial, self.args, Event(), reopen=reopen)
 
     async def play_round(self, *, reconnect=False, bad_ack=False):
-        # Start immediately after the verified difficulty selection.
         self.journey.commit(("stage", {}))
         self.journey.limit = 1
         pages = ["depart", "hand", "results", "dungeon"]
@@ -112,7 +110,6 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
         observed = []
 
         def stamp(frame):
-            # The decoder may reuse its buffer. Tag each observation independently.
             frame.image[350, 270, 0] = self.live.number
 
         self.route.match.side_effect = stamp
@@ -125,7 +122,6 @@ class UnknownStreamTests(IsolatedAsyncioTestCase):
             self.assertFalse(np.shares_memory(previous, frame.image))
             self.assertEqual(elapsed_ms, (self.live.number - int(previous[350, 270, 0])) * 250)
             self.assertGreaterEqual(elapsed_ms, 5000)
-            # Decoder keeps receiving frames while the model runs.
             self.live.number += 4
             self.live.now += 1.
             observed.append((len(self.live.requested), self.live.number))

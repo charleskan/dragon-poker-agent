@@ -1,4 +1,3 @@
-"""Positive win evidence and the observed destination of a confirmed results tap."""
 import cv2 as cv
 from django.utils import timezone
 
@@ -6,17 +5,14 @@ from drapo.vision_agent import RecoveryDecision
 from .targets import bounds, contains, describe, locate
 from .visual_memory import similar
 
-# Separate scope keeps proof crops out of the pool of tappable targets.
 RETURN_GOAL = "results:return-v1"
 
 
 def _same_view(left, right):
-    # Recognize the return page the same way navigation recognizes its source.
     return similar(left, right, whole=True)
 
 
 def terminal_tap(session):
-    """Consecutive results can reuse one button. Look for newly visible win evidence."""
     prior = session.pending
     if not prior or not prior.replay or session.learned or session.review_source != "model":
         return
@@ -56,7 +52,6 @@ def remember_return(session, learned, prior):
 
 
 def verified_return(session):
-    """Match an acknowledged tap, independent reward and return from one demonstration."""
     prior = session.pending
     if not prior or prior.action != "tap" or not any(session.vector) or _same_view(prior.vector, session.vector):
         return False
@@ -76,7 +71,6 @@ def verified_return(session):
         terminal = (tap_scope, key[1], "tap", "menu")
         if prior.replay == terminal:
             return True
-        # Another cue or an agent tap can use this proof only on the same live button.
         button = memory.edges.get(terminal)
         if button and button.get("template") and memory._active_edge(prior.source, terminal, now):
             match = locate(gray, button)

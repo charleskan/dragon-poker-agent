@@ -1,5 +1,3 @@
-"""Bind menu recognition to a registered character, independently of its label."""
-
 import cv2 as cv
 import numpy as np
 from drapo.device import PACKAGE, Frame
@@ -62,7 +60,6 @@ class Identity:
         return self.matches(tag(image))
 
     def replace_names(self, route):
-        # Replace every character-bearing label, including login notices.
         x, y, w, h = NAME
         fixed = np.zeros((1200, 540, 3), np.uint8)
         fixed[y : y + h, x : x + w] = cv.cvtColor(self.label, cv.COLOR_GRAY2BGR)

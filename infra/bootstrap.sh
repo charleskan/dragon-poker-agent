@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Owner only. Run this reviewed file directly in Google Cloud Shell, never in CI.
 set -euo pipefail
 umask 077
 project=drapo-prod-12345
@@ -23,12 +22,11 @@ if [[ $1 == budget ]]; then
   [[ $account =~ ^billingAccounts/[A-Za-z0-9-]+$ ]] || stop '找不到專案連結嘅計費帳戶。'
   currency=$(cloud billing accounts describe "${account#billingAccounts/}" --format='value(currencyCode)' || true)
   if [[ -z $currency ]]; then
-    # Project owners may have project budget access without billing account read access.
     read -r -p '未能讀取帳單幣別。請按帳單輸入 USD 或 HKD，Google 會核對幣別：' currency
   fi
   case "$currency" in
     USD) step=5 ;;
-    HKD) step=39 ;; # Fixed approximation, not a live FX conversion.
+    HKD) step=39 ;;
     *) stop '只支援 USD 或 HKD，未建立預算。' ;;
   esac
   echo "將啟用 Cloud Billing Budget API。每月扣除抵免後支出達 ${currency} ${step}、$((2*step))、$((4*step))、$((6*step)) 時提醒。"
@@ -40,8 +38,6 @@ read -r -p '輸入完整 Project ID 確認，其他輸入會取消：' answer
 
 if [[ $1 == budget ]]; then
   cloud services enable billingbudgets.googleapis.com
-  # The REST API supports project-owner recipients and project-scoped listing.
-  # Keep this a single upload for Cloud Shell. Never pass a token on the command line.
   python3 - "$project" "$number" "$account" "$currency" "$step" <<'PY'
 import json
 import math
@@ -73,7 +69,6 @@ def request(url, body=None):
     headers = {"Authorization": "Bearer " + token, "X-Goog-User-Project": project,
                "Content-Type": "application/json"}
     req = Request(url, headers=headers, data=json.dumps(body).encode() if body else None)
-    # Enabling the API can take a moment. Retry only reads, never a creation.
     for delay in (3, 6, 12, 0):
         try:
             with urlopen(req, timeout=30) as response:
@@ -143,7 +138,6 @@ fi
 [[ $(cloud storage buckets describe "$bucket" --raw --format='value(projectNumber)') == "$number" ]] || stop 'State bucket 所屬專案錯誤。'
 cloud storage buckets update "$bucket" --uniform-bucket-level-access --public-access-prevention --versioning
 
-# Terraform and state creation run only on the CI runner.
 for name in plan apply publish web worker; do
   cloud iam service-accounts describe "$(email "$name")" >/dev/null 2>&1 ||
     cloud iam service-accounts create "drapo-$name" --display-name="Drapo $name"
@@ -165,7 +159,6 @@ function ci_role() {
 ci_role plan "$read_permissions" objectViewer
 ci_role apply "$read_permissions,$write_permissions" objectAdmin
 
-# These owner-managed resources must exist before CI builds or resolves a release.
 if ! cloud artifacts repositories describe drapo --location="$region" >/dev/null 2>&1; then
   cloud artifacts repositories create drapo --location="$region" --repository-format=docker --immutable-tags
 fi
@@ -180,13 +173,11 @@ for key in database-url django-secret clousd-api-key vmos-credentials initial-ad
     cloud secrets create "drapo-$key" --replication-policy=automatic
 done
 
-# Only the apply identity can attach the runtime identities.
 for identity in web worker; do
   cloud iam service-accounts add-iam-policy-binding "$(email "$identity")" \
     --member="serviceAccount:$(email apply)" --role=roles/iam.serviceAccountUser >/dev/null
 done
 
-# Runtime identities read only the secrets attached to their own component.
 for pair in web:django-secret web:database-url web:initial-admin \
             web:transfer-lookup-key worker:transfer-lookup-key \
             worker:database-url worker:clousd-api-key worker:vmos-credentials worker:openrouter-key; do
@@ -196,7 +187,6 @@ for pair in web:django-secret web:database-url web:initial-admin \
     --member="serviceAccount:$(email "$identity")" >/dev/null
 done
 
-# Dedicated project: only drapo-worker belongs here. No overrides, no job updates.
 cloud iam roles describe drapo_dispatch >/dev/null 2>&1 ||
   cloud iam roles create drapo_dispatch --title='Drapo worker dispatch' --permissions=run.jobs.run --stage=GA >/dev/null
 cloud projects add-iam-policy-binding "$project" --condition=None \
@@ -205,8 +195,6 @@ cloud projects add-iam-policy-binding "$project" --condition=None \
 pools=(iam workload-identity-pools)
 cloud "${pools[@]}" describe "$pool" --location=global >/dev/null 2>&1 ||
   cloud "${pools[@]}" create "$pool" --location=global --display-name='Drapo GitHub Actions'
-# Only the owner's main deployments. A job without a deployment environment
-# receives the read-only stage. PR checks never request an ID token.
 wf="$repo/.github/workflows/drapo-apply.yml@refs/heads/main"
 cond="assertion.repository_id=='1497098712' && assertion.repository_owner_id=='71898304' && assertion.actor_id=='71898304'"
 cond+=" && assertion.ref=='refs/heads/main' && assertion.event_name in ['push','workflow_dispatch']"

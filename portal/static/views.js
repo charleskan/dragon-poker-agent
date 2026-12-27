@@ -1,5 +1,4 @@
 'use strict'
-// Presentation only. The current character is the scope for every play action.
 function logo(){
   return `<div class="brand"><img src="${e($('#brand-mark').getAttribute('href'))}" width="46" height="46" alt=""><b>DRAPO</b></div>`
 }
@@ -243,7 +242,6 @@ function activityStatus(g){
   const scan=g.activities||{},last=g.history.find(j=>['events','sync','link'].includes(j.action))
   const {message,partial}=logSummary(last)
   const at=Date.parse(scan.at),start=Date.parse(last?.started),end=Date.parse(last?.updated)
-  // The catalogue may survive an unsuccessful scan. Only the server can confirm its result.
   if(last&&(!scan.at||!Number.isFinite(end)||at<=end)){
     if(last.action==='events'&&last.result!=='success')return hint(message||'上次活動掃描未完成。','warn')
     if(partial)return hint('部分完成 · '+message,'warn')
@@ -550,7 +548,6 @@ function logTitle(j){
 function logSummary(j){
   const message=cleanText(j?.message)
   if(j?.result!=='success'||j.scanPartial===false)return {message}
-  // Older scans only recorded their caveat in the message or warning timeline.
   if(j.scanPartial!==true&&!['events','sync','link'].includes(j.action))return {message}
   const caveat=/未能核對|未能確認|仍待核對|未能從首頁開啟|未能完整核對活動|活動清單未能更新|保留上次活動紀錄|選單(?:核對)?結果不一致/
   const warning=(j.events||[]).filter(row=>row.tone==='warn').map(row=>cleanText(row.text)).find(text=>caveat.test(text))

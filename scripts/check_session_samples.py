@@ -1,4 +1,3 @@
-"""Replay the first private PvE recording. No network, output images or account data."""
 from collections import Counter
 from pathlib import Path
 
@@ -33,8 +32,6 @@ def main(root=Path('private')):
     print('12 manually labelled screens passed')
     totals=Counter()
     for dirname,expected in {'introA':SIX,'bossA':None,'bossB':ACE,'bossC':EIGHT}.items():
-        # These are correlated frames from the same turns. Partial reads
-        # are allowed to skip. Accepted reads must be exactly the target.
         counts=Counter()
         for file in sorted((root/dirname).glob('*.jpg')):
             result=replay(file)

@@ -1,4 +1,3 @@
-"""Bind an automatic deployment to its commit, image, secret references and checked changes."""
 import hashlib
 import hmac
 import json

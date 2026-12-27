@@ -1,4 +1,3 @@
-"""VMOS allocation across master rotations, using only the offline provider."""
 from datetime import datetime
 import os
 from types import SimpleNamespace
@@ -213,7 +212,7 @@ class MasterAllocationTests(TestCase):
     def test_reuse_has_time_for_sync_but_not_a_full_restore(self):
         self.publish()
         for field in ("createTime", "signExpirationTime"):
-            self.cloud.created[field] -= 84_600_000  # 30 minutes remain.
+            self.cloud.created[field] -= 84_600_000
         slot, job, rental = self.reuse()
         with self.assertRaises(pool.RecoveryRequired):
             pool.refresh_after_probe(rental, 419)

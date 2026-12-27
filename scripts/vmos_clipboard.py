@@ -1,4 +1,3 @@
-"""One-way scrcpy 3.3.3 clipboard via a short-lived local ADB forward."""
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path

@@ -1,4 +1,3 @@
-"""VMOS diagnostics. Retain the latest frame and recent menu decisions until an incident."""
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -53,7 +52,6 @@ def normalize_phase(phase):
 
 
 def sanitize_decision(record):
-    """Allow only fixed labels and finite measurements on write and on display."""
     if type(record) is not dict:
         return {}
     confidence = record.get("confidence")
@@ -83,7 +81,6 @@ def sanitize_decision(record):
             entry[name] = record[name]
     if entry["outcome"] == "failed":
         entry.update(details(record.get("http_status"), record.get("provider_code"), record.get("provider_message")))
-    # Keep IDs and relative ages paired and ordered exactly as sent to the model.
     ids, ages = record.get("frame_ids"), record.get("frame_ages_ms")
     if (type(ids) in (list, tuple) and type(ages) in (list, tuple) and 1 <= len(ids) == len(ages) <= 5
             and all(type(i) is int and 0 <= i < 2**53 for i in ids)
@@ -106,7 +103,6 @@ def recent_decisions(records, limit=MAX_DECISIONS):
 
 
 def purge_expired():
-    """Retain episode and request counts after their image expires."""
     return ScreenIncident.objects.filter(
         screenshot__isnull=False, created__lte=timezone.now() - IMAGE_TTL).update(screenshot=None)
 
@@ -114,8 +110,6 @@ def purge_expired():
 def _game_preview(image):
     if image is None:
         return None, None
-    # These dependencies are only required by the worker. The web projection
-    # shares the label allowlists and sanitizer without importing vision code.
     import cv2 as cv
     import numpy as np
 
@@ -152,7 +146,6 @@ def _jpeg(preview):
 
 
 class ScreenLog:
-    """Track a consecutive unknown episode in one live worker execution."""
 
     def __init__(self, job_id, execution):
         try:
@@ -169,7 +162,6 @@ class ScreenLog:
         self.failed = False
         self.phase = "unknown"
         self._latest = None
-        # Reserve room in the MCP's ten-entry window for recovery and its outcome.
         self._recent = deque(maxlen=8)
         self.known()
 
@@ -187,7 +179,6 @@ class ScreenLog:
         self.baseline = self.counts.copy()
 
     def battle_tick(self, at, *, local=True):
-        """Attribute each observed interval once. Reconnects break the timeline."""
         previous = self._battle_at
         self._battle_at = at
         if at is None or previous is None:
@@ -198,7 +189,6 @@ class ScreenLog:
         row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
 
     def remember(self, image, phase=None):
-        """Frames have their own buffers. No encoding, OCR or database work on the capture path."""
         self._latest = image
         if image is not None:
             self.failed = False
@@ -211,8 +201,6 @@ class ScreenLog:
         self._incident = self._phase = self._signature = None
 
     def _authorized(self):
-        # Match removal's Tenant -> Job lock order. No late observation may
-        # recreate a deleted preview after the owner has removed the account.
         if not settings.CLOUD or not self.job_id or type(self.execution) is not str or not self.execution:
             return False
         jobs = Job.objects.filter(pk=self.job_id, execution=self.execution, active=True,
@@ -230,14 +218,12 @@ class ScreenLog:
                 return
             data = _jpeg(preview)
         except Exception:
-            # Extraction or encoding must not swallow the original error.
             same, signature, data = False, None, None
         with transaction.atomic():
             if not self._authorized():
                 self.known()
                 return
             if same and data:
-                # Keep the decision history, replacing the episode's first image on failure.
                 ScreenIncident.objects.filter(pk=self._incident, job_id=self.job_id).update(screenshot=data)
                 self._signature = signature
                 return
@@ -251,18 +237,14 @@ class ScreenLog:
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
-        """Keep diagnostic failures out of the control path. Never fetch another frame."""
         self.failed = True
         try:
-            # VMOS can close ADB and report "off" before the caller sees the error.
             if phase in ("off", "shutdown", None):
                 phase = self.phase
             self.unknown(phase, self._latest if image is None else image, final=True)
             self.decision(model="local", action="stop", outcome="failed", reason=reason,
                           elapsed_ms=elapsed_ms, called=False)
         except Exception:
-            # A failing diagnostics store must never interrupt ADB cleanup or
-            # retry an input. No exception text (which can contain user data).
             self.known()
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
@@ -277,25 +259,20 @@ class ScreenLog:
                                        target_box_supplied=target_box_supplied, win_box_supplied=win_box_supplied,
                                        template_source=template_source,
                                        memory_miss=memory_miss, timestamp=timezone.now().isoformat()))
-        # Count each response once, even when its screenshot or incident is discarded.
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"
             row = self.usage.setdefault(self.round, {})
-            # Sliding windows may resend earlier captures. Similar observations
-            # omitted before submission (duplicates) are not part of this count.
             frames = entry.get("frame_ids", ())
             before = len(self._sent_frames)
             self._sent_frames.update(frames)
             repeated = len(frames) - (len(self._sent_frames) - before)
             for key, amount in (("calls", 1), (kind, 1), ("elapsed_ms", entry["elapsed_ms"]),
                                 ("input_tokens", entry.get("input_tokens", 0)),
-                                # Single-image requests outside MenuSession have no frame ID.
                                 ("images_sent", len(frames) or 1), ("images_repeated", repeated),
                                 ("unpriced", int("cost" not in entry)),
                                 ("micro_usd", round(entry.get("cost", 0) * 1_000_000))):
                 row[key] = row.get(key, 0) + amount
         if not self._incident:
-            # Preflight rejection has no model input. Keep its reason without inventing a frame.
             if "frame_ids" in entry or not entry["called"] and entry["reason"]:
                 self._recent.append(entry)
             return

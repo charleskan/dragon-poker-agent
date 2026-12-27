@@ -1,4 +1,3 @@
-"""Build-scoped catalogue observations. Store fingerprints and public facts only."""
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
@@ -10,8 +9,6 @@ from .models import Tenant
 
 
 def fingerprint(image):
-    # Exclude the changing player HUD and bottom controls. Average small blocks
-    # before quantizing so a changed digit still matters on a large static page.
     body = normalize(image)[142:1098]
     blocks = cv.resize(body, (135, 239), interpolation=cv.INTER_AREA)
     return sha256((cv.add(blocks, (8, 8, 8)) // 16).tobytes()).hexdigest()
@@ -24,8 +21,6 @@ def _label(value):
 
 
 def _public(report):
-    # Rebuild on both write and read. Never propagate another player's access,
-    # annotations, coordinates, or other fields added to an observation.
     until = report.get("until")
     if until is not None and datetime.fromisoformat(until).tzinfo is None:
         raise ValueError
@@ -49,7 +44,6 @@ def _pages(data):
         try:
             yield key, [_public(report) for report in reports]
         except (AttributeError, KeyError, TypeError, ValueError):
-            # Even one bad entry requires rereading the entire page.
             continue
 
 
@@ -73,7 +67,6 @@ class ScanCache:
         return key not in self.local and key not in self.pending and key in self.shared
 
     def lookup(self, key):
-        """None requires a read. An empty list is a known navigation screen."""
         if key not in self.pending:
             return deepcopy(self.local.get(key, self.shared.get(key)))
 
@@ -87,7 +80,6 @@ class ScanCache:
                 self.pending[key].append(public)
 
     def finish_screen(self, key):
-        """Publish only after the agent finished reporting this view."""
         self.observe(key)
         self.local[key] = self.pending.pop(key)
         self.visited.add(key)

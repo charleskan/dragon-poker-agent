@@ -1,4 +1,3 @@
-"""Build a private, single-release Android PackageInstaller client for the two original APKs."""
 import hashlib
 import os
 from pathlib import Path
@@ -62,7 +61,6 @@ def build():
             for file,asset in zip(parts,ASSETS,strict=True):
                 archive.write(file,asset)
         run(TOOLS/'zipalign','4',d/'raw.apk',d/'aligned.apk')
-        # One-use key only signs this helper. The publisher's signatures remain untouched.
         run(JAVA/'bin/keytool','-genkeypair','-keystore',d/'one-use.p12','-storetype','PKCS12',
             '-alias','lab','-storepass:env','LOCAL_INSTALL_PASS','-keypass:env','LOCAL_INSTALL_PASS',
             '-keyalg','RSA','-keysize','2048','-validity','3650','-dname','CN=Drapo Local Installer','-noprompt')

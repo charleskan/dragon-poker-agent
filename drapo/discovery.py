@@ -1,5 +1,3 @@
-"""Read dated event banners and validate local dungeon controls."""
-
 from datetime import datetime, timezone
 from functools import lru_cache
 import re
@@ -32,7 +30,6 @@ ACTIVITY_WORDS = re.compile(
 
 
 def available(folder, snapshot):
-    """A removed event must not be runnable by reusing its old id."""
     for key in dict.fromkeys(snapshot.get("keys", [])):
         if not isinstance(key, str) or not ENTRY_ID.fullmatch(key):
             continue
@@ -80,15 +77,12 @@ def listing(rows, now):
         dungeon = caption and re.search(r"ダン[ジシ]ョン", caption["text"])
         item = dict(title=name or DEFAULT_TITLE, until=end.isoformat(), y=y, locked=[], levels=[],
                     status="pending" if name and (points or dungeon) else "special")
-        # The date and caption anchor this banner only for the current frame.
         if name:
             item["bounds"] = (
                 min(caption["x"], date["x"]), max(105, caption["y"] - 65),
                 max(caption["x"] + caption["w"], date["x"] + date["w"]), y - 16,
             )
         found.append(item)
-    # Untimed, positively labelled special modes may be displayed but cannot
-    # inherit the dates or controls of a nearby banner.
     for row in rows:
         y = row["y"]
         if (
@@ -113,7 +107,6 @@ def candidate(items, item):
 
 
 def detail_header(rows, name):
-    """Require the event's complete title and reject similar names."""
     labels = [r for r in rows if 100 <= r["y"] < 1060
               and re.split(r"ダン[ジシ]ョン", r["text"])[-1].strip("・！!") == name]
     if name and len(labels) == 1:
@@ -173,7 +166,6 @@ def locked(rows):
 
 
 def compile_menu(item, images, rows, *, identity, base, folder, now, role_box):
-    """Learn every open tier. No selection, stamina spend or confirmation during discovery."""
     if len(images) != 3 or len(rows) != 3 or not all(identity.owns(im) for im in images):
         raise Unrecognized("無法核對活動頁所屬角色。")
     if not candidate(listing(rows[0], now), item):
@@ -220,11 +212,6 @@ def control_reference():
 
 
 def check_departure(route, frame):
-    """The first time this confirmation appears, OCR its title and difficulty.
-
-    Match all three controls independently. While the animation settles, keep a
-    short-lived template of just this header. No device action originates here.
-    """
     image = frame.image
     if image.shape[:2] != (1200, 540):
         image = cv.resize(image, (540, 1200), interpolation=cv.INTER_AREA)

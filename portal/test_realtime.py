@@ -1,5 +1,3 @@
-"""Run against both SQLite and the isolated PostgreSQL test database."""
-
 import asyncio
 from contextlib import aclosing
 from datetime import timedelta

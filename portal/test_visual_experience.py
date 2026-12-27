@@ -1,4 +1,3 @@
-"""Experience updates from local evidence, without a model or handset."""
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch

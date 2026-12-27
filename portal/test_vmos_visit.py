@@ -1,4 +1,3 @@
-"""VMOS login policy with synthetic frames and no device, provider or model calls."""
 from datetime import timedelta
 import json
 import os
@@ -231,7 +230,6 @@ class VisitTests(TestCase):
                          ["executed", "rejected"])
 
     def test_agent_receives_next_frame_and_executes_second_tap_after_login_warning(self):
-        # A modal overlays the lobby after the first tap. Its background already matches home.
         self.screens("unknown", "unknown", "unknown", "changed", "changed", "home")
         self.names[70] = "home"
         self.v.runner.memory = Mock()
@@ -347,7 +345,7 @@ class VisitTests(TestCase):
         self.assertEqual(fresh.counts["replayed"], 2)
         jev.assert_called_once()
         self.assertEqual(len(calls), 3)
-        self.assertFalse(fresh.changes)  # No role confirmation in this second run.
+        self.assertFalse(fresh.changes)
         self.v.menu_session.observed("home")
         self.assertEqual(fresh.counts["replay_success"], 2)
 
@@ -407,7 +405,6 @@ class VisitTests(TestCase):
             frame[250:750:3, 50:400] = 210
             return frame
 
-        # Go from A to B, scroll B, go back to A and collect the reward.
         phone.image = Mock(side_effect=map(image, [0, 0, 0, 0, 70, 70, 95, 95, 0, 0, 120]))
         steps = [RecoveryDecision(name, None, None, None, points=points) for name, points in (
             ("screenshot", ()), ("tap", (900, 300)), ("swipe", (750, 500, 250, 500)),

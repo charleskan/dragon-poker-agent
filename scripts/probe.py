@@ -1,4 +1,3 @@
-"""Provision the first persistent test phone once. This uses prepaid Clousd minutes."""
 import json
 from pathlib import Path
 import signal
@@ -65,7 +64,6 @@ def inspect(phone, report):
         time.sleep(3)
         data = phone.call('GET',phone.path+'/observe?w=540&ui=1')
         report['opened_play'] = data.get('package') == PLAY
-        # Save only boolean app-store checks. Never persist screenshots or account text.
         labels = set(x.get('text','').strip().lower() for x in data.get('ui',[]) if not x.get('password'))
         report['sign_in'] = bool({'sign in','log in','登入','登录','ログイン'} & labels)
         report['install_button'] = bool({'install','安裝','安装','インストール'} & labels)
@@ -82,7 +80,6 @@ def main():
     try:
         response = api.call('POST','/devices',body)
     except (OSError, KeyError, ValueError):
-        # Recover an ambiguous creation by label before leaving any device on.
         time.sleep(4)
         ours = [d for d in api.devices() if d.get('label') == LABEL]
         if len(ours) != 1:

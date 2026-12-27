@@ -13,7 +13,6 @@ class TacticalTests(TestCase):
         facts=dict(skills=('none','attack','none','unknown'),sp_ready=True)
         pick,why,force=self.plan((7,8,9),(6,10,7,12),**facts)
         self.assertEqual((pick['rank'],why,force),('10','skill',True))
-        # A skill outside the scoring role loses to the four-card run.
         pick,why,force=self.plan((7,8,9),(6,3,9,12),**facts)
         self.assertEqual((pick['rank'],force),('6',False))
 
@@ -22,7 +21,6 @@ class TacticalTests(TestCase):
         self.assertEqual((pick['rank'],why,force),('7','protect_skill',False))
         pick,_,_=self.plan((3,4,5),(3,5,6,7),protected=(4,))
         self.assertEqual(pick['rank'],'6')
-        # A full-strength or unknown party does not imply a confirmed healer.
         f,h=(9,10,11),(5,2,10,9)
         self.assertEqual(self.plan(f,h)[0],decide(f,h)[0])
         self.assertNotIn(self.plan(f,h,low_hp=True)[0]['rank'],('10','9'))

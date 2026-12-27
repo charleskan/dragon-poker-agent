@@ -1,4 +1,3 @@
-"""Exercise the offline check plan without GitHub or cloud credentials."""
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -64,7 +63,7 @@ class Scope(unittest.TestCase):
     @patch("subprocess.check_output")
     @patch("subprocess.run")
     def test_invalid_history_and_empty_diff_force_full_checks(self, run, diff):
-        for code in (1, 128):  # Not an ancestor, or missing object.
+        for code in (1, 128):
             run.side_effect = subprocess.CalledProcessError(code, "git")
             self.assertEqual(classify(changed_paths("push", BASE)), ("infra", FULL))
         diff.assert_not_called()

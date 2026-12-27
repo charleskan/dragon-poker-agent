@@ -1,5 +1,3 @@
-"""Provision a dedicated first cloud phone without cloning another tenant's game."""
-
 import asyncio
 import re
 import time
@@ -17,7 +15,7 @@ from .models import Job, Tenant
 
 
 class SetupError(RuntimeError):
-    """Only messages written here are suitable for an operator."""
+    pass
 
 
 UNKNOWN = "未能確定 Clousd 的建立結果。請按預留名稱核對控制台並關機。重試只會尋找同一部手機。"
@@ -82,8 +80,6 @@ class FirstBoot:
         return not job.stop and job.actor and job.actor.is_active and allowed(job.actor, job.tenant)
 
     def fresh_token(self):
-        # Commit an intent before the remote POST. A process restart after
-        # this boundary may search by the unique label but never replay creation.
         with transaction.atomic():
             job = self.job()
             t = job.tenant
@@ -96,8 +92,6 @@ class FirstBoot:
             return t.handover["cloud_key"]
 
     def rejected(self, status):
-        # A definite rejection has not allocated a phone. This is the only
-        # path that rolls back the intent and allows a new confirmed request.
         with transaction.atomic():
             job = self.job()
             t = job.tenant
@@ -119,8 +113,6 @@ class FirstBoot:
             t = job.tenant
             if t.cloud_setup != "locate" or name in occupied() or not safe_name(name):
                 raise SetupError(BUSY)
-            # Even a cancelled or revoked job must keep an accepted phone out
-            # of the general inventory. Game access is checked separately.
             t.device = name
             t.revision += 1
             t.save(update_fields=["device", "revision"])
@@ -135,8 +127,6 @@ class FirstBoot:
         return phone
 
     def find(self, previous):
-        # A network failure may hide a successful POST. Read only; never
-        # choose the first free phone or another tenant's previous phone.
         for delay in (0, 2, 4, 8, 12):
             if delay:
                 time.sleep(delay)
@@ -192,7 +182,6 @@ class FirstBoot:
             return 0
         if t.cloud_setup == "locate":
             return self.locate(args)
-        # Check local inputs and account availability before any billable request.
         args.calibrated = getattr(args, "visual_route", None) or select_route(
             known_route(args.route, "local"), args.quest, entry=args.quest_entry
         )
@@ -255,7 +244,6 @@ class FirstBoot:
             self.runner.status("login")
             return asyncio.run(args.inspect_account(phone, args, self.stop))
         finally:
-            # POST /devices already powered on the new phone; never issue /start here.
             try:
                 self.runner.status("shutdown")
             finally:

@@ -1,4 +1,3 @@
-"""Bound VMOS navigation through Jev decisions, with no handset or network."""
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -25,7 +24,6 @@ def screen(*, role=1, banner=0):
 
 
 def decision(choice, point=None):
-    """A model answer centered on a point in the normalized 540 x 1200 screen."""
     box = None
     if point is not None:
         x, y = point

@@ -1,4 +1,3 @@
-"""Conservative recognition of the skill badges and CPU marks in a playable hand."""
 from pathlib import Path
 import cv2 as cv
 import numpy as np
@@ -62,8 +61,6 @@ class SkillReader:
             self.menu['wcombo']=self.fusion['wcombo']
 
     def set_equipped(self,items):
-        # Only four menu positions have been visually calibrated. A second
-        # independent name is required before the menu may be used.
         self.equipped=tuple(items[:4])
         known=[k for k in self.equipped if k in self.menu]
         if len(set(known))!=len(known) or len(known)<2:
@@ -90,11 +87,6 @@ class SkillReader:
                    for t in self.menu.values())
 
     def selection(self,image,kind):
-        """Recognize the enrolled SP loadout and an enabled target by name.
-
-        Never select the other two skills. Ignore the changing numeric price,
-        so the SP discount may end without changing the choice.
-        """
         if (image.shape!=(1200,540,3) or kind not in ('absolute','shuffle3','wcombo')
                 or kind not in self.menu):
             return None
@@ -117,7 +109,6 @@ class SkillReader:
         return dict(op='tap',x=932,y=(y+6)*2)
 
     def armed(self,image):
-        """The header changes to the pink スキル絶対発動 button before the swipe."""
         if image.shape!=(1200,540,3):return False
         label=image[42:56,400:411].astype('int16')
         if (label[:,:,2]-label[:,:,1]>70).mean()<.35:return False
@@ -128,11 +119,6 @@ class SkillReader:
         return similarity(cv.cvtColor(image,cv.COLOR_BGR2GRAY),self.fusion['armed'],467,46)>=.95
 
     def cast_banner(self,image):
-        """Require both the diagonal SP caption and a drop from a full meter.
-
-        The generic SUCCESS text also occurs on turns without an SP.
-        The actual card skill may still miss the scoring role.
-        """
         if image.shape!=(1200,540,3):return False
         meter=image[60:66,412:477]
         gold=(meter[:,:,2]>185)&(meter[:,:,1]>135)&(meter[:,:,0]<115)
@@ -141,13 +127,9 @@ class SkillReader:
         return similarity(white,self.banner,155,88,8)>=.90
 
     def trigger(self,image,width,height):
-        """Locate the enabled SP label itself. A full bar alone is insufficient."""
         if image.shape!=(1200,540,3) or (width,height)!=(1080,2400):
             return None
         gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
-        # A tutorial pointer can obscure the bar without covering the digits.
-        # The same label becomes gray outside a playable turn.
-        # Color beside the letters stays red even when the text pulses.
         label=image[41:55,398:410].astype('int16')
         active=(label[:,:,2]-label[:,:,0]>70)&(label[:,:,2]-label[:,:,1]>65)
         if active.mean()<.33:return None
@@ -157,13 +139,10 @@ class SkillReader:
             return None
         for label in self.labels:
             if similarity(gray,label,468,46)>=.90:
-                # The text pulses within a fixed button. Every matching
-                # rectangle contains the same central point.
                 return dict(op='tap',x=936,y=92)
         return None
 
     def ticks(self,image,board):
-        """Estimated green segments on the time bar. None means unknown."""
         if image.shape!=(1200,540,3) or len(board.enabled)!=4:return None
         y=round(board.y*540/640)
         if abs(y-834)>6:return None
@@ -171,14 +150,11 @@ class SkillReader:
         if similarity(gray,self.timer,237,y-107)<.83:return None
         t=image[y-112:y-98,257:308].astype('int16')
         green=(t[:,:,1]-t[:,:,0]>70)&(t[:,:,1]>123)
-        # Reject scattered green areas on a different background.
         cols=green.sum(axis=0)>=6
         if cols.any() and np.flatnonzero(cols)[-1]+1>cols.sum()+6:return None
         return min(7,round(int(green.sum())/85))
 
     def read(self,image,board):
-        # The current HUD is calibrated on a 20:9 portrait phone. Other
-        # screens retain rank play without side effects.
         if image.shape!=(1200,540,3) or len(board.enabled)!=4:
             return Situation()
         y=round(board.y*540/640)
@@ -187,7 +163,6 @@ class SkillReader:
         gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
         slots=tuple(self.slot_skill(gray,x,y+24) for x in SLOTS)
         cpu=all(similarity(gray,self.cpu,x,y-70)>=.88 for x in SEATS)
-        # Use only positive full-bar evidence. The button is dim while locked.
         ready=self.trigger(image,1080,2400) is not None
         targets=self.targets(gray,board,y)
         points=100 if self.fusion and similarity(gray,self.fusion['meter'],511,63)>=.95 else None

@@ -1,4 +1,3 @@
-"""Stateless MCP. Read-only and grant-scoped test tools use separate adapters."""
 from base64 import b64encode
 import re
 from uuid import UUID
@@ -38,8 +37,6 @@ JOB_PHASES = {
     "transfer", "handoff", "download", "role", "inventory", "discover", "navigate", "battle",
     "results", "returned",
 }
-# Historical jobs contain free-form provider errors, OCR, device names and
-# developer diagnostics. Only replay known UI labels and bounded game counts.
 LABELS = {
     *PAGES.values(), *SP.values(), *STOPS.values(), *RECOVERY_STATUS.values(),
     "已加入工作佇列。", "檢查本機關卡資料", "已分配位置，正在核對角色。",
@@ -108,7 +105,6 @@ def _log(job):
     version = data.get("worker_version")
     if isinstance(version, str) and re.fullmatch(r"[0-9a-f]{64}", version):
         result["worker_version"] = version
-    # Missing fields on earlier scans mean unknown, never zero or complete.
     if type(data.get("scanPartial")) is bool:
         result["scanPartial"] = data["scanPartial"]
     if "scanStage" in data:
@@ -176,8 +172,6 @@ def _retained_jpeg(rows, incident_id):
 
 
 def _history(jobs):
-    # Prioritize retained images so intervening withheld frames cannot displace
-    # a retrievable screenshot. Never load the binary column in a log query.
     rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
     incidents = []
@@ -185,7 +179,6 @@ def _history(jobs):
         row["incident_id"] = row.pop("id")
         row["phase"] = normalize_phase(row["phase"])
         decisions = recent_decisions(row["decisions"])
-        # Local acknowledgements can otherwise displace every model handoff.
         row["decisions"] = [d for d in decisions[:-10] if d["called"] or d.get("template_source")] + decisions[-10:]
         incidents.append(row)
     return dict(incidents=incidents, moreIncidents=len(rows) > MAX_IMAGES)
@@ -433,8 +426,6 @@ def tools(*, test=False):
 
 class _DrapoMCP(FastApiMCP):
     async def _execute_api_tool(self, client, tool_name, arguments, operation_map, http_request_info=None):
-        # fastapi-mcp interpolates path parameters before FastAPI validates
-        # them. Reject alternate paths and query strings before dispatch.
         if tool_name not in self.allowed or set(arguments) != {p["name"] for p in operation_map[tool_name]["parameters"]}:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -451,17 +442,12 @@ class _DrapoMCP(FastApiMCP):
                 except (ValueError, TypeError, AttributeError):
                     raise ValueError("Invalid ID") from None
         result = await super()._execute_api_tool(client, tool_name, arguments, operation_map, http_request_info)
-        # The adapter represents every HTTP response as text. Restore the
-        # typed MCP image only after the authenticated private route succeeds.
         if tool_name == "get_job_screenshot":
             return [ImageContent.model_validate_json(result[0].text)]
         return result
 
 
 def build(*, test=False):
-    # The stock mount stores sessions in a process. Use the SDK's stateless
-    # transport so every replica can authorize a request and no replica holds
-    # the client's token or an open MCP session between requests.
     service = tools(test=test)
     allowed = TEST_TOOLS if test else READ_TOOLS
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=service, raise_app_exceptions=False),

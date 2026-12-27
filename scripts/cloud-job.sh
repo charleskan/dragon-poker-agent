@@ -1,5 +1,4 @@
 #!/bin/bash
-# Deploy a manual Cloud Run job. Deployment itself never starts a phone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${GCP_PROJECT:?Need a Google Cloud project id}"

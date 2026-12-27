@@ -1,8 +1,3 @@
-"""Offline V08 rehearsal with private crops. No provider, ADB, browser or keys.
-
-Use the actual V08 panels and returned menu with the existing recorded
-departure and clear samples. This checks controller logic, not live timing.
-"""
 import argparse
 import asyncio
 import os
@@ -42,8 +37,6 @@ class Screens:
     def sample(self, name):
         if name == "title":
             return np.roll(read(Path("private/quests/login/title.png")), 17, axis=0)
-        # Restore only the inspected bands in a blank viewport. Use the
-        # separate private character strip in place of the Android status bar.
         im = np.zeros((1200, 540, 3), np.uint8)
         crop = self.read(name)
         y, x = {560: (260, 20), 1058: (100, 0), 1079: (101, 0)}[len(crop)]
@@ -96,7 +89,6 @@ def menus(phone, state):
                    "area-lower", "inspect-stage")
         profile.prepare(phone, lambda _: None, until=float("inf"))
         assert [a["op"] for a in phone.taps[8:]] == ["tap", "tap", "swipe", "swipe", "tap"]
-        # Simulate a new controller process while the stage list is visible.
         profile = Grass(state)
         phone.show("inspect-stage", "inspect-stage")
         assert resume().raw == owner.raw

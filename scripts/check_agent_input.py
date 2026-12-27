@@ -30,7 +30,6 @@ def notice():
 
 
 def example_turn(folder, job):
-    """Synthetic browser fixture, with independent before and after rank strips."""
     from drapo.agent_trace import Trace, picture
     from drapo.vision import Board
 

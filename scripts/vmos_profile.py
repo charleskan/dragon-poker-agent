@@ -1,8 +1,3 @@
-"""Private, local normal-dungeon profile for the 720 × 1600 V08.
-
-The shared model uses a smaller status-bar inset. Keep the trial's different
-role and STP offsets here instead of changing any production detectors.
-"""
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -28,8 +23,6 @@ TEMPLATES = (
     "quests/login/daily.jpg", "quests/login/bonus.png", "quests/login/notice.png",
     "quests/login/title.png",
 )
-# Only the STP label and number strip from a visually verified full 855/855
-# gauge. No account, device or other status-bar data is in this fingerprint.
 FULL_SHA = "5ada2e97fbe71591bd81d567c3f05497b9290af2a2d42b089d53ec28d3be8e5a"
 GLYPHS = ((0, 40), (135, 132), (161, 11), (172, 11), (183, 11), (198, 12),
           (212, 11), (223, 11), (234, 11))
@@ -79,14 +72,12 @@ def full_gauge(strip, reference):
 
 
 class Areas:
-    """The beginner row moves to the bottom when later areas are unlocked."""
 
     def __init__(self, source):
         self.source = cv.cvtColor(source, cv.COLOR_BGR2GRAY)
 
     def visible(self, im):
         gray = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
-        # Fixed normal-dungeon heading, party type, and shout settings.
         offsets = []
         for x, y, w, h in ((281, 109, 173, 56), (49, 199, 163, 37), (68, 661, 132, 25)):
             sample = self.source[y:y+h, x:x+w]
@@ -100,8 +91,6 @@ class Areas:
     def beginner(self, im):
         if not self.visible(im):
             return None
-        # Require a unique full Japanese name + one silver star and the green
-        # background. Separately verify the title alone at the same offset.
         gray = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
         point = Route.locate(gray[187:1096, 262:414], self.source[273:318, 270:374])
         if point is None:
@@ -118,7 +107,6 @@ class Areas:
 
 
 class Grass:
-    """Use the existing catalogue, exact STP price and tightly scoped menu labels."""
 
     def __init__(self, state):
         self.state = state
@@ -128,8 +116,6 @@ class Grass:
         self.full = full_sample(state)
         self.identity = None
         self.areas = Areas(read(self.route.samples["area"]))
-        # Include the adjacent silver star. This avoids relying on a 20 px
-        # header resampled between two different Android status-bar insets.
         source = read(self.route.samples["stage"])
         self.route.pages["stage"], self.route.anchors["stage"] = labels(
             source, ((270, 190, 116, 49), (273, 264, 154, 22),
@@ -146,7 +132,6 @@ class Grass:
         self.identity = identity
 
     def checkpoint(self, first, second):
-        """Only an undimmed home page can establish a new role binding."""
         new = self.identity is None
         if new:
             self.bind(V08Identity.capture(first.image))
@@ -162,12 +147,9 @@ class Grass:
         return self.identity
 
     def lobby(self, im):
-        """Accept previously verified menu progress, never a departure or battle."""
         if rectangles(im):
             return None
         frame = Frame(im, PACKAGE, 1080, 2400)
-        # The title has no character tag. Its three labels include the game
-        # logo and copyright line. Never select the lower change-device link.
         page = self.route.match(frame)
         if page and page[0] == "start":
             action = page[1]
@@ -193,7 +175,6 @@ class Grass:
                 return Page("home", source="area")
 
     def prepare(self, phone, report, *, until):
-        """Navigate the non-spending menus only. The stream owns stage + departure."""
         require(self.identity is not None)
         previous = None
         last_seq = -1
@@ -253,8 +234,6 @@ class Grass:
             area = self.areas.beginner(im)
             if area:
                 return area
-            # The reward headers are 9 px lower on V08. Keep the entire
-            # bottom band unmodified. Only the actual Next button can be used.
             aligned = im.copy()
             aligned[100:670] = im[109:679]
             result = self.route.match(Frame(aligned, PACKAGE, 1080, 2400, frame.seq))
@@ -282,8 +261,6 @@ class Grass:
         if (not page or page[0] != "stage" or not balance or balance[0] < self.quest.stp
                 or not self.route.cost_ok(page, frame, balance)):
             return False
-        # Check the full 最大9消費 label next to the matched title, including
-        # the neighbouring characters on both sides of the exact digit.
         y = round(page[1]["y"] * 1200 / frame.height) + 39
         region = normalize(frame.image)[y-2:y+23, 334:416]
         if region.shape != (25, 82, 3):
@@ -295,8 +272,6 @@ class Grass:
     def outcome(self, frame):
         if frame.package != PACKAGE or (frame.width, frame.height) != (1080, 2400):
             return None
-        # The V08 dialogue layer is 17 px below the original Android profile.
-        # Recheck the same victory/defeat artwork before the results handler.
         result = self.route.outcome(frame)
         if result:
             return result

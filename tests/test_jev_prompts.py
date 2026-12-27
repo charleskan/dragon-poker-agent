@@ -1,4 +1,3 @@
-"""The model can only propose actions appropriate to the current grassland phase."""
 from unittest import TestCase
 
 from drapo.jev_prompts import questions

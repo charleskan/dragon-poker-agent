@@ -1,4 +1,3 @@
-"""Exact rank-only expectations under a small, heuristic model of PvE teammates."""
 from collections import Counter
 from functools import lru_cache
 
@@ -17,7 +16,6 @@ def parse(s):
 
 @lru_cache(maxsize=8192)
 def value(cards):
-    """Return a utility proxy and participating ranks, not damage or win odds."""
     counts = Counter(cards)
     freq, r = max((v, k) for k, v in counts.items())
     pairs = frozenset(k for k in counts if counts[k] >= 2)
@@ -44,7 +42,6 @@ def value(cards):
 
 @lru_cache(maxsize=8192)
 def chances(cards, teammate):
-    # A soft prior only. CPU tends to extend sequences. Humans also play for skills.
     have = frozenset(cards)
     weights = []
     bias = {"cpu": 3.8, "mixed": 1.5, "human": .65}[teammate]
@@ -55,12 +52,10 @@ def chances(cards, teammate):
     return tuple(w / total for w in weights)
 
 
-@lru_cache(maxsize=98304)  # Keep CPU and mixed continuations hot at the same time.
+@lru_cache(maxsize=98304)
 def expectation(cards, chosen, teammate):
-    """Sum all 13 possible next ranks. Sorted states share the same continuation."""
     if len(cards) == 5:
         kind, utility, active = value(cards)
-        # Repeated ranks in a run remain ambiguous in this rank-only model.
         participation = (1. / cards.count(chosen) if kind in ("straight", "mini")
                          else 1.) if chosen in active else 0.
         return utility + .6 * participation + .15 * len(active), float(kind == "straight"), participation
@@ -75,7 +70,6 @@ def expectation(cards, chosen, teammate):
 
 
 def warm_policy(teammate):
-    """Populate all 30,940 continuations for one team model before opening cloud sessions."""
     for rank in RANKS:
         expectation((rank,), rank, teammate)
 

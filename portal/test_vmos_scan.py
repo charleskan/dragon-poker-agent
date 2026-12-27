@@ -1,4 +1,3 @@
-"""Exercise agent tool calls, the stored catalogue and another player's stage picker."""
 from datetime import timedelta
 from threading import Event
 from unittest.mock import Mock, patch

@@ -1,4 +1,3 @@
-"""One Jev round using real Screen checks, synthetic pixels and scripted decisions."""
 from dataclasses import replace
 from threading import Event
 from time import monotonic
@@ -34,7 +33,7 @@ class Replay:
         self.events, self.queries, self.actions = [], [], []
         self.pixels = np.full((1200, 540, 3), 30, np.uint8)
         self.pixels[::4] = 115
-        self.pixels[43:63, 18:126] = 173  # Synthetic V08 name strip, private to the phone.
+        self.pixels[43:63, 18:126] = 173
         self.identity = Mock()
         self.identity.owns.side_effect = lambda image: image[52, 60, 0] == 173
         self.check_game = Mock()
@@ -60,7 +59,6 @@ class Replay:
         before_input()
         self.actions.append((self.queries[-1][0], action["op"]))
         self.seq += 1
-        # Make the next menu visibly different while keeping each verification pair stable.
         self.pixels[200:600] ^= 64
         if self.queries[-1][0] == self.lose_role_after:
             self.pixels[43:63, 18:126] = 40

@@ -1,4 +1,3 @@
-"""Mock gcloud, so validation never builds or deploys outside this Mac."""
 from pathlib import Path
 import json
 import tarfile
@@ -149,7 +148,7 @@ class Profiles(unittest.TestCase):
                 f.extractall(root,filter='data')
             folder=root/'dragon-poker-cloud'
             self.assertEqual(verify(folder),['first','second'])
-            expected={'app/'+name for name in APP_FILES}|{'deploy.py','README.md','manifest.json'}
+            expected={'app/'+name for name in APP_FILES}|{'deploy.py','manifest.json'}
             expected.update(f'profiles/{device}/{label}.npz'
                             for device in ('first','second') for label in GRASSLAND)
             self.assertEqual({p.relative_to(folder).as_posix() for p in folder.rglob('*')

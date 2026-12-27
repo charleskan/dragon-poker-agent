@@ -1,9 +1,3 @@
-"""Reconcile a single existing daily rental when the original Mac is unavailable.
-
-The receipt binds an exact HK payment second to a unique, non-shared V08 and
-its one-day lease. It is not a substitute for order/clone records for any
-provisioning or transfer operation. Only the post-transfer flow can use it.
-"""
 import argparse
 from datetime import datetime
 from hashlib import sha256

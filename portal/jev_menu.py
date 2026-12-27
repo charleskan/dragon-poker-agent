@@ -1,4 +1,3 @@
-"""One Jev decision for a verified menu or a screened public login prompt. The caller controls all input."""
 from contextlib import closing
 import os
 from time import monotonic
@@ -36,7 +35,6 @@ def _questions(goal, options, last_action, screen_log, hint):
         unknown="An unmatched ordinary game screen. No clear next step.",
         stop="Proceeding requires an unauthorized action, payment, account change or consent.",
     )
-    # Jev answers in parallel. Each presence test and box needs its own complete description.
     valid = {"unknown": _FOREGROUND + "Is an unmatched ordinary game screen visible without a clear next step?"}
     target = {}
     for key, (scene, control) in options.items():
@@ -51,7 +49,6 @@ def _classify(result, options, targets):
     key = result.choice
     if key == "stop":
         return "stopped", "no_action"
-    # The download control is independently checked on two frames in vmos_fallback.
     grounded = key == "download" and key in targets
     if not grounded and result.confidence < .80:
         return "rejected", "low_confidence"
@@ -77,7 +74,6 @@ def _classify(result, options, targets):
 
 
 def frame_evidence(frames):
-    """Describe only the frames sent, with times relative to the latest capture."""
     if not frames:
         return {}
     latest = frames[-1]
@@ -88,7 +84,6 @@ def frame_evidence(frames):
 
 
 def record_decision(screen_log, model, result, outcome, reason, elapsed, called, frames, phase=None, diagnostics=None):
-    """Log provider measurements before rejected proposals become an unknown screen."""
     if screen_log is None:
         return
     counts = getattr(screen_log, "counts", None)
@@ -110,7 +105,6 @@ def menu_image(image):
 
 def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
               last_action=None, screen_log=None, history=(), hint="", timeout=4.0) -> Decision:
-    """Use the latest observation and, when available, the previous masked frame."""
     frames = tuple(history)[-2:]
     previous = frames[0].image if len(frames) == 2 else None
     if image.shape != (1200, 540, 3) or previous is not None and not _masked(previous):
@@ -148,6 +142,5 @@ def read_menu(image, *, goal: str, options: dict[str, tuple[str, str | None]],
 
 
 def point(decision: Decision) -> tuple[int, int]:
-    """Centre of an accepted tap target in the normalized game viewport."""
     tap = _gesture(_VIEW, decision.box, "tap")
     return tap["x"], tap["y"]

@@ -1,5 +1,3 @@
-"""Agent controls on a simulated phone. Never run Codex or access a device."""
-
 import asyncio
 import json
 from pathlib import Path

@@ -1,5 +1,3 @@
-"""The portal accepts no game secrets and never forwards client device addresses."""
-
 from dataclasses import replace
 import json
 import os

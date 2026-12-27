@@ -1,4 +1,3 @@
-"""Passive Jev classification after local checks on public VMOS menu frames."""
 from contextlib import closing
 import os
 from time import monotonic
@@ -25,13 +24,11 @@ _INSTRUCTIONS = (
 
 
 def _masked(image):
-    # The caller must check ownership and content separately for each frame.
     return (type(image) is np.ndarray and image.dtype == np.uint8 and image.shape == (1200, 540, 3)
             and not image[:35].any() and not image[:71, :137].any() and not image[-24:].any())
 
 
 def same_menu(previous, current):
-    """Ignore capture noise while retaining a small, locally changed control."""
     diff = cv.absdiff(previous, current)
     return (diff.mean() <= 2 and (diff > 16).mean() <= .003
             and cv.blur(diff, (8, 8)).max() <= 32)
@@ -42,7 +39,6 @@ def _classify(decision):
             or decision.box is not None or decision.valid != 0):
         raise ValueError
     if not (.8 <= decision.confidence <= 1 and .8 <= decision.probability <= 1):
-        # A tentative risk must stay on the local observation path.
         if decision.choice == "danger":
             return "wait", "wait", "waiting", "risk"
         return "unknown", "unknown", "rejected", "low_confidence"
@@ -55,7 +51,6 @@ def _classify(decision):
 
 
 def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
-    """Return a passive label. Only the caller may request a fresh local observation."""
     if screen_log is None:
         return "unknown"
     began = monotonic()
@@ -91,7 +86,6 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
         reason = "timeout" if isinstance(exc, JevTimeout) else "unavailable"
         diagnostics = exc.diagnostics
     except Exception:
-        # Never pass SDK exceptions, request data or response text to the log.
         pass
     screen_log.decision(model=MODEL, action=action, outcome=outcome, reason=reason,
                         confidence=confidence, elapsed_ms=round(1000 * (monotonic() - began)),

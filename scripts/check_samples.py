@@ -1,4 +1,3 @@
-"""Local regression/benchmark, no network, captures stay outside the deployment."""
 import sys
 from pathlib import Path
 import time
@@ -40,7 +39,6 @@ for im, field, hand in samples:
             assert result.field == field and result.hand == hand, result
             accepted += 1
 print('same-source variations, matched / skipped',accepted,rejected)
-# Simulate 1080x2400 provider coordinates, observed at 720x1600.
 positive=negative=0
 fixtures = samples+[(sample(i),None,None) for i in (1,5,8)]
 for im, field, hand in fixtures:

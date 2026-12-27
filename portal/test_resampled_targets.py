@@ -1,4 +1,3 @@
-"""Menu controls can arrive from streams with different native resolutions."""
 import cv2 as cv
 import numpy as np
 from django.test import SimpleTestCase

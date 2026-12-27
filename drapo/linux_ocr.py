@@ -1,4 +1,3 @@
-"""Tesseract adapter. Coordinates follow the same 540 x 1200 contract as ReadText."""
 import subprocess
 from collections import defaultdict
 
@@ -39,7 +38,6 @@ def read(data, *, digits=False):
 
 
 def single_line(gray):
-    """Read one locally isolated game label. Do not join unrelated words from adjacent rows."""
     from .registration import clean
     data = cv.imencode(".png", gray)[1].tobytes()
     try:

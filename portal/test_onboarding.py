@@ -1,4 +1,3 @@
-"""Offline player setup, covering the web request, dispatch, worker and protected prompts."""
 import base64
 from datetime import timedelta
 import time
@@ -31,7 +30,6 @@ def yesterday():
 
 
 def legacy_grant(t, user, admin, cloud):
-    """A reservation already issued by the previous release, before self-service."""
     from uuid import uuid4
     member = Membership.objects.get(user=user, tenant=t, operate=True)
     order = "dp" + uuid4().hex

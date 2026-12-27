@@ -1,5 +1,3 @@
-"""Access, isolation, real menu replay and job concurrency. No cloud traffic."""
-
 from datetime import timedelta
 from datetime import datetime, timezone as utc_clock
 from pathlib import Path
@@ -59,7 +57,6 @@ def launch_data(t, action="preview", **kwargs):
 
 
 def synthetic_identity():
-    """A stable, non-uniform character tag for binding and duplicate checks."""
     label = np.zeros((20, 108), dtype=np.uint8)
     cv.putText(label, "Test hero", (2, 16), cv.FONT_HERSHEY_SIMPLEX, 0.58, 255, 2)
     return Identity(cv.imencode(".png", label)[1].tobytes())
@@ -645,8 +642,6 @@ class WorkerTests(TransactionTestCase):
         self.t.save()
 
         def simulated(runner, key, count, sp, when):
-            # Exercise the real activation checks in a mock live job. The
-            # provider, phone, local OCR and external process are never used.
             import numpy as np
 
             image = np.zeros((1200, 540, 3), np.uint8)
@@ -896,8 +891,6 @@ class LocalScreens(TestCase):
                 visit.reach_home()
             visit.phone.act.assert_not_called()
 
-        # Even the recognized 21 MB prompt must still match at the second
-        # observation. If it changes, never reuse the earlier button.
         visit = Visit(self.identity, Mock(), allow_resource=True)
         visit.frame = Mock(side_effect=[known, unknown, unknown])
         visit.phone = Mock()

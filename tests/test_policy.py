@@ -1,4 +1,3 @@
-"""Compare the cached policy to a direct sum over ordered rank draws."""
 from itertools import product
 import unittest
 from drapo.policy import RANKS, chances, decide, expectation, parse, value, warm_policy

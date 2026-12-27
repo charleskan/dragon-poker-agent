@@ -1,5 +1,3 @@
-"""Semantic dispatch and guardrails shared by inventory, discovery and battle."""
-
 from dataclasses import dataclass
 
 import cv2 as cv
@@ -7,8 +5,6 @@ import cv2 as cv
 from .runtime import LOGIN_NOTICES, RETRY_PAGES, Runs
 
 
-# Detectors have already identified these cues. Routing a known cue is a
-# lookup, even on the first turn or with no network / model installed.
 GROUPS = {
     "login": (
         "start",
@@ -36,7 +32,6 @@ class Decision:
 
 
 class Router:
-    """One session and one window. Known handlers always take priority."""
 
     def __init__(self, notify=None, advisor=None):
         self.notify = notify
@@ -59,7 +54,6 @@ class Router:
             self.known = cue
         if decision.handler != "recovery" and self.attempts:
             self.reset_unknown()
-        # Compute motion and publish telemetry only at state transitions.
         window = self.window
         repeated = bool(
             window
@@ -98,7 +92,6 @@ class Router:
         return None, None
 
     def recover(self, image, *, loading=False, protected=False, verify=None):
-        """Only verified menus may request an action. Timed turns are asynchronous."""
         self.decide("unknown")
         self.attempts += 1
         if self.attempts > 6 or protected:
@@ -120,8 +113,6 @@ class Router:
             return self.agent.request(
                 image=image, route=self.known, window=self.window.trace_facts() if self.window else {}
             )
-        # Consume the budget before the request. A later known page, new
-        # lease sequence or reconnect must never renew it within this job.
         advisor, self.advisor = self.advisor, None
         action = advisor(image)
         self.prior = None
@@ -130,12 +121,6 @@ class Router:
 
 
 class Journey(Runs):
-    """Permit re-entry at recognized menus without replaying intermediate taps.
-
-    Role verification and an acknowledged, funded difficulty selection form
-    a one-use departure permit. A different menu invalidates it. A network
-    reset requires a fresh account match. Never resume an unrelated battle.
-    """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

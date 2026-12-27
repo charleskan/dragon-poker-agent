@@ -1,4 +1,3 @@
-"""Locate the transfer link before sign-in. Delegate subsequent login navigation to MenuSession."""
 from dataclasses import dataclass
 import re
 from time import monotonic
@@ -36,7 +35,6 @@ class _Rejected(JevError):
 
 
 def choose(phase, image, actions) -> Decision:
-    """Use the secondary model only. Never pass the primary client's credentials."""
     if not isinstance(actions, (set, frozenset, list, tuple)) or not set(actions) <= {"transfer", "notice", "download"}:
         raise _Rejected("invalid", called=False)
     return _validate(vision_agent.decide(image, actions, phase=phase), actions)
@@ -69,7 +67,6 @@ def _require(ok, reason="protected"):
 
 
 def _inspect(visit, frame, before):
-    """Allow inspection by stage, without predicting the model's answer from OCR."""
     visit.check()
     im = frame.image
     _require(frame.package == PACKAGE and frame.seq == visit.sequence and im.shape == (1200, 540, 3)
@@ -96,9 +93,6 @@ def _inspect(visit, frame, before):
         actions = {"transfer"}
     else:
         _require(lease.get("transfer_sent") is True and lease.get("transfer_confirmed") is True, "blocked")
-        # After dispatch, text about the download can belong to the next dialog.
-        # Only the original download button can identify a repeat. Memory reads
-        # its own labels on demand.
         rows = None if lease.get("download_sent") else menu_rows(im)
         actions = {"tap", "home"}
         if visit.runner.vmos_download is True and not lease.get("download_sent"):
@@ -115,7 +109,6 @@ def _label(rows, pattern, point):
 
 
 def _download(image, rows, point):
-    """Recognize the effect that consumes the one-time download authorization."""
     known = download_point(image)
     if known and all(abs(a-b) <= 12 for a, b in zip(known, point)):
         return True
@@ -138,7 +131,6 @@ _PUBLIC = {
 
 
 def _title(frame, allowed, log):
-    """The public transfer link is the only pre-transfer model target."""
     safe = menu_image(frame.image)
     if log is not None:
         log.unknown("transfer", image=None)
@@ -157,7 +149,6 @@ def _title(frame, allowed, log):
 
 
 def decide(visit, frame, *, before_transfer=False, deadline=float("inf")):
-    """The isolated transfer form and ordinary post-transfer navigation have different owners."""
     log = getattr(visit.runner, "screen_log", None)
     stage = "transfer" if before_transfer else "login"
     visit.rental.update()

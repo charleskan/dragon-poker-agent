@@ -1,4 +1,3 @@
-"""Exercise the deployed ASGI boundary, including real MCP JSON-RPC messages."""
 import json
 import os
 import re
@@ -201,7 +200,7 @@ class FastAPIWeb(TransactionTestCase):
         for tool in available:
             name = tool["name"]
             if name in ("get_job_log", "get_job_screenshot"):
-                continue  # Dedicated diagnostics tests provide jobs with and without images.
+                continue
             args = {} if name == "list_characters" else {"game_id": str(self.t.pk)}
             result = self.rpc(token, "tools/call", {"name": name, "arguments": args}).json()["result"]
             self.assertFalse(result.get("isError"), name)
@@ -243,7 +242,6 @@ class FastAPIWeb(TransactionTestCase):
 
 class LocalShutdown(SimpleTestCase):
     def test_uvicorn_reraised_sigterm_still_runs_job_cleanup(self):
-        # Never install a process-wide signal handler in the test runner.
         with tempfile.TemporaryDirectory() as state:
             env = dict(os.environ, DRAPO_COMPONENT="", DRAPO_WEB_STATE=state, DRAPO_TESTING="1",
                        DRAPO_ORIGIN="http://127.0.0.1:18931", DJANGO_SETTINGS_MODULE="portal.settings")

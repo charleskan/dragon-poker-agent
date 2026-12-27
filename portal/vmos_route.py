@@ -1,5 +1,3 @@
-"""V08-specific recognition with the existing guarded stream and skill policy."""
-
 import cv2 as cv
 
 from drapo.registration import Unrecognized
@@ -30,7 +28,6 @@ class V08Identity(Identity):
 
 
 def readings(image):
-    # Keep the V08 digits independent of OCR for the other optional fields.
     result = read_stats(image)
     if "stp" not in result:
         balance = fraction(image)
@@ -45,7 +42,6 @@ def readings(image):
 class V08Snapshot(Snapshot):
     def merge(self, profile):
         if self.home:
-            # Snapshot only stores an owned lobby on a confirmed dungeon or Special step.
             image, at = self.home
             profile = record(profile, readings(image), "device", at)
         if self.latest and (not self.home or self.latest[0] is not self.home[0]):
@@ -59,7 +55,6 @@ class V08Snapshot(Snapshot):
 
 
 class V08Route(CloudRoute):
-    """Agent navigation shares the same video stream as combat."""
 
     screen_log = None
     loadout = None
@@ -92,7 +87,6 @@ class V08Route(CloudRoute):
             close_old_connections()
 
     def request(self, frame, in_battle, deadline):
-        """One goal covers both normal and event dungeons, including the departure popup."""
         quest = self.quest
         groups = self.loadout or {}
         if in_battle:

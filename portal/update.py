@@ -1,5 +1,3 @@
-"""Recognize pre-verified JP resource prompts, never a generic OK button."""
-
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -9,8 +7,6 @@ import numpy as np
 
 from drapo.device import PACKAGE
 
-# Independently check instructions, OK, file-size row, Cancel, digits and
-# heading at their original locations. Do not search the rest of the screen.
 BOXES = (
     (134, 467, 270, 77),
     (299, 605, 103, 49),
@@ -67,8 +63,6 @@ def resource_prompt(frame):
         if offset:
             dx, dy = offset
             return (name, {"op": "tap", "x": 700 + 2 * dx, "y": 1259 + 2 * dy})
-        # A new or illegible file size is useful as a reason to stop. It must
-        # never produce a tap even with the download option selected.
         keep = (0, 1, 3, 5)
         if match(im, [BOXES[i] for i in keep], [patches[i] for i in keep]):
             seen = True
@@ -87,7 +81,6 @@ def download_error(frame):
 
 
 def download_progress(frame):
-    """An approximate percentage for the timeout policy. Never an input cue."""
     if (
         frame.package != PACKAGE
         or (frame.width, frame.height) != (1080, 2400)

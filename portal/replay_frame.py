@@ -1,4 +1,3 @@
-"""Inspect the current navigation policy on a retained test image, without acting."""
 from collections import Counter
 
 import cv2 as cv
@@ -41,8 +40,6 @@ def replay_frame(job, quest, raw):
                             miss=memory.last_miss, source_count=len(context), route_count=len(route),
                             candidates=[dict(target=t, point=p, box=b, reason=r, source=s, route=g, count=n)
                                         for (t, p, b, r, s, g), n in candidates.most_common(32)])
-    # Exclude single demonstrations recorded since dispatch, including this
-    # frame's correction. Updated older rows are not a historical snapshot.
     for key, history in memory.history.items():
         if history.successes == 1 and history.verified >= job.created:
             memory.confirmed.pop(key)

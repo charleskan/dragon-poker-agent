@@ -1,4 +1,3 @@
-"""Offline rotation tests. Only the worker's provider boundary is simulated."""
 import json
 import os
 from importlib import import_module
@@ -225,7 +224,6 @@ class MasterRotationTests(TestCase):
     def test_legacy_cleanup_preserves_previous_or_reconciles_lost_ack(self):
         migrate = import_module("portal.migrations.0013_master_ota").preserve_legacy_cleanup
         self.rotate()
-        # Historical rows had a signed bootstrap name and no game metadata.
         previous = master._seal("image", dict(master._current({}), name=MASTER))
         current = master._current(self.image.current)
         del current["game_version"], current["version_code"]

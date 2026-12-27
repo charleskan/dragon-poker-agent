@@ -1,4 +1,3 @@
-# Build drapo-cloud:vmos-base with Dockerfile.cloud at the same checkout first.
 ARG VMOS_BASE=drapo-cloud:vmos-base
 FROM ${VMOS_BASE}
 USER root
@@ -6,7 +5,6 @@ ARG TRIAL_UID=65532
 RUN if ! getent passwd "$TRIAL_UID" >/dev/null; then useradd -M --home-dir /tmp --uid "$TRIAL_UID" trial; fi
 RUN apt-get update && apt-get install -y --no-install-recommends adb openssh-client \
     && rm -rf /var/lib/apt/lists/*
-# The isolated, operator-only trial still wraps its own legacy WSGI test harness.
 RUN python -m pip install --no-cache-dir --only-binary=:all: waitress==3.0.2 \
     && python -c 'from cryptography.hazmat.primitives.asymmetric import rsa' && adb version
 COPY scripts/vmos_*.py scripts/vmos_console.js scripts/vmos_askpass ./scripts/

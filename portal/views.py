@@ -1,5 +1,3 @@
-"""Web resources and permission-scoped, versioned game-account operations."""
-
 from pathlib import Path
 from uuid import UUID
 
@@ -49,8 +47,6 @@ def proof(challenge):
 
 @api(public=True)
 def health(request):
-    # The local launcher verifies which instance owns the port before opening
-    # a private first-login link. Distinct HMAC domains for all service keys.
     return {"proof": proof(request.GET.get("challenge", "")[:64])}
 
 
@@ -65,7 +61,6 @@ STATS = ("level", "stp", "capacity", "stones")
 
 
 def _projection(user, *, latest=False):
-    """One permissions-aware query for all cards, independent of tenant count."""
     rows = visible(user)
     if not user.is_superuser:
         access = Membership.objects.filter(tenant_id=OuterRef("pk"), user=user, operate=True)
@@ -76,7 +71,6 @@ def _projection(user, *, latest=False):
     if latest:
         jobs = Job.objects.filter(tenant_id=OuterRef("pk"))
         rows = rows.annotate(_last=Subquery(jobs.values("pk")[:1])).defer("activities", "preferences")
-        # Don't read and decode every card thumbnail on each battle update.
         if not user.is_superuser:
             rows = rows.defer("profile").annotate(**{
                 "_stat_" + key: F("profile__" + key + "__value") for key in STATS
@@ -181,7 +175,6 @@ def _cards(user, *, latest=False):
         admins = set(User.objects.filter(is_active=True, is_superuser=True).values_list("pk", flat=True))
         for tenant in rows:
             tenant._active_admin_ids = admins
-    # Never read encrypted handoff data (Job.options) for cards, streams or history.
     work = {j.tenant_id: j for j in Job.objects.filter(
         tenant_id__in=[t.pk for t in rows], active=True).defer("options")}
     cards = []
@@ -281,7 +274,6 @@ def detail(request, tid):
 
 @api(public=True)
 def console(request):
-    """Hydrate an authorized console in one request, even on a deep link."""
     data = dict(auth_state(request), cloud=settings.CLOUD)
     if not request.user.is_authenticated:
         return data
@@ -314,7 +306,6 @@ def progress(request, tid):
 
 
 def snapshot(user, game):
-    """Fresh authorization projection. No stored raw job event is ever an SSE message."""
     listing, rows, work = _cards(user, latest=True)
     t = _selected(rows, game)
     job = work.get(t.pk) if t else None
@@ -342,7 +333,6 @@ def recoveries(request, tid):
         if not t.jobs.filter(pk=job).exists():
             raise Problem("找不到這項工作。", 404)
     items = list(islice(records(t.folder / "recovery", job=job, before=before), 21))
-    # Job ownership is checked even if the directory contains a misplaced log.
     owned = {
         str(pk)
         for pk in t.jobs.filter(pk__in=[data["job"] for _, data in items]).values_list("pk", flat=True)
@@ -388,7 +378,6 @@ def save_game(request):
             if t.signature and t.character != character:
                 raise Problem("已綁定角色，不能更改名稱。", 409)
             if t.character != character:
-                # No history, settings or screenshots carry over to a new character.
                 raise Problem("請為不同角色建立新租戶，原有資料會保留。", 409)
             t.revision += 1
             event = "修改租戶"

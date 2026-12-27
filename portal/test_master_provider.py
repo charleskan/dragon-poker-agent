@@ -1,4 +1,3 @@
-"""Exercise the master backup protocol without VMOS or a real phone."""
 from hashlib import sha256
 import os
 from unittest.mock import Mock, call, patch

@@ -1,4 +1,3 @@
-"""Compare local Docker runtimes on the same game samples. No network or API key."""
 import base64
 import json
 import os

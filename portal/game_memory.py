@@ -1,4 +1,3 @@
-"""Shared VMOS knowledge. Read once per build, merge verified observations at job end."""
 from datetime import timedelta
 from hashlib import sha256
 import os
@@ -18,7 +17,6 @@ def hints_enabled():
 
 
 def ready():
-    # The worker revision may start before the web revision migrates the database.
     global _migrated
     if not _migrated:
         table = Knowledge._meta.db_table
@@ -29,14 +27,12 @@ def ready():
 
 
 def game_version(tenant):
-    """A pinned rental may still be on the preceding release."""
     lease = tenant.handover.get("vmos", {})
     code = lease.get("installed_code", lease.get("version_code"))
     return str(code) if type(code) is int and code > 0 else ""
 
 
 def stage_key(quest):
-    # Scan keys include price and row, both of which can change for the same stage.
     end = int(quest.until.timestamp()) if quest.until else ""
     return sha256(f"{quest.jp}\0{quest.difficulty}\0{end}".encode()).hexdigest()
 
@@ -58,7 +54,6 @@ def menu_hints(version):
 
 
 class GameMemory:
-    """No database access from the screen or action loop."""
 
     def __init__(self, memory):
         self.version = memory.version
@@ -74,11 +69,9 @@ class GameMemory:
         return self.hints.get(action, "") if hints_enabled() else ""
 
     def dispute(self, quest, observed):
-        # One unexpected OCR reading can flag a conflict but cannot set a price.
         self.observation = (quest, observed, False)
 
     def confirm(self, quest):
-        """Both local frames already match the requested price. Never substitute another."""
         if quest.expired():
             return False
         self.observation = (quest, quest.stp, True)
@@ -89,7 +82,6 @@ class GameMemory:
 
         if not self.version or self.flushed:
             return
-        # Count each stage at most once per job, even after repeated runs or scrolling.
         stages = {}
         for quest in event_quests(activities, vmos=bool(activities and activities.get("build"))):
             key = stage_key(quest)
@@ -102,7 +94,6 @@ class GameMemory:
         for key, (quest, cost, verified) in stages.items():
             if not cost or quest.expired():
                 continue
-            # The dispatch lock serializes job completions, including shared phones.
             row, created = StageKnowledge.objects.get_or_create(
                 game_version=self.version, stage=key,
                 defaults=dict(expires_at=quest.until, stp=cost if verified else None,

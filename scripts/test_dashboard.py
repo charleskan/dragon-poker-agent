@@ -49,7 +49,6 @@ class Desktop(unittest.TestCase):
             setattr(self,name,ctx.start())
             self.addCleanup(ctx.stop)
         self.handset.return_value.name='secret-serial'
-        # Replaying the fixture must also work after the real festival ends.
         active=patch('drapo.quests.Quest.expired',return_value=False)
         active.start()
         self.addCleanup(active.stop)

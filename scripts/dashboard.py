@@ -1,4 +1,3 @@
-"""Local JSON-lines bridge for the macOS window. No listening socket."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -110,7 +109,6 @@ def keep_awake():
 
 
 def describe_error(error):
-    # Never pass raw service errors, device names, exception reprs or tokens to WebKit.
     if isinstance(error,BlockingIOError):
         return '已有另一個刷關程式在使用這部手機'
     if isinstance(error,StartRejected):
@@ -298,8 +296,6 @@ class Panel:
             self.set_device('stopped',data.get('balance'))
             amount=cents(data.get('balance'))
             if self.initial_balance is not None and amount is not None:
-                # The service can settle charges later. Report account movement
-                # without attributing a rate to this phone or stream.
                 self.current['balanceChangeCents']=amount-self.initial_balance
         elif phase=='balance_unknown':
             self.update('未取得最新餘額',tone='warn')
@@ -423,8 +419,6 @@ class Panel:
                     message='VMOS 工作中斷，請在 VMOSCloud 核對原機及 ADB 狀態。'
                 elif not isinstance(e,StartRejected) and getattr(getattr(self,'tenant',None),'provider',None)!='adb':
                     message+='。未核對關機，請查看 Clousd 裝置頁'
-        # A failed pre-flight can have a cached "stopped" from a previous run.
-        # Never present that stale value as a shutdown verified this time.
         power=self.device.get('state') if mode=='run' and d['phase']!='check' else None
         d.update(result=result,message=message,seconds=round(time.monotonic()-self.begin),power=power)
         self.history=[d]+self.history[:39]

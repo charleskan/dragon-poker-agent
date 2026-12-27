@@ -1,4 +1,3 @@
-"""Offline release gate, actual Android package parsing and mandatory update checks."""
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -63,7 +62,7 @@ class ForcedUpdateTests(TestCase):
     publish_image = test_pool.PoolTest.publish_image
 
     def reuse(self):
-        self.link(self.t)  # Legacy phone with no version metadata.
+        self.link(self.t)
         self.publish_image()
         self.launch(self.t, "events")
         job, rental = self.claim()

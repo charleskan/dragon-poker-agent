@@ -1,4 +1,3 @@
-"""Offline transport and output validation of the advisory vision agent."""
 import base64
 from contextlib import redirect_stdout
 from io import StringIO

@@ -1,4 +1,3 @@
-"""Compact progress for Special catalogue navigation."""
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
@@ -15,7 +14,6 @@ _GOAL = (
 
 
 def scan_goal(catalogue, seen, feedback, previous_title):
-    """Group titles by next task, keeping difficulty names local to the last event."""
     counts = Counter(title for title, _ in catalogue)
     if not previous_title and len(counts) == 1:
         previous_title = next(iter(counts))

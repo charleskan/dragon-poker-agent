@@ -1,10 +1,8 @@
-"""Reattach the same purchased child. No order or clone operation."""
 import re
 from scripts.vmos_trial import ORDER, STATE, Trial, local_keys, require
 
 
 def check_records(state, *, after_transfer):
-    """Check the original records without modifying or recreating any of them."""
     def value(name):
         path = state / name
         require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096)

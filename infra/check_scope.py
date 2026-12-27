@@ -1,4 +1,3 @@
-"""Select offline checks and delivery independently, relative to the deployed tree."""
 import json
 import os
 import re
@@ -6,7 +5,6 @@ import subprocess
 
 
 ALL = {"test", "app", "postgres", "browser"}
-# Only single-category diffs qualify for reduced coverage.
 TARGETED = {
     "docs": set(),
     "unit": {"app"},
@@ -30,7 +28,6 @@ def category(path):
     if path == "portal/qa_settings.py" or re.fullmatch(r"portal/test[A-Za-z0-9_]*\.py", path):
         return "portal-tests"
 
-    # Keep runtime paths within Dockerfile.cloud and its context allowlist.
     if re.fullmatch(r"drapo/[A-Za-z0-9_]+\.py", path):
         return "agent"
     if path == "desktop/scenes.js" or re.fullmatch(
@@ -62,7 +59,6 @@ def changed_paths(event, base):
         return []
     try:
         subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], check=True, stderr=subprocess.PIPE)
-        # Compare the actual checkout (including a PR merge), keeping both sides of renames.
         diff = subprocess.check_output([
             "git", "diff", "--no-renames", "--name-only", "-z", "--ignore-submodules=none", base, "HEAD", "--",
         ], stderr=subprocess.PIPE)

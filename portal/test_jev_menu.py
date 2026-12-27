@@ -1,4 +1,3 @@
-"""Offline menu decisions through the real Jev question builder and response parser."""
 import base64
 import os
 from types import SimpleNamespace

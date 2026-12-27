@@ -1,8 +1,3 @@
-"""Run the controller on two masked, recorded SP turns without a device.
-
-The source holds each saved frame until a mock gesture advances it. This
-checks recognition, sequencing and cancellation, not transport latency.
-"""
 import asyncio
 from dataclasses import replace
 from pathlib import Path

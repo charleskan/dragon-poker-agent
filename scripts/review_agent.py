@@ -13,8 +13,6 @@ def cases(path):
     if path.is_dir():
         yield from (record for _, record in records(path))
         return
-    # Browser exports have one case per line, each with the original events.
-    # Never trust a top-level "verified" flag or exported coordinates.
     with path.open("rb") as src:
         while line := src.readline(1_100_001):
             if len(line) > 1_100_000:

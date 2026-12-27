@@ -1,4 +1,3 @@
-"""Owned game accounts and a read-only view of rental activity."""
 import secrets
 import time
 from uuid import UUID
@@ -55,7 +54,6 @@ def _lookup(data, fields):
 
 
 def _duplicate(user, tag, current=None):
-    """Check legacy records and concurrent saves under Dispatch before any mutation."""
     if PoolCredential.objects.filter(lookup_tag__isnull=True).exists():
         raise Problem("正在更新引繼資料索引，請稍後再試。", 503)
     duplicate = (PoolCredential.objects.filter(lookup_tag=tag).exclude(tenant_id=current)
@@ -85,7 +83,6 @@ def create(request):
     key = f"u{request.user.pk}-{nonce.hex}"
     t = Tenant.objects.select_for_update().filter(name=key, owner=request.user).first()
     if t:
-        # A lost response can be retried with the same nonce. Never replace a later edit.
         saved = (PoolCredential.objects.filter(tenant=t, lookup_tag=tag, grant=t.pool.get("grant"))
                  .values_list("transfer_password", flat=True).first())
         if (not t.enabled or t.removing or t.alias != alias or not pool.operator(t, request.user)
@@ -123,8 +120,6 @@ def manage(request, tid):
         if can_remove_tenant(request.user, t):
             if not User.objects.filter(pk=request.user.pk, is_active=True, is_superuser=True).exists():
                 raise Problem("管理員權限已更改，請重新登入。", 403)
-            # Record the authorizing admin for the worker's final audit. A legacy
-            # pool operator may be a different user, or the tenant may be disabled.
             t.handover.setdefault("removalAdmin", request.user.username)
         elif not (t.owner_id and not t.original and pool.operator(t, request.user)):
             raise Problem("未獲授權移除這個帳號。", 403)
@@ -132,8 +127,6 @@ def manage(request, tid):
             if busy.execution and busy.action != "preview":
                 if not t.removing:
                     dispatch.stop(busy.pk, "stop")
-                    # Keep the current lease revision so an in-flight order response
-                    # can still be recorded. Never allow a new operation on this grant.
                     if t.pool:
                         t.pool.update(paused=True, removing=True)
                     else:
@@ -141,7 +134,6 @@ def manage(request, tid):
                     t.save(update_fields=["handover"])
                     audit(request.user, "停止工作並等候移除遊戲帳號", t)
                 return {"ok": True, "removing": True}
-            # Neither a queued job nor a preview can be controlling the handset.
             busy.stop, busy.active, busy.result, busy.options = "stop", False, "stopped", {}
             busy.detail.update(phase="stopped", message="已取消工作並移除遊戲帳號。")
             busy.save()
@@ -152,7 +144,6 @@ def manage(request, tid):
     if busy and action != "pause":
         raise Problem("請先停止現有工作，待停止後再編輯。", 409)
     if action == "automate" and set(data) == {"revision", "action", "confirmed"}:
-        # Only the last successful binder can opt a dedicated VMOS role in.
         previous_actor = t.jobs.filter(action="link", result="success").values_list("actor_id", flat=True).first()
         if (data["confirmed"] is not True or t.provider != "vmos" or t.original or t.pool or t.reserved
                 or not t.signature or not t.device or previous_actor != request.user.pk

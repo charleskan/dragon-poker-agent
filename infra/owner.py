@@ -1,4 +1,3 @@
-"""One-time, owner-run provisioning. Stdlib + gcloud only, never imported by CI deployments."""
 import getpass
 import json
 from pathlib import Path
@@ -21,12 +20,11 @@ GENERATED_KEYS = {"drapo-django-secret": 64, "drapo-initial-admin": 32}
 OPENROUTER = "drapo-openrouter-key"
 LOOKUP = "drapo-transfer-lookup-key"
 KEYS = ("drapo-database-url", "drapo-clousd-api-key", *GENERATED_KEYS, OPENROUTER, LOOKUP)
-# Replaced only by the local, single-file Cloud Shell packager.
 BOOTSTRAP = None
 
 
 class SetupError(Exception):
-    """Only fixed, non-sensitive diagnostics are displayed."""
+    pass
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -101,8 +99,6 @@ def database_url(token):
     if (project.get("org_id", org) != org or project["name"] != PROJECT or project["region_id"] != REGION
             or not re.fullmatch(r"[a-z0-9-]+", ident)):
         raise SetupError("Neon 專案、組織或區域不符，沒有儲存連線資料。")
-    # org_id is optional in the response. In its absence require the same project
-    # in the organization-scoped search before storing the generated connection.
     if not rows and not project.get("org_id"):
         if [p["id"] for p in projects(token, org)] != [ident]:
             raise SetupError("未能核對 Neon 專案所屬組織，請稍後重跑。")
@@ -124,12 +120,10 @@ def database_url(token):
             and parsed.path == "/" + DATABASE and parsed.port in (None, 5432)):
         raise SetupError("Neon 回傳的資料庫或連線格式不符。")
     print("已核對 Neon Free 新加坡專案及資料庫。")
-    # Only retain the server-provided address and credentials. Pin TLS in both clients.
     return parsed._replace(scheme="postgresql", query="sslmode=verify-full&channel_binding=require").geturl()
 
 
 def gcloud(*args, value=None):
-    """Secret bytes use stdin only. Never include service output in an exception."""
     result = subprocess.run(["gcloud", "--project=" + PROJECT, "--quiet", *args],
                             input=value, capture_output=True, text=True)
     if result.returncode:
@@ -138,7 +132,6 @@ def gcloud(*args, value=None):
 
 
 def missing_versions():
-    # Reruns never add a newer version over an existing, disabled or destroyed secret.
     missing = []
     for key in KEYS:
         versions = json.loads(gcloud("secrets", "versions", "list", key, "--format=json(name,state)"))
@@ -188,7 +181,6 @@ def provision():
             raise SetupError("請核對 OpenRouter API Key。")
         save(OPENROUTER, api_key)
     if LOOKUP in missing:
-        # Existing lookup hashes must keep the same key across releases.
         save(LOOKUP, secrets.token_hex(32))
     for key, size in GENERATED_KEYS.items():
         if key in missing:

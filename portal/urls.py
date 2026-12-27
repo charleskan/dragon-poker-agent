@@ -1,4 +1,3 @@
-"""Django test/utility adapter. The interactive application is served by portal.api."""
 from django.urls import path
 
 from . import views

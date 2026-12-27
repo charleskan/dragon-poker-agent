@@ -1,4 +1,3 @@
-"""Admin removal while dedicated cloud handsets have pending or running work."""
 from datetime import timedelta
 from queue import Queue
 from threading import Event
@@ -113,7 +112,6 @@ class LegacyStopTests(TestCase):
         job.save(update_fields=["detail", "options"])
         self.remove(job)
         self.assertNotIn("transfer", Job.objects.get(pk=job.pk).options)
-        # The worker may report success before it polls the stop command.
         jobs.persist(job, self.runner, "end", {"result": "success"}, {"state": "leased"}, {"stale": True})
         self.assert_removed(job)
         self.runner.memory.flush.assert_not_called()

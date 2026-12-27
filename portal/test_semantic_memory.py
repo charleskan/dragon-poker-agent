@@ -1,4 +1,3 @@
-"""Replay learned, parameterized menu actions through the worker's actual request path."""
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -108,7 +107,6 @@ class SemanticMemory(TestCase):
                 model.assert_called_once()
 
     def test_repeated_event_view_does_not_evict_a_distinct_demonstration(self):
-        # Concurrent workers can independently learn the same control before refresh.
         routes = [self.route(event) for event in "ABC"]
         for route, label in zip(routes, ("ONI", "XXXXX", "XXXXX")):
             with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
@@ -213,7 +211,7 @@ class SemanticMemory(TestCase):
             for seq, (label, expected) in enumerate(zip(("LIST", "A", "LIST", "NEXT"), actions), 1):
                 image = menu(label)
                 if known:
-                    image[110:130, 220:355] = 255  # Different player HUD on the same content.
+                    image[110:130, 220:355] = 255
                 session.read(image, seq=seq, at=seq, memory=memory, phase="events", goal="Scan",
                              options={}, catalogue_screen=fingerprint(image), catalogue_known=known)
                 if seq > 1:
@@ -266,7 +264,6 @@ class SemanticMemory(TestCase):
             self.assertNotIn("graph_hits", counts)
             view = menu("ROW", 700)
             self.assertTrue(session.predict(view))
-            # Reconnect invalidates pixel coordinates, not the preceding action.
             session.discard_frames()
             self.assertIsNone(session.predicted)
             self.assertTrue(session.predictions)

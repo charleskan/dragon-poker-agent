@@ -1,4 +1,3 @@
-"""Concurrent and interrupted requests for the direct transfer form."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from threading import Barrier

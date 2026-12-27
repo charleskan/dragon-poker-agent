@@ -27,7 +27,6 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
 
-/** Single-release installer. No network, external storage, code loading, or background service. */
 public final class MainActivity extends Activity {
     private static final String TARGET = "jp.co.asobism.drapoker";
     private static final String CERT = "a352a0f442a95f0d88250a305704685d1707157c335b5685fba78f752ce69da5";
@@ -111,7 +110,6 @@ public final class MainActivity extends Activity {
             state.setText(valid ? "已驗證安裝 4.13.0 · 兩個組件齊全" : "已有遊戲，版本或組件不同。未覆寫。");
             return;
         } catch (PackageManager.NameNotFoundException unused) {
-            // Fresh install only.
         } catch (Exception e) {
             state.setText("無法核對既有安裝，未覆寫。");
             return;

@@ -1,5 +1,3 @@
-"""Synthetic Android UI trees. No Google, Clousd, user Keychain or network access."""
-
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -67,7 +65,6 @@ def password_page(value="", email=SAMPLE.email, focused=True):
 
 
 class Store:
-    """A closed Android simulator. Only the expected action advances a screen."""
 
     def __init__(self, *, challenge=False, terms=False, installed=False):
         self.current = "ready" if installed else "start"
@@ -454,7 +451,6 @@ class InstallerTests(SimpleTestCase):
 
 
 class PlayTransportTests(SimpleTestCase):
-    """Run the real provider rate limiter and request builder without a network."""
 
     def run_store(self, store, *, reject_secret=False):
         phone = Clousd("example", "new-id")

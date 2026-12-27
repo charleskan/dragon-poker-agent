@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Mac-only, loopback browser bridge to the private Cloud Run console."""
 from contextlib import closing
 from http.client import HTTPSConnection, HTTPException
 from http.cookies import SimpleCookie, CookieError
@@ -24,7 +23,6 @@ _cached = ("", 0)
 
 
 def identity():
-    """Use the project owner's existing CLI session. Never send the token to the browser."""
     global _cached
     with TOKEN_LOCK:
         if time.monotonic() >= _cached[1]:
@@ -80,7 +78,6 @@ class Console(BaseHTTPRequestHandler):
                        if k in self.headers}
             events = not post and dest.path == "/api/events"
             if events:
-                # Only translate the already validated loopback request to our fixed origin.
                 headers.update({"Origin": "https://" + UPSTREAM, "Accept": "text/event-stream",
                                 "Accept-Encoding": "identity"})
             cookies = SimpleCookie(self.headers.get("Cookie", ""))
@@ -107,7 +104,6 @@ class Console(BaseHTTPRequestHandler):
                             self.send_header(k, v)
                     self.send_header("Cache-Control", "private, no-store, no-transform")
                     if stream:
-                        # http.client dechunks upstream. HTTP/1.0 delimits the stream by EOF.
                         self.close_connection = True
                         self.send_header("Connection", "close")
                     else:
@@ -120,7 +116,6 @@ class Console(BaseHTTPRequestHandler):
                     else:
                         self.wfile.write(body)
         except (OSError, ValueError, CookieError, HTTPException, subprocess.SubprocessError, RuntimeError):
-            # After headers, EOF lets EventSource reconnect. Never append an HTML error.
             if not started:
                 self.send_error(502, "Check gcloud auth login and the private service")
 

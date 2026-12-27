@@ -1,5 +1,3 @@
-"""Bounded observation of the currently visible special-dungeon menus."""
-
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import time
@@ -25,7 +23,6 @@ class Screen:
 
 
 class Scout:
-    """A scan can open a banner and its menu, never a level or a confirmation."""
 
     def __init__(self, visit):
         self.v = visit
@@ -78,7 +75,6 @@ class Scout:
         if screen.cue == "event_list" and self.target:
             matches = [i for i in screen.entries if self.key(i) == self.key(self.target)]
             if len(matches) == 1 and candidate(screen.entries, matches[0]):
-                # Tap within the dated banner, never the points row or shop.
                 left, top, right, bottom = matches[0]["bounds"]
                 return dict(op="tap", x=left + right, y=top + bottom)
         if screen.cue == "collab":

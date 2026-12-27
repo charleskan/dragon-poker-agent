@@ -1,4 +1,3 @@
-"""The model can hand off several different game screens in a single episode."""
 from unittest.mock import Mock, patch
 
 import numpy as np

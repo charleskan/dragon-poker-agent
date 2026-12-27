@@ -1,4 +1,3 @@
-"""Low-latency, receive-only WebRTC source. The newest decoded frame replaces the previous one."""
 import asyncio
 from contextlib import asynccontextmanager, AsyncExitStack
 import time
@@ -18,11 +17,10 @@ def presentation(video):
 
 
 class VideoLost(RuntimeError):
-    """Only a video problem. Never raised to handle an uncertain action."""
+    pass
 
 
 class SessionGuard:
-    """Abort after a host sleep or large clock adjustment, even if monotonic paused."""
     def __init__(self, stop, seconds):
         self.stop=stop
         self.seconds=seconds
@@ -48,7 +46,6 @@ class Latest:
         self.dropped = 0
 
     def put(self, frame, now):
-        # Ignore growing playout queues. RTP time is relative, not a capture wall clock.
         if frame.pts is not None and frame.time_base is not None:
             offset = now - float(frame.pts * frame.time_base)
             self.origin = min(self.origin, offset) if self.origin is not None else offset
@@ -167,7 +164,6 @@ def require_foreground(phone, screen_log=None):
     try:
         if hasattr(type(phone),'check_game'):
             return phone.check_game()
-        # app_info is read-only and does not supersede the session's control sequence.
         d=phone.call('POST',phone.path+'/action',dict(op='app_info',package=PACKAGE))
         if d.get('data',{}).get('foreground') is not True:
             raise RuntimeError('Dragon Poker left the foreground')
@@ -178,7 +174,6 @@ def require_foreground(phone, screen_log=None):
 
 
 def _game_frame(video, initial, seq, screen_log):
-    """A failed decode or change of app invalidates the previous game image."""
     try:
         frame = as_frame(video, initial.width, initial.height, seq)
         if frame.package != PACKAGE:
@@ -191,7 +186,6 @@ def _game_frame(video, initial, seq, screen_log):
 
 
 def verified_menu(phone,identity,image,stop):
-    """One final check before considering a stalled menu for diagnosis."""
     if stop.is_set() or identity is None or not identity.owns(image):
         return False
     require_foreground(phone)
@@ -206,7 +200,6 @@ def confirm_same(board, page, other, new_page):
 
 
 def within_turn(age,cue_age,remaining):
-    """Slow network may leave time for an ordinary play on a rechecked hand."""
     if age>3.6 or cue_age>4.1:
         return False
     if age>2.25 or cue_age>2.6:
@@ -226,7 +219,6 @@ async def guarded_input(phone, action, frame, *, before_input=None):
 
 
 def redraw_matches(before,after):
-    """For shuffle 3, require one retained rank and three new ones."""
     return (before.enabled==after.enabled==(1,2,3,4) and before.field==after.field
             and abs(before.y-after.y)<=8 and len(set(after.hand))==4
             and len(set(before.hand)&set(after.hand))==1)
@@ -234,11 +226,6 @@ def redraw_matches(before,after):
 
 async def refresh_hand(phone,latest,number,initial,seq,prior,reader,end,stop,
                        *,redraw=False,accept=None):
-    """Obtain two new, consistent frames after an acknowledged SP step.
-
-    accept may check a menu or a selection. Unchanged pre-shuffle frames
-    never authorise a swipe. A changed field always ends the attempt.
-    """
     if stop.is_set() or time.monotonic()>=end:
         return number,None
     fence=time.monotonic()
@@ -331,8 +318,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     outcome_task=None
     if learning and (not router or learning is not route):
         raise RuntimeError('Visual route requires a session window')
-    # Only the VMOS worker attaches a screen log. Its menu recovery is separate
-    # from the local menu agent and the passive battle/outcome reader.
     identity = getattr(args, 'identity', None)
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
@@ -340,8 +325,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
-    # For a managed launch, the dungeon button includes a per-role label.
-    # Landing straight in another character's battle must never enable input.
     runs=Runs(getattr(args,'runs',1),steps=getattr(route,'steps',()),require_home=bool(
         not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
@@ -400,8 +383,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             page=route.match(frame) if not navigating and not board and marker<.58 else None
             cue='hand' if board else page[0] if page else 'unknown'
         finally:
-            # Keep just the latest decoded game frame, even if recognition failed.
-            # ScreenLog reviews the pixels only on failure.
             if screen_log is not None:
                 screen_log.remember(frame.image, _failure_phase(runs, None, cue, victory))
         can_play=navigating or runs.home_verified and (not runs.steps or runs.in_battle)
@@ -433,12 +414,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 number,video,at=await latest.get(number,timeout)
             except (asyncio.TimeoutError,VideoLost):
                 if time.monotonic()>=deadline or stop.is_set():break
-                # Allow longer sessions to earn a reconnect after healthy playback.
                 budget=2+int((time.monotonic()-began)//180)
                 if not reopen or restarts>=budget or deadline-time.monotonic()<6:
                     raise RuntimeError('No fresh video frames') from None
-                # Keep action sequence, locks, progress and all time limits.
-                # Never re-open on a failed /act or a lost response.
                 restarts+=1
                 event(device=phone.name,reconnect=restarts)
                 if screen_log is not None:
@@ -491,7 +469,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
             if navigating and (board or marker >= .58):
-                # The hand takes priority over an outstanding menu observation.
                 if menu_step:
                     discarded_request = menu_step.discard()
                     menu_step = None
@@ -510,8 +487,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name, page='depart', started=runs.started)
                 if runs.in_battle and session.phase and (board or not (session.waiting or session.battle_wait)):
                     session.progress()
-            # A pooled account can still be open on the owner's phone. Never
-            # press a title/reconnect action to compete with a manual login.
             if getattr(args, "pool_guard", False) and page and page[0] in (
                     "start", "startup_retry", "startup_timeout"):
                 fail("session_conflict")
@@ -533,8 +508,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     elif not board and marker<.58 and runs.in_battle and not victory:
                         learning.outcome_label=outcome_task.result()
                         if learning.outcome_label == 'rewards':
-                            # A possible missed CLEAR only permits a results probe.
-                            # The stream still checks the fresh rewards before Next.
                             review_rewards = runs.started == runs.finished + 1 and confirmed > cards_at_departure
                             learning.outcome_label = None
                         if not learning.outcome_label and first_miss is None:
@@ -544,8 +517,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             break
                     outcome_task=None
                     outcome_sample = None
-                # Only an owned, idle menu can retain one local frame. Combat
-                # keeps just the timing thumbnail, never a history of hands.
                 if first_miss is not None:
                     if (sample.cue != 'unknown' or marker >= .58 or sample.sequence != first_miss.sequence
                             or cv.absdiff(sample.pixels, first_miss.pixels).mean() > 5):
@@ -581,7 +552,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 if (can_consult and not runs.in_battle and not victory and not runs.returning
                                         and not cancelled_probe() and identity.owns(frame.image)):
                                     previous_menu = frame.image.copy()
-                        # Discard all frames received before the classification finished.
                         window.reset(time.monotonic())
                         gate.previous=gate.last_y=None
                         continue
@@ -618,8 +588,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if plan=='stop':
                         fail('unknown_screen')
                         break
-                    # Keep decoding video while waiting, then fence off every
-                    # frame received before the answer. Never act on it.
                     if plan=='wait':
                         until=min(deadline,time.monotonic()+3)
                         while time.monotonic()<until and not stop.is_set() and not finished():
@@ -645,15 +613,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         consulted = False
                     event(device=phone.name,victory=runs.started)
             if consult_phase:
-                # Fast local outcome recognition above always has priority. The
-                # model cannot supply a button, authorize input or credit a win.
                 now = time.monotonic()
                 if stop.is_set() or finished() or now >= deadline or now-at > window.max_age:
                     continue
                 from portal.vmos_unknown import consult
                 frame.captured, frame.received = at, sample.received
                 if consult_phase == 'menu' and previous_menu is not None:
-                    # consult checks and masks both frames before any remote observation.
                     decision = await asyncio.to_thread(
                         consult, phone, frame, identity, screen_log, phase=consult_phase,
                         previous=previous_menu, elapsed_ms=int((at - first_miss.at) * 1000),
@@ -701,8 +666,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if result:
                     event(device=phone.name,sp_result=result,slot=watching.slot)
                     watching=None
-            # Menu animations can make the drag prompt disappear briefly.
-            # That must never re-arm the same turn, even across reconnects.
             if board and at<sp_lock_until:
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
@@ -731,7 +694,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
                 if decision.choice == 'finish' and not in_round:
-                    # Keep entry gestures separate until a hand or an auto-play win confirms them.
                     entry_session = session
                     observer = ScreenObserver()
                     event(device=phone.name, entered_battle=True)
@@ -800,10 +762,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if not ready:
                 continue
             if runs.steps and page and page[0]=='results' and not victory:
-                # Some V08 streams miss the transient clear banner. Require
-                # this departure, a verified card, and independent reward
-                # evidence on the stable results page. Reacquire fresh frames
-                # before sending Next. Only a menu return can count the round.
                 if (runs.in_battle and runs.started == runs.finished+1
                         and confirmed > cards_at_departure and hasattr(type(route), 'reward_clear')
                         and await asyncio.to_thread(route.reward_clear, frame)):
@@ -825,13 +783,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             read_ms=round((time.monotonic()-tick)*1000,1)
             budget=(3.6 if ticks is not None and ticks>=4 else 1.25) if board else 2.6
             if board and runs.in_battle and ticks is not None and ticks>=4:
-                # An observed turn is progress even if its input must be skipped.
                 last_progress=at
             situation=None
             if args.execute:
                 check_stp=bool(runs.steps and page and page[0]==runs.steps[-2])
                 funds=None
-                # Confirm the package, then compare a NEW video frame with the original cue.
                 if check_stp:
                     _,funds=await asyncio.gather(asyncio.to_thread(require_foreground,phone,screen_log),
                                                  asyncio.to_thread(route.balance,frame))
@@ -855,9 +811,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     continue
                 new,other,_,new_page=read(video,new_at,number)
                 observed+=1
-                # A tutorial hand or particle effect can hide the ranks for a
-                # few frames. Wait briefly only while the cue remains visible.
-                # A different readable state always cancels the original plan.
                 while (board and other is None and new_page is None and
                        reader.detail.get('marker',0.) >= .58 and
                        time.monotonic()<min(checked+.43,at+1.1,deadline) and
@@ -868,11 +821,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         break
                     new,other,_,new_page=read(video,new_at,number)
                     observed+=1
-                # A slow foreground or STP check may span a discontinuity.
-                # Gather fresh evidence again, never bridge it with an old frame.
-                # At 30/60 fps the next two frames may be <55 ms apart.
-                # Keep sampling within the original budget. Any changed read
-                # cancels the proposal instead of waiting for it to come back.
                 evidence,prior_board=frame,board
                 reacquire_until=min(deadline,at+budget,checked+.5)
                 while (router and confirm_same(board,page,other,new_page)
@@ -916,8 +864,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         break
                 if board and skills and runs.in_battle:
                     situation=skills.stable(evidence.image,prior_board,new.image,other)
-                    # The first readable ranks often precede the skill badges
-                    # and the SP label by a few frames during the deal.
                     last_read=skills.read(new.image,other)
                     slow=time.monotonic()-at>2.25
                     late_badge=(not situation.sp_ready or situation.skills!=last_read.skills)
@@ -1038,7 +984,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     phase = _failure_phase(runs, failure, cue, victory)
                     await asyncio.to_thread(screen_log.failure, phase, failure)
             except Exception:
-                pass  # Diagnostics cannot replace the stop reason or the original exception.
+                pass
         event(device=phone.name,transport=getattr(type(phone),'transport','webrtc'),frames=observed,received=past_frames+latest.number,
               actions=count+navigation_actions,confirmed_cards=confirmed,completed=runs.finished,discarded=skipped,
               backlog_drops=past_drops+latest.dropped,reconnects=restarts,
@@ -1047,17 +993,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
 
 async def run_live(phone, args, stop):
-    # Bound startup separately from the playing limit. Never send an input
-    # from a stale session on the first event-loop tick after machine sleep.
     stop=SessionGuard(stop,args.seconds+180)
-    # Obtain screen geometry and the sequence for the first guarded /act.
     if args.launch:
-        # A just-booted phone may report running before the launcher is ready.
         await asyncio.sleep(6)
         cold=getattr(args,'network_check',False) or getattr(args,'manage',False)
         if cold and not stop.is_set():
-            # Wait for the phone's existing internet connection before opening
-            # the game. No IPs or other network details are logged.
             for delay in (0,5,10):
                 await asyncio.sleep(delay)
                 if stop.is_set():return 0
@@ -1069,8 +1009,6 @@ async def run_live(phone, args, stop):
                 raise RuntimeError('Cloud phone network unavailable')
         if stop.is_set():return 0
         await asyncio.to_thread(phone.act,dict(op='open_app',package=PACKAGE))
-        # On this phone the title can accept input before the game connection
-        # is usable. Keep the startup allowance outside the battle deadline.
         for _ in range(75 if cold else 9):
             if stop.is_set():return 0
             await asyncio.sleep(1)

@@ -29,7 +29,7 @@ jobs:
       route: ${{ steps.classify.outputs.route }}
       expected: ${{ steps.classify.outputs.expected }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -48,10 +48,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         with:
           terraform_version: "1.17.3"
           terraform_wrapper: false
@@ -72,11 +72,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # Only app writes the shared pip cache. Other jobs can start on a cold cache.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with: &pip_cache
           path: ~/.cache/pip
           key: drapo-pip-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements*.txt') }}
@@ -114,7 +113,7 @@ jobs:
     steps:
       - *checkout
       - &restore_pip
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with: *pip_cache
       - *install_python
       - name: Test portal with PostgreSQL
@@ -138,7 +137,7 @@ jobs:
       - name: Test asset serving when the full SQLite suite is omitted
         if: fromJSON(needs.scope.outputs.expected).app == 'skipped'
         run: python manage.py test portal.test_api --noinput
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.npm/_cacache
@@ -186,9 +185,9 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - *checkout
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Build the Web and Worker image once
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
           file: Dockerfile.cloud
@@ -212,11 +211,10 @@ jobs:
           mkdir "$RUNNER_TEMP/layout"
           tar -xf "$RUNNER_TEMP/drapo.tar" -C "$RUNNER_TEMP/layout" index.json oci-layout blobs
           python3 infra/layers.py prepare "$RUNNER_TEMP/layout" "$RUNNER_TEMP/bundle"
-      # A cache hit is only a hint. The publisher checks each omitted blob in Tokyo.
       - name: Look for this exact set of published dependency layers
         id: receipt
         if: github.event_name == 'push' && github.run_attempt == '1'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .drapo-layer-receipt
           key: drapo-tokyo-v1-${{ steps.bundle.outputs.large_key }}
@@ -227,7 +225,7 @@ jobs:
       - name: Pass the verified OCI bundle to this deployment
         id: upload
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: drapo-image-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bundle

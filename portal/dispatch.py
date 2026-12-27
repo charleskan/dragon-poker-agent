@@ -1,9 +1,3 @@
-"""Web-to-worker handoff. PostgreSQL is authoritative across Cloud Run instances.
-
-One dispatcher holds the admission row during transitions, never while waiting on
-the API, OCR or the game. No command-line overrides or arbitrary payloads cross
-the Cloud Run API. A lost execution is failed closed, not automatically replayed.
-"""
 from datetime import timedelta
 import os
 import signal
@@ -39,8 +33,6 @@ def _master_work():
 
 
 def _clear_catalogue(row):
-    # Invalidate the writer's pending flag as well as any cached quote. A slow
-    # catalogue request must not republish a template from before the cutover.
     if row.vmos_pending or row.vmos_inventory is not None or row.vmos_at:
         row.vmos_pending, row.vmos_inventory, row.vmos_at = False, None, None
         row.save(update_fields=["vmos_pending", "vmos_inventory", "vmos_at"])
@@ -67,7 +59,6 @@ def _stop_for_removal(rows):
 
 
 def finish_removal(job):
-    """The caller holds Dispatch and a fresh, removing Tenant, in that order."""
     rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True, execution=job.execution)
     if _stop_for_removal(rows):
         pool.finalize_removals(tenant_id=job.tenant_id)
@@ -75,7 +66,6 @@ def finish_removal(job):
 
 @transaction.atomic
 def fail_nonpool(pk, execution, message, *, phone_state=None):
-    """A late worker may only close its own still-active execution."""
     lock()
     rows = Job.objects.filter(pk=pk, active=True, execution=execution).exclude(options__has_key="pool")
     job = rows.first()
@@ -98,8 +88,6 @@ def _interrupted(row):
     jobs = Job.objects.filter(active=True)
     for job in jobs.filter(options__has_key="pool").exclude(execution=""):
         pool.interrupted(job)
-    # Unclaimed work has caused no remote actions. An interrupted
-    # execution with ambiguous inputs must never be automatically replayed.
     jobs = jobs.exclude(options__has_key="pool")
     _stop_for_removal(jobs.filter(tenant_id__in=pool.pending_removals().values("pk")))
     live = jobs.exclude(execution="").exclude(action__in=["preview", "refresh"])
@@ -125,15 +113,11 @@ def check_heartbeat():
             row = lock()
             if row.execution and row.updated < timezone.now() - timedelta(minutes=3):
                 _interrupted(row)
-    # A previous worker can retire after closing its job but before removing the
-    # account. Recheck the dispatcher and exclude active tenants under its lock.
     idle_at = Dispatch.objects.filter(pk=1, execution="").values_list("updated", flat=True).first()
     if idle_at and pool.pending_removals().exists():
         with transaction.atomic():
             if not lock().execution:
                 pool.finalize_removals()
-    # A Cloud Run execution has a finite lifetime. A later console request
-    # reawakens only queued work with no execution, never a submitted order.
     if idle_at and _master_work().exists():
         with transaction.atomic():
             row = lock()
@@ -148,7 +132,6 @@ def check_heartbeat():
 
 
 def invoke():
-    """One authenticated POST to the fixed Job URL. Never retry an ambiguous POST."""
     import google.auth
     from google.auth.transport.requests import Request
     import requests
@@ -183,14 +166,12 @@ def wake():
         with transaction.atomic():
             row = lock()
             if row.execution != "starting" or row.updated != start:
-                # The worker already acquired the lease before the HTTP reply.
                 return
             _interrupted(row)
         raise Problem("未能啟動雲端工作，請核對 Cloud Run Job。", 503) from None
 
 
 def devices():
-    """Request filtered inventory through the worker. Never expose the API key to web."""
     check_heartbeat()
     with transaction.atomic():
         row = lock()
@@ -211,7 +192,6 @@ def devices():
 
 
 def vmos_catalogue():
-    """The two provider caches and failure signals cannot satisfy each other's requests."""
     check_heartbeat()
     with transaction.atomic():
         row = lock()
@@ -256,7 +236,6 @@ def read_inventory():
 
     try:
         rows = Clousd(api_key()).devices()
-        # Omit provider metadata, network details, session URLs and any credentials.
         return [{k: r[k] for k in ("name", "label", "kind", "state", "stored") if k in r}
                 for r in rows]
     except Exception:
@@ -280,7 +259,6 @@ def stop(job_id, how):
             job.detail.update(message="已取消排隊。", phase="stopped")
             job.save()
             return True
-        # Revoke open challenges in this transaction, even if the worker is lost.
         if job.action in ("link", "credentials"):
             job.options.pop("transfer", None)
             job.options.pop("roleCheck", None)
@@ -294,7 +272,6 @@ def _can_start(job):
             or t.revision != job.options.get("revision")):
         return False
     if t.pool:
-        # A queued job from the previous release predates automatic rentals.
         if not t.pool.get("automatic"):
             return False
         return pool.granted(t, job)
@@ -318,13 +295,11 @@ def _pooled_run(job):
 
 
 def _prepare_pooled_run(job):
-    """Check the stage, vision service and role before reserving a paid slot."""
     from .cloud_vision import prepare
     from .jobs import validate_choice
 
     validate_choice(job.tenant, job.detail, live=True)
     try:
-        # An initial link has no signature until the separate bind succeeds.
         if job.action == "run" and not job.tenant.signature:
             raise ValueError
         prepare(job.tenant)
@@ -339,7 +314,7 @@ def _claim(execution, capacity, exclude=(), *, offer=None):
     available = Job.objects.filter(execution="", active=True, result="pending").exclude(pk__in=exclude)
     for job in _eligible(available).select_for_update(of=("self",)).select_related("tenant", "actor").order_by("created"):
         if job.action == "credentials" or not _can_start(job):
-            if job.action == "credentials":  # Unclaimed save from the previous release.
+            if job.action == "credentials":
                 pool.clear_pending_lookup(Tenant.objects.select_for_update().get(pk=job.tenant_id))
             job.active = False
             job.result = "stopped"
@@ -413,7 +388,6 @@ def _launch(job):
 
 
 def _commands(active, execution):
-    # Only the coordinator polls PostgreSQL. No database round trip on the frame path.
     rows = Job.objects.filter(pk__in=active, execution=execution, active=True)
     blocked = MasterImage.blocked()
     for pk, stop_request, command, action, provider, requested in rows.values_list(
@@ -434,11 +408,6 @@ def _commands(active, execution):
 
 
 def _master_tick(row, worker, *, draining):
-    """Return whether to pause admissions and whether to start the update.
-
-    Holds Dispatch. A claimed update without a live thread is never replayed.
-    Only the queued state can cross the claim boundary.
-    """
     image = _master_work().select_for_update().first()
     if not image:
         return worker is not None, False
@@ -449,7 +418,6 @@ def _master_tick(row, worker, *, draining):
         return True, False
     if worker is not None or draining:
         return True, False
-    # A queued game (including a migrated leg) is not using a handset.
     if Job.objects.filter(active=True).exclude(execution="").exclude(action="credentials").exists():
         return True, False
     image.state, image.execution, image.step = "running", row.execution, "verify"
@@ -466,8 +434,6 @@ def _run_master(execution, stop):
         from . import master
         master.run(execution, stop)
     except Exception:
-        # The coordinator handles a thread that exits without a terminal state.
-        # Provider exceptions may contain private request data.
         pass
     finally:
         connections.close_all()
@@ -487,7 +453,7 @@ def serve(execution, shutdown, *, pause=1):
     catalogue = None
     updater = None
     update_stop = Event()
-    until = monotonic() + 21600 - 120  # reserve cleanup time before Cloud Run SIGTERM
+    until = monotonic() + 21600 - 120
     try:
         from . import game_memory, screen_log
         screen_log.purge_expired()
@@ -498,7 +464,6 @@ def serve(execution, shutdown, *, pause=1):
             for pk, (_, thread) in list(active.items()):
                 if not thread.is_alive():
                     del active[pk]
-                    # A runner may fail outside normal error handling. Never reclaim its work.
                     leftover = Job.objects.filter(pk=pk, active=True, execution=execution).first()
                     if not leftover:
                         continue
@@ -527,7 +492,6 @@ def serve(execution, shutdown, *, pause=1):
                     row.save(update_fields=["vmos_pending"])
                 vmos = row.vmos_pending and not maintenance
                 if not maintenance and not waiting and not pending and not inventory and not active and not vmos:
-                    # Drain pending account removals before retiring the dispatcher.
                     pool.finalize_removals()
                     row.execution = ""
                     row.save(update_fields=["execution"])
@@ -541,7 +505,6 @@ def serve(execution, shutdown, *, pause=1):
                     updater = Thread(target=_run_master, args=(execution, update_stop), name="VMOS master update")
                     updater.start()
                 except Exception:
-                    # The next locked tick, or shutdown, will close this claim.
                     updater = None
             for job in pending:
                 if shutdown.is_set():
@@ -552,7 +515,6 @@ def serve(execution, shutdown, *, pause=1):
             if active:
                 _commands(active, execution)
             if vmos and (catalogue is None or not catalogue.is_alive()):
-                # Slow inventory HTTP calls must not delay job cancellation or heartbeats.
                 catalogue = Thread(target=read_vmos, args=(execution,), name="VMOS inventory")
                 catalogue.start()
             if inventory:

@@ -1,4 +1,3 @@
-"""The same job is projected for a player, an operator and the live console."""
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings

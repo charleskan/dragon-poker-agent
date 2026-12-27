@@ -1,4 +1,3 @@
-/* DRAPO • shared palette and interaction */
 :root {
   --ink:#1c192e;
   --soft:#625f78;
@@ -120,7 +119,6 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
 #toast.show{opacity:1;transform:translate(-50%,0)}
 #toast.error{background:#a71544}
 
-/* Neon Pop character art shared by sign-in, binding and quest controls */
 .brand{display:inline-flex;gap:7px;align-items:center;color:var(--ink)}
 .brand img{width:42px;height:42px}
 .brand b,.poster-word{font:italic 1000 29px/.95 "Arial Black","Helvetica Neue",Arial,sans-serif;letter-spacing:-1.65px;-webkit-text-stroke:1px var(--ink)}
@@ -179,7 +177,6 @@ select{cursor:pointer;padding-right:32px;font-weight:650}
 .poster-copy{display:grid;justify-items:start;position:absolute;left:6%;bottom:5%;transform:rotate(-6deg)}
 .poster-copy b{font-size:clamp(30px,3.3vw,42px);font-weight:950;letter-spacing:.02em;line-height:1.28;padding:4px 20px 5px;background:var(--lime);border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);transform:skew(-9deg)}
 .poster-copy span{font:italic 900 12px/1.4 "Arial Black",Arial,sans-serif;letter-spacing:1px;padding:6px 14px;background:var(--ink);color:white;margin-left:30px;transform:skew(-9deg)}
-/* Navigation and player stats */
 .mast{background:white;border-bottom:3px solid var(--ink)}
 .bar,.page{width:min(calc(100% - 96px),var(--wrap));margin-inline:auto}
 .bar{height:76px;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:16px}
@@ -232,7 +229,6 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .switchrow{padding:12px 10px;border:2px solid var(--line);line-height:1.4}
 .switchrow .col{text-align:left;flex:1}
 
-/* Stage picker, queue and actions */
 .farm-grid,.live-grid,.loadout-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);align-items:start;gap:24px}
 .stage-column,.stack{display:flex;flex-direction:column;gap:22px;min-width:0}
 .segment{display:inline-flex;gap:3px;background:#eeecf7;border-radius:12px;padding:4px;flex-wrap:wrap}
@@ -358,7 +354,6 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .route-info{padding-top:10px;border-top:1px solid var(--line)}
 .route-info:empty{display:none}
 
-/* Character view, cards and history */
 .gauges,.statlist,.quote{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .gauge{display:grid;grid-template-columns:auto 1fr;gap:8px;color:var(--ink);font-weight:800;--fill:var(--pink)}
 .gauge.experience{--fill:var(--sky)}
@@ -409,7 +404,6 @@ progress::-moz-progress-bar{background:var(--fill,var(--lime));border-radius:16p
 .simple .show-message .logmsg{grid-column:1/-1;grid-row:2}
 .logcount{font-size:13px}
 .logrow>.icon{color:var(--soft)}
-/* Native dialog keeps focus inside the current action. */
 body:has(dialog[open]){overflow:hidden}
 dialog{width:min(calc(100% - 38px),492px);max-width:none;max-height:90dvh;color:var(--ink);padding:0;background:white;border:3px solid var(--ink);border-radius:var(--radius);box-shadow:6px 7px 0 var(--ink);overscroll-behavior:contain}
 dialog.medium{width:min(calc(100% - 38px),680px)}
@@ -432,7 +426,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 #test-stages .tick{padding:9px}
 #mcp-result{display:grid;gap:12px}
 
-/* Management */
 .management{width:max-content;max-width:100%;flex-wrap:wrap;padding:5px;background:#fff;border-radius:13px;border:2px solid var(--ink)}
 .tenant-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 .tenantcard{display:flex;flex-direction:column;gap:14px}
@@ -518,7 +511,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
   .logrow:hover,.tenant-loadout button:hover{color:var(--violet)}
 }
 
-/* Medium widths and compact-height laptops */
 @media (max-width:1170px) {
   .bar,.page{width:calc(100% - 58px)}
   .bar{height:70px}
@@ -855,7 +847,6 @@ dialog::backdrop{background:rgba(20,13,40,.56)}
 #pool-master [role=status]:empty{display:none}
 .accounts .tenantcard .actions{margin-top:auto}
 
-/* Cloud navigation keeps account selection in the masthead and play controls with the selected game. */
 .bar:has(.home[data-tab=accounts]){display:flex;gap:clamp(12px,3vw,40px)}
 .home[data-tab=accounts],.home[data-tab=accounts]+.tabs{flex:none}
 .home[data-tab=accounts]~.tools{margin-left:auto;min-width:0}

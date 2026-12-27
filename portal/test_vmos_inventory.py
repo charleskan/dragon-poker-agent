@@ -1,4 +1,3 @@
-"""VMOS binds and reads the lobby without opening the inventory."""
 from threading import Event
 from unittest.mock import Mock, patch
 

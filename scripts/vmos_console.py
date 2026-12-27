@@ -1,4 +1,3 @@
-"""Isolated, single-order local Console. No changes to deployed Django URLs."""
 import argparse
 import base64
 import json
@@ -113,7 +112,6 @@ class Offer:
                         or len(data["cipher"]) != 512):
                     raise ValueError
                 self.cipher = base64.b64decode(data["cipher"], validate=True)
-                # Authenticate and validate before charging. Keep only ciphertext while provisioning.
                 self.decrypt().clear()
             except (ValueError, TypeError):
                 self.cipher = None
@@ -134,7 +132,6 @@ class Offer:
         print(time.strftime("%H:%M:%S"), status, flush=True)
 
     def events(self):
-        """Only send display text for this one job. Never serialize its offer."""
         previous = None
         deadline = time.monotonic() + 60
         while (remaining := deadline - time.monotonic()) > 0:
@@ -169,7 +166,6 @@ class Offer:
                 self.take().clear()
                 self.report("離線演練通過，沒有下單。")
         except Exception as exc:
-            # Never emit exception text, device output or form data.
             import traceback
             frames = traceback.extract_tb(exc.__traceback__)
             print(type(exc).__name__, [(Path(f.filename).name, f.lineno) for f in frames], flush=True)

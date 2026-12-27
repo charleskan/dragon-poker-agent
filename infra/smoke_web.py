@@ -1,4 +1,3 @@
-"""Black-box login, schema, cookie and data checks for the disposable CI network."""
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 import json
@@ -41,7 +40,6 @@ def call(path, data=None, *, code=200, custom=None):
 
 
 def stream(game_id):
-    # Read the initial snapshot while the HTTP response is still open.
     conn = HTTPConnection("127.0.0.1", 8080, timeout=18)
     conn.request("GET", "/api/events?game=" + game_id,
                  headers={**headers, "Origin": os.environ["DRAPO_ORIGIN"], "Accept": "text/event-stream"})

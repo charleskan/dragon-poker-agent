@@ -1,4 +1,3 @@
-"""One in-flight request per stream. Only the stream can send input."""
 import asyncio
 
 from portal.menu_session import device_action
@@ -11,7 +10,6 @@ class MenuStep:
         self.task = asyncio.create_task(asyncio.to_thread(request))
 
     def discard(self):
-        # Cancelling to_thread cannot stop HTTP. Keep the slot until the response arrives.
         self.task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
         return self.task
 
@@ -20,11 +18,9 @@ class MenuStep:
 
 
 class ScreenObserver:
-    """Hands interrupt immediately. Review settled changes and stalled transitions."""
 
     SETTLE = .75
     REVIEW = 30.
-    # Interactive menus can have perpetual background motion.
     NAV_REVIEW = 3.
     PROBE_INTERVAL = .25
 
@@ -37,7 +33,6 @@ class ScreenObserver:
         self.transition_until = 0
 
     async def review(self, frame, image, session, memory, *, battle):
-        """Probe only prepared targets while the full-screen observer is waiting."""
         if self.ready(frame, session, memory, battle=battle):
             return True
         if not session.predictions or frame.at < self.next_probe:
@@ -61,8 +56,6 @@ class ScreenObserver:
             if not battle and session.pending:
                 replay = session.pending.replay
                 edge = memory.edges.get(replay, {}) if replay is not None else {}
-                # A fresh demonstration can still predict the next control.
-                # Use the shortest matching transition without claiming a replay.
                 duration = edge.get("duration_ms") or min(
                     (ms for _, _, ms in session.predictions.values() if ms), default=0)
                 self.expected = duration / 1000
@@ -72,18 +65,12 @@ class ScreenObserver:
                     self.transition_until = end
             return False
 
-        # Compare against the start of the interval so slow fades cannot pass
-        # as a static view. Use the small, already downsampled stream images.
         if not same_menu(self.anchor.pixels, frame.pixels):
             if battle and not self.motion:
                 duration = session.begin_battle_wait(memory, self.anchor.at)
-                # Allow the expected animation time before counting inactivity.
-                # Repeated bursts cannot keep moving the review deadline.
                 self.expected = (duration or 0) / 1000
                 self.motion = True
             self.anchor = frame
-        # A loading screen can settle before the next control. The stream still
-        # checks every frame for a board, and review() probes predicted targets.
         if not battle and at < self.transition_until:
             return False
         stable = at - self.anchor.at >= self.SETTLE
@@ -91,8 +78,6 @@ class ScreenObserver:
             session.finish_wait('results')
             self.motion = False
 
-        # A different stable view wakes the agent or memory early. Animation
-        # and a still waiting screen only need occasional no-progress review.
         waiting = ((session.wait_until is not None or self.expected and not battle)
                    and self.reviewed is not None and same_menu(self.reviewed, frame.pixels))
         if not stable or waiting:
@@ -102,8 +87,6 @@ class ScreenObserver:
             if not battle:
                 memory.nav_miss("wait_expired")
 
-        # Reviewing motion is not its outcome. A model wait can span several
-        # reviews before a hand, a settled screen or an actual input arrives.
         session.wait_until = None
         self.anchor = frame
         if not self.motion:

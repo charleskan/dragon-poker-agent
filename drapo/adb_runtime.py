@@ -1,9 +1,3 @@
-"""Local Android transport, pinned to a pre-authorized serial and Android ID.
-
-The sequence is per process. ADB has no remote conditional-input primitive,
-so the handset must be dedicated to this worker for the duration of a job.
-"""
-
 import asyncio
 from contextlib import asynccontextmanager
 import re
@@ -86,7 +80,6 @@ class Android(Adb):
                         raise ValueError("Input outside screen")
 
                 def commit():
-                    # Consume the frame only after the last foreground and freshness checks.
                     if before_input is not None:
                         before_input()
                     self.sequence += 1
@@ -111,7 +104,6 @@ class Android(Adb):
 
 
 class Screens:
-    """Capture on demand with no playout queue. Age includes ADB round trip."""
 
     def __init__(self, device):
         from av import VideoFrame

@@ -1,5 +1,3 @@
-"""Per-device, in-memory sliding window. Timestamps are in monotonic seconds."""
-
 from collections import deque
 from dataclasses import dataclass, field
 from math import isfinite
@@ -8,23 +6,18 @@ import cv2 as cv
 
 @dataclass(frozen=True)
 class TimestampedFrame:
-    at: float  # earliest known arrival or capture-start time
-    received: float  # decoded locally
+    at: float
+    received: float
     number: int
-    sequence: int  # sequence checked by the input transport
+    sequence: int
     epoch: int
     cue: str
     key: tuple
     pixels: object = field(repr=False, compare=False)
-    pts: float | None = None  # source presentation clock, never wall time
+    pts: float | None = None
 
 
 class FrameWindow:
-    """Keep bounded visual history and a discontinuity fence per session.
-
-    A predicate matches the latest continuous tail, not a majority vote over an
-    old screen. A new frame showing a popup immediately vetoes the former cue.
-    """
 
     def __init__(self, *, seconds=1.35, capacity=16, max_age=0.35, gap=0.52):
         self.seconds = seconds
@@ -80,8 +73,6 @@ class FrameWindow:
             self.last_pts = pts
         while self.items and self.items[0].at < received - self.seconds:
             self.items.popleft()
-        # Keep context for transitions, never credential input or a full-size
-        # playable frame. Only the caller holds the original latest observation.
         pixels = cv.resize(image, (108, 240), interpolation=cv.INTER_AREA)[20:213].copy()
         pixels.setflags(write=False)
         self.items.append(
@@ -111,7 +102,6 @@ class FrameWindow:
         )
 
     def trace_facts(self):
-        """Timing metadata for the last few observations. Never include raw screen pixels."""
         facts = self.facts()
         if self.items:
             end = self.items[-1]

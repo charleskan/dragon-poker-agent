@@ -1,4 +1,3 @@
-"""Goal-scoped menu control. Only the calling task can operate the phone."""
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -28,7 +27,7 @@ def navigation_enabled():
 
 
 class NavigationIncomplete(Unrecognized):
-    """No outstanding input or possible spend, but the menu did not resolve."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -51,7 +50,6 @@ class PassiveWait:
 
 @dataclass(frozen=True)
 class Step:
-    """One acknowledged input, pending evidence of its result."""
     source: str
     action: str
     vector: bytes | None = None
@@ -82,21 +80,18 @@ def _same_tap(step, image):
 
 
 def _landmarks(rows):
-    """Relocate a previous tap from a unique visible label. Only its digest survives this job."""
     labels = {}
     for row in rows:
         label = clean(row["text"])
         if (not label or any(c.isdigit() for c in label) or row.get("y", 0) < 96
                 or row["y"] + row["h"] > 1176):
             continue
-        # Old records identified headings, not the actual control under the tap.
         key = "@" + sha256(b"tap\0" + label.encode()).hexdigest()[:23]
         labels[key] = None if key in labels else (row["x"], row["y"], row["w"], row["h"])
     return {key: box for key, box in labels.items() if box}
 
 
 class FrameWindow(deque):
-    """Distinct, already masked observations for one uninterrupted step."""
 
     def __init__(self):
         super().__init__(maxlen=1 if os.getenv("DRAPO_MENU_FRAMES") == "off" else 2)
@@ -110,7 +105,6 @@ class FrameWindow(deque):
 
 
 def menu_rows(image):
-    """Text helps relocate learned taps. Navigation can use the image alone."""
     try:
         return recognize(image)
     except Unrecognized:
@@ -123,12 +117,10 @@ def _under(box, x, y):
 
 
 def device_action(action):
-    """Scale a normalized menu gesture to the VMOS input size."""
     return {k: v * 2 if k in ("x", "y", "x2", "y2") else v for k, v in action.items()}
 
 
 class MenuSession:
-    """Separate the lifetime of the current goal from the age of any proposed input."""
 
     def __init__(self, clock=None):
         self.clock = clock or (lambda: time.monotonic())
@@ -162,7 +154,6 @@ class MenuSession:
     reset = progress
 
     def discard_frames(self, *, preserve_wait=False):
-        """A transient capture failure does not undo an acknowledged input."""
         self.frames.clear()
         self.predicted = None
         self.replay_variation = None
@@ -173,7 +164,6 @@ class MenuSession:
         self.misses = 0
 
     def predict(self, image):
-        """Probe expected labels only. A miss leaves the observer and the session untouched."""
         from .menus import normalize
         from .visual_memory import menu_vector
 
@@ -197,7 +187,6 @@ class MenuSession:
         self.wait_origin = frame.image
 
     def begin_battle_wait(self, memory, at):
-        """Sustained motion has a known state but no representative still frame."""
         self.memory = memory
         match = memory.wait_for(RESULTS_GOAL, b"")
         key, ms = match if isinstance(match, tuple) else (None, None)
@@ -207,7 +196,6 @@ class MenuSession:
         return ms
 
     def finish_wait(self, cue):
-        """An observed hand or return confirms a transition with no intervening gesture."""
         if self.battle_wait and cue in ("battle", "menu", "results"):
             motion, self.battle_wait = self.battle_wait, None
             ms = round(1000 * (self.clock() - motion.at))
@@ -239,7 +227,6 @@ class MenuSession:
     def read(self, image, *, goal, options, seq, at, memory, phase="menu", last_action=None,
              screen_log=None, deadline=None, reader=read_menu, rows=None, event=None, memory_key=None, shared_key=None,
              catalogue_screen=None, catalogue_known=False):
-        """Observe the current task frame. Only memory uses text to locate a previous tap."""
         from .visual_memory import menu_vector, similar
 
         self.log = screen_log
@@ -264,7 +251,6 @@ class MenuSession:
             return WAIT
         self.vector = menu_vector(safe)
         if active and self.waiting and self.waiting.replay is not None and similar(self.waiting.vector, self.vector):
-            # Ignore motion during a learned pause, but wake on a stable new control.
             if self.motion is None or not same_menu(self.motion, safe):
                 self.motion = safe
                 return WAIT
@@ -278,14 +264,11 @@ class MenuSession:
         previous_action = self.pending.action if self.pending else last_action
 
         if self.pending and self.before and self._unchanged(safe, catalogue_screen):
-            # The game may still be processing this gesture. Don't replay it.
             if not self.frames:
                 self.frames.observe(safe, seq, at)
                 return WAIT
             revisit = True
         elif self.pending and self.completed and any(self.vector):
-            # Similarity can suggest handing control back. Only an actual return
-            # to the same screen is evidence against the intervening gestures.
             screen = sha256(safe).digest()
             suspect = None
             for i, (step, _) in enumerate(self.completed):
@@ -307,8 +290,6 @@ class MenuSession:
                         suspect = i
             else:
                 if suspect is not None:
-                    # Keep attempted controls for _tried, without treating a
-                    # probable detour as proof of either success or failure.
                     for i in range(suspect, len(self.completed)):
                         prior, after = self.completed[i]
                         self.completed[i] = (replace(prior, detour=True), after)
@@ -336,8 +317,6 @@ class MenuSession:
         if phase == "events":
             reader = None
             rows = ()
-            # Returning to the same list after inspecting an event may call for a
-            # different gesture. Keep these demonstrations separate across scans.
             moves = self.catalogue_moves.get(catalogue_screen, set())
             visit = f"{catalogue_screen}:{len(moves)}"
             self.key = f"events:catalogue:{visit}"
@@ -376,7 +355,6 @@ class MenuSession:
                     if phase in ("event_run", "results"):
                         misses.append(miss)
                 if misses and not step:
-                    # Keep the most specific evidence across private and shared lookups.
                     reasons = ("ambiguous", "target_missing", "visual_mismatch", "no_memory")
                     self.lookup_miss = next((r for r in reasons if r in misses), None)
             if phase == "events" and isinstance(step, tuple):
@@ -392,15 +370,12 @@ class MenuSession:
                 action, _, label, points, key = step
                 if (phase == "event_run" and action == "tap" and key is not None
                         and self._tried(key)):
-                    # A persistent control may match on several different pages.
-                    # Let the agent see the attempted route instead of repeating it.
                     self.review_source = "model"
                     self.lookup_miss = "no_progress"
                     self.hint = ""
                     self.goal += f" The tap at {points} was already tried on this route. Check for a loop."
                     return self._handoff(image)
                 if self.pending and key is not None and key == self.pending.replay:
-                    # A changed view may still match the input awaiting its result.
                     self.review_source = "model"
                     return self._handoff(image)
                 if action == "download" and "download" in options:
@@ -447,7 +422,6 @@ class MenuSession:
         return decision
 
     def _replay_preview(self, scope, image, safe):
-        """Resolve conflicting navigation from the same view used in offline replay."""
         import cv2 as cv
         from .screen_log import _jpeg
         from .targets import locate
@@ -469,7 +443,6 @@ class MenuSession:
         return any(prior.replay == key for prior, _ in self.completed)
 
     def _persistent_target(self, key, points, vector):
-        """A control already visible before the last input cannot establish arrival."""
         from .targets import locate
         from .visual_memory import similar
         import cv2 as cv
@@ -483,14 +456,11 @@ class MenuSession:
         return locate(cv.cvtColor(self.before.image, cv.COLOR_BGR2GRAY), edge) == points
 
     def _handoff(self, image):
-        # A continuing agent can reach a new page or revisit a loop. ScreenLog
-        # groups consecutive matching views before touching the database.
         if self.log is not None and (self.review_source != "model" or self.phase in ("event_run", "results")):
             self.log.unknown(self.phase, image=None if self.phase == "login" else image)
         return Decision("unknown", 0, 0, None)
 
     def sent(self, source, action):
-        """The phone acknowledged navigation from a verified, named page."""
         self.progress()
         self.pending = Step(source, action)
 
@@ -500,7 +470,6 @@ class MenuSession:
         return same_menu(self.before.image, safe)
 
     def observed(self, cue):
-        """Only a destination verified by the calling task can confirm an input."""
         if not cue or cue == "unknown":
             return False
         if self.phase == "events" and self.pending and self._unchanged(self.frames[-1].image, self.catalogue_screen):
@@ -568,7 +537,6 @@ class MenuSession:
         return decision
 
     def accept(self, decision):
-        """Apply the answer on the owning loop only, after discarding any cancelled request."""
         if decision.choice == "rescan":
             self.retry = True
             return WAIT
@@ -597,7 +565,6 @@ class MenuSession:
                 and self.pending.action == "tap" and not self.pending.win_box)
 
     def recovery(self, deadline=None):
-        """Freeze the request so a late reply cannot read a newer session's frames."""
         from .vmos_unknown import recover
 
         if deadline is not None:
@@ -615,8 +582,6 @@ class MenuSession:
         miss, self.lookup_miss = self.lookup_miss, None
         if miss:
             self._nav_miss(miss)
-        # A second inconclusive local read can need a motion comparison. Once
-        # the agent takes over, report a stuck gesture without resending its image.
         frames = frames[-2:] if self.misses >= 2 else frames[-1:]
         if self._needs_proof():
             frames = (self.before, frames[-1])
@@ -629,7 +594,6 @@ class MenuSession:
                        hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining, memory_miss=miss)
 
     def ground(self, decision, image, *, seq, at, rows=None):
-        """Apply the requested point on the same foreground. Never move it to a named button."""
         self._remaining()
         prior = self.frames[-1]
         now = self.clock()
@@ -665,7 +629,6 @@ class MenuSession:
         return action
 
     def live_tap(self, decision, image):
-        """The stream may have scrolled since local retrieval. Resolve the label at send time."""
         from .menus import normalize
         from .targets import locate, variation
         import cv2 as cv
@@ -711,7 +674,6 @@ class MenuSession:
                     edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else ())
 
     def expect(self, action, gesture=None, *, edge=None, win_box=()):
-        """Called only after the device accepted the input."""
         if self.battle_wait and self.battle_wait.replay is not None:
             self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
@@ -725,8 +687,6 @@ class MenuSession:
             self.last_input = {k: round(v * 1000 / (540 if k.startswith("x") else 1200))
                                if k in ("x", "y", "x2", "y2") else v for k, v in gesture.items()}
         if self.pending and self.pending.vector is not None:
-            # A replacement input on the unchanged screen supersedes the old
-            # attempt. Waiting or taking a screenshot alone does not.
             if self._unchanged(self.frames[-1].image, self.catalogue_screen):
                 self._local(self.pending.action, "rejected", "no_progress")
                 if self.memory is not None:
@@ -741,7 +701,6 @@ class MenuSession:
             self.catalogue_moves.setdefault(self.catalogue_screen, set()).add((action, points))
         wait = self.waiting
         if wait and not wait.elapsed_ms:
-            # Input was necessary on the unchanged screen. Timeout alone proves nothing.
             if wait.replay is not None:
                 self.memory.wait_miss(wait.replay)
             wait = None

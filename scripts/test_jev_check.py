@@ -1,4 +1,3 @@
-"""Local CLI tests with isolated files and a fake HTTPS transport."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json

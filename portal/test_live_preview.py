@@ -1,4 +1,3 @@
-"""Private per-run previews with a synthetic tenant, lease and screenshot."""
 from datetime import timedelta
 from time import time
 from types import SimpleNamespace

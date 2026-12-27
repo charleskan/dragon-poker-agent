@@ -1,5 +1,3 @@
-"""One Mac-only Google Play profile. No HTTP field accepts or returns credentials."""
-
 import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
@@ -33,7 +31,6 @@ class Login:
 
 
 def _supported():
-    # Tests may change Django settings to exercise a simulated provider.
     return sys.platform == "darwin" and not settings.TESTING and os.getenv("DRAPO_TESTING") != "1"
 
 

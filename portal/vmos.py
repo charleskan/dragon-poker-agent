@@ -1,4 +1,3 @@
-"""Read-only VMOSCloud inventory for the operator and the cloud worker."""
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ def require(value):
 
 
 def device_key(row):
-    """Stable for one rental only. Never include account or pad IDs in dashboard data."""
     values = [row[k] for k in ("userId", "padCode", "equipmentId", "createTime", "signExpirationTime")]
     require(all(values))
     return "vmos-" + hashlib.sha256(json.dumps(list(map(str, values))).encode()).hexdigest()
@@ -50,7 +48,6 @@ class DayOffer:
 
 
 class Inventory:
-    """No purchase, power, clone, shell-command or deletion endpoint is allowed."""
 
     _queries = {
         "getCloudGoodList": ("GET", "androidVersion=13"),
@@ -96,7 +93,6 @@ class Inventory:
         return result["data"]
 
     def verify_backup(self, name=None, *, backup_id=None):
-        """Resolve an explicit name or a receipt ID against the cloneable inventory."""
         require((name is None) != (backup_id is None))
         entries = self._query("listPadBackups")
         available = self._query("listPadBackupIds")
@@ -117,7 +113,6 @@ class Inventory:
         return key
 
     def day_offer(self):
-        """One Hong Kong Android 13 V08 for 24h, priced for this account."""
         return self.quote(1)
 
     def quote(self, days):

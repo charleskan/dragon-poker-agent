@@ -1,4 +1,3 @@
-"""Screen coordinates are normalized to 640 wide and anchored to the moving Drag cue."""
 from dataclasses import dataclass
 from collections import Counter
 from pathlib import Path
@@ -17,13 +16,10 @@ def normalize(image):
 
 
 def cue(image):
-    # Use only yellow/gold evidence to avoid learning the artwork below the prompt.
     return cv.inRange(image, (0, 105, 200), (118, 255, 255))
 
 
 def dialogue_waiting(screen, cue_y=None):
-    """A small white down-chevron at the right of a dark tutorial panel blocks play."""
-    # Search the right edge at game-relative scale, including tall screen padding.
     strip=screen[:,590:636]
     fg=(strip.min(axis=2)>165).astype('uint8')
     _,_,boxes,_=cv.connectedComponentsWithStats(fg)
@@ -35,10 +31,6 @@ def dialogue_waiting(screen, cue_y=None):
             continue
         if screen[max(0,y-16):y+h,542:585].mean()<90:
             return True
-    # The advance arrow blinks and appears after the tutorial text. During
-    # that interval the two-line question and three-line explanations still
-    # block gestures. The playable hints have one or four lines, or a longer
-    # two-line instruction. Check for the guide and a dark textbox first.
     if cue_y is not None and cue_y >= 837:
         panel=screen[cue_y-837:cue_y-694]
         portrait=panel[:,:150].astype('int16')
@@ -95,7 +87,6 @@ class Reader:
         h = len(screen)
         if not 850 <= h <= 1700:
             return 0, 0.
-        # Older game layouts may sit above unused space on 20:9 phones.
         y0 = max(330, min(540, h // 2 - 60))
         region = cue(screen[y0:h - 202, 246:394])
         response = cv.matchTemplate(region, self.marker, cv.TM_CCOEFF_NORMED)
@@ -117,7 +108,6 @@ class Reader:
         p, left, top, template = best[winner]
         q, _, _, runner = best[other]
         gap = p - q
-        # With close shapes, verify the individual strokes that distinguish the two.
         if p > .9 and .015 <= gap < .055:
             patch = scaled[top:top+32,left:left+44]
             mask = cv.absdiff(template,runner) > 100
@@ -131,7 +121,6 @@ class Reader:
         return winner, round(p, 3), round(gap, 3)
 
     def played(self, frame, previous, slot):
-        """Conservative visual evidence of a swipe. Never use this to retry."""
         if slot not in previous.enabled or len(previous.enabled)!=4:
             return False
         screen=normalize(frame)
@@ -151,8 +140,6 @@ class Reader:
             hit=self.rank(pixels,hx,392,(22,16),18)
             if not verified(hit) or hit[0]!=previous.hand[i-1]:
                 return False
-        # As teammates play, the game redistributes cards by seat, not order.
-        # A played duplicate must increase its multiplicity on the field.
         need=Counter(previous.field+(previous.hand[slot-1],))
         for start in (96,160):
             values=[self.rank(pixels,fx,38,(20,14),18) for fx in range(start,609,128)]
@@ -173,11 +160,8 @@ class Reader:
         if dialogue_waiting(screen,y):
             self.detail['dialogue']=True
             return None
-        # Find the hand independently of vertical padding and small cue animations.
         start = y - 207
         pixels = ink(screen[start:y + 225])
-        # In guided turns a mask dims disabled cards. Recover only their
-        # rank glyphs, and never let a recovered slot receive a swipe.
         glyphs = [screen[y+164:y+204,x-20:x+20].min(axis=2) for x in HAND_X]
         whites = [float(np.percentile(g,98)) for g in glyphs]
         enabled = tuple(i+1 for i,v in enumerate(whites) if v>=165.)
@@ -201,7 +185,6 @@ class Reader:
         if not all(map(confident, hand)) or len(set(t[0] for t in hand)) != 4:
             return None
         indices = [i for i, t in enumerate(field) if confident(t)]
-        # Guided animations can cover the field entirely. Do not infer a lead turn.
         if not indices and len(enabled)<4:
             return None
         if indices not in ([], [3], [2,4], [1,3,5], [0,2,4,6]):

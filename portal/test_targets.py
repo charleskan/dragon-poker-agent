@@ -1,4 +1,3 @@
-"""Local label matching under synthetic list reorder, changed digits and lighting."""
 import cv2 as cv
 import numpy as np
 from django.test import SimpleTestCase

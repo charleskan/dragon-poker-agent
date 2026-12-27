@@ -1,9 +1,3 @@
-"""Learn a matching, dated 3-wave JP activity from four local Sora screenshots.
-
-The picker supplies image files, never a script or input coordinates. The
-only derived tap targets are a titled, dated banner, a dungeon entrance, a
-specific difficulty and the same enrolled confirmation button.
-"""
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -29,7 +23,7 @@ DATE=re.compile(r'(\d{1,2})/(\d{1,2})(\d\d):(\d\d)[～~〜](\d{1,2})/(\d{1,2})(\
 
 
 class Unrecognized(ValueError):
-    """User-facing diagnostics, never include a file path or recognized account text."""
+    pass
 
 
 def one(rows, message):
@@ -81,7 +75,6 @@ def active_period(label,now):
 
 
 def valid_level(value):
-    """Read new Japanese tier names without accepting arbitrary OCR text."""
     return isinstance(value, str) and bool(re.fullmatch(r'[一-龥々ァ-ヶぁ-んー]{1,8}級', value))
 
 
@@ -154,8 +147,6 @@ def extract_open(screens,rows,now,role_box,jp,level,*,tier_offset=0):
     b,g,red=cv.split(entrance[y-25:y+25,93:447])
     if ((red>90)&(g<70)&(b<70)).mean()<.11:
         raise Unrecognized('活動入口按鈕顏色不符。')
-    # All labels are learned from a known JP layout, in a 540-wide menu.
-    # Crop 2 is the intended button. The remaining labels are guards.
     left,right=row_title(r2)
     lw=(len(level)+2)*16
     sy=date['y']-770
@@ -207,7 +198,6 @@ def apply(route):
         boxes=regions[key]
         x,y,w,h=boxes[1]
         cx,cy=x+w/2,y+h/2
-        # No generic action slots, even in a damaged local profile.
         if (len(boxes)!=4 or
             key=='event_list' and not (180<cx<355 and 128<cy<950) or
             key=='collab' and not (215<cx<325 and 290<cy<600) or
@@ -235,8 +225,6 @@ def save(data,ordered,base,folder,*,scanned=False):
         draft=Path(tmp)/'new'
         draft.mkdir(mode=0o700)
         for key,screen in zip(PAGES,ordered):
-            # Retain the small checks needed for future matching. Omit other
-            # screen content such as resources, chat or friend information.
             keep=np.zeros_like(screen)
             boxes=data['regions'][key].copy()
             if key=='difficulty':

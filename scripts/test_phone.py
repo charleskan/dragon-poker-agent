@@ -1,4 +1,3 @@
-"""Local smoke tests for the time-limited interactive session. These do not use the network."""
 from unittest.mock import patch, Mock
 from contextlib import nullcontext
 import unittest

@@ -1,4 +1,3 @@
-"""Navigation waits exercise the same observer as battle without battle learning."""
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 

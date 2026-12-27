@@ -1,4 +1,3 @@
-"""Offline BuildKit layouts and a simulated Artifact Registry."""
 import gzip
 import hashlib
 import json

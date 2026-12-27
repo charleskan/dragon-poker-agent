@@ -1,4 +1,3 @@
-"""Recovery is an observation, a locally grounded input, then a confirmed result."""
 from threading import Event
 from unittest.mock import Mock, patch
 

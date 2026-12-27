@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# A queued run or manual rerun must not roll Production back to an older commit.
 set -euo pipefail
 [[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || exit 1
 tip=$(gh api repos/charleskan/dragon-poker-agent/branches/main --jq '.commit.sha')

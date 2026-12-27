@@ -1,4 +1,3 @@
-"""Offline coverage of the worker-only lookup migration for existing grants."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json

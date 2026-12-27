@@ -1,5 +1,3 @@
-"""Non-blocking fallback for an anchored turn whose ranks OpenCV cannot resolve."""
-
 import asyncio
 from threading import Event
 from time import monotonic
@@ -70,7 +68,6 @@ class TurnFallback:
         foreground,
         reconnects,
     ):
-        """Return an acknowledged swipe only. Local engine progress always wins."""
         from .stream import within_turn
 
         if gate.since is None:
@@ -106,7 +103,6 @@ class TurnFallback:
                 self.prior = view
                 self.began = at
                 return None
-            # Allow local card animation to settle. Do not spend a call on a single miss.
             if at - self.began < 0.25 or len(window.tail()) < 3:
                 return None
             self.latched = True
@@ -118,8 +114,6 @@ class TurnFallback:
             self.last = at
             self.invalid = None
             loop = asyncio.get_running_loop()
-            # This worker may finish long after the turn. All UI changes are
-            # marshalled back onto the stream thread.
             self.task = asyncio.create_task(
                 asyncio.to_thread(
                     self.agent.request,
@@ -162,8 +156,6 @@ class TurnFallback:
             if self.invalid:
                 self.refuse(self.invalid)
                 return None
-            # Collect two new matching observations after the response and
-            # foreground check. Never authorize a gesture from pre-call pixels.
             await asyncio.to_thread(foreground, phone)
             self.fence = self.clock()
             self.confirm = None

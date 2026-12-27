@@ -1,4 +1,3 @@
-"""Direct DP saves and worker reads, including existing encrypted grants."""
 import json
 import os
 import re
@@ -22,7 +21,6 @@ def valid(value):
 
 @sensitive_variables()
 def store(tenant, code, password, lookup_tag):
-    """The caller holds Dispatch and the account in the same transaction."""
     PoolCredential.objects.update_or_create(tenant=tenant, defaults=dict(
         transfer_code=code, transfer_password=password, lookup_tag=lookup_tag,
         grant=tenant.pool["grant"], account_tag=None, sealed=None,
@@ -34,8 +32,6 @@ def keys(tenant):
     if settings.COMPONENT != "worker" or not tenant.pool:
         raise Unrecognized(INVALID)
     config = json.loads(os.environ["VMOS_CREDENTIALS"])
-    # Domain separation from provider signing and the Web service. Rotating
-    # this worker secret without retaining poolKey requires fresh consent.
     root = config.get("poolKey") or config["secret"]
     if not isinstance(root, str) or len(root) < 24:
         raise Unrecognized(INVALID)

@@ -1,4 +1,3 @@
-"""Independent admin credentials for read access and bounded game tests."""
 from datetime import timedelta
 from hashlib import sha256
 import re
@@ -18,7 +17,6 @@ from .models import MCPTestGrant, MCPToken
 
 
 def _admin(request):
-    # Serialize requests across browsers and recheck authority after acquiring the lock.
     user = User.objects.select_for_update(no_key=True).filter(pk=request.user.pk, is_active=True, is_superuser=True).first()
     if (not user or not request.session.session_key
             or not constant_time_compare(request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash())):
@@ -51,7 +49,6 @@ def token(request):
 
 @sensitive_variables()
 def authenticate(header):
-    """Recheck the account on every request. Former session-bound tokens are not accepted."""
     if not isinstance(header, str) or not re.fullmatch(r"(?i:Bearer) drapo_mcp_[A-Za-z0-9_-]{86}", header, re.ASCII):
         return None
     digest = sha256(header[7:].encode("ascii")).hexdigest()
@@ -62,7 +59,6 @@ def authenticate(header):
     if (user.is_active and user.is_superuser and user.has_usable_password()
             and constant_time_compare(row.auth_hash, user.get_session_auth_hash())):
         return user
-    # A new issue may have replaced this row during authentication.
     MCPToken.objects.filter(user_id=user.pk, digest=digest).delete()
     return None
 
@@ -136,7 +132,6 @@ def test_grant(request):
 
 @sensitive_variables()
 def authenticate_test(header, *, lock=False):
-    """Check current authority on every call. Serialize starts against rotation and revocation."""
     if not isinstance(header, str) or not re.fullmatch(r"(?i:Bearer) drapo_test_[A-Za-z0-9_-]{86}", header, re.ASCII):
         return None
     digest = sha256(header[7:].encode("ascii")).hexdigest()

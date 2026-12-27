@@ -1,4 +1,3 @@
-"""Offline checks for exclusive VMOS maintenance in the shared dispatcher."""
 from datetime import timedelta
 import os
 from uuid import uuid4
@@ -106,7 +105,6 @@ class MasterDispatch(TestCase):
         with transaction.atomic():
             row = dispatch.lock()
             self.assertEqual(dispatch._master_tick(row, None, draining=True), (True, False))
-        # Late responses no longer own the pending flag.
         self.assertFalse(Dispatch.objects.filter(vmos_pending=True).update(vmos_inventory={"stale": True}))
 
         def tick(index, shutdown):

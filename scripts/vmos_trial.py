@@ -1,4 +1,3 @@
-"""Single local E2E order. Never included in Dockerfile.cloud."""
 from datetime import datetime
 import json
 import os
@@ -31,7 +30,6 @@ class Trial(Inventory):
         return self._request("getOrderByCustomOrderNo","GET","customOrderNo="+ORDER)
 
     def master_backup(self, pad, batch):
-        """The original pad and batch, never the newest label, identify the seed."""
         require(pad and batch)
         task = self.post("queryBackupBatch", batchId=batch)
         require(isinstance(task, dict) and task.get("batchId") == batch
@@ -141,8 +139,6 @@ class Trial(Inventory):
 
 
 def local_keys():
-    # A single Docker Desktop file bind can be owned by root. A read-only
-    # bind of the dedicated credential directory preserves the child's uid.
     path = Path("/run/drapo-auth/vmos.env")
     return load_keys(path if path.is_file() else Path("/run/vmos.env"))
 

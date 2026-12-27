@@ -1,4 +1,3 @@
-"""Owner-only VMOS configuration. The CLI creates the first secret version only."""
 import argparse
 import json
 import os
@@ -17,7 +16,6 @@ WORKER = f"serviceAccount:drapo-worker@{PROJECT}.iam.gserviceaccount.com"
 
 
 def _master_receipt(proof):
-    """Read the original backup receipt, never a child's clone batch."""
     directory = proof.lstat()
     require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid()
             and not directory.st_mode & 0o022)
@@ -35,7 +33,6 @@ def _master_receipt(proof):
 
 
 def with_master_source(config, proof):
-    """Return a verified copy for the owner. No writes, secret rotation or repinning."""
     require(not os.getenv("DRAPO_COMPONENT") and not os.getenv("GITHUB_ACTIONS"))
     require(config.get("backup"))
     client = Handoff(config["access"], config["secret"])
@@ -69,7 +66,6 @@ def payload(keyfile, existing=None, proof=None, bootstrap_name=None):
     client = Handoff(access, secret)
     imports = []
     if existing:
-        # Only the previously reconciled rental. Never enumerate unclaimed phones in the UI.
         record = receipt(existing)
         require(client.reconcile(record["paid_at"]) == record)
         child, = [r for r in client.post("userPadList") if r["padCode"] == client.pad]

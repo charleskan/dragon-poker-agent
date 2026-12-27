@@ -1,5 +1,3 @@
-"""Replay transfer handoff, automatic inventory, the menu scan and a wrong tier."""
-
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,7 +83,6 @@ class Simulated:
 
 
 def activity_only(folder):
-    """An explicit refresh reads the lobby and activity list without opening inventory."""
     clock = Clock()
     ready = Event()
     ready.set()

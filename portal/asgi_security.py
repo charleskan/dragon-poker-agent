@@ -1,4 +1,3 @@
-"""ASGI security policy and the session boundary for synchronous domain operations."""
 from contextlib import contextmanager
 from io import BytesIO
 import json
@@ -25,7 +24,6 @@ log = logging.getLogger(__name__)
 
 
 class SameOrigin:
-    """A pure ASGI middleware. Never buffers an SSE response."""
     def __init__(self, app):
         self.app = app
 
@@ -74,8 +72,6 @@ class SameOrigin:
         try:
             await (reject if reject is not None else self.app)(scope, receive, secure)
         except Exception as exc:
-            # SQL errors and transport exceptions may include private values.
-            # Never echo the URL, body, credentials or raw exception to logs.
             if settings.TESTING:
                 raise
             log.error("Request failed (%s)", type(exc).__name__)
@@ -86,7 +82,6 @@ class SameOrigin:
 
 @contextmanager
 def database():
-    """Keep ORM transactions on one worker thread and recycle stale Neon connections."""
     close_old_connections()
     try:
         yield
@@ -95,14 +90,11 @@ def database():
 
 
 def json_response(data, status=200):
-    # Some existing records contain UUIDs or native database timestamps.
     raw = json.dumps(data, cls=DjangoJSONEncoder, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return Response(raw, status_code=status, media_type="application/json")
 
 
 def session_request(scope, body):
-    # Django's session and CSRF primitives keep existing accounts, cookies and login
-    # rotation intact across the ASGI switchover. No WSGI or Django router runs here.
     request = ASGIRequest(scope, body)
     session = SessionMiddleware(lambda req: None)
     session.process_request(request)
@@ -111,7 +103,6 @@ def session_request(scope, body):
 
 
 def execute(scope, operation, fields, params, upload=None):
-    """Run the authorization check and transaction in the same thread."""
     with database():
         request, session = session_request(scope, upload if upload is not None else BytesIO())
         csrf = CsrfViewMiddleware(lambda req: None)

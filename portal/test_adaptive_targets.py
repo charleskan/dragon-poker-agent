@@ -1,4 +1,3 @@
-"""Verified observations teach target appearance without erasing distinguishing text."""
 import numpy as np
 from django.test import TestCase
 

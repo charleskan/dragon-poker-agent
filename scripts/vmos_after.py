@@ -1,8 +1,3 @@
-"""Recover a transferred V08 on the device that already holds the character.
-
-This module has no provisioning, credential or transfer operations. Only the
-reviewed 923 MB game-data prompt can authorize a download in this local trial.
-"""
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -36,8 +31,6 @@ NOTICE_SHA = "f24b3316f5edf85dab4a0e23f18fbca92502a815029a5d392aedfc9c37c4e736"
 NOTICE_BOXES = ((118, 290, 291, 111), (120, 567, 277, 129), (473, 252, 42, 41))
 REMINDER_SHA = "a1e5321d18bddd1e8d99b136792d5cd0d268ad9e94e3b705ee97faeebfa99a11"
 REMINDER_BOXES = ((180, 419, 178, 23), (138, 458, 267, 88), (219, 555, 108, 51))
-# Anchor the message, header and both buttons together. Match the description,
-# the three individual digits and the unit at exactly the same offset.
 PROMPT = tuple(BOXES[i] for i in (0, 1, 3, 5))
 SIZE = ((180, 557, 184, 34), (295, 560, 12, 26), (306, 560, 12, 26),
         (317, 560, 12, 26), (329, 560, 28, 26))
@@ -50,7 +43,6 @@ def reference(path):
     require(digest in (SAMPLE_SHA, V08_PANEL_SHA))
     gray = cv.cvtColor(cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR), cv.COLOR_BGR2GRAY)
     if digest == V08_PANEL_SHA:
-        # Verified V08 crop of the normalized screen. The dialog is 17 px lower.
         require(gray.shape == (560, 500))
         left, top, shift = 20, 260, 17
     else:
@@ -61,7 +53,6 @@ def reference(path):
 
 
 def download_prompt(im, sample):
-    """Return a tap only for the pinned, undimmed, exact-size dialog."""
     shift, patches = sample
     im = im[shift:]
     offset = match(im, PROMPT, patches[:len(PROMPT)])
@@ -78,7 +69,6 @@ def download_prompt(im, sample):
 
 
 def once(path, message):
-    # A lost acknowledgement must not turn a restart into a second action.
     try:
         path.touch(mode=0o600, exist_ok=False)
     except FileExistsError:
@@ -86,15 +76,12 @@ def once(path, message):
 
 
 class OneRun:
-    """Fence the stream's sole departure after the STP and stage checks."""
 
     def __init__(self, state):
         self.path = state / "grass.lock"
         self.funded = self.selected = self.departed = False
 
     def before(self, name, image):
-        # The stream calls snapshot just before sending the validated input.
-        # It also calls it when observing the return menu, without tapping.
         if name == "depart":
             require(self.funded and self.selected and not self.departed)
             once(self.path, "這部手機已有試刷紀錄，未再次進入關卡。")
@@ -122,14 +109,12 @@ def bonus_reference(path):
 def daily_bonus(im, path=DAILY):
     if not path.is_file():
         return None
-    # V08's "Tap Screen" label and both independent headings move together.
     reference = bonus_reference(path)
     offset = match(im[9:], BONUS_BOXES, reference)
     if offset:
         dx, dy = offset
         return Page("bonus", (397 + dx, 730 + dy))
     if match(im[9:], BONUS_BOXES[1:], reference[1:]):
-        # The prompt blinks. Wait for a bright pair, without OCR or a tap.
         return UNKNOWN
 
 
@@ -142,7 +127,6 @@ def reward_reference(path, digest, boxes):
 
 
 def login_reward(im, state):
-    # Known free panels only. Match the heading, quantities and 受け取る.
     for name, kind, digest, boxes, top in (
         ("after-bonus.png", "login_reward", REWARD_SHA, REWARD_BOXES, 100),
         ("after-reward.png", "ticket", TICKET_SHA, TICKET_BOXES, 101),
@@ -163,8 +147,6 @@ def progress(screen):
     percent = download_progress(screen)
     if percent is not None:
         return percent
-    # V08 uses different insets above and below the loading art. Map only the
-    # three reference bands and the progress bar, never an input coordinate.
     im = screen.image
     aligned = np.zeros_like(im)
     for (_, y, _, h), dy in zip(PROGRESS_BOXES, (26, 28, 20)):
@@ -183,7 +165,6 @@ def home_identity(first, second):
 
 
 def reach_home(phone, state, report, read_page, *, patches, timeout=1200, profile=None):
-    """Resume only from an already completed transfer. No arbitrary OK or retry."""
     from scripts.vmos_handoff import RECEIPT, receipt
     handoff = (state / RECEIPT).exists()
     if handoff:

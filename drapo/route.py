@@ -1,4 +1,3 @@
-"""Optional visual navigation. Match both the page heading and a distinctive button."""
 from pathlib import Path
 import re
 import cv2 as cv
@@ -12,7 +11,6 @@ GRASSLAND=frozenset(LABEL_COUNTS)
 
 
 def known_route(folder, name):
-    """Resolve a private profile per phone before starting any paid leases."""
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}',name):
         raise ValueError('Invalid cloud phone name for this route')
     target=Path(str(folder).replace('{phone}',name))
@@ -44,7 +42,6 @@ def teach(image, boxes, dest, *, local=False):
 
 
 def labels(image, boxes):
-    """Extract page labels for file calibration or an in-memory quest route."""
     h, w = image.shape[:2]
     screen = cv.cvtColor(normalize(image), cv.COLOR_BGR2GRAY)
     crops = []
@@ -64,8 +61,6 @@ def labels(image, boxes):
 
 
 class Route:
-    # On a rotating list the row can move, but all of its labels must move
-    # together. The first label remains a fixed page/role check.
     moving_rows=frozenset()
     def __init__(self, folder):
         self.pages = {}
@@ -86,8 +81,6 @@ class Route:
         _, peak, _, (x,y) = cv.minMaxLoc(scores)
         if peak < .93:
             return None
-        # Normalized correlation alone will also match a dimmed background
-        # behind a modal. Reject changes in absolute contrast and luminance.
         patch=image[y:y+h,x:x+w]
         if cv.absdiff(patch,template).mean()>20 or patch.std()<.78*template.std():
             return None
@@ -108,8 +101,6 @@ class Route:
                 left=top=0
                 roi=source
                 if name in self.anchors:
-                    # The optional local mode is for this specific phone layout.
-                    # Search around the sample. Never tap the recorded coordinates.
                     x,y=map(int,self.anchors[name][index])
                     radius=90
                     if name in self.moving_rows:
@@ -118,9 +109,6 @@ class Route:
                         elif index>1:
                             y+=row_shift
                             radius=6
-                    # The party screen can put "play again" beside Next. Keep
-                    # the heading check and find the *unique* red Next label
-                    # anywhere on that bottom row, never press the old centre.
                     wide=name=='teammates' and index==1
                     left=0 if wide else max(0,x-55)
                     right=source.shape[1] if wide else x+template.shape[1]+55

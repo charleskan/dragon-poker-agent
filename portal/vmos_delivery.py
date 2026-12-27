@@ -1,10 +1,3 @@
-"""One encrypted delivery from the assigned player to a running handset.
-
-Only the public key and, briefly, an OAEP ciphertext cross PostgreSQL. A new
-key is generated on the worker for every offer. Losing that process invalidates
-the offer. Nothing in this module can start a phone, select a device or retry.
-"""
-
 from base64 import b64decode, b64encode
 import json
 import secrets
@@ -180,7 +173,6 @@ def unseal(key, label, cipher):
 
 
 class Delivery:
-    """The sole reader runs inside the link worker, never in an API request."""
 
     def __init__(self, tenant, job_id, execution):
         self.tenant = tenant

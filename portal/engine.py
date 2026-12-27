@@ -1,5 +1,3 @@
-"""Offline D1 comparison experiments only. The portal never starts this worker."""
-
 import json
 import os
 import socket

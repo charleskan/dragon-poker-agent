@@ -1,4 +1,3 @@
-"""Real API, dispatch, persistence and rental transitions with an offline VMOS."""
 from datetime import timedelta
 import json
 import os
@@ -147,7 +146,6 @@ class PoolTest(TestCase):
             self.assertEqual(send(self.client, "/api/my-games", conflict).status_code, 409)
         self.save(t, "Aspen", "updated-password")
         revision = t.revision
-        # A replay after a password change must not claim the old password is saved.
         self.assertEqual(send(self.client, "/api/my-games", data).status_code, 409)
         t.refresh_from_db()
         self.assertEqual(t.revision, revision)
@@ -509,7 +507,6 @@ class PoolTest(TestCase):
         _, rental = self.claim_upgrade()
         order = rental.lease["order"]
         with patch("portal.vmos_runtime.handset") as adb:
-            # The second restore must wait for the read-only session to close.
             adb.return_value.__exit__.side_effect = lambda *_: self.assertEqual(len(self.cloud.submissions), 2)
             phone = adb.return_value.__enter__.return_value
             phone.cmd.return_value = b"versionName=6.7.7\nversionCode=320\n"
@@ -947,7 +944,6 @@ class PoolTest(TestCase):
             visit.rental = Mock(lease={"verified": True})
 
             def login(device, options, stop):
-                # Run the failing login inline so it sees the test transaction.
                 visit.phone, visit.args, visit.guard, visit.sequence = device, options, stop, None
                 visit.pause = Mock()
                 visit.advance()
@@ -1471,7 +1467,6 @@ class PoolTest(TestCase):
         self.assertFalse(Job.objects.exists() or PoolSlot.objects.exists() or self.cloud.submissions)
 
     def test_heartbeat_recovers_removal_only_after_job_and_dispatcher_exit(self):
-        # Simulate a worker from the previous release leaving during the rollout.
         job = Job.objects.create(tenant=self.t, actor=self.u, action="credentials",
                                  result="running", execution="worker", options={"pool": self.t.pool["grant"]})
         with transaction.atomic():
@@ -1507,7 +1502,6 @@ class PoolTest(TestCase):
         self.launch(self.other)
         with transaction.atomic():
             self.assertFalse(dispatch._claim("worker", 1))
-        # A late successful checkpoint at the lease boundary must not schedule another run.
         rental.runner.pool_drain = True
         self.complete(job, rental, 1)
         self.assert_removed(job)

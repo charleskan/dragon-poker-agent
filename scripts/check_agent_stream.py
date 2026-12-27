@@ -1,5 +1,3 @@
-"""Offline replay of a real play before and after a temporarily ambiguous field rank."""
-
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -24,7 +22,6 @@ from scripts.farm import options
 
 
 async def menu(route, images, start, clear):
-    """Stall over a known role, dismiss once, and re-evaluate the chosen tier."""
     screen = notice()
     screen[:105] = images["special"].to_ndarray(format="bgr24")[:105]
     images = dict(images, overlay=av.VideoFrame.from_ndarray(screen, format="bgr24"))
@@ -40,7 +37,6 @@ async def menu(route, images, start, clear):
                 assert 460 < action["x"] < 600 and 1370 < action["y"] < 1500, action
             return super().act(action, frame=frame)
 
-    # Only the two synthetic labels are fed to a mock decision.
     labels = [
         dict(text="Notice", confidence=0.99, x=200, y=365, w=140, h=40),
         dict(text="Close", confidence=0.99, x=208, y=700, w=125, h=44),
@@ -84,8 +80,6 @@ async def menu(route, images, start, clear):
 
 
 async def check(route, images, start, entry):
-    # The recording preserves field, hand and cue regions only. The five
-    # remaining countdown ticks are simulated, as are the agent and the phone.
     frames = list(recording(Path("private/evidence/fieldB.npz")))
     before, after = frames[2][2], frames[3][2]
     reader = Reader()
@@ -138,7 +132,6 @@ async def check(route, images, start, entry):
 
         def answer(*args, **kwargs):
             responding.set()
-            # When local recognition returns, this conflicting option must be dropped.
             return "turn", "play_1" if local else "play_4"
 
         def report(**data):

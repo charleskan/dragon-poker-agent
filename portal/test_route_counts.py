@@ -1,4 +1,3 @@
-"""Menu counters must survive a veto before the next route notification."""
 from unittest.mock import patch
 
 import numpy as np

@@ -1,4 +1,3 @@
-"""No credentials, external calls or real phone images."""
 import os
 import tempfile
 from pathlib import Path

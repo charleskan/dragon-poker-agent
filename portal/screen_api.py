@@ -1,4 +1,3 @@
-"""Cloud administrator inspection of unknown screens. Lists never fetch image bytes."""
 from uuid import UUID
 
 from django.db.models import Count, Q, Sum
@@ -32,7 +31,6 @@ def _visible():
 
 
 def _has_image():
-    # The worker checks content before storage. Recheck retention on every read.
     now = timezone.now()
     return Q(screenshot__isnull=False, created__gt=now - IMAGE_TTL, created__lte=now)
 
@@ -58,7 +56,6 @@ def screen_incidents(request):
         except ValueError:
             raise Problem("無效的工作編號。") from None
         rows = rows.filter(job_id=job)
-    # Totals cover the full selection, independent of pagination and decision truncation.
     totals = rows.aggregate(episodes=Count("pk"), calls=Sum("attempts", default=0))
     if before is not None:
         rows = rows.filter(pk__lt=before)

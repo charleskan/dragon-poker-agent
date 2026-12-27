@@ -1,4 +1,3 @@
-"""Replay a rotating, text-poor download screen between transfer and the first lobby."""
 import os
 from threading import Event
 import time
@@ -51,7 +50,6 @@ class LoginProgressTests(SimpleTestCase):
         return FINISH if frames[-1].seq == 9 else WAIT
 
     def frames(self):
-        # The changing backdrop defeats a stability gate. A lower strip marks progress.
         for seq in range(1, 10):
             image = np.full((1200, 540, 3), 20 * seq, np.uint8)
             image[1090:1112, 90:90 + seq * 40] = (190, 25, 220)
@@ -181,7 +179,6 @@ class LoginProgressTests(SimpleTestCase):
         self.v.phone.act.assert_not_called()
 
     def slow_download(self):
-        # Ten seconds between captures, without aging any individual frame.
         def pause(seconds):
             clock.return_value += 10
 

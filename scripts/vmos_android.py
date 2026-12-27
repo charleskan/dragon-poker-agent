@@ -1,4 +1,3 @@
-"""Short-lived, loopback-only VMOS tunnels for local trials and Cloud Run workers."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import ipaddress
@@ -36,7 +35,6 @@ def child_env():
 
 
 class V08(Android):
-    """Pipe Android's native H.264 output to the existing newest-frame loop."""
 
     deadline = None
     screen_log = None

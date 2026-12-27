@@ -1,4 +1,3 @@
-"""Allowlisted static assets with versioned URLs and precompressed bytes."""
 from functools import lru_cache
 import gzip
 from hashlib import sha256
@@ -20,15 +19,12 @@ def asset(name, *, returning=False):
         raise HTTPException(404)
     data = path.read_bytes()
     if name == "index.html":
-        # Presence of a cookie is only a display hint. It conveys no authority
-        # and needs no database call when painting the first screen.
         if returning:
             data = data.replace(b"<body data-guest>", b"<body>", 1)
 
         def version(match):
             key = match.group(1).decode()
             return match.group(0) + b"?v=" + asset(key)[3].encode()
-        # Fingerprint individual URLs in responsive image lists as well as href/src.
         data = re.sub(rb"/assets/([A-Za-z0-9_.-]+)(?=[\"']|\s+\d+w[,\"'])", version, data)
     version_id = sha256(data).hexdigest()[:16]
     compressed = data if mime == "image/webp" else gzip.compress(data, compresslevel=6, mtime=0)

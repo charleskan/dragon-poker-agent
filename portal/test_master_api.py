@@ -1,4 +1,3 @@
-"""Offline admin API tests for queuing one master update at a time."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch

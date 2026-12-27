@@ -1,4 +1,3 @@
-"""One guarded change of device and one attempt on the beginner quest."""
 import asyncio
 import fcntl
 from pathlib import Path
@@ -24,7 +23,6 @@ from scripts.vmos_clipboard import clipboard
 
 
 def title(image):
-    # Compare the entire red change-device label against the operator's empty-title sample.
     path = STATE / "title-button.png"
     if not path.is_file():
         return None
@@ -52,7 +50,6 @@ def read_page(image, keyboard=False, typed=False):
         title_image = STATE / "pre-input.png"
         if match and title_image.is_file():
             ref = cv.imread(str(title_image))
-            # Match both the change-device label and the entire undimmed game logo.
             if ref.shape == im.shape and cv.absdiff(ref[546:710],im[546:710]).mean() < 10:
                 return Page("title",match,start=(267,621))
     if typed and len(bars) != 2:
@@ -114,7 +111,6 @@ def tap(phone,frame,point):
 def editor(phone,frame):
     require(keyboard_open(phone))
     im = normalize(frame.image)
-    # The editor's 確定 button moves with the keyboard height. No OCR of the input.
     sample = cv.imread("/trial/offline-keyboard.png")[659:704,437:514]
     _,score,_,(x,y) = cv.minMaxLoc(cv.matchTemplate(im[615:825,390:],sample,cv.TM_CCOEFF_NORMED))
     require(score>.94)
@@ -188,7 +184,6 @@ def transfer_and_play(phone, offer, expires):
 
 
 def after_transfer(phone, report, expires):
-    """Never reopen the transfer screen or paste credentials in resume mode."""
     from scripts.vmos_profile import Grass
     require(phone.size == (720, 1600))
     with (STATE / "session.lock").open("a") as session:
@@ -213,7 +208,6 @@ def farm_once(phone, identity, report, *, profile=None):
 
 
 class LocalChecks:
-    """No external model, no stored frames. Require independent local OCR agreement."""
     def classify_menu(self,*_):
         return None,None
 

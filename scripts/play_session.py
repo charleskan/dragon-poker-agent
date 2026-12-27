@@ -1,4 +1,3 @@
-"""A time-bounded manual login on the user's cloud phone. No observations or input recording."""
 import argparse
 import json
 from pathlib import Path
@@ -68,7 +67,6 @@ def verify_phone(client, name, expected_label=LABEL):
     if info.get('name') != name:
         raise RuntimeError('Clousd 回傳的裝置識別碼不相符，沒有開機。')
     records = [info]
-    # The detail endpoint sometimes returns just a name and state.
     if not info.get('label') or not info.get('state'):
         rows = [item for item in client.devices() if item.get('name') == name]
         if len(rows) != 1:

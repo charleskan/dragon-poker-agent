@@ -1,4 +1,3 @@
-"""Replay a streamed dungeon from persisted memory in a second job."""
 import asyncio
 from threading import Event
 from types import SimpleNamespace
@@ -30,7 +29,6 @@ class StreamReplay(OfflineStream, TestCase):
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
 
         def read(_):
-            # Only reveal the hand after the model has finished entry and waited.
             playing = self.phone.act.call_count == 2 and calls[-1:] == ["wait"]
             reader.detail["marker"] = .92 if playing else 0
             return hand if playing else None

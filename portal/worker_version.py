@@ -1,4 +1,3 @@
-"""Fingerprint the deployed worker files, independently of the web revision."""
 from functools import cache
 from hashlib import sha256
 from pathlib import Path

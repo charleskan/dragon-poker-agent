@@ -19,7 +19,6 @@ def event(**msg):
 
 
 class Gate:
-    """One action per cue. A missing card during a drag does not reset the gate."""
     def __init__(self):
         self.locked = False
         self.blank = 0
@@ -43,9 +42,6 @@ class Gate:
             if self.since is None:
                 self.since = now
         if board:
-            # On a lead the game can show Drag several seconds before the
-            # cards finish sliding in. Only re-anchor once, on the first
-            # readable hand with positive full-timer evidence.
             if not self.dealt and full_timer and not self.locked:
                 self.since=now
             self.dealt=True
@@ -78,7 +74,6 @@ class Gate:
         return True
 
     def unsent(self, board):
-        """Cancel a proposal before input. Never call after dispatch, even on timeout."""
         if board:
             self.locked=False
         else:
@@ -87,10 +82,7 @@ class Gate:
 
 
 class Runs:
-    """Require the right home screen on launch, then count confirmed returns."""
     def __init__(self, limit, *, require_home=False, steps=()):
-        # A selected quest must be entered from its own menu in order. Only a
-        # confirmed return after a result may resume later in that path.
         self.steps=tuple(steps)
         if self.steps and (len(self.steps)<3 or len(set(self.steps))!=len(self.steps)):
             raise ValueError('Invalid quest path')
@@ -122,7 +114,6 @@ class Runs:
         return 'wait' if elapsed<(22,45)[self.startup_retries] else 'ready'
 
     def ready(self, frame, page, now):
-        """Result cards animate on top of an already-visible Next button."""
         if not page or page[0]!='results':
             self.still=self.since=None
             return True
@@ -261,7 +252,6 @@ def run(device, args, stop, clock=time.monotonic):
 
 
 def replay(file, team, *, skills=False):
-    """For images report one decision. For movies sample timestamped frames at ~5 fps."""
     reader, gate = Reader(), Gate()
     if skills:
         from .skills import SkillReader

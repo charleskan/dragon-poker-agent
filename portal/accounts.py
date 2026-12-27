@@ -1,5 +1,3 @@
-"""Local first launch, single-use invitations and explicit tenant memberships."""
-
 from datetime import timedelta
 import hashlib
 import re
@@ -44,7 +42,6 @@ def visible(user):
 
 
 def can_remove_tenant(user, t):
-    """Admin authority applies only to legacy cloud roles, including disabled ones."""
     return bool(settings.CLOUD and user.is_active and user.is_superuser and not t.owner_id
                 and not t.original and t.provider in ("clousd", "vmos") and not t.handover.get("removed"))
 
@@ -109,7 +106,6 @@ def state(request):
 
 
 def throttle(request, key):
-    # Keep one short, durable counter per account and a separate address ceiling.
     now = timezone.now()
     ip = request.META.get("REMOTE_ADDR", "local")
     with transaction.atomic():
@@ -272,7 +268,6 @@ def save_user(request):
             raise Problem("管理員使用全域權限。")
         changing_role = bool(u.pk and u.is_superuser != admin)
         if changing_role:
-            # Role elevation or removal requires a fresh single-use invitation.
             u.set_unusable_password()
         u.is_active = d["active"]
         u.is_superuser = admin
@@ -280,9 +275,6 @@ def save_user(request):
         if d.get("reset") is True or not u.is_active:
             u.set_unusable_password()
         u.save()
-        # A sponsored reservation belongs to one specific operator membership.
-        # Retain unchanged memberships so editing a different role cannot invalidate
-        # them. A downgrade, reset or deactivation permanently ends the old grants.
         replace_all = changing_role or not u.is_active or d.get("reset") is True
         existing = Membership.objects.filter(user=u)
         keep = []
@@ -295,8 +287,6 @@ def save_user(request):
         if settings.CLOUD:
             from . import pool
             from .models import PoolCredential, PoolSlot
-            # End durable access on grant removal or reset. A new membership
-            # never inherits a previously stored transfer secret.
             revoked = existing.exclude(pk__in=keep)
             roles = Tenant.objects.filter(handover__pool__owner=u.pk)
             if not replace_all:
@@ -318,8 +308,6 @@ def save_user(request):
             [Membership(user=u, tenant_id=k, operate=v) for k, v in targets.items()]
         )
         if settings.CLOUD and replace_all:
-            # A former sponsor's unused approvals must not come back when their
-            # account is re-enabled. Never discard a submitted order or its receipt.
             for t in Tenant.objects.select_for_update().filter(handover__vmos__grant__admin=u.pk):
                 lease = t.handover["vmos"]
                 if not lease.get("submitted"):

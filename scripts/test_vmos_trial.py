@@ -1,4 +1,3 @@
-"""Offline transaction and tunnel tests with no VMOS account or keys."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time

@@ -1,4 +1,3 @@
-"""Offline V08 continuation tests. Never connect to the provider or a handset."""
 from datetime import datetime
 from fractions import Fraction
 import json
@@ -300,7 +299,7 @@ class TrialGuardTests(TestCase):
             with self.assertRaises(InventoryError):
                 gate.before("depart", None)
             gate.before("results", None)
-            gate.before("stage", None)  # final return observation
+            gate.before("stage", None)
             other = after.OneRun(Path(tmp))
             other.event({"stamina": 50})
             with self.assertRaises(InventoryError):

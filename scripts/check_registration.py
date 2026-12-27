@@ -1,4 +1,3 @@
-"""Offline event import, mismatch checks and persistence. Uses only local Vision."""
 from datetime import datetime, timezone
 import json
 from pathlib import Path

@@ -29,7 +29,6 @@ def _ratio(value, denominator):
 
 
 def _metrics(jobs):
-    """Aggregate counts before division, charging failures against completed rounds."""
     totals = [j.get("usage_total", {}) for j in jobs]
 
     def total(key):
@@ -87,7 +86,6 @@ def _reasons(job, metrics, baseline):
 
 
 def report(records):
-    """Return all batches, cohort-level aggregates and the current acceptance streak."""
     entries = [(r, r.get("job", r)) for r in records]
     entries.sort(key=lambda pair: datetime.fromisoformat(pair[1]["created"]))
     groups = defaultdict(list)
@@ -114,7 +112,6 @@ def report(records):
         baseline = record.get("baseline_seconds_per_round")
         if baseline is not None and (not math.isfinite(baseline) or baseline <= 0):
             raise ValueError("Expected a positive baseline")
-        # Only the first successful version contributes to each stage's reference.
         if _complete(job) and job.get("seconds", 0) > 0:
             ref_version, seconds, rounds = reference.get(stage, (version, 0, 0))
             if ref_version == version:
@@ -132,8 +129,6 @@ def report(records):
             streak = 0
         if not reasons:
             streak += 1
-        # A held-out difficulty may already have supplied memory on an older build.
-        # Absence from this ledger cannot establish that a stage is unseen.
         prior = stage in prior_stages
         prior_stages.add(stage)
         batches.append(dict(stage_seen_earlier=prior, job_id=job["job_id"], stage=stage, version=version, cohort=cohort,

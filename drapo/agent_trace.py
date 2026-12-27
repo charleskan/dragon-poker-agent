@@ -1,5 +1,3 @@
-"""Per-attempt recording for offline rule review. No model or device operations."""
-
 from base64 import b64decode, b64encode
 from datetime import datetime, timezone
 import hashlib
@@ -20,12 +18,10 @@ def timestamp():
 
 
 def picture(png):
-    """Only accepts pre-masked PNG bytes. No filesystem paths in exports."""
     return "data:image/png;base64," + b64encode(png).decode("ascii")
 
 
 class Trace:
-    """A durable intent must exist before a command can be dispatched."""
 
     def __init__(self, folder, *, job, operation, reason, route, window, targets, png, mode, context):
         folder = Path(folder)
@@ -87,7 +83,6 @@ class Trace:
 
 
 def read_trace(path):
-    """Return complete events only. A truncated tail cannot confirm a tap."""
     if (
         not NAME.fullmatch(path.name)
         or path.is_symlink()
@@ -108,7 +103,6 @@ def read_trace(path):
 
 
 def confirmed(first, events):
-    """Reconstruct the selected target independently of the exported summary."""
     from .agent_input import ALLOWED, button_action
 
     if first["mode"] != "control":
@@ -165,7 +159,6 @@ def confirmed(first, events):
 
 
 def summarize(entries):
-    """Validate the case and reconstruct it from its ordered events, including on import."""
     if not entries or entries[0].get("event") != "requested" or entries[0].get("version") != VERSION:
         return None
     first, *events = entries

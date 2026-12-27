@@ -1,4 +1,3 @@
-"""Locate the label demonstrated by an agent, in the normalized menu viewport."""
 from dataclasses import replace
 from hashlib import sha256
 
@@ -19,7 +18,6 @@ def binding(target, quest):
 
 
 def infer_button(decision, image):
-    """Recover a private control when describe() could not extract a template."""
     if decision.target.startswith("$"):
         return decision
     x, y = decision.points
@@ -37,7 +35,6 @@ def infer_button(decision, image):
                                            round((left+width)/.54), round((top+height)/1.2))))
     if not boxes:
         return decision
-    # The model did not specify which pixels were public. Keep this crop private.
     inferred = replace(decision, target_box=min(boxes)[1], shared=False)
     info = describe(inferred, image)
     if info.get("template") and locate(gray, info) == decision.points:
@@ -46,7 +43,6 @@ def infer_button(decision, image):
 
 
 def describe(decision, image):
-    """Keep only a masked grayscale target, never the entire screenshot."""
     if not (decision.target_box or decision.intent or decision.state or decision.target):
         return {}
     info = dict(subject=decision.state, relation=decision.intent, target=decision.target)
@@ -56,8 +52,6 @@ def describe(decision, image):
     left, top, right, bottom = decision.target_box
     if not (left <= x < right and top <= y < bottom):
         return info
-    # A box around a bottom control may extend into the masked footer.
-    # Learn only the visible part, with the offset relative to that crop.
     bottom = min(bottom, 980)
     if y >= bottom:
         return info
@@ -74,7 +68,6 @@ def describe(decision, image):
 
 
 def _detail(image):
-    # Remove smooth background variation while preserving small strokes and digits.
     return cv.subtract(image, cv.blur(image, (9, 9)), dtype=cv.CV_16S)
 
 
@@ -83,13 +76,11 @@ def _decode(data):
 
 
 def variation(gray, info, points):
-    """Prepare an aligned deviation map. Commit only after the gesture succeeds."""
     crop = _decode(info["template"])
     h, w = crop.shape
     dx, dy = info["offset"]
     x = round(points[0]*.54 - w*dx)
     y = round(points[1]*1.2 - h*dy)
-    # Vertical coordinates are rounded to thousandths at the device boundary.
     top = max(y-1, 96)
     strip = gray[top:min(y+h+1, 1176), x:x+w]
     y = top + cv.minMaxLoc(cv.matchTemplate(strip, crop, cv.TM_CCOEFF_NORMED))[3][1]
@@ -108,14 +99,11 @@ def _variation(crop, sample, info):
 def _same_strokes(patch, detail, target):
     error = cv.subtract(_detail(patch), detail)
     if target and not target.startswith("$"):
-        # Resampling moves contrast between adjacent pixels on a stroke. Cancel
-        # opposite residuals before measuring error only for named controls.
         error = cv.GaussianBlur(error, (5, 5), 0)
     return cv.blur(np.abs(error), (6, 6)).max() <= 20
 
 
 def demonstrated_variation(info, prior):
-    """Align a new confirmed crop inside an earlier demonstration by its strokes."""
     crop, sample = _decode(info["template"]), _decode(prior["template"])
     h, w = crop.shape
     if h > sample.shape[0] or w > sample.shape[1]:
@@ -143,7 +131,6 @@ def contains(box, tap):
 
 
 def common_taps(matches):
-    """Keep demonstrated taps supported by every live crop of the same target."""
     if len({edge.get("bound", "") for edge, _ in matches}) != 1:
         return set()
     labels = {edge["target"] for edge, _ in matches}
@@ -160,30 +147,21 @@ def common_taps(matches):
 
 
 def locate(gray, info):
-    """Return the demonstrated tap only when exactly one candidate matches the label."""
     return match_target(gray, info)[0]
 
 
 def match_target(gray, info):
-    """Distinguish absent labels from multiple equally valid locations."""
     crop = _decode(info["template"])
     h, w = crop.shape
     base = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
     scores = base
     detail = _detail(crop)
     if info.get("variation") and min(h, w) > 8:
-        # Soft weights suppress animation. The unweighted stroke check below
-        # still compares every digit. Consider both sets of peaks for ambiguity.
-        # Find candidate locations cheaply via strokes, then apply the more
-        # expensive weighted correlation just to those aligned patches. The
-        # four-pixel border has different neighbours in the 9x9 detail filter.
         strokes = cv.matchTemplate(_detail(gray[96:1176])[4:-4, 4:-4].astype(np.float32),
                                    detail[4:-4, 4:-4].astype(np.float32), cv.TM_CCORR_NORMED)
         scores = cv.max(base, strokes)
     source = ""
     match = None
-    # A single digit can change the meaning of a row without changing its overall score.
-    # Check all plausible rows for that local difference before deciding ambiguity.
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
         if score < .94:

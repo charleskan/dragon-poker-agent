@@ -1,4 +1,3 @@
-"""Exercise automatic deployments and owner setup without Google credentials."""
 import json
 from copy import deepcopy
 from io import BytesIO
@@ -305,11 +304,9 @@ esac
                 self.assertTrue(any("roles/secretmanager.secretAccessor" in line and
                                     f"serviceAccount:drapo-{component}@{PROJECT}.iam.gserviceaccount.com" in line
                                     for line in lookup_grants))
-            # Existing installations change only these fields. Keep the
-            # one-time command and fresh provisioning on the same trust policy.
-            docs = (ROOT / "README.md").read_text()
+            cmd = (ROOT / "update-oidc.sh").read_text().split("\n", 1)[1]
             upgrade = "gcloud iam workload-identity-pools providers update-oidc "
-            cmd = upgrade + docs.split(upgrade, 1)[1].split("\n```", 1)[0]
+            self.assertTrue(cmd.startswith(upgrade + "github "))
             flags = shlex.split(cmd.replace("\\\n", " "))[6:]
             self.assertEqual(flags[:3], ["--project=drapo-prod-12345", "--location=global",
                                          "--workload-identity-pool=drapo-actions"])

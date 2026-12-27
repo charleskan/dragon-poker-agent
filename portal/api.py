@@ -1,4 +1,3 @@
-"""Drapo's FastAPI application. Start via portal.cloud or portal.launch."""
 from contextlib import asynccontextmanager
 from io import BytesIO
 from tempfile import SpooledTemporaryFile
@@ -24,7 +23,6 @@ UPLOAD_LIMIT = 72_050_000
 
 @asynccontextmanager
 async def lifespan(app):
-    # Limit synchronous DB workers independently of concurrent open streams.
     limiter = anyio.to_thread.current_default_thread_limiter()
     old_limit = limiter.total_tokens
     limiter.total_tokens = 8
@@ -39,11 +37,9 @@ async def lifespan(app):
 
 
 def _handler(operation, by_game):
-    """Bind typed FastAPI parameters without registering any WSGI handler."""
     if operation.file:
         async def upload(request: Request, tid: UUID):
             if settings.CLOUD:
-                # The cloud never saves screenshots from a browser.
                 return await run_in_threadpool(execute, request.scope, operation, None, {"tid": tid})
             with SpooledTemporaryFile(max_size=1_000_000, dir=settings.STATE) as body:
                 async for chunk in request.stream():
@@ -83,7 +79,6 @@ class LiveStream(StreamingResponse):
         try:
             await super().stream_response(send)
         finally:
-            # Starlette can cancel the task while a chunk is being sent.
             with anyio.CancelScope(shield=True):
                 await self.body_iterator.aclose()
 
@@ -107,8 +102,6 @@ async def events(request: Request, game: UUID | None = None):
     identity = await run_in_threadpool(principal, request.scope)
     uid, admin, key = identity
 
-    # A crashed worker will never send a final NOTIFY. Bound recovery even if
-    # another tenant keeps waking this connection with unrelated progress.
     next_check = anyio.current_time() + realtime.RECHECK
     busy = False
 
@@ -140,7 +133,6 @@ async def mcp(request: Request):
         response = json_response({"error": "需要有效的 MCP 連線權杖。"}, 401)
         response.headers["WWW-Authenticate"] = 'Bearer realm="Drapo"'
         return response
-    # Keep the SDK and its OpenAPI conversion off the console's cold start.
     state = request.app.state
     if test not in state.bridges:
         async with state.bridge_lock:
@@ -177,7 +169,6 @@ def create_app():
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
-        # Default validation messages include rejected input, possibly a password.
         if request.method == "POST" and request.headers.get("content-type", "").split(";")[0] != "application/json":
             return json_response({"error": "請用 JSON 提交設定。"}, 415)
         return json_response({"error": "請檢查輸入的資料。"}, 400)

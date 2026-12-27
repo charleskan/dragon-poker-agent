@@ -89,7 +89,6 @@ resource "google_cloud_run_v2_job" "worker" {
   lifecycle { prevent_destroy = true }
 }
 
-# Authentication required by default. The owner controls any invoker grant.
 resource "google_cloud_run_v2_service" "web" {
   project              = var.project
   name                 = "drapo-web"
@@ -97,7 +96,6 @@ resource "google_cloud_run_v2_service" "web" {
   deletion_protection  = true
   invoker_iam_disabled = false
   template {
-    # SSE connections wait asynchronously. Keep capacity for short JSON calls.
     service_account                  = var.web_account
     max_instance_request_concurrency = 32
     scaling {

@@ -1,4 +1,3 @@
-"""Synthetic frames. Never contact OpenRouter or a handset."""
 import json
 import os
 from time import monotonic
@@ -53,7 +52,6 @@ class FallbackTests(TestCase):
         self.post.return_value = RecoveryDecision(choice, .99, gate, None, points=() if winner else (250, 610))
 
     def login(self):
-        # These cases exercise the second opinion after an inconclusive first observation.
         self.visit.menu_session.reset()
         self.visit.menu_session.misses = 1
         return decide(self.visit, self.frame, deadline=monotonic() + 60)

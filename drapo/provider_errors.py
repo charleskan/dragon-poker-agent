@@ -1,6 +1,3 @@
-"""Safe OpenRouter diagnostics for both worker and read-only incident views."""
-
-# Response text may echo prompts, credentials, or account data. Only emit fixed summaries.
 _MESSAGES = {
     400: "請求格式或參數錯誤", 401: "API 認證失敗", 402: "可用額度不足",
     403: "供應商拒絕存取", 404: "找不到模型或端點", 408: "供應商回應逾時",
@@ -26,7 +23,6 @@ _SAFE = set(_MESSAGES.values()) | set(_PHRASES.values()) | {
 
 
 def details(status=None, code=None, message=None):
-    """Revalidate on read as well as write. Never accept arbitrary strings."""
     data = {}
     if type(status) is int and 100 <= status <= 599:
         data["http_status"] = status
@@ -60,7 +56,6 @@ def response_error(response, error=None):
 
 
 def failure_reason(data):
-    """The provider can return an error envelope even with HTTP 200."""
     code = data["http_status"]
     if code == 200:
         code = data.get("provider_code")

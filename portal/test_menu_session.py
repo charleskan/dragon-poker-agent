@@ -1,4 +1,3 @@
-"""Replay delayed transitions independently of the capture window."""
 from unittest.mock import Mock, patch
 
 import numpy as np

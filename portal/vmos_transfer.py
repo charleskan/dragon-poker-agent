@@ -1,4 +1,3 @@
-"""Verified, one-shot V08 transfer. No field contents in OCR, subprocess argv, logs or AI."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -16,7 +15,6 @@ from .transfer_screen import UNKNOWN, Field, Page, classify, line, rectangles, r
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
-# V08 4.13.0. Only public, static UI pixels. Never include either input row.
 TITLE = "7a5c186fb3ef1c7b545db2a12fd4b29acb1d68e2f4a068b0eb82e9f6c03396f3"
 FORM = "346329609816fdfdd258771ef421795776dff412c87895f94bde0a5c35568c18"
 SUBMIT = "77ad64c629cccdc33a3c068c9a2dc6100a644fe74f8a60b821287a5eea891e67"
@@ -49,14 +47,11 @@ def read_page(image, *, form_only=False):
         if point:
             return Page("title", point, start=BUTTONS["title"])
     if bars:
-        # Only the two known input rows on this device. Reject all other layouts.
         if len(bars) != 2 or any(abs(x-95) > 4 or abs(w-346) > 4 or abs(h-30) > 4 or abs(y-cy) > 4
                                   for (x, y, w, h, *_), cy in zip(bars, (512, 579))):
             return UNKNOWN
         for x, y, w, h, *_ in bars:
             im[y:y+h, x:x+w] = 255
-        # Validate user authentication heading, instructions, both field labels
-        # and cancel button independently of dynamic text or OCR of the inputs.
         if matches(im, FORM, (96, 343, 350, 110), (95, 482, 101, 28),
                    (95, 548, 101, 27), (150, 638, 100, 45)):
             fields = tuple(Field((x+w//2, y+h//2), bool(ink), False) for x, y, w, h, ink, _ in bars)
@@ -71,12 +66,9 @@ def read_page(image, *, form_only=False):
 
 
 def editor(phone, frame):
-    """Locate the IME editor's 確定 control without reading the editor text."""
     if not keyboard(phone):
         raise Unrecognized("未確認遊戲輸入焦點，沒有貼上資料。")
     im = normalize(frame.image)
-    # Never send an editor image to the generic screen reader. Only the
-    # rightmost confirmation control is eligible for local label verification.
     for y in range(615, 781):
         if matches(im, DONE, (437, y, 77, 45)):
             return 475, y + 22
@@ -118,8 +110,6 @@ class Transfer:
                 log.known()
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
-            # Only the initial public title can be resolved remotely. Never
-            # propose a transfer, enter data or judge an outcome from the model.
             if page.kind not in ("title", "unknown"):
                 public_title = False
             if public_title and page == UNKNOWN:
@@ -170,8 +160,6 @@ class Transfer:
         if page.kind == "title":
             visit.login_tap(frame, page, transfer_check=self.delivery.check)
             _, page = self.stable({"form"}, 35, form_only=True)
-        # The native editor may show pasted credentials without the game's input boxes.
-        # Stay detached on failure, including between the two pastes and confirmation.
         log = getattr(self.phone, "screen_log", None)
         if log:
             log.remember(None)

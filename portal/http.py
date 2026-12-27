@@ -1,5 +1,3 @@
-"""Small same-origin JSON layer. Return application messages, never service errors."""
-
 import json
 from functools import wraps
 from dataclasses import dataclass
@@ -18,7 +16,7 @@ class Problem(Exception):
 
 
 class JPEG(bytes):
-    """Explicit binary result for a private screenshot, never a generic file endpoint."""
+    pass
 
 
 def reply(data, status=200):
@@ -53,7 +51,6 @@ def parse(request):
 
 @dataclass(frozen=True)
 class Operation:
-    """The callable is a domain operation, including any transaction decorator."""
     call: object
     method: str
     public: bool
@@ -71,7 +68,6 @@ def api(method="GET", *, public=False, admin=False, file=False):
     def decorate(view):
         operation = Operation(view, method, public, admin, file)
 
-        # Compatibility for the Django test client and the isolated local trial.
         @wraps(view)
         def checked(request, *args, **kwargs):
             if request.method != method:

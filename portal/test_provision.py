@@ -1,5 +1,3 @@
-"""New Clousd reservations, paid request boundary and Play handoff. No live phones."""
-
 import asyncio
 from contextlib import nullcontext
 from pathlib import Path
@@ -221,7 +219,6 @@ class ReservationTests(TestCase):
 
 
 class Cloud:
-    """Only a tiny set of provider requests is legal during these tests."""
 
     def __init__(self):
         self.prior = dict(name="original", label="Enrolled", state="stopped", stored=True, android="14")
@@ -276,7 +273,6 @@ class Cloud:
         row["state"] = "stopped"
 
     def install(self, test):
-        # LocalScreens exercises the real menu calibration against private captures.
         self.base = test.enterContext(patch("portal.provision.known_route", autospec=True))
         self.select = test.enterContext(patch("portal.provision.select_route", autospec=True))
         for ctx in (
@@ -512,7 +508,6 @@ class InstallTests(SimpleTestCase):
 
 
 class CloudJobTests(TransactionTestCase):
-    """Submit through Django and the job threads with a closed, simulated transport."""
 
     def setUp(self):
         fixtures(self)

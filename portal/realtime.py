@@ -1,10 +1,3 @@
-"""Latest-state SSE. The database only says which readers need a fresh view.
-
-Each ASGI event loop uses one direct PostgreSQL connection while subscribed.
-A slow client has one dirty bit, not a queue of job updates. Only an authorized
-snapshot produced by the request's reader ever becomes a browser event.
-"""
-
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import Context
@@ -24,7 +17,7 @@ from .http import Problem
 
 HEARTBEAT = 15
 RECHECK = 60
-ROTATE = 245  # Reconnect with a full state before Cloud Run's request deadline.
+ROTATE = 245
 COALESCE = 0.25
 RETRY = b"retry: 1500\n"
 REVOKED = b"event: revoked\ndata: {}\n\n"
@@ -44,7 +37,6 @@ class _Reader:
 
     def notify(self, topic):
         if topic is None or topic in self.identity:
-            # Changes to the session or grants invalidate an in-flight result.
             self.tenants = None
             self.revalidate = True
         elif topic == "admin" and self.admin:
@@ -61,8 +53,6 @@ async def _listen(hub):
     import psycopg
 
     config = connections["default"].settings_dict
-    # Use the same validated direct endpoint, TLS and channel binding as the ORM.
-    # LISTEN must stay on one backend outside any request's transaction.
     params = {k.lower(): config[k] for k in ("USER", "PASSWORD", "HOST", "PORT") if config[k]}
     params.update({k: v for k, v in config["OPTIONS"].items() if k in
                    ("sslmode", "sslrootcert", "channel_binding", "connect_timeout")})
@@ -73,13 +63,11 @@ async def _listen(hub):
             async with await psycopg.AsyncConnection.connect(autocommit=True, **params) as connection:
                 await connection.execute("LISTEN drapo_v1")
                 hub.ready.set()
-                # Repair any gap between losing a socket and subscribing again.
                 hub.notify(None)
                 delay = 0.5
                 while not hub.closed:
                     async for notice in connection.notifies(timeout=45):
                         hub.notify(notice.payload)
-                    # Bound the time to detect a silent TCP failure.
                     await asyncio.wait_for(connection.execute("SELECT 1"), timeout=5)
         except (psycopg.Error, OSError, TimeoutError) as exc:
             hub.ready.clear()
@@ -114,7 +102,7 @@ class _Hub:
 
 
 _hubs = {}
-_lock = Lock()  # Also read by local SQLite worker threads.
+_lock = Lock()
 
 
 @asynccontextmanager
@@ -136,7 +124,6 @@ async def _subscribe(reader):
 
 
 async def shutdown():
-    """Release the listener, including on an ASGI lifespan shutdown."""
     with _lock:
         hub = _hubs.pop(asyncio.get_running_loop(), None)
     if hub:
@@ -144,12 +131,6 @@ async def shutdown():
 
 
 async def events(snapshot, *, user_id, session_key=None, is_admin=False):
-    """Yield SSE bytes. snapshot() rechecks the session, then returns (payload, visible_ids).
-
-    Return None on revocation. The client must close EventSource on 'revoked'.
-    Each reconnect starts with a new complete snapshot, so no event log or
-    incremental replay is needed.
-    """
     reader = _Reader(user_id, session_key, is_admin)
     clock = asyncio.get_running_loop().time
     end = clock() + ROTATE
@@ -161,8 +142,6 @@ async def events(snapshot, *, user_id, session_key=None, is_admin=False):
                 if reader.wake.is_set() or clock() >= recheck:
                     if not reader.revalidate and clock() < next_read:
                         await asyncio.sleep(next_read - clock())
-                    # LISTEN before SELECT, including on reconnection. Any commit
-                    # during the read sets wake again and forces a fresh projection.
                     if not hub.ready.is_set():
                         await asyncio.wait_for(hub.ready.wait(), timeout=12)
                     if hub.closed or clock() >= end:
@@ -200,14 +179,10 @@ async def events(snapshot, *, user_id, session_key=None, is_admin=False):
         else:
             yield RETRY + b"\n"
     except Exception as exc:
-        # Response headers have already gone out. Never include exception text,
-        # database details or private state in a stream or log.
         log.warning("Event stream interrupted (%s)", type(exc).__name__)
         yield RETRY + b"\n"
 
 
-# SQLite is used only by the single-process local server. Observe committed
-# writes, including QuerySet.update(), without a database polling thread.
 _WRITES = re.compile(r'^\s*(?:UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM)\s+"?'
                      r'(portal_job|portal_masterimage|portal_tenant|portal_membership|auth_user|django_session)\b', re.I)
 
@@ -218,7 +193,6 @@ def _changed(topic):
             try:
                 loop.call_soon_threadsafe(hub.notify, topic)
             except RuntimeError:
-                # ASGI may already be gone when a local worker finishes.
                 pass
 
 

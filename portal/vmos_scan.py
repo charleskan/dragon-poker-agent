@@ -1,4 +1,3 @@
-"""The navigation agent records what it sees while exploring Special."""
 from datetime import datetime, timezone
 from time import monotonic
 
@@ -49,7 +48,6 @@ def activity_snapshot(catalogue, version):
 
 
 class Exploration:
-    """Previous observations stay available until a completed traversal replaces them."""
 
     def __init__(self, visit):
         self.visit = visit
@@ -72,7 +70,6 @@ class Exploration:
             log.counts[key] = log.counts.get(key, 0) + amount
 
     def merge(self, screen, reports):
-        """Merge a batch once, before executing any gesture returned with it."""
         changed = False
         invalid_date = False
         for report in reports:

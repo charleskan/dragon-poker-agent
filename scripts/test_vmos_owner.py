@@ -1,4 +1,3 @@
-"""Offline owner provisioning checks. No provider or Secret Manager access."""
 import json
 import os
 from pathlib import Path

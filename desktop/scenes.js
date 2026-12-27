@@ -1,4 +1,3 @@
-/* Original cut-paper landscapes. No game textures or external requests. */
 function scene(kind) {
   const palettes = {
     grass:['#208ca1','#9fe5cd','#ffe9a6','#fff2bd','#77bab0','#388b89','#1e6b69','#0e474d','#0a2d38','#cce999'],

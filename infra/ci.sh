@@ -22,8 +22,6 @@ function review_plan() {
   terraform show -json "$plan" | python3 review.py "$mode"
 }
 
-# Even init can write an empty GCS state. Verify the first plan using the
-# same local backend as preview before touching the remote backend on apply.
 if [[ $state == new ]]; then
   preview=$(mktemp -d "$RUNNER_TEMP/drapo-preview.XXXXXXXX")
   for file in *.tf; do

@@ -1,4 +1,3 @@
-"""Local JP quest catalogue. Clients select keys, never taps or paths."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +30,7 @@ class Quest:
     unlock: int | None = None
     folder: Path | None = None
     scanned: bool = False
-    vmos_event: bool = False  # The game determines current availability at departure.
+    vmos_event: bool = False
 
     @property
     def event(self):
@@ -130,9 +129,6 @@ class QuestRoute(Route):
         area=image[y-3:y+22,x-4:385]
         if area.shape[0]!=25:
             return False
-        # Compare the shape of the exact price, not just the text "STP".
-        # A red price may persist after an over-cap level-up. Only allow it
-        # with evidence of sufficient current STP, never from colour alone.
         if balance is not None and balance[0]<self.quest.stp:
             return False
         scores=cv.matchTemplate(area[:,:,2],self.digits,cv.TM_CCOEFF_NORMED)
@@ -166,8 +162,6 @@ def select_route(base,key,*,preview=False,entry=None):
     add('start','login/title',(272,654,188,24),(86,563,327,84),(168,1152,250,16))
     add('collab_bonus','login/bonus',ROLE,(473,335,41,40),(108,383,289,89),(113,675,267,66))
     add('clear_notice','login/notice',ROLE,(224,639,98,46),(156,548,235,24),(149,596,240,22))
-    # The day counter, rewards and stamped squares change at rollover.
-    # Require the enrolled name, the Tap Screen cue and both daily headings.
     route.sample('daily_bonus',ROOT/'login/daily.jpg',ROLE,(305,706,184,31),
                  (44,131,449,47),(160,206,143,31))
     dy=q.row*115
@@ -209,13 +203,10 @@ def select_route(base,key,*,preview=False,entry=None):
 
 
 def preview_steps(route):
-    """Replay actual private menu samples in order, stopping before battle."""
     from .runtime import Runs
     runs=Runs(1,require_home=True,steps=route.steps)
     for name in ('start',*route.steps):
         if route.quest.scanned and name=='depart':
-            # Scanning never opens a difficulty or the actual departure dialog.
-            # The missing final step must be checked live, not fabricated here.
             if runs.started:
                 raise ValueError('Unexpected early battle')
             return

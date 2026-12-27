@@ -54,7 +54,6 @@ function gem(key){
 }
 
 
-// Small original emblems share one 56-unit grid so stage rows stay legible at 40 px.
 const questArt={
   grass:'<circle fill="#fff357" cx="37" cy="16" r="8"/><path fill="#9aff91" d="M-4 41L16 14L31 33L43 21L64 46L58 60H-4Z"/><path fill="#fff" d="M10 22L16 14L23 23L19 22L17 25L15 21Z" stroke-width="1.5"/><path d="M-3 43Q18 29 63 39V60H-3Z" fill="#51e983"/><path d="M-2 49Q29 43 58 28V60H-2Z" fill="#cbff36"/><path d="M17 42V27M10 34L16 39L23 32" stroke-width="2.5"/>',
   red:'<path d="M4 48L9 29L16 34L25 8L38 17L45 39L51 27L54 50Z" fill="#ff4472" stroke="none"/><path d="M26 4Q45 17 40 27L46 22Q51 49 29 50C8 50 6 32 14 20Q16 27 19 27Q28 22 26 4Z" fill="#ff6126"/><path d="M25 49Q16 38 28 26L30 34L34 30Q42 44 30 49Z" fill="#fff851" stroke-width="2"/><path d="M9 11l3 5M42 7L39 12" stroke="#fff" stroke-width="3"/>',

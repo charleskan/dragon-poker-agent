@@ -1,4 +1,3 @@
-"""Unknown episodes and bounded screenshots, using synthetic public frames."""
 from datetime import datetime, timedelta
 from threading import Event
 from unittest.mock import Mock, patch
@@ -175,7 +174,7 @@ class ScreenLogTests(TestCase):
                 with self.assertNumQueries(0):
                     self.log.remember(np.zeros_like(self.public), phase)
                     self.log.remember(self.public)
-                    self.log.known()  # A local match ends an episode, not the lifetime of its frame.
+                    self.log.known()
                 self.ocr.assert_not_called()
                 self.log.failure("off", "unknown_screen")
                 row = self.job.screen_incidents.first()

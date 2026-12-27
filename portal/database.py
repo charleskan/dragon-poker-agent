@@ -1,4 +1,3 @@
-"""Neon direct endpoint. Keep migrations and advisory locks on a single backend session."""
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from django.core.exceptions import ImproperlyConfigured

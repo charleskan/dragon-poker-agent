@@ -1,5 +1,3 @@
-"""Server-selected paths, guarded image dimensions, account-specific activity samples."""
-
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,7 +38,6 @@ def occupied():
 
 
 def reserved_labels():
-    # A submitted order can outlive its local record and arrive without a known device ID.
     labels = set()
     for label, move in Tenant.objects.values_list("label", "handover"):
         if "cloud_key" in move:
@@ -67,8 +64,6 @@ def available():
     result = {}
     for row in rows:
         name, label = row.get("name"), row.get("label")
-        # Clousd's inventory may omit "kind" on stored cloud devices. It
-        # includes "stored" on these rows, even on the stopped list.
         cloud = row.get("kind") == "cloud" or (row.get("kind") is None and "stored" in row)
         if (
             not name
@@ -199,8 +194,6 @@ def reserve(request, tid):
         if not User.objects.filter(pk=request.user.pk, is_active=True, is_superuser=True).exists():
             raise Problem("管理員權限已更改，請重新登入。", 403)
         if vmos:
-            # The catalogue request precedes the lock. Recheck the version before
-            # changing assignments, including switches away from a parked phone.
             from .pool import restore_version
             version = restore_version()
             if version is None:
@@ -211,8 +204,6 @@ def reserve(request, tid):
                 lease["generation"] = version["generation"]
         if release:
             if t.provider == "vmos" and t.device and t.vmos_setup != "existing":
-                # Only confirmed expired, unfinished rentals can reach this path.
-                # Permanently park the exact old lease without provider operations.
                 t.handover.setdefault("retired", []).append(t.device)
                 t.handover.setdefault("parked", []).append({"label": t.label, "provider": t.provider})
             previous = t.handover.pop("previous", {})
@@ -231,8 +222,6 @@ def reserve(request, tid):
         else:
             owner = User.objects.filter(pk=data["owner"], is_active=True).first()
             if grant:
-                # Only an explicit administrator choice can add a new membership.
-                # Never upgrade a viewer or replace access to unrelated tenants.
                 if (
                     not owner
                     or owner.is_superuser
@@ -246,8 +235,6 @@ def reserve(request, tid):
             if device[0] in occupied() or (data["provider"] == "clousd" and device[1] in reserved_labels()):
                 raise Problem("此裝置已有其他角色或已預留。", 409)
             if switch:
-                # An installation may have progressed farther than the dashboard knows.
-                # Park the old phone permanently, including its label, without deleting or wiping it.
                 if t.device:
                     t.handover.setdefault("retired", []).append(t.device)
                     t.handover.setdefault("parked", []).append({"label": t.label, "provider": t.provider})
@@ -263,7 +250,6 @@ def reserve(request, tid):
             if vmos:
                 t.handover["vmos"] = lease
             elif create:
-                # The public dashboard label and private idempotency key are unrelated.
                 t.handover["cloud_key"] = secrets.token_hex(16)
                 t.handover["managed_play"] = not settings.CLOUD
             t.provider = data["provider"]
@@ -332,7 +318,6 @@ def uploaded(request, t, minimum, maximum):
 
 
 def writable(request, tid, admin=False):
-    # Permissions can change while a file is being decoded or OCR runs.
     request.user = get_user(request)
     if not request.user.is_authenticated or (admin and not request.user.is_superuser):
         raise Problem("權限已更新，請重新登入。", 403)

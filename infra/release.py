@@ -1,4 +1,3 @@
-"""Resolve public release metadata. No access to secret payloads, tags cannot be changed."""
 import json
 import os
 import re

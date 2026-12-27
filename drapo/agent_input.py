@@ -1,5 +1,3 @@
-"""Typed game inputs. Never turn model text or raw coordinates into commands."""
-
 from dataclasses import dataclass
 from time import monotonic, sleep
 
@@ -54,7 +52,6 @@ class Menu:
             return False
         x, y, w, h = self.targets[choice]
         diff = cv.absdiff(self.screen, screen)
-        # Both the full panel and the chosen button must still match.
         region = diff[y - 6 : y + h + 6, x - 8 : x + w + 8]
         panel = diff[190:970, 30:510]
         return region.mean() < 9 and panel.mean() < 7 and (panel > 36).mean() < 0.055
@@ -64,7 +61,6 @@ class Menu:
 
 
 def dispatched(phone, frame, action, trace, veto):
-    """Persist intent first. The only retry after a lost acknowledgment is a read."""
     trace.add("dispatch", action=action, sequence=frame.seq, size=[frame.width, frame.height])
     reason = veto()
     if reason:
@@ -83,10 +79,6 @@ def dispatched(phone, frame, action, trace, veto):
 
 
 def tap(proposal, *, phone, sequence, identity, inspect, cancelled, foreground, known, pause=sleep):
-    """Use the same sequence-checked observation protocol for sync, scans and video.
-
-    The caller adopts the latest observation sequence even if the gesture is vetoed.
-    """
     from .agent_trace import picture
 
     trace, choice, original = proposal.trace, proposal.choice, proposal.view
@@ -140,7 +132,6 @@ def tap(proposal, *, phone, sequence, identity, inspect, cancelled, foreground, 
             or not original.still(last.image, choice)
         ):
             return end("target_changed", "rescan")
-        # Re-read the label and sensitive text immediately before dispatch.
         latest = inspect(last.image)
         if not current.matches(latest, choice) or not original.matches(latest, choice):
             return end("target_changed", "rescan")
@@ -154,8 +145,6 @@ def tap(proposal, *, phone, sequence, identity, inspect, cancelled, foreground, 
         )
 
         def expired():
-            # Static menus use the same 10s paired-observation budget as sync.
-            # Clousd /observe alone can take over three seconds.
             if cancelled():
                 return "cancelled"
             if monotonic() - last.captured > 5 or monotonic() - first.captured > 10:
@@ -212,7 +201,6 @@ class TurnView:
 
 
 def turn_view(image, detail, skills):
-    """Only send glyph strips for a positively identified but ambiguous four-card turn."""
     from .vision import Board
 
     if (
@@ -248,13 +236,11 @@ def turn_view(image, detail, skills):
 
 
 def rank_strips(image, y):
-    """Use only the two rank rows for the request and the played-card evidence."""
     from .vision import normalize, HAND_X, FIELD_X
 
     screen = normalize(image)
     if not 210 <= y <= len(screen) - 219:
         return None
-    # Rebuild the two rows from the ranks alone. No character art, chat, HUD or names.
     ranks = np.zeros((148, 512), np.uint8)
     for i, x in enumerate(FIELD_X):
         ranks[7:59, 7 + 72 * i : 65 + 72 * i] = cv.cvtColor(

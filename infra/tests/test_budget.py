@@ -1,4 +1,3 @@
-"""Run the single-file Cloud Shell flow offline with a fake gcloud and Budget API."""
 import json
 from pathlib import Path
 import subprocess
@@ -34,7 +33,6 @@ case "$*" in
 esac
 """)
         cloud.chmod(0o700)
-        # Intercept the embedded Python program before it imports urlopen.
         python = self.path / "python3"
         python.write_text(f"#!{sys.executable}\n" + """
 import io, json, sys, time, urllib.error, urllib.request

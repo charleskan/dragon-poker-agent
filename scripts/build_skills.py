@@ -1,4 +1,3 @@
-"""Extract small, non-personal HUD features from local, annotated battle samples."""
 from pathlib import Path
 import argparse
 import cv2 as cv

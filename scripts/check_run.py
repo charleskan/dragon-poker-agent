@@ -1,4 +1,3 @@
-"""Replay a recorded, finished mixed-team grassland run, without network or gestures."""
 import argparse
 import json
 from pathlib import Path

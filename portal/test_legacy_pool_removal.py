@@ -1,4 +1,3 @@
-"""Cloud administrators removing assigned VMOS roles after pool migration."""
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,7 +19,6 @@ class LegacyPoolRemoval(TestCase):
         fixtures(self)
         self.enterContext(patch("portal.dispatch.invoke", side_effect=AssertionError("unexpected worker")))
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("unexpected HTTP")))
-        # The original tenant has no personal owner. A member opted into automation.
         self.t.provider, self.t.enrollee = "vmos", self.u
         self.t.signature = synthetic_identity().raw
         self.t.handover = {

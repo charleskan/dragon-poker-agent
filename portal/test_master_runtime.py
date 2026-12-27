@@ -1,4 +1,3 @@
-"""Only the currently verified VMOS image may be quoted or cloned."""
 import json
 import os
 import sys

@@ -1,4 +1,3 @@
-"""Read-only DP version checks and a durable, worker-verified update gate."""
 import re
 
 import cv2 as cv
@@ -15,14 +14,12 @@ from .vmos_panels import seen
 from .vmos_transfer import matches, transfer_title
 
 
-# An exact known public dialog is sufficient. New releases can change the
-# version row, so also recognize the instruction and the store independently.
 PROMPT = "9ff3fbc97eecab4afead728f0839b6ee820ce9ba9b2d42233456dab018acb210"
 UNKNOWN_VERSION = "未能核對手機上的 Dragon Poker 版本，已停止操作。"
 
 
 class UpdateRequired(Unrecognized):
-    """No Play interaction or automated credential retry is permitted."""
+    pass
 
 
 def installed_version(phone):
@@ -43,8 +40,6 @@ def mandatory_update(im):
         return False
     if matches(im, PROMPT, (56, 148, 428, 110), (110, 451, 320, 106), (135, 584, 270, 32)):
         return True
-    # Local OCR only. A resource pack, store logo or generic notice alone
-    # cannot suspend the entire pool. Never read the credential rows.
     try:
         heading = "".join(row["text"] for row in recognize(im[128:318, 36:504]))
         if not re.search(r"(?:アップデート|バージョンアップ|更新)(?:が必要|が必須|してください|をお願いします|を行って)", heading):
@@ -57,7 +52,6 @@ def mandatory_update(im):
 
 @transaction.atomic
 def suspend(rental, version, *, stale_restore=False):
-    """Block the current release only on verified evidence from an authorized pool job."""
     from .master import _current
     row = dispatch.lock()
     lease = rental.lease
@@ -65,8 +59,6 @@ def suspend(rental, version, *, stale_restore=False):
             or not lease.get("batch") or not rental.t.device or rental.t.device != lease.get("assigned")
             or not valid_version(*version)):
         return False
-    # Both paths recheck the job and lease under lock. Keep the observed build
-    # separate from the original backup so a later dispatch can plan an upgrade.
     if (not stale_restore and not rental.just_restored and lease.get("verified") is True
             and rental.t.pool.get("bound") and lease_current(rental.t)):
         rental.update(installed_code=version[1])
@@ -76,8 +68,6 @@ def suspend(rental, version, *, stale_restore=False):
     active = _current(image.current)
     same_image = lease.get("template") == active["template"]
     if stale_restore:
-        # A newly cloned image actually contains an older build than it promised.
-        # An unrelated old handset must never mark a newer release as broken.
         if not (same_image and rental.just_restored and not lease.get("transfer_sent")
                 and version[1] < active.get("version_code", 0)):
             return False
@@ -97,7 +87,6 @@ def suspend(rental, version, *, stale_restore=False):
 
 
 def verify_installation(phone, rental, target):
-    """Never enter a role on a fresh clone whose Android build differs from the release."""
     actual = installed_version(phone)
     if actual == target or (rental.lease.get("verified") and actual[1] > target[1]):
         if actual[1] != rental.lease.get("installed_code", rental.lease.get("version_code")):
@@ -109,7 +98,6 @@ def verify_installation(phone, rental, target):
 
 
 def check_prompt(phone, rental, im=None):
-    """Require two independent foreground observations. No tap, download or Play launch."""
     def observe():
         phone.check_game()
         return cv.resize(phone.image(), (540, 1200), interpolation=cv.INTER_AREA)

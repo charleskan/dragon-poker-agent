@@ -1,5 +1,3 @@
-"""Playwright acceptance run against a throwaway FastAPI server. No provider traffic."""
-
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
@@ -15,7 +13,6 @@ from uuid import uuid4
 
 
 def portrait(width=540, height=1200):
-    """A synthetic portrait JPEG with no phone or player data."""
     import cv2 as cv
     import numpy as np
 
@@ -27,7 +24,6 @@ def portrait(width=540, height=1200):
 
 
 def player_worker(cloud):
-    """Use real dispatch, state transitions, delivery keys and player authorization."""
     from django.conf import settings
     from django.db import connections, transaction
     from django.utils import timezone
@@ -41,8 +37,6 @@ def player_worker(cloud):
 
     credentials = '{"secret":"isolated-browser-only-credentials"}'
     try:
-        # Allocation now validates the saved transfer grant before reserving a slot.
-        # This synthetic worker never performs OCR. Keep the rest of the real preflight.
         with transaction.atomic(), patch.object(settings, "COMPONENT", "worker"), patch(
                 "portal.cloud_vision.reader_available", return_value=True), patch.dict(
                 os.environ, DRAPO_COMPONENT="worker", VMOS_CREDENTIALS=credentials,
@@ -108,7 +102,6 @@ def player_worker(cloud):
                    events=[{"text": "已完成一輪", "t": 1}, {"text": "Clousd US$99"}])
             wait_until_stopped()
             if t.pool:
-                # Keep the simulated handset busy until Chromium has observed the pending removal.
                 if rows.filter(stop="stop", tenant__handover__pool__removing=True).exists():
                     until = time.monotonic() + 15
                     while not (settings.STATE / "removal-observed").exists():
@@ -131,7 +124,6 @@ def player_worker(cloud):
 
 
 def seed_incidents(tenant, actor):
-    """Two completed jobs, one page boundary and one synthetic portrait JPEG."""
     from django.utils import timezone
     from portal.models import Job, ScreenIncident
 
@@ -191,12 +183,9 @@ def run(tmp, mode):
         stack.enter_context(patch.object(dispatch, "invoke",
                                          side_effect=lambda: futures.append(pool.submit(player_worker, cloud))))
         stack.enter_context(patch.object(dispatch, "vmos_catalogue", side_effect=cloud.catalogue))
-        # Simulate a visible, unresolved provider response across several snapshots.
         post = cloud.post
 
         def delayed(name, **data):
-            # A slow browser may spend >10s on login and invitations. The
-            # simulated device must be created at order time, like the real one.
             if name == "createMoneyOrder":
                 cloud.created = pad("new-" + uuid4().hex)
             if name == "clonePadBackup":
@@ -204,8 +193,6 @@ def run(tmp, mode):
             return post(name, **data)
 
         cloud.post = delayed
-        # Only the provider image is synthetic. The real web handler checks
-        # assignment, active job and operator access, even during linking.
         seen = set()
 
         def current_image(tenant, job):
@@ -239,7 +226,7 @@ def run(tmp, mode):
         if settings.CLOUD:
             from portal.models import PoolCredential, PoolSlot
             assert [name for name, _ in cloud.submissions] == ["createMoneyOrder", "clonePadBackup"] * 2 + [
-                "clonePadBackup"]  # Rebinding after the password edit reuses the lease.
+                "clonePadBackup"]
             slot = PoolSlot.objects.get()
             assert slot.state == "idle" and not slot.tenant_id and not slot.job_id
             removed = Job.objects.get(pk=(settings.STATE / "removal-observed").read_text(),
@@ -258,7 +245,6 @@ def run(tmp, mode):
                 ("test-transfer-admin-b", "offline-input-admin-b"),
             }
             assert all(c.grant == c.tenant.pool["grant"] and c.lookup_tag for c in credentials)
-            # Inspect live records only. SQLite can retain deleted rows on unused pages.
             from django.db import connection
             record = 'INSERT INTO "' + PoolCredential._meta.db_table + '" '
             for line in connection.connection.iterdump():

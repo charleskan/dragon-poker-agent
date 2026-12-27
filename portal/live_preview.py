@@ -1,4 +1,3 @@
-"""On-demand VMOS snapshots. Never expose the provider URL or persist pixels."""
 from time import time
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -13,7 +12,6 @@ from .vmos_access import lease_current
 
 
 def _request_url(job, device):
-    # The dispatcher signs once. Compare-and-swap preserves concurrent job changes.
     pending = dict(device=device, requested=True)
     Job.objects.filter(pk=job.pk, active=True, options=job.options).update(
         options=dict(job.options, preview=pending))
@@ -68,7 +66,6 @@ def live_screen(request, tid):
     data = current_image(tenant, job)
     if not data:
         return JPEG()
-    # Network I/O holds no database locks. A new leg can reuse the same job ID.
     latest, active = _access(request, tid, job_id)
     if (tenant.device, job.execution) != (latest.device, active.execution):
         return JPEG()

@@ -1,4 +1,3 @@
-"""Exercise the real VMOS preparation and Android version checks with an offline rental."""
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -39,7 +38,6 @@ class ReuseTests(SimpleTestCase):
         self.enterContext(patch("portal.pool_secret.read", return_value=[]))
         self.enterContext(patch("portal.master.active_image", return_value=dict(image, name="current")))
         self.enterContext(patch("portal.vmos_runtime.warm_policy"))
-        # Restored phones can be online with DP absent from VMOS's app inventory.
         self.inventory = self.enterContext(patch.object(self.cloud, "_request", return_value=[
             dict(padCode=child["padCode"], apps=[])]))
         self.phone = self.enterContext(patch("scripts.vmos_android.connect")).return_value.__enter__.return_value
@@ -78,7 +76,7 @@ class ReuseTests(SimpleTestCase):
                     self.assertFalse(self.cloud.submissions)
 
     def test_events_on_reassigned_phone_checks_android_once_before_session(self):
-        self.session.return_value = 1  # Stop at the boundary before the new binding.
+        self.session.return_value = 1
         self.phone.cmd.return_value = b"versionName=4.14.0\nversionCode=225\n"
         self.assertEqual(self.execute("events"), 1)
         self.assertEqual([op for op, _ in self.cloud.submissions], ["clonePadBackup"])

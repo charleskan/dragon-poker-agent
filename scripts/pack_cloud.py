@@ -1,4 +1,3 @@
-"""Build a private Cloud Shell transfer bundle from a fixed source allowlist."""
 import argparse
 import hashlib
 import json
@@ -43,7 +42,6 @@ def package(phones,out,profiles=Path('private/profiles')):
             dest.parent.mkdir(exist_ok=True,parents=True)
             shutil.copy(path,dest)
         shutil.copy('scripts/cloud_deploy.py',root/'deploy.py')
-        shutil.copy('CLOUD.md',root/'README.md')
         digests={p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
                  for p in sorted(root.rglob('*')) if p.is_file()}
         (root/'manifest.json').write_text(json.dumps(digests,sort_keys=True,indent=2)+'\n')

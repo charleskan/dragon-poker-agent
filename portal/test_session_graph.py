@@ -1,4 +1,3 @@
-"""Navigation feedback is scoped to the decision, not to each lookup or frame."""
 from unittest.mock import Mock, patch
 
 import numpy as np

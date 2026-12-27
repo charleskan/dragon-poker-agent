@@ -1,4 +1,3 @@
-"""Cloud worker connection to the local recognizer and per-character memory."""
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -27,23 +26,19 @@ def prepare(tenant):
 
 def event_key(data, *, vmos=False):
     if vmos:
-        # Dates, prices and ordering can change as exploration fills in missing fields.
         data = [data["jp"], data["level"]]
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "scan-" + sha256(raw.encode()).hexdigest()[:24]
 
 
 def event_quests(activities, *, vmos=False):
-    """Reconstruct only verified, typed event metadata. No file or coordinate input."""
     if not isinstance(activities, dict) or not isinstance(activities.get("events"), dict):
         return
-    # PostgreSQL JSONB objects have no insertion order. The keys array follows the scan.
     for key in dict.fromkeys(k for k in activities.get("keys", []) if isinstance(k, str)):
         data = activities["events"].get(key)
         if (not isinstance(data, dict)
                 or set(data) != {"jp", "level", "row", "cost", "until"}):
             continue
-        # Older VMOS reports hashed the entire row.
         if event_key(data, vmos=vmos) != key and not (vmos and event_key(data) == key):
             continue
         try:
@@ -65,7 +60,6 @@ def event_quests(activities, *, vmos=False):
 
 
 def _local_events(report):
-    """Older snapshots kept locked and incomplete tiers only in private observations."""
     yield from event_quests(report, vmos=True)
     if "complete" in report:
         return
@@ -79,7 +73,6 @@ def _local_events(report):
 
 
 def vmos_quests(tenant):
-    """Share only stage facts. Access comes exclusively from the requesting account."""
     from .game_memory import game_version
     from .models import Tenant
 
@@ -87,7 +80,6 @@ def vmos_quests(tenant):
     own = tenant.activities
     if version and own.get("build") and own["build"] != version:
         own = {}
-    # A date or cost correction does not make another playable difficulty.
     seen = set()
     for q in _local_events(own):
         key = (q.jp, q.difficulty)
@@ -126,12 +118,10 @@ def preview(tenant, quest):
 
 
 def scene(image):
-    """Small session-only reference to catch dialogs appearing between label checks."""
     return cv.resize(image[142:1064], (90, 154), interpolation=cv.INTER_AREA)
 
 
 def current(image, menu, crops, reference):
-    """Recheck the exact evidence patches including local contrast after a model delay."""
     changes = cv.absdiff(scene(image), reference)
     if changes.mean() > 14 or cv.blur(changes, (9, 9)).max() > 90:
         return False
@@ -148,7 +138,6 @@ def inspect(memory, identity, menu, crops):
 
 
 class CloudRoute:
-    """Sparse classification, fresh-frame guard and acknowledged learning for streamed play."""
 
     balance = QuestRoute.balance
     balance_stable = QuestRoute.balance_stable
@@ -180,7 +169,6 @@ class CloudRoute:
 
     @staticmethod
     def read_outcome(frame):
-        # Run as a background task. A hand bypasses this entirely.
         im = normalize(frame.image)
         try:
             rows = recognize(im)
@@ -220,8 +208,6 @@ class CloudRoute:
                 verify()
                 if cancelled():
                     return
-                # With only partial labels, ask for a page before a second local read.
-                # Even a very confident model cannot create a button or supply its position.
                 guess, _ = self.memory.classify_menu(
                     self.identity, self.quest.key, tuple(patch(im, box).copy() for box in regions))
                 if guess not in ("home", self.steps[-2]) or cancelled():
@@ -258,7 +244,6 @@ class CloudRoute:
         return page
 
     def cost_ok(self, page, frame, balance=None):
-        # The row title and exact integer cost were checked together by Labels.stage.
         return bool(self.candidate and page[0] == self.steps[-2] and balance and
                     balance[0] >= self.quest.stp > 0 and self.match(frame) == page)
 

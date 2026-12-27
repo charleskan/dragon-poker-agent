@@ -1,4 +1,3 @@
-"""Run one ordinary grassland round. Only this loop can turn a Jev box into input."""
 from time import monotonic
 
 from portal.menus import normalize
@@ -9,7 +8,6 @@ from .jev_screen import Screen
 from .registration import Unrecognized
 
 
-# After an acknowledged input the previous action is no longer available.
 _NEXT = {
     "dungeon": "everyone", "everyone": "areas", "scroll": "areas", "area": "stage",
     "stage": "confirm", "depart": "battle", "play": "battle", "results": "return",
@@ -21,11 +19,10 @@ _MAX_FALLBACKS = 8
 
 
 class JevUnavailableBeforeInput(Unrecognized):
-    """A model request failed before this round sent any gesture."""
+    pass
 
 
 def model_image(image):
-    """Preserve the entire viewport and coordinate system. Hide system and character labels."""
     h, w = image.shape[:2]
     safe = image.copy()
     safe[:round(h * 35 / 1200)] = 0
@@ -34,8 +31,6 @@ def model_image(image):
 
 
 def accepted(result):
-    # Never use a box without its own presence check. Require stronger evidence
-    # before selecting a paid-in-stamina stage or confirming departure.
     critical = result.choice in ("stage", "depart")
     return (result.confidence >= .80 and result.probability >= .80
             and result.valid >= (.95 if critical else .90)
@@ -43,7 +38,6 @@ def accepted(result):
 
 
 def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
-    """Generic unknowns are observation-only. A verified notice can propose one close."""
     from portal.vmos_fallback import choose
     from .vision_agent import MODEL
 
@@ -101,7 +95,6 @@ def _fallback(image, screen, frame, *, phase, finish, screen_log, veto, notice):
 
 
 def run_round(phone, client, *, identity, stop, finish, deadline, report, screen_log=None, snapshot=None):
-    """Start after login and local binding. Return only confirmed completions."""
     phase = "home"
     plays = inputs = scrolls = misses = notice_checks = 0
     consecutive_unknowns = fallbacks = 0
@@ -110,7 +103,6 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
     last_action = monotonic()
 
     def guard(frame):
-        # Never pass an input form to the model, even after a session interruption.
         if rectangles(normalize(frame.image)):
             raise Unrecognized("出現輸入欄，已停止，沒有傳送此畫面。")
         if (checking_rewards or phase not in ("battle", "results")) and not identity.owns(frame.image):
@@ -179,7 +171,6 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
             stop.wait(.45)
             continue
 
-        # Even an absent target gets a Box. Never accept a box alone as evidence.
         if not accepted(result):
             misses += 1
             if misses >= 3:
@@ -205,7 +196,6 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
             stop.wait(.5)
             continue
         if choice == "play" and played:
-            # A second view of the hand or a loading frame does not start a new turn.
             stop.wait(.35)
             continue
         if choice == "scroll" and scrolls >= 6 or choice == "teammates" and teammates:
@@ -213,7 +203,6 @@ def run_round(phone, client, *, identity, stop, finish, deadline, report, screen
         if choice == "results":
             if not plays or (phase == "battle" and not turn_advanced) or not identity.owns(frame.image):
                 raise Unrecognized("未能核對本輪出牌或結算角色。")
-            # Check identity again on the last local frame before tapping Next.
             checking_rewards = True
         gesture = choice if choice in ("scroll", "play") else "tap"
         if not screen.execute(frame, result.box, gesture):

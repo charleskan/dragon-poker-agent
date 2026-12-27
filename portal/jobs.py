@@ -1,10 +1,3 @@
-"""One bounded job per tenant across local threads or Cloud Run processes.
-
-Database constraints and a device lock protect launch. The web request returns
-a job handle. A separate thread persists progress, keeping ORM writes and any
-potential SQLite wait off the time-critical WebRTC loop.
-"""
-
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -310,14 +303,11 @@ class Runner(Panel):
 
     def enqueue(self, msg):
         if msg["type"] in ("progress", "end"):
-            # Menu classification can increment counters after the last route
-            # callback. Snapshot them here with the rest of the live state.
             summary = msg.get("current") or msg["summary"]
             summary.update(getattr(self, "loadout", {}))
             if log := getattr(self, "screen_log", None):
                 summary["usage"] = log.snapshot()
             if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
-                # Include failures raised after provider.run(), before the job is marked inactive.
                 if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
                     log.failure(summary.get("phase"), "worker_error" if summary["result"] == "error" else "unknown")
                 log.remember(None)
@@ -528,7 +518,6 @@ class Runner(Panel):
                 except Unrecognized as err:
                     from .menus import UnsafeMenu
                     from .vmos_route import NavigationIncomplete
-                    # A failed local read alone does not establish an account or payment prompt.
                     self._failure("menu_unverified" if isinstance(err, NavigationIncomplete) else
                                   "protected" if isinstance(err, UnsafeMenu) else "unknown_screen")
                     safe_menu = (isinstance(err, NavigationIncomplete)
@@ -542,8 +531,6 @@ class Runner(Panel):
                     return "incomplete", str(err)
                 except Exception as error:
                     self._failure("worker_error")
-                    # Keep class and call site only. API error strings and
-                    # request parameters may include identifiers or secrets.
                     trace = traceback.extract_tb(error.__traceback__)
                     branch = [
                         f"{Path(row.filename).name}/{row.name}/{row.lineno}"
@@ -560,7 +547,6 @@ class Runner(Panel):
                 if self.stop.is_set() or not completed:
                     return "stopped", "已停止同步"
                 self.update("已結束裝置操作，正在辨認角色資料")
-                # A verified event list does not depend on reading every HUD digit.
                 try:
                     readings = visit.read()
                 except Unrecognized as err:
@@ -614,15 +600,12 @@ class Runner(Panel):
 
 def persist_pool(job, runner, kind, detail, device, profile):
     from . import dispatch, pool
-    # job.detail is the checkpoint at the start of this leg. Never credit a
-    # victory until the stream reports a verified return to the menu.
     final = kind == "end"
     before = job.detail
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
-    # The stream restarts its counters on a device handoff. Merge from the fixed checkpoint.
     if "usage" in before:
         data["usage"] = deepcopy(before["usage"])
         for number, metrics in detail.get("usage", {}).items():
@@ -647,7 +630,6 @@ def persist_pool(job, runner, kind, detail, device, profile):
         if final:
             if (current.options.get("testRun") and getattr(runner, "pool_drain", False)
                     and data["result"] == "success" and data["done"] < data["count"]):
-                # pool.finish migrates a successful partial run onto another phone.
                 data.update(result="incomplete", message="原機租期將結束，已停止測試，沒有另租手機。")
             if data["result"] == "success" and job.action == "run" and data["done"] == data["count"]:
                 data["message"] = f'已完成 {data["done"]} 輪'
@@ -670,18 +652,15 @@ def persist(job, runner, kind, detail, device, profile):
     if settings.CLOUD and job.action == "run":
         from .worker_version import worker_version
         version = worker_version()
-        # A single batch spanning different builds must not qualify for either.
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
     final = kind == "end"
     with transaction.atomic():
-        # Handoff commands lock the tenant before the job. Use that same order.
         rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True)
         if settings.CLOUD:
             from . import dispatch
             if final:
-                # Serialize first-link identity checks and deferred account removal.
                 dispatch.lock()
             t = Tenant.objects.select_for_update().only("provider", "handover").get(pk=job.tenant_id)
             if t.removing:
@@ -787,7 +766,6 @@ def execute(job, runner, choice):
         except Exception:
             runner.updates.put(("fault", None, None, None))
         finally:
-            # First-boot records are committed synchronously by the handset worker.
             connections.close_all()
 
     worker = Thread(target=play, name="Drapo handset")
@@ -858,7 +836,6 @@ def launch(request, tid):
 
 
 def test_pool_grant(t, user):
-    """Only the operator of an already linked, automatically managed role can opt in."""
     from .pool import operator
 
     p = t.pool
@@ -869,7 +846,6 @@ def test_pool_grant(t, user):
 
 
 def test_slots(t):
-    """Find a usable original phone without allocating a replacement."""
     from .models import PoolSlot
     from .pool import DRAIN
 
@@ -878,7 +854,6 @@ def test_slots(t):
 
 
 def start_test_run(user, tid, stage_id, count, nonce, grant):
-    """Called under the MCP grant lock. Dispatch policy comes from the grant only."""
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or stage_id not in grant.stage_ids or count != grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
@@ -1029,8 +1004,6 @@ def _launch(request, tid, *, grant=None):
                 if not t.reserved or not t.label or t.enrollee_id != request.user.pk:
                     raise Problem("只有指定的角色持有人可開啟引繼。", 403)
             elif action == "refresh" and settings.CLOUD and request.user.is_superuser and t.check_old_phone:
-                # A cancelled Clousd setup can lose its power acknowledgement.
-                # Permit a read, never another boot, before offering VMOS.
                 pass
             elif not pooled and action != "preview" and not (t.device and t.signature and t.label and not t.reserved):
                 raise Problem("這個租戶未綁定裝置。", 409)
@@ -1164,7 +1137,6 @@ def _launch(request, tid, *, grant=None):
 
 
 def handoff_signal(request, tid, *, signal="home"):
-    """The operator starts the job. Only admins can take over a managed phone."""
     try:
         jid = UUID(str(request.data["job"]))
     except ValueError:
@@ -1273,7 +1245,6 @@ def cancel(request, tid):
 
 
 def stop_test_run(user, tid, job_id, grant):
-    """A repeated stop returns the same job and can never select its successor."""
     from . import dispatch
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or str(job_id) not in grant.job_ids):
@@ -1300,7 +1271,6 @@ def _cancel(user, t, job, how):
 
 
 def recover():
-    """An exited server never replays a paid request or stops an unrelated phone."""
     with transaction.atomic():
         for job in Job.objects.filter(active=True):
             job.active = False

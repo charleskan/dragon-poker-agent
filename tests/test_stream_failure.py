@@ -1,4 +1,3 @@
-"""End-of-run failure evidence from the existing VMOS stream, without a phone or network."""
 from threading import Event
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -15,7 +14,6 @@ from drapo.vision import HAND_X, Reader
 
 
 def hand():
-    # Draw a Drag cue and four distinct rank glyphs in the reader's 640-wide space.
     reader = Reader()
     image = np.zeros((1422, 640, 3), np.uint8)
     y = 989

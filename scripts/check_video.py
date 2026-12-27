@@ -1,4 +1,3 @@
-"""Local WebRTC round trip with two peers, without external ICE or cloud phone credentials."""
 import asyncio
 import time
 from pathlib import Path

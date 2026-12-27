@@ -1,8 +1,3 @@
-"""Use the production stream loop with recorded menus and an in-memory phone.
-
-The event's final return to the difficulty picker and the STP balances are
-simulated. No connection, credentials, on-disk logs or Android inputs.
-"""
 import asyncio
 from threading import Event
 from unittest.mock import patch
@@ -55,7 +50,6 @@ class Recording:
         page=self.pages.pop(0)
         assert self.pages and page not in ('game_over','event_clear','revive','hint'),page
         if page=='party':
-            # Next is on the right. The other button would spend more STP.
             assert 760<action['x']<820 and action['y']>2000,action
         self.seq+=1
         self.clicks.append(page)
@@ -127,8 +121,6 @@ async def replay(scanned=None):
     await case('Wrong confirmation',entry[:-1]+['higher'],'no_recognized_action')
     await case('Closed before OK',entry,'quest_closed',expire=True)
 
-    # Exercise a real menu stall in the streaming loop. A delayed, read-only
-    # diagnosis must not replay a tap or re-use an old confirmation.
     for first in (True,False):
         pages=['special','stalled','difficulty','depart']+clear if first else ['stalled']
         source=Recording(images,pages)

@@ -1,5 +1,3 @@
-"""Small, field-specific observations of JP inventory screens, never game input."""
-
 import base64
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -106,7 +104,6 @@ def page(image, identity):
 
 
 def thumbnail(patch):
-    # Only these small re-encoded card portraits are exposed to members.
     ok, data = cv.imencode(".webp", patch, [cv.IMWRITE_WEBP_QUALITY, 81])
     if not ok:
         return None
@@ -114,7 +111,6 @@ def thumbnail(patch):
 
 
 def read_rows(patches, *, threshold=154):
-    """Enlarge Japanese titles apart from the icons on the same line."""
     if not patches:
         return []
     canvas = np.full((1200, 1080, 3), 255, np.uint8)
@@ -141,7 +137,6 @@ def parse_number(s):
 
 
 def header(image, home=False, *, hud=None):
-    """A layout-specific HUD reader can supply level, stones, slots and stamina."""
     result = {} if hud is None else dict(hud)
     rows = recognize(image)
 
@@ -168,8 +163,6 @@ def header(image, home=False, *, hud=None):
     result["materials"] = number(442, 66, 85, 17)
     if home:
         result["power"] = number(311, 422, 84, 32)
-        # Single glyphs (notably zero) can be scored low. Require both
-        # independent displays to agree, including when their value is 0.
         owned = number(460, 765, 63, 20, 0.25)
         if hud is None:
             result["stones"] = owned if number(447, 50, 78, 16, 0.25) == owned else None
@@ -177,7 +170,6 @@ def header(image, home=False, *, hud=None):
             paid = number(460, 785, 63, 22, 0.25 if owned == 0 else 0.65)
             if paid is not None and paid <= owned:
                 result["paidStones"] = paid
-        # Extra numbers are optional. Never infer a missing reading from a maximum.
         cuts = {}
         if hud is None:
             cuts["bag", "bagLimit"] = image[70:89, 38:130]
@@ -232,7 +224,6 @@ def sp_data(im, *, live=False):
             if row["id"] == "unknown" and name and len(name) <= 33:
                 row["name"] = name
                 if clean(name).upper() == SKILL_NAMES["wcombo"]:
-                    # Two independently sized reads must agree on the complete SP name.
                     enlarged = cv.resize(
                         im[y - 6 : y + 25, 130:402], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC
                     )
@@ -287,11 +278,6 @@ def markers(im):
 
 
 def split_card(above, below):
-    """Try an obscured row only when adjacent screens agree on its position.
-
-    The bottom nav fades the title in one image. The next image still shows
-    the portrait and its row controls. Never fabricate the missing pixels.
-    """
     first, prev_y = above
     second, next_y = below
     title_y, portrait_y = prev_y + 132, next_y - 132
@@ -310,8 +296,6 @@ def split_card(above, below):
     ink = np.flatnonzero((line > 127).sum(0) > 1)
     if len(ink) < 18 or ink[0] > 11 or ink[-1] >= 151:
         return
-    # Normalize each line of the fading text separately. Require a complete
-    # name and rarity, plus agreement from multiple crops of the same title.
     parts = []
     for start, end in ((-1, 12), (0, 12), (-1, 13), (0, 13), (-2, 13)):
         buf = first[title_y + start : title_y + end, 134 : 134 + ink[-1] + 19]

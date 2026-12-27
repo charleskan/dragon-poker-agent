@@ -1,4 +1,3 @@
-"""Worker-only VMOS backup operations for the pinned master phone."""
 from hashlib import sha256
 import json
 import os
@@ -14,13 +13,11 @@ def _text(value):
 
 
 def valid_version(name, code):
-    """Only expose a numeric game release label and a positive Android version code."""
     return (isinstance(name, str) and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", name) is not None
             and type(code) is int and 0 < code <= 2_147_483_647)
 
 
 def game_version(client, pad):
-    """Read a completed DP install from exactly the requested phone, never another row."""
     from drapo.device import PACKAGE
 
     result = MasterProvider(client)._post("listInstalledApp", {"padCodes": [_text(pad)]})
@@ -39,7 +36,6 @@ def game_version(client, pad):
 
 
 def source_fingerprint(row):
-    """A renewal changes the rental key but not the identity of the master."""
     require(isinstance(row, dict))
     parts = [row.get(k) for k in ("userId", "padCode", "equipmentId")]
     require(all(type(part) in (int, str) and part for part in parts))
@@ -83,7 +79,6 @@ class MasterProvider:
         return pad
 
     def calculate(self, pad, stop) -> int:
-        """Return the estimate in bytes. A failed calculation never buys storage."""
         require(not stop.is_set())
         body = {"padCode": _text(pad)}
         task = self._post("backupCalculate", body)
@@ -110,7 +105,6 @@ class MasterProvider:
         return ids
 
     def verify(self, pad, name, batch, stop) -> str:
-        """Require the exact source and backup ID in both the completed batch and inventory."""
         _text(pad)
         _text(name)
         _text(batch)
@@ -138,7 +132,6 @@ class MasterProvider:
         raise InventoryError("VMOS backup verification timed out")
 
     def delete(self, backup_id):
-        # VMOS signs and accepts a bare JSON array, even for a single backup.
         result = self._post("deleteUploadFiles", [_text(backup_id)])
         require(isinstance(result, dict) and type(result.get("deletedCount")) is int
                 and result["deletedCount"] == 1 and result.get("failed") == [])

@@ -1,4 +1,3 @@
-"""Offline event discovery with real label matching and no device or vision service."""
 from datetime import datetime, timedelta
 from threading import Event
 from unittest.mock import Mock, patch

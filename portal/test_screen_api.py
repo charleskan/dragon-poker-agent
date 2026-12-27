@@ -1,4 +1,3 @@
-"""Unknown-screen inspection through both authenticated web adapters."""
 from datetime import timedelta
 from uuid import uuid4
 

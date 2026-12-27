@@ -1,4 +1,3 @@
-"""Run from the extracted archive. No imports from the user workspace."""
 import argparse
 import hashlib
 import json

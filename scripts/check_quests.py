@@ -1,4 +1,3 @@
-"""Offline JP menu and battle regressions using this handset's private data."""
 import argparse
 from itertools import product
 from pathlib import Path
@@ -35,7 +34,6 @@ def regression(*,vision=False):
         item=route.match(f)
         assert route.cost_ok(item,f,(100,42))
         assert not route.cost_ok(item,f,(route.quest.stp-1,42))
-        # A cost cannot be inferred from whiteness or 'STP' alone.
         y=315+115*route.quest.row
         f.image[y:y+19,355:381]=255
         assert not route.cost_ok(item,f,(100,42))
@@ -77,7 +75,6 @@ def regression(*,vision=False):
     assert name=='teammates' and 760<btn['x']<820
     single=frame(Path('private/samples/party-next.png'))
     assert 500<easy.match(single)[1]['x']<550
-    # Overlay a copy of the button on the opposite side.
     party.image[1065:1130,28:248]=party.image[1065:1130,287:507]
     assert not easy.match(party)
     for name,want in [('normal_clear','clear'),('event_clear','clear'),
@@ -88,8 +85,6 @@ def regression(*,vision=False):
         assert not easy.match(sample)
     print('Clear, defeat, revival prompt and both party screen layouts OK')
 
-    # Replay the event win on safe, recorded samples. The final menu and its
-    # return position are simulated here, independent of the actual live run.
     runs=Runs(2,require_home=True,steps=easy.steps)
     def commit(source,expected):
         hit=easy.match(frame(source))

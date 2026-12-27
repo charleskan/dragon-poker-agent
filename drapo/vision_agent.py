@@ -1,4 +1,3 @@
-"""Worker vision-agent interface. Providers cannot receive a phone or execute an action."""
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -14,7 +13,6 @@ def completion_tool(phase):
 
 @dataclass(frozen=True)
 class RecoveryDecision(Decision):
-    """One navigation choice with optional catalogue reports. Coordinates are normalized to the whole frame."""
     points: tuple[int, ...] = ()
     ms: int = 0
     event: dict | None = None
@@ -23,11 +21,10 @@ class RecoveryDecision(Decision):
     target: str = ""
     state: str = ""
     intent: str = ""
-    events: tuple[dict, ...] = ()  # Multi-call replies only. Single reports use event.
+    events: tuple[dict, ...] = ()
     win_box: tuple = ()
 
     def gesture(self):
-        """Translate tool arguments to the same viewport as a Jev gesture."""
         if self.choice == "back":
             return dict(op="back")
         x, y, *end = self.points
@@ -39,7 +36,6 @@ class RecoveryDecision(Decision):
 
 
 class VisionError(JevError):
-    """Safe failure category and whether the model request left the worker."""
     def __init__(self, reason, *, called, diagnostics=None):
         super().__init__("Vision fallback unavailable")
         self.reason = reason
@@ -52,24 +48,19 @@ class VisionAgent(Protocol):
     model: str
 
     def configured(self) -> bool:
-        """Local preflight only."""
         ...
 
     def decide(self, image, actions, *, phase: str = "unknown") -> Decision:
-        """Return one proposal from a masked screen. Empty actions permit only wait or stop."""
         ...
 
     def recover(self, history, *, goal, last_action, hint, phase, timeout) -> RecoveryDecision:
-        """Choose the next device tool while the agent owns navigation."""
         ...
 
     def classify(self, crops, pages: dict[str, str]) -> str:
-        """Return a page label from the supplied vocabulary, never a gesture."""
         ...
 
 
 def get_agent() -> VisionAgent:
-    """The only provider selection point. Load the worker adapter on first use."""
     from .openrouter_agent import OpenRouterAgent
     return OpenRouterAgent()
 
@@ -87,7 +78,6 @@ def recover(history, **context) -> RecoveryDecision:
 
 
 def check():
-    """Worker smoke test with a fixed synthetic frame and no permitted gesture."""
     import cv2 as cv
     import numpy as np
 
@@ -101,7 +91,6 @@ def check():
 
 
 def check_menu():
-    """No account, phone or UI action. Exercise the separate menu enum schema."""
     import cv2 as cv
     import numpy as np
 

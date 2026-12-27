@@ -1,10 +1,6 @@
-"""Commit-time invalidations for web processes listening to worker writes."""
-
 from django.db import migrations
 
 
-# Keep the protocol tiny. Multiple changes with the same payload in one
-# transaction produce a single notification. No job data leaves the table.
 FUNCTION = """
 CREATE FUNCTION drapo_notice_v1() RETURNS trigger
 LANGUAGE plpgsql AS $$

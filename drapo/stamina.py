@@ -1,4 +1,3 @@
-"""Read just the STP strip at the top of Sora's local stage picker."""
 from collections import Counter
 from pathlib import Path
 import json
@@ -33,7 +32,6 @@ def strip(image):
 
 
 def parse(rows):
-    """Reject joined digits like '2938'. Require agreement across independent crops."""
     totals,amounts=Counter(),Counter()
     seen=set()
     for row in rows:
@@ -57,8 +55,6 @@ def parse(rows):
 
 
 def read_strip(part, reader):
-    # Multiple contrast treatments of the complete fraction and the current
-    # balance alone, in one local Vision request. No battle images or network.
     low=part.min(axis=2)
     views=[cv.cvtColor(part,cv.COLOR_BGR2GRAY),low,low.clip(64,220),part[:,:,0],part[:,:,1]]
     views+=[np.pad(v[:,:52],((0,0),(24,38))) for v in views]
@@ -72,13 +68,10 @@ def read_strip(part, reader):
 
 
 def recognize(image, reader=READER):
-    # Decoder chroma speckling can join two glyphs. A second, chroma-smoothed
-    # rendition preserves geometry and must pass the same independent checks.
     result=read_strip(strip(image),reader)
     if result is not None:
         return result
     if image.shape[:2]!=(1200,540):
         image=cv.resize(image,(540,1200),interpolation=cv.INTER_AREA)
-    # Keep JPEG block alignment with the original 540-wide reference.
     encoded=cv.imencode('.jpg',image[64:96,272:416],[cv.IMWRITE_JPEG_QUALITY,93])[1]
     return read_strip(cv.imdecode(encoded,cv.IMREAD_COLOR)[9:24,8:122],reader)

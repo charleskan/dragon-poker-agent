@@ -1,5 +1,3 @@
-"""Typed OpenRouter decisions and passive, chronologically ordered observations."""
-
 import base64
 from dataclasses import dataclass
 import math
@@ -18,7 +16,6 @@ MODEL = "typesafe/jev-1.16"
 
 
 class JevError(RuntimeError):
-    """Safe to report without exposing a frame, request credentials or response text."""
     reason = "invalid"
     diagnostics = None
 
@@ -28,7 +25,6 @@ class JevUnavailable(JevError):
 
 
 class JevTimeout(JevError):
-    """The request timed out before a classification was available."""
     reason = "model_timeout"
 
 
@@ -57,8 +53,6 @@ def _image_url(image):
     if (not isinstance(image, np.ndarray) or image.dtype != np.uint8
             or image.ndim != 3 or image.shape[2] != 3 or not image.size):
         raise JevError("Expected a BGR game frame")
-    # Jev accepts 280..1568 pixels per side. No crop or padding, so the box
-    # fractions still refer to the entire original screen.
     height, width = image.shape[:2]
     scale = min(1568 / max(width, height), max(1, 280 / min(width, height)))
     if scale != 1:
@@ -79,7 +73,6 @@ def _unit(number):
 
 
 def _parse(payload, criteria, targets, elapsed_ms, *, passive=False):
-    # OpenRouter may echo its dated canonical slug for a pinned model.
     if not re.fullmatch(re.escape(MODEL) + r"(?:-[0-9]{8})?", payload["model"]):
         raise JevError("Unexpected Jev model")
     answers = payload["answers"]
@@ -90,14 +83,10 @@ def _parse(payload, criteria, targets, elapsed_ms, *, passive=False):
         raise ValueError
     winner = choice["choice"]
     probs = {key: _unit(value) for key, value in choice["probabilities"].items()}
-    # Jev reports rounded probabilities separately from distribution confidence.
-    # A tie cannot authorize an action, even if the reported confidence is high.
     if (winner not in criteria or probs.keys() != criteria.keys()
             or any(score >= probs[winner] for key, score in probs.items() if key != winner)
             or abs(sum(probs.values()) - 1) > .005 * len(probs) + 1e-9):
         raise ValueError
-    # The parallel questions do not condition on each other's answers. A real
-    # "between turns" observation must never validate a hallucinated card box.
     valid, box = 0., None
     if not passive and winner not in ("wait", "stop"):
         gate = answers["valid_" + winner]
@@ -117,10 +106,8 @@ def _parse(payload, criteria, targets, elapsed_ms, *, passive=False):
     tokens, cost = usage["input_tokens"], usage.get("cost")
     if type(tokens) is not int or tokens < 0:
         raise ValueError
-    # Cost may be omitted. Keep it unknown instead of reporting free usage.
     if "cost" in usage and (type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0):
         raise ValueError
-    # A box is returned even for absent targets. The engine must gate on valid.
     return Decision(winner, _unit(choice["confidence"]), valid, box, elapsed_ms, tokens, cost, probs[winner])
 
 
@@ -138,7 +125,6 @@ def _http_error(response):
 
 
 class JevClient:
-    """Per-run HTTPS session. The caller owns cancellation and action policy."""
 
     def __init__(self, api_key: str, timeout=4.0):
         if (not isinstance(api_key, str) or not api_key or not api_key.isascii()
@@ -162,7 +148,6 @@ class JevClient:
 
     def observe(self, current: np.ndarray, *, previous: np.ndarray | None = None,
                 instructions: str, criteria: dict[str, str]) -> Decision:
-        """One choice only. Unlike decide(), this cannot request gesture evidence."""
         return self._request(current, instructions, criteria, {}, {}, passive=True, previous=previous)
 
     def _request(self, image, instructions, criteria, valid, target, *, passive=False, previous=None):

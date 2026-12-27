@@ -1,4 +1,3 @@
-"""Exercise the real HTTP adapter against deterministic offline responses and screenshots."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout

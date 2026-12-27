@@ -1,4 +1,3 @@
-"""Exercise loopback protections without listening on a port or contacting Google."""
 from contextlib import ExitStack
 from io import BytesIO
 import unittest
@@ -155,7 +154,7 @@ class Loopback(unittest.TestCase):
             (host+"\r\nContent-Length: +0", "GET", "/api/events"),
             (host+"\r\nContent-Length: 1", "GET", "/api/events"),
             (host+"\r\nContent-Length: 0\r\nContent-Length: 0", "GET", "/api/events"),
-            (valid_post+"\r\nContent-Length: 2", "POST", "/api/login"),  # truncated
+            (valid_post+"\r\nContent-Length: 2", "POST", "/api/login"),
             (host, "GET", "/metadata"), (host, "DELETE", "/api/login"), (host, "GET", "/mcp"),
         ]:
             self.assertNotIn(b"200 OK", self.call(headers, method, path))

@@ -1,4 +1,3 @@
-"""Assemble the owner's single-file Cloud Shell upload, with no credentials or state."""
 from pathlib import Path
 import os
 import sys

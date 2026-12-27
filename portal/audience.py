@@ -1,4 +1,3 @@
-"""Player projections. Transport and provider diagnostics stay on the operator side."""
 import re
 
 from django.conf import settings
@@ -8,9 +7,6 @@ def player(request):
     return settings.CLOUD and not (request.user.is_authenticated and request.user.is_superuser)
 
 
-# Log messages or errors from provisioning and the worker may refer to service
-# accounts, provider inventory, a specific device or an invoice. Do not forward
-# operational details, even when replaying jobs saved by the previous release.
 _OPERATIONS = re.compile(
     r"VMOS|Clous?d|Google|控制台|雲端|雲手機|手機|子機|母機|"
     r"專屬裝置|裝置|V08|ADB|SSH|Worker|伺服器|供應商|開機|關機|電源|引繼機|自管|日租|"
@@ -40,8 +36,6 @@ def _public_text(text, scan):
         return ""
     if not _OPERATIONS.search(text):
         return text
-    # Older workers combined player results and private diagnostics in one line.
-    # Rebuild only known facts, never echo the rest of a diagnostic sentence.
     if scan:
         count = re.search(r"([0-9]{1,4})\s*個活動", text)
         levels = re.search(r"(?:核對到|確認到|[、，,])\s*([0-9]{1,4})\s*個難度", text)
@@ -69,7 +63,6 @@ def player_error(request, message):
 
 
 def player_job(data):
-    # Explicitly select only UI state, never commands, diagnostics or encrypted payloads.
     reply = {k: data[k] for k in (
         "id", "count", "sp", "deckGroup", "spGroup", "started", "done", "sent", "verified", "seconds", "victories",
         "job", "action", "active", "result", "stopping", "updated", "transferStep",

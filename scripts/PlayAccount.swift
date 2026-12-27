@@ -1,5 +1,3 @@
-// Native setup. Never accept passwords via argv or send them back to a browser.
-// Loaded by the same local Python interpreter in the setup and web processes.
 import AppKit
 import Foundation
 import LocalAuthentication
@@ -27,7 +25,6 @@ private struct Vault {
         var query = selector
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[(secret ? kSecReturnData : kSecReturnAttributes) as String] = true
-        // A job may run unattended. Never let a hidden keychain prompt block a lease.
         let auth = LAContext()
         auth.interactionNotAllowed = true
         query[kSecUseAuthenticationContext as String] = auth
@@ -167,7 +164,6 @@ public func configure() -> Int32 {
 }
 
 #if PLAY_VAULT_TEST
-// A throwaway service ID cannot touch the user's configured profile.
 @_cdecl("drapo_ephemeral_keychain_test")
 public func roundTrip() -> Int32 {
     let test = Vault(serviceName: "local.drapo.test." + UUID().uuidString)

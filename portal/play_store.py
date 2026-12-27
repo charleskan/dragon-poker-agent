@@ -1,9 +1,3 @@
-"""A bounded Play Store setup on a fresh Drapo handset.
-
-Only fixed UI operations are possible. Never return node text, observations,
-credentials, provider errors or login screens to job status or to a model.
-"""
-
 from dataclasses import dataclass, replace
 import re
 import time
@@ -204,7 +198,6 @@ class Screen:
 
     @classmethod
     def parse(cls, data):
-        # Clousd always attaches an image to /observe. Do not decode or store it.
         if not isinstance(data, dict):
             return None
         data.pop("image", None)
@@ -250,8 +243,6 @@ class Screen:
             private = raw.get("password") is True
             labels = tuple(s for s in (normal(raw.get("text")), normal(raw.get("desc"))) if s)
             if private:
-                # Never retain or compare a typed password. Only a literal field
-                # prompt, or the fact that the field is populated, is relevant.
                 labels = tuple(s if s in PASSWORD else "•" for s in labels)
             nodes.append(
                 Node(
@@ -274,12 +265,10 @@ class Screen:
         return any(term in s for n in self.nodes for s in n.labels for term in words)
 
     def only_account(self, email):
-        # A chooser or multiple identities cannot prove the selected account.
         shown = {s for n in self.nodes for s in n.labels if "@" in s}
         return shown == {normal(email)}
 
     def button(self, words):
-        """Resolve a unique actionable label, including a label inside a button."""
         matches = set()
         for n in self.nodes:
             if not n.enabled or not n.has(words):
@@ -308,8 +297,6 @@ class Screen:
         return next(iter(matches)) if len(matches) == 1 else None
 
     def install_button(self):
-        # The app header and its free button must form one compact group at
-        # the top of the details page. Ignore recommendations further down.
         point = self.button(INSTALL)
         if not point or point[1] > 0.50 * self.height:
             return None
@@ -342,7 +329,6 @@ def tap(screen, name, words):
 
 
 def decide(screen, done, login=None):
-    """Classify a single UI tree. The result cannot contain a credential or page text."""
     if not screen:
         return WAIT
     if screen.contains(VERIFY):
@@ -415,7 +401,6 @@ def decide(screen, done, login=None):
 
 
 class Installer:
-    """Single-job driver. No repeated submissions on ambiguity or auth failure."""
 
     def __init__(self, phone, *, pause, check, report, resume, credentials, now=time.monotonic):
         self.phone = phone
@@ -465,7 +450,6 @@ class Installer:
 
     @sensitive_variables()
     def dispatch(self, screen, step):
-        # No value is interpolated into a URL, a shell command or an event.
         self.guard()
         self.done.add(step.name)
         if step.name in ("email", "password"):
@@ -485,8 +469,6 @@ class Installer:
             raise Unrecognized("商店操作沒有收到確認，已停止，沒有重送。")
 
     def assistance(self, reason, *, from_gms=False):
-        # The administrator owns all input until explicit resumption, or until
-        # verification returns to the Play Store by itself. Never read an OTP.
         if self.login and self.login.password:
             self.login = None
         self.resume.clear()
@@ -501,11 +483,8 @@ class Installer:
                 return
 
     def open_game(self):
-        """After installation, only check foreground. Never type or reopen Play."""
         self.login = None
         self.status("open")
-        # A verification callback may have just checked the foreground and
-        # package list. Repay a request interval before another /action.
         self.pause(0.65)
         already_open = self.front(PACKAGE)
         self.pause(1.25)
@@ -530,7 +509,6 @@ class Installer:
                     end = self.now() + 24
 
     def wait_for_install(self):
-        """Allow slow downloads. After a tap, never send another store action."""
         self.login = None
         deadline = self.now() + 105
         inspect_at = self.now() + 12
@@ -547,8 +525,6 @@ class Installer:
                     deadline = self.now() + 105
                     inspect_at = self.now() + 12
             elif self.now() >= inspect_at:
-                # Only look for a store prompt. Do not inspect screens while
-                # the admin is in control, or after the app starts.
                 screen = self.observe()
                 step = decide(screen, self.done)
                 if step.name in ATTENTION:
@@ -567,7 +543,6 @@ class Installer:
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as error:
             if isinstance(error, Unrecognized):
                 raise
-            # Never expose provider HTTP bodies or credentials to Django or logs.
             raise Unrecognized("商店連線未能核對，已停止操作。請重試同一部手機。") from None
         finally:
             self.login = None
@@ -620,7 +595,6 @@ class Installer:
                     and step.name == "wait"
                     and not screen.has(TITLE)
                 ):
-                    # Google often loses the deep link after sign-in.
                     self.done.add("return")
                     self.store()
                     last_progress = self.now()
@@ -648,7 +622,6 @@ class Installer:
                 last = (marker, screen.seq, observed)
                 self.pause(0.85)
                 continue
-            # Use the newer observation's sequence. Never resend a text command.
             self.status("install" if step.name == "install" else "login")
             self.dispatch(screen, step)
             del screen

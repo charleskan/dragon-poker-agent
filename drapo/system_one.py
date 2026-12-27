@@ -1,9 +1,3 @@
-"""Offline comparison benchmark, unused by the game runtime.
-
-The model cannot request an action or supply any coordinates. An observation is
-collected by vision; a handler still must check identity, context and fresh pixels.
-"""
-
 from dataclasses import dataclass
 from math import isfinite
 from time import monotonic
@@ -23,8 +17,6 @@ CATEGORIES = {
     "recovery": "Blocked, unrecognized or unexpected dialog",
 }
 
-# Phrases describe what was observed. Never include raw OCR, screenshots,
-# names, filesystem paths, device information, credentials or game codes.
 OBSERVATIONS = {
     "login": {
         "start": "Game title. Tap Screen to sign in.",
@@ -128,7 +120,6 @@ def parse(payload, labels):
 
 
 class Engine:
-    """One isolated local endpoint, explicitly owned by the web process."""
 
     def __init__(self, port):
         self.endpoint = f"http://127.0.0.1:{int(port)}/v1/systemone"
@@ -160,7 +151,6 @@ class Engine:
         return Decision(choice, confidence, "systemone", round((monotonic() - start) * 1000, 2))
 
     def observe(self, cue, facts):
-        """Reclassify a stable menu transition with actual timing. Never cache per-user input."""
         if monotonic() < self.backoff or not self.lock.acquire(timeout=0.4):
             return None
         try:
@@ -205,7 +195,6 @@ class Engine:
             self.lock.release()
 
     def warm(self):
-        # Charge cold loading to local startup, before any paid phone lease.
         for cue in ("hand", *SIGNALS):
             for pattern in ("change", "repeat"):
                 if self.decide(cue, pattern=pattern, warm=True) is None:

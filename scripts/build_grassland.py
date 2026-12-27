@@ -1,4 +1,3 @@
-"""Calibrate a bounded normal-dungeon route from this phone's private captures."""
 import argparse
 from pathlib import Path
 import tempfile
@@ -9,14 +8,11 @@ from drapo.device import Frame, PACKAGE
 from drapo.route import teach, Route
 
 
-# Annotations are in the 360-wide preview. They define crops, never taps.
-# A generic OK is usable only with both stage names and the deck selector.
 LABELS={
     'start':('title-live',[(100,579,175,31),(33,371,288,62)]),
     'startup_retry':('startup-retry',[(131,335,96,17),(143,430,69,31)]),
     'startup_timeout':('startup-timeout',[(128,335,100,17),(143,430,69,31),
                                          (70,374,138,17)]),
-    # Event ribbons move across the top of the three menu buttons.
     'dungeon':('home-normal',[(130,614,95,29),(10,614,98,29),(247,614,96,29),
                               (32,22,36,15)]),
     'everyone':('everyone-static',[(53,365,236,28),(75,184,204,29)]),

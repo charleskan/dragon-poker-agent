@@ -1,4 +1,3 @@
-"""VMOSCloud worker. One durable order and restore intent per explicit reservation."""
 import asyncio
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
@@ -80,7 +79,6 @@ class Client(Inventory):
         return self._request("getOrderByCustomOrderNo", "GET", "customOrderNo=" + order)
 
     def _verified_backup(self, lease=None):
-        """Resolve the authoritative ID on every quote and clone, without a fallback."""
         if self._use_active_image:
             from .master import active_image
             image = active_image()
@@ -116,7 +114,6 @@ class Client(Inventory):
         try:
             offer = self.offer()
         except (InventoryError, KeyError, TypeError, ValueError):
-            # Lost backup permission or a changed quote must never strand an imported role.
             offer = None
         return dict(devices=devices, offer=offer)
 
@@ -149,7 +146,6 @@ class Client(Inventory):
 
 
 def check_worker():
-    """Owner-invoked release check. No dispatch/claim, orders, restores, shell or phone connections."""
     from pathlib import Path
     import shutil
     from scripts.vmos_clipboard import DIGEST
@@ -181,10 +177,6 @@ class Rental:
         return self.t.handover["vmos"]
 
     def update(self, *, record=False, device=None, event=None, **changes):
-        """Lock tenant before job, recheck authority and commit before every irreversible operation.
-
-        Recording a response after cancellation cannot trigger another remote operation.
-        """
         from .imports import occupied
 
         with transaction.atomic():
@@ -364,7 +356,6 @@ class Rental:
         self.update()
         pinned = getattr(self.runner, "same_slot", None)
         if pinned:
-            # Both phases of an explicit same-phone retry are strictly no-spend.
             require(self.t.pool and self.t.device and self.lease.get("assigned") == self.t.device
                     and self.lease.get("order") == "dp" + pinned.replace("-", "")
                     and self.lease.get("restored") and self.lease.get("submitted")
@@ -397,7 +388,6 @@ class Rental:
 
 @contextmanager
 def handset(rental):
-    """Retry only opening the transport. Never re-enter a yielded game session."""
     from scripts.vmos_android import connect
     runner = rental.runner
     with ExitStack() as stack:
@@ -438,7 +428,6 @@ class VMOS:
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
     def prepare_image(self, rental):
-        """Return a verification target only for a restore, never for routine reuse."""
         from . import master, pool
         from .vmos_update import installed_version
 
@@ -447,13 +436,11 @@ class VMOS:
                 return None
         image = master.active_image()
         if "version_code" not in image:
-            return None  # Unversioned bootstrap and signed pre-OTA images.
+            return None
         target = image["game_version"], image["version_code"]
         if rental.just_restored or not rental.lease.get("verified"):
             return target
 
-        # Only a known older lease reaches this point. A manual Android update
-        # may have superseded the receipt. Close ADB before any restore.
         with handset(rental) as phone:
             try:
                 actual = installed_version(phone)
@@ -484,14 +471,12 @@ class VMOS:
             c = Client.worker()
             if self.t.pool:
                 from . import pool_secret
-                # Check a usable grant before taking any action on the rental.
                 pool_secret.read(self.t).clear()
             rental = Rental(self.t, runner, c)
             rental.prepare()
             try:
                 target = self.prepare_image(rental)
             except pool.RecoveryRequired as exc:
-                # No game input or restore occurred and any read-only ADB probe closed cleanly.
                 runner.set_device("leased")
                 runner.pool_closed = True
                 runner.update(exc.message, phase="off")
@@ -508,7 +493,6 @@ class VMOS:
             args.manage = args.network_check = False
             args.vmos_until = time.monotonic() + remaining
             runner.set_device("connecting")
-            # Only a confirmed first restore may need the V08 display override.
             with handset(rental) as phone:
                 try:
                     if target:
@@ -520,8 +504,6 @@ class VMOS:
             runner.pool_closed = True
             runner.update("已關閉 VMOS ADB，不會續租。", phase="off")
             if isinstance(result, UpdateRequired) and rental.lease.get("verified"):
-                # The account was verified before this visit. The update gate
-                # prevents another admission until a newer image is published.
                 raise SetupError(str(result))
             if isinstance(result, Unrecognized):
                 raise result
@@ -567,8 +549,6 @@ class VMOS:
             if not inspect:
                 from .vmos_update import check_prompt
                 check_prompt(phone, rental)
-                # Bound a leg by the remaining lease. The normal stream limit
-                # ends only after an acknowledged results -> menu transition.
                 budget = int(args.vmos_until - time.monotonic()) - 200
                 per_round = 480 if args.quest_entry.event else 360
                 if budget < per_round:
@@ -581,6 +561,5 @@ class VMOS:
             inspect.rental = rental
             return asyncio.run(inspect(phone, args, stop))
 
-        # session() has already brought the game to the foreground.
         args.launch = False
         return asyncio.run(run_live(phone, args, stop))

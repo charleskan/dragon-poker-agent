@@ -1,4 +1,3 @@
-"""Offline worker cycles with separate characters and real database merges."""
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event

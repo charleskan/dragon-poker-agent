@@ -1,4 +1,3 @@
-"""Exercise the streamed VMOS route with synthetic frames and no external services."""
 import asyncio
 from threading import Event
 from types import SimpleNamespace
@@ -303,8 +302,6 @@ class BattleObservationTests(OfflineStream, SimpleTestCase):
             self.assertGreater(row["battle_ms"], row["local_observe_ms"])
 
     async def test_animated_wait_rechecks_only_when_new_control_settles(self):
-        # The agent asks for a long wait. Motion alone should never cancel
-        # this request, but a settled new screen should wake it immediately.
         original = self.get
         self.memory.wait_for.return_value = None
         settled = []

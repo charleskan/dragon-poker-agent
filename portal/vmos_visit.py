@@ -1,4 +1,3 @@
-"""VMOS handoff and resume with bounded, verified UI operations."""
 import asyncio
 from base64 import b64encode
 from datetime import datetime, timezone
@@ -42,7 +41,6 @@ def _blocked(image):
 
 
 class StaleTap(Unrecognized):
-    """The current frame expired before the tap was sent."""
 
     def __init__(self, age, limit):
         self.elapsed_ms = round(age * 1000)
@@ -86,7 +84,6 @@ class VmosVisit(CloudVisit):
                 raise Unrecognized("活動已結束，沒有點擊。")
 
         fresh()
-        # V08.act checks device and foreground under its lock before calling fresh again.
         reply = self.phone.act(action, frame=frame, before_input=fresh)
         seq = reply.get("seq") if isinstance(reply, dict) else None
         if type(seq) is not int or seq != frame.seq + 1:
@@ -118,7 +115,6 @@ class VmosVisit(CloudVisit):
         self.sequence = None
 
     def login_state(self, frame, unknown, deadline, *, before_transfer=False):
-        """Only the pre-transfer title needs to settle before model inspection."""
         im = frame.image
         if before_transfer:
             if rectangles(im):
@@ -174,7 +170,6 @@ class VmosVisit(CloudVisit):
         self.update("已核對下載提示，正在等候遊戲資料。", phase="download")
 
     def login_tap(self, frame, page, *, sent=(), transfer_check=None):
-        """Record only a bounded action and outcome, including denied or unacknowledged inputs."""
         outcome = "rejected"
         try:
             self.check()
@@ -199,7 +194,6 @@ class VmosVisit(CloudVisit):
                 self._outcome("transfer" if transfer_check else page.kind, outcome, page.source)
 
     def advance(self, first=None):
-        """Deduplicate local prompts by kind and model observations by their masked image."""
         sent = set()
         deadline = self.navigation_deadline
         session = self.menu_session
@@ -207,8 +201,6 @@ class VmosVisit(CloudVisit):
         previous = None
         while time.monotonic() < deadline:
             frame, first = first if first is not None else self.capture(), None
-            # The lobby can be visible behind a dialog. Once control passes to the
-            # agent, let it finish before the caller verifies the destination.
             if session.review_source != "model":
                 if seen(frame.image, "home") and not _blocked(frame.image):
                     return frame
@@ -224,7 +216,6 @@ class VmosVisit(CloudVisit):
                 log.known()
             if kind == "home":
                 return frame
-            # A model target already passed the post-response fresh-frame check.
             if not page.source and not (previous and page.matches(previous)):
                 previous = page
                 self.pause(.6)
@@ -240,11 +231,6 @@ class VmosVisit(CloudVisit):
         raise Unrecognized("VMOS 遊戲載入已達等候上限。")
 
     def confirm_tag(self, tag):
-        """A first registration can require the assigned player to transcribe the actual HUD.
-
-        This is never called for replacements or for any subsequent operation.
-        The strip is removed when the worker consumes the response or loses its lease.
-        """
         self.rental.update()
         runner = self.runner
         until = min(time.monotonic() + 180, self.args.vmos_until)
@@ -283,7 +269,6 @@ class VmosVisit(CloudVisit):
             if _blocked(f.image):
                 raise Unrecognized("遊戲首頁仍有其他前景，未完成綁定。")
             if not seen(f.image, "home"):
-                # A changed lobby layout can still be verified independently of the agent.
                 result = read_menu(f.image, goal="Verify the unobstructed home lobby.",
                                    options={"home": _LOBBY}, screen_log=getattr(self.runner, "screen_log", None))
                 if result.choice != "home":
@@ -294,7 +279,6 @@ class VmosVisit(CloudVisit):
         return tag, first, second
 
     def check_first_name(self, tag, first, second):
-        """Read only the name strip. OCR failure still needs explicit owner verification."""
         expected = clean(self.character)
         try:
             if expected and all(clean(read_rows([name_strip(f.image)])[0]) == expected for f in (first, second)):
@@ -339,8 +323,6 @@ class VmosVisit(CloudVisit):
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
         tag, first, second = self.home_pair()
         if self.identity is None:
-            # An alias labels the account only. Trust the HUD after the game
-            # confirmed this owner's transfer, then pin it across both pairs.
             tenant = self.rental.t
             if tenant.character:
                 self.check_first_name(tag, first, second)
@@ -378,7 +360,6 @@ class VmosVisit(CloudVisit):
             raise NavigationIncomplete("選單畫面已改變，沒有操作。")
 
     def menu(self, frame, *, goal, options, phase="sync", rows=None, event=None):
-        """A recovered action only requests another observation from the same caller."""
         self._check_menu(frame)
         log = getattr(getattr(self, "runner", None), "screen_log", None)
         session = self.menu_session
@@ -481,16 +462,13 @@ class VmosVisit(CloudVisit):
         return prior if isinstance(prior, dict) and prior.get("build") == self.memory.version else {}
 
     def checkpoint_scan(self):
-        """Commit before requesting another frame, even if this worker never finishes."""
         runner = self.runner
         with transaction.atomic():
-            # Match the tenant-before-job lock order in jobs.persist.
             tenant = Tenant.objects.select_for_update().only("handover").get(pk=runner.tenant.pk)
             if tenant.removing or not Job.objects.select_for_update().filter(
                 pk=runner.job_id, tenant=tenant, execution=runner.execution, active=True, action="events"
             ).exists():
                 raise Unrecognized("活動掃描工作已失效。")
-            # The running device lease depends on the tenant revision until job completion.
             tenant.activities = self.activities
             tenant.save(update_fields=["activities"])
         runner.tenant.activities = self.activities

@@ -1,4 +1,3 @@
-"""Cloud admin removal of dedicated roles, using only synthetic provider inventories."""
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings

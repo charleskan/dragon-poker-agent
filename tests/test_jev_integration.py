@@ -1,4 +1,3 @@
-"""A full 720 x 1600 round with only HTTP and the ADB command boundary simulated."""
 import base64
 import json
 import os
@@ -72,7 +71,7 @@ class JevIntegration(TestCase):
             jpeg = base64.b64decode(body["state"][1]["image_url"]["url"].split(",")[1])
             screen = cv.imdecode(np.frombuffer(jpeg, np.uint8), cv.IMREAD_COLOR)
             self.assertEqual(screen.shape, (1568, 706, 3))
-            self.assertLess(screen[65, 80].max(), 5)  # Character tag stays local.
+            self.assertLess(screen[65, 80].max(), 5)
             questions = body["questions"]
             choices = set(questions["choice"]["criteria"])
             self.assertIn(winner, choices)

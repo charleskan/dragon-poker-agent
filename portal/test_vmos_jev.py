@@ -1,5 +1,3 @@
-"""Offline regression tests for one-round grassland jobs using the shared V08 stream."""
-
 from dataclasses import replace
 from threading import Event
 from time import time

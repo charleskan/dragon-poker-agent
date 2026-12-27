@@ -1,10 +1,8 @@
-"""Cloud Run entry point, strictly separate web and worker credentials."""
 import os
 import sys
 
 
 def initialize():
-    """A direct PostgreSQL session serializes cold starts, including first migration."""
     from django.contrib.auth import get_user_model
     from django.core.management import call_command
     from django.db import connection, transaction
@@ -24,12 +22,10 @@ def initialize():
             elif not users.filter(is_active=True, is_superuser=True).exists():
                 raise RuntimeError("No active admin")
     finally:
-        # Also releases the session advisory lock following a failed migration.
         connection.close()
 
 
 def _check_jev():
-    """Check the worker's model access using only a generated loading screen."""
     from contextlib import closing
 
     import cv2 as cv
@@ -48,7 +44,6 @@ def _check_jev():
 
 
 def _backfill_lookups():
-    """Index existing grants under the same lock used for saving or revoking them."""
     from django.conf import settings
     from django.db import transaction
     from . import dispatch, lookup, pool_secret
@@ -58,7 +53,6 @@ def _backfill_lookups():
         raise RuntimeError("Expected a worker")
     updated = 0
     try:
-        # Validate configuration even on an empty database or a repeat run.
         lookup.for_digest("0" * 64)
         with transaction.atomic():
             dispatch.lock()
@@ -81,7 +75,6 @@ def _backfill_lookups():
             if missing.exists():
                 raise RuntimeError("Incomplete lookup index")
     except Exception:
-        # A database uniqueness error can include a tag in its message.
         raise RuntimeError("Lookup backfill failed") from None
     print(f"Lookup backfill OK updated={updated} remaining=0", flush=True)
 
@@ -141,7 +134,6 @@ def main():
 
     from .api import serve
     initialize()
-    # No readiness socket exists until the schema and first account are ready.
     serve("0.0.0.0", int(os.environ.get("PORT", "8080")))
 
 

@@ -1,4 +1,3 @@
-"""Reuse timings after a model tap without treating the tap as a local replay."""
 from types import SimpleNamespace
 
 from django.test import TestCase

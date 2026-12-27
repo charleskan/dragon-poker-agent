@@ -39,7 +39,7 @@ MIB = 1024 * 1024
 class Blob:
     digest: str
     size: int
-    path: Optional[Path]  # None only for omitted large layers
+    path: Optional[Path]
     large: bool
 
 
@@ -115,8 +115,6 @@ def check_layer(blob, media, diff):
     with blob.path.open("rb") as stream:
         if file_digest(stream) != blob.digest:
             raise ValueError("Layer integrity failure")
-    # The Docker ID binds uncompressed layers in order. A pinned manifest
-    # binds the compressed digests too, so only decompress once at prepare.
     if diff:
         actual = blob.digest
         if media == TAR + "+gzip":
@@ -208,8 +206,6 @@ class Registry:
         return False
 
     def upload(self, blob):
-        # Registry upload URLs are opaque. Let the pinned OCI client negotiate
-        # the session. Only pass the short-lived credential through stdin.
         root = Path(os.environ["RUNNER_TEMP"])
         target = f"{HOST}/{PACKAGE}@{blob.digest}"
         command = [str(root / "oras"), "blob", "push", "--descriptor",
@@ -217,7 +213,6 @@ class Registry:
         result = subprocess.run(command, input=self.token + "\n", text=True, capture_output=True,
                                 timeout=240, env={"HOME": str(root)})
         if result.returncode:
-            # Do not echo session URLs, headers or registry error bodies.
             status = re.search(r"\b[45][0-9]{2}\b", result.stderr)
             detail = "HTTP " + status[0] if status else f"exit {result.returncode}"
             raise ValueError(f"OCI upload failed ({detail})")
@@ -246,7 +241,6 @@ def publish(raw, blobs, sha, token):
             raise ValueError("Large layer absent in Artifact Registry. Rerun manually with all layers.")
         list(pool.map(registry.upload, missing))
 
-    # The repository enforces immutable tags, including concurrent pushes.
     _, headers = registry.request("PUT", REPO + "/manifests/" + sha, (201,), raw, {"Content-Type": MANIFEST})
     digest = release.digest(sha, token)
     if digest != wanted or headers.get("Docker-Content-Digest", wanted) != wanted:

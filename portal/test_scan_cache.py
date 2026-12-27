@@ -1,4 +1,3 @@
-"""Catalogue reuse without a phone, user data, or model calls."""
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 import numpy as np

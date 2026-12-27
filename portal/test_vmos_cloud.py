@@ -1,4 +1,3 @@
-"""Offline VMOS production contracts, including the real web-to-worker queue."""
 import base64
 from datetime import timedelta
 import json
@@ -189,7 +188,6 @@ class Contracts(TestCase):
 
     def test_stp_left_gauge_requires_three_consistent_reads_for_profile(self):
         im = np.zeros((1200, 540, 3), np.uint8)
-        # Synthetic strokes at the left edge of the 4.14.0 STP gauge.
         for x in (190, 201, 212, 226, 242, 253, 264):
             im[83:96, x:x+4] = (180, 176, 250)
         with patch("portal.vmos_panels.recognize") as legacy, patch("portal.vmos_panels.subprocess.run") as ocr:
@@ -265,7 +263,6 @@ class PersonalVmosBindingTests(SimpleTestCase):
 
         image = np.zeros((1200, 540, 3), np.uint8)
         name_strip(image)[:] = cv.cvtColor(synthetic_identity().label, cv.COLOR_GRAY2BGR)
-        # Advance, then two independent pairs of home observations.
         self.frames = [SimpleNamespace(image=image.copy()) for _ in range(5)]
         visit.capture = Mock(side_effect=self.frames)
 
@@ -279,7 +276,6 @@ class PersonalVmosBindingTests(SimpleTestCase):
         tenant.handover["vmos"] = {"restored": True}
 
         def confirmed():
-            # Rental.update replaces the entire handover after the game acknowledges the transfer.
             tenant.handover = dict(tenant.handover, vmos=dict(restored=True, transfer_sent=True,
                                                              transfer_confirmed=True))
 

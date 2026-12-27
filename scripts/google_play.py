@@ -1,5 +1,3 @@
-"""Local macOS launcher. No login values cross the browser or command line."""
-
 from pathlib import Path
 import fcntl
 import os
@@ -15,7 +13,6 @@ LOCKFILE = CACHE / "settings.lock"
 
 
 def window_open():
-    """Report a settings dialog opened from Finder or a previous server."""
     try:
         if LOCKFILE.is_symlink() or not LOCKFILE.is_file():
             return False

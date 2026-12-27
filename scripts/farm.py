@@ -1,4 +1,3 @@
-"""Bounded one-click run for the single enrolled test handset."""
 import argparse
 import asyncio
 import fcntl
@@ -140,8 +139,6 @@ def session(phone, args, stop):
             count=0
             try:
                 if getattr(args,'phone_label',None) and not stop.is_set():
-                    # Restoring a stored phone can change what is listed while
-                    # starting. Re-check the label before opening the game.
                     if verify_phone(phone,phone.name,args.phone_label) or phone.state()!='running':
                         raise RuntimeError('Phone is not running')
                 update('login','雲手機已開機，正在等待遊戲連線就緒，約需一分鐘。')
@@ -151,8 +148,6 @@ def session(phone, args, stop):
             finally:
                 update('shutdown',f'已確認回到選單 {count} 次。正在關機。')
     except Exception:
-        # A gameplay or transport error may have triggered a *successful*
-        # shutdown. Make that independently verifiable to the operator.
         try:
             if phone.state()=='stopped' and any(
                     d.get('name')==phone.name and d.get('state')=='stopped'

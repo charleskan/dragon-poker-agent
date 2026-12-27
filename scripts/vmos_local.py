@@ -1,4 +1,3 @@
-"""Build and run the one-off Docker Console on this Mac. Default is offline."""
 import argparse
 import json
 import os
@@ -110,8 +109,6 @@ def main():
                 raise SystemExit("Transfer already submitted. Use --after-transfer only after verifying success.")
             if (state/"order.lock").exists() != args.resume:
                 raise SystemExit("Order already attempted. No automated retry.")
-            # When the private profile is present, a confirmed transfer can
-            # enter the same guarded continuation without a second submission.
             if (state/"check-panel.png").is_file() or (source/"samples/required-download.png").is_file():
                 extra += profile_mounts(state, source)
             for filename in ("v08pad", "v08finalbatch"):
@@ -148,7 +145,6 @@ def main():
         if not url.startswith(base+"/#setup="):
             raise RuntimeError("Local login unavailable")
         if args.live:
-            # Pass the single-use URL over stdin, never into logs or process arguments.
             run("osascript", "-",
                 input='tell application "Safari"\nmake new document with properties {URL:'+
                       json.dumps(url)+'}\nactivate\nend tell', text=True,

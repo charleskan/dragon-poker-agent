@@ -1,5 +1,3 @@
-"""Provider boundary. Only the operator can register a local Android transport."""
-
 import asyncio
 from dataclasses import dataclass
 from hashlib import sha256

@@ -1,4 +1,3 @@
-"""Find the last verified production deployment, not just the last push or preview."""
 import json
 import os
 import re
@@ -16,7 +15,6 @@ def verified(job):
         return False
     if job["name"] in {"apply", "deploy_app"}:
         return True
-    # An infrastructure-only change can leave the runtime digest unchanged.
     return job["name"] == "plan" and any(
         step["name"] == "Verify unchanged production" and step["conclusion"] == "success"
         for step in job["steps"]
@@ -24,8 +22,6 @@ def verified(job):
 
 
 def deployed(fetch=github):
-    # A failed/cancelled rollout may have changed just one component. Use the
-    # full reconciliation path in that case, or if the history is too short.
     runs = fetch("workflows/drapo-apply.yml/runs?branch=main&per_page=10")["workflow_runs"]
     for run in runs:
         if run["status"] != "completed":

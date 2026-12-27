@@ -1,4 +1,3 @@
-"""Offline owner entry and GitHub metadata boundaries, with synthetic credentials only."""
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path

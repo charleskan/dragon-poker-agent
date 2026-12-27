@@ -1,4 +1,3 @@
-"""Transport adapters. Cloud creation is separate from power and game inputs."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import base64
@@ -54,22 +53,21 @@ class SourceAddressMismatch(RuntimeError):
 
 
 class StartRejected(RuntimeError):
-    """The server declined this start, so the caller owns no power lease."""
+    pass
 
 
 class CreationRefused(RuntimeError):
-    """An explicit refusal, distinct from a lost response to a paid request."""
     def __init__(self, status):
         self.status = status
         super().__init__(f'Clousd refused creation (HTTP {status})')
 
 
 class TemporaryReadError(RuntimeError):
-    """A retryable server failure on a read, never on an input or power command."""
+    pass
 
 
 class DeviceNotListed(RuntimeError):
-    """Device details can transiently disappear while a known job restores storage."""
+    pass
 
 
 class Clousd:
@@ -83,9 +81,6 @@ class Clousd:
         self.start_handle = None
 
     def call(self, method, path, payload=None):
-        # Spend one token immediately on an action after a successful observation,
-        # repay the interval before the next read. At 0.55 s per token even a
-        # continuous session with a one-request burst stays below 120/minute.
         if path.startswith('/devices/'):
             now = time.monotonic()
             if path.endswith(('/action', '/act')):
@@ -94,7 +89,6 @@ class Clousd:
             else:
                 time.sleep(max(0., self.next_request - now))
             self.next_request = max(self.next_request, time.monotonic()) + .55
-        # Device state can remain cached after a completed job. Vary read URLs.
         params = {'_ts': str(time.time_ns() // 1000000)} if method == 'GET' else None
         power_change=method=='POST' and path in (self.path+'/start',self.path+'/stop')
         creating = method == 'POST' and path == '/devices'
@@ -108,8 +102,6 @@ class Clousd:
                 res = self.http.request(method, 'https://api.clousd.com/v1' + path, params=params,
                                         json=payload, timeout=(6, 35 if power_change or creating else 15),
                                         allow_redirects=False, **extra)
-                # A freshly started phone can briefly reject its first screen
-                # request. Only repeat the read, never an input or power job.
                 if (method=='GET' and not attempt and
                     path==self.path+'/observe?w=720&ui=0' and res.status_code==409):
                     time.sleep(2)
@@ -117,7 +109,6 @@ class Clousd:
                     continue
                 break
             except (requests.Timeout,requests.ConnectionError,requests.exceptions.ChunkedEncodingError):
-                # A read can be repeated. Do not replay gestures or power operations.
                 read_only = method=='GET' or (
                     method=='POST' and path==self.path+'/action' and
                     payload==dict(op='app_info',package=PACKAGE))
@@ -166,7 +157,6 @@ class Clousd:
         return self.call('GET', '/devices')['devices']
 
     def create_jp_phone(self, label, key):
-        """Create a persistent, metered cloud phone. Clousd starts it on creation."""
         if not re.fullmatch(r'[a-f0-9]{32}',key) or not re.fullmatch(r'Drapo JP [a-f0-9]{16}',label):
             raise ValueError('Invalid cloud reservation')
         return self.call('POST','/devices',dict(
@@ -180,8 +170,6 @@ class Clousd:
         return device['state']
 
     def _starting_state(self):
-        # Only an accepted start with a job handle allows a transient missing
-        # detail page. Never use this for identity, gameplay, attach or shutdown.
         try:
             return self.state()
         except DeviceNotListed:
@@ -196,7 +184,6 @@ class Clousd:
         if op=='start':
             self.start_handle=None
         job = self.call('POST', self.path + '/' + op)['job']
-        # Keep the original handle even when later polls omit the id.
         path = '/jobs/' + quote(str(job['id']),safe='') if job.get('id') is not None else None
         if op=='start':
             self.start_handle=path
@@ -211,7 +198,6 @@ class Clousd:
                     raise TemporaryReadError('Incomplete power status')
                 job = updated
                 if op=='start' and job['state']=='running' and checks%5==0:
-                    # Some jobs lag the actual state. Check both API views.
                     if self._starting_state()=='running' and any(
                             row.get('name')==self.name and row.get('state')=='running'
                             for row in self.devices()):
@@ -230,8 +216,6 @@ class Clousd:
             raise RuntimeError('Power operation not confirmed: ' + op)
 
     def stop_owned(self,*,unsettled=False):
-        # Only for a phone this session started. An unresponsive state endpoint
-        # must not prevent the stop command. Verify both endpoints after a delay.
         errors = (RuntimeError, requests.RequestException, KeyError, ValueError)
         until=time.monotonic()+300
         def status():
@@ -240,8 +224,6 @@ class Clousd:
             except errors:
                 return None
         def starting():
-            # A lost HTTP response can leave an accepted provisioning job.
-            # This endpoint may be unavailable to a scoped device key.
             try:
                 return any(j.get('phone')==self.name and j.get('kind') in ('start','create')
                            and j.get('state')=='running' for j in self.call('GET','/jobs')['jobs'])
@@ -250,8 +232,6 @@ class Clousd:
         for delay in (0, 3, 6, 10):
             time.sleep(delay)
             state=status()
-            # Clousd can mark a stop job done during startup, then finish
-            # powering on. Do not spend all shutdown attempts in that state.
             while (state in ('starting','creating') or
                    unsettled and state in ('stopped',None) and starting()) and time.monotonic()<until:
                 time.sleep(5)
@@ -268,7 +248,6 @@ class Clousd:
                     if any(d['name'] == self.name and d['state'] == 'stopped'
                            for d in self.devices()):
                         if unsettled:
-                            # Allow the inventory to catch up to a late start.
                             time.sleep(6)
                             if status()!='stopped' or starting():
                                 continue
@@ -297,13 +276,9 @@ class Clousd:
             try:
                 self.power('start')
             except StartRejected:
-                # A racing operator may now be running the phone. A lost
-                # response is different: in that case still run cleanup.
                 must_stop=False
                 raise
             state=self._starting_state()
-            # Provisioning can lag a completed start job. Allow time for the
-            # device to transition, without ever resubmitting the start.
             for attempt in range(12):
                 if state not in ('starting','creating') or interrupted():
                     break
@@ -314,8 +289,6 @@ class Clousd:
             if state != 'running':
                 raise RuntimeError('Phone is not running')
             settled=True
-            # A host can sleep between accepting the start job and the first
-            # usable frame. Finish checking ownership, then immediately stop.
             if interrupted():
                 raise RuntimeError('Clock changed while starting the phone')
             yield self
@@ -325,7 +298,7 @@ class Clousd:
                     try:
                         self.power_notice('closing')
                     except Exception:
-                        pass  # diagnostics must never prevent power-down
+                        pass
                 self.stop_owned(unsettled=not settled)
                 self.start_handle=None
 
@@ -343,7 +316,6 @@ class Clousd:
             raise ValueError('Unsupported action')
         if frame is None or frame.package != PACKAGE or type(frame.seq) is not int or frame.seq < 0:
             raise RuntimeError('Missing current Dragon Poker observation')
-        # Never retry input if another observer or action superseded this frame.
         payload = dict(action, seq=frame.seq, settle=False)
         return self.call('POST', self.path + '/act', payload)
 

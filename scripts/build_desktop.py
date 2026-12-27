@@ -1,4 +1,3 @@
-"""Build the local macOS bundle in place. The app never contains private phone data."""
 from pathlib import Path
 import os
 import plistlib

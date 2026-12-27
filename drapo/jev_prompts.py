@@ -1,7 +1,3 @@
-"""Independent Choice, Noul and Box questions for one normal grassland round."""
-
-# Jev evaluates all three in parallel. Give each the same screen-specific
-# conditions, including which of several possible controls to locate.
 _PHASES = {
     "home": ("dungeon", "everyone", "area", "scroll", "stage"),
     "everyone": ("everyone",),
@@ -13,14 +9,11 @@ _PHASES = {
     "return": ("teammates", "returned"),
 }
 
-# Only owned, pre-departure menus can hand a notice to a second decision.
 NOTICE_PHASES = frozenset(("home", "everyone", "areas", "stage"))
 
 _MAP = "adventure map with red みんなと冒険開始！ and blue and green friend options"
 _HAND = "leftmost enabled regular card in the player's four-card hand"
 _QUEST = "冒険をはじマローン！"
-# The stage row shows the 9 STP price. The following monster preview instead
-# shows the two titles and a historical clear count.
 _CONDITIONS = {
     "dungeon": ("Player home showing ordinary ダンジョン and separate スペシャル modes",
                 "the ordinary ダンジョン mode button on home, excluding special and footer icons"),
@@ -53,19 +46,14 @@ _BLOCKED = ("payment, purchase, stamina refill, revival, defeat, download, updat
 
 
 def questions(phase: str) -> dict:
-    """Build a fresh, closed set of allowed choices. No target is used for passive observations."""
     if phase not in _PHASES:
         raise ValueError("Unknown grassland phase")
     allowed = _PHASES[phase]
     criteria = {name: _CONDITIONS[name][0] for name in allowed}
     if "stage" in allowed:
         criteria["stage"] = "旅立ちエリア stage selection with STP costs, difficulty stars and clear counts. " + criteria["stage"]
-    # Keep each target and its presence test independent from all other actions.
-    # Only the winning choice may consume its own gate and box.
     valid = {name: f"Is this visible in the screenshot now? {criteria[name]}." for name in allowed}
     if phase == "battle":
-        # Classify by visible layout. Only the independent rewards gate can
-        # authorize a results tap using both deltas if CLEAR was missed.
         valid["results"] = (
             "Is the 入手カード victory rewards panel visible with red 次へ, EXP +9 and gold +225? "
             "Both increases must match exactly (new yellow total minus old white total for each)."
@@ -78,8 +66,6 @@ def questions(phase: str) -> dict:
         valid["returned"] = "Is this the adventure map with みんなと冒険開始！ or the player home menu?"
     targets = {name: target for name in allowed if (target := _CONDITIONS[name][1])}
     criteria["wait"] = "Loading, fading, scrolling, or a transient battle animation without a clear cue"
-    # Both unknown classes are passive. A second model may only propose a close
-    # when Jev independently identified a harmless, single-close menu notice.
     criteria["unknown"] = (
         "A clearly non-sensitive game scene or unfamiliar game layout that matches no other choice. "
         "No action can be determined safely."

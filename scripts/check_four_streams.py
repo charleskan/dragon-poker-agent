@@ -1,4 +1,3 @@
-"""Four local video calls exercise the game decision path, with no live account or input."""
 import asyncio
 from contextlib import redirect_stdout
 import io

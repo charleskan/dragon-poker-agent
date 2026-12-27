@@ -1,4 +1,3 @@
-"""Offline Japanese transfer dialogs and the VMOS confirmation checkpoint."""
 from unittest import TestCase
 from unittest.mock import Mock, patch
 

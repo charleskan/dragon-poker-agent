@@ -1,5 +1,3 @@
-"""Optional macOS smoke test. Creates and stops a disposable AVD, no game or account."""
-
 import asyncio
 import os
 from pathlib import Path
@@ -107,7 +105,6 @@ showDeviceFrame=no
         )
         (home / ".android").mkdir(exist_ok=True)
 
-        # Never start / stop the user's normal ADB server or reuse another emulator.
         def adb(*args):
             return subprocess.run([str(ADB), "-P", server, *args], capture_output=True, timeout=8)
 
@@ -153,7 +150,6 @@ showDeviceFrame=no
                 device = Android(serial, android_id.decode("ascii"))
                 device.bin = str(ADB)
                 device.pin()
-                # Use Settings on this disposable AVD to avoid benchmarking a blank boot screen.
                 adb(
                     "-s", serial, "shell", "settings", "put", "system", "screen_off_timeout", "600000"
                 ).check_returncode()

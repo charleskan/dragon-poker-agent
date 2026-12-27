@@ -1,4 +1,3 @@
-"""Durable allocation. Mutations lock Dispatch first. No provider I/O under that lock."""
 from datetime import timedelta
 from uuid import uuid4
 
@@ -13,20 +12,17 @@ from .models import Audit, Job, MasterImage, Membership, PoolCredential, PoolSlo
 
 WAIT = "目前沒有可用位置，已排隊。可隨時取消。"
 LOST = "工作中斷，已暫停管理。請核對角色及最後一輪結果。"
-# Allow the first restore, download and identity check to finish before a lease ends.
 SETUP = 2100
 DRAIN = 900
 
 
 class RecoveryRequired(Problem):
-    """Refuse an unsafe handoff before changing the original assignment."""
 
     def __init__(self, message="未能核對原機或自動引繼授權，沒有還原或新租。請核對引繼資料。"):
         super().__init__(message, 409)
 
 
 def restore_version():
-    """Read under the dispatch lock. An empty version uses the original worker backup."""
     image = MasterImage.objects.only("state", "current", "update_required").filter(pk=1).first()
     if not image:
         return {}
@@ -37,7 +33,6 @@ def restore_version():
     if (not isinstance(image.current, dict) or not image.current.get("template")
             or type(image.current.get("generation")) is not int):
         raise RecoveryRequired("母機備份版本未能核對，暫時不能分配。")
-    # Never copy provider identifiers or other maintenance metadata into a lease.
     version = {"template": image.current["template"], "generation": image.current["generation"]}
     if "game_version" in image.current or "version_code" in image.current:
         from .master_provider import valid_version
@@ -77,7 +72,6 @@ def granted(t, job, *, closing=False):
 
 
 def release(t):
-    """Release a closed slot for a full restore. Never pass on the old lease flags."""
     slot = PoolSlot.objects.select_for_update().filter(tenant=t).first()
     if slot:
         if slot.state != "idle" or slot.job_id or slot.device != t.device:
@@ -94,7 +88,6 @@ def pending_removals():
 
 
 def _retired_assignments(t, slot):
-    """A dedicated or imported handset never becomes a shared slot on removal."""
     saved = {"removed": True}
     previous = t.handover.get("previous", {})
     lease = t.handover.get("vmos", {})
@@ -113,11 +106,6 @@ def _retired_assignments(t, slot):
 
 
 def remove(t, *, closed_job=None):
-    """Finalize an authorized deletion under Dispatch and Tenant locks.
-
-    Only a verified idle slot, or the exact job returning from a confirmed
-    ADB close, may supply a shared handset for the next clean restore.
-    """
     admin = t.handover.get("removalAdmin") if not t.owner_id else None
     if t.original or not (admin or t.owner_id and t.owner_id == t.pool.get("owner")):
         raise Problem("未獲授權移除這個帳號。", 403)
@@ -133,7 +121,6 @@ def remove(t, *, closed_job=None):
         slot.tenant = slot.job = None
         slot.receipt = lease
         slot.save()
-    # Discard any earlier recovery grant without releasing its quarantined phone.
     for old in PoolSlot.objects.select_for_update().filter(receipt__retryFor__tenant=str(t.pk)):
         old.receipt.pop("retryFor")
         old.save(update_fields=["receipt"])
@@ -156,12 +143,10 @@ def remove(t, *, closed_job=None):
 
 
 def finalize_removals(tenant_id=None):
-    """Finish deferred removals after non-handset workers exit, under dispatch.lock()."""
     pending = pending_removals().select_for_update()
     if tenant_id is not None:
         pending = pending.filter(pk=tenant_id)
     for t in pending.exclude(pk__in=Job.objects.filter(active=True).values("tenant_id")):
-        # A save may see the revoked challenge before the dispatcher's stop event.
         job = t.jobs.select_for_update().first()
         if job and job.action == "credentials" and job.stop == "stop":
             job.result, job.options = "stopped", {}
@@ -177,7 +162,6 @@ def active_slot(t, job, *, closing=False):
 
 
 def clear_pending_lookup(t, *, save=True):
-    """Drop a first-save reservation on a locked tenant, leaving any saved code intact."""
     if "pendingLookup" in t.pool or "lookupUntil" in t.pool:
         t.pool.pop("pendingLookup", None)
         t.pool.pop("lookupUntil", None)
@@ -186,7 +170,6 @@ def clear_pending_lookup(t, *, save=True):
 
 
 def update(t):
-    # A pause may have cancelled the queued save on another Tenant instance.
     if t.pool.get("paused"):
         clear_pending_lookup(t, save=False)
     t.revision += 1
@@ -203,7 +186,6 @@ def detach(t):
 
 
 def quarantine(job):
-    # A lost acknowledgement is never permission to clone or buy again.
     slot = PoolSlot.objects.select_for_update().filter(job=job).first()
     if not slot:
         return
@@ -221,7 +203,6 @@ def quarantine(job):
 
 
 def retry_slot(t, user, *, lock=False):
-    """Only the same owner and same failed binding can recover a paid handset."""
     if not (operator(t, user) and t.pool.get("automatic") and t.pool.get("saved")
             and t.pool.get("paused") and not t.pool["bound"] and not t.device
             and t.enrollee_id == user.pk and not t.handover.get("vmos")):
@@ -249,8 +230,6 @@ def retry_slot(t, user, *, lock=False):
                                          grant=t.pool["grant"]):
                 continue
         else:
-            # Old quarantines have no retry marker. Only an original, newly paid
-            # assignment with an unambiguous audit trail before input qualifies.
             if (slot.sponsor_id != user.pk or lease.get("transfer_sent") or not lease.get("prior")
                     or not lease.get("requested") or not job.created.timestamp()-2 <= lease["requested"] <= job.updated.timestamp()
                     or not any(e.get("text") == "正在為已核對的 V08 建立專用 ADB 連線。"
@@ -268,7 +247,6 @@ def retry_slot(t, user, *, lock=False):
 
 @sensitive_variables("values")
 def _can_transfer(t):
-    """The worker must still be able to open the grant for this exact account."""
     from .identity import Identity
     from .pool_secret import read
 
@@ -292,7 +270,6 @@ def _can_transfer(t):
 
 
 def _closed_assignment(slot, t=None, *, retiring=False):
-    """Only a completed handoff can authorize overwriting a player's phone."""
     lease = slot.receipt
     if t and not (t.pool.get("shared") and t.pool.get("bound") and t.device == slot.device
                   and t.handover.get("vmos") == lease):
@@ -308,7 +285,6 @@ def _closed_assignment(slot, t=None, *, retiring=False):
 
 
 def _idle_slot(slots, now, actor):
-    """Try eligible idle slots in order without disturbing a non-recoverable role."""
     from django.contrib.auth.models import User
 
     candidates = (slots.filter(state="idle", job=None, device__isnull=False,
@@ -338,8 +314,6 @@ def _idle_slot(slots, now, actor):
 
 
 def _prepare_restore(t, slot, version):
-    # Keep only the paid order. The previous receipt stays pinned until the
-    # replacement closes, including a same-account DP upgrade on a paid phone.
     lease = dict(order="dp" + slot.pk.hex, template=slot.template, days=slot.days,
                  price=slot.price, sku=slot.sku)
     if version:
@@ -354,7 +328,6 @@ def _prepare_restore(t, slot, version):
 
 
 def allocate(job, offer=None):
-    """Called by the single dispatcher. Return False to wait without occupying a thread."""
     version = restore_version()
     if version is None:
         return False
@@ -387,7 +360,6 @@ def allocate(job, offer=None):
         raise Problem("原機不可用，沒有另行租機。", 409)
     elif own and own.expires > minimum:
         slot = own
-        # Unknown legacy builds can keep playing until DP requests an update.
         installed = own.receipt.get("installed_code", own.receipt.get("version_code"))
         if not pinned and type(installed) is int and 0 < installed < version.get("version_code", 0):
             job.options["upgrade"] = True
@@ -399,8 +371,6 @@ def allocate(job, offer=None):
             job.options["revision"] = t.revision
         slot = _idle_slot(slots, now, job.actor)
         if not slot and t.pool.get("automatic") and t.pool.get("saved"):
-            # Only an authenticated worker quote can create a new order. Serialize
-            # purchases until assignment, including when two jobs see the last dollar.
             from .vmos_runtime import PRICE, SKU
             if (offer and offer.get("available") is True and offer.get("price") == PRICE
                     and offer.get("sku") == SKU and offer.get("template")
@@ -425,12 +395,6 @@ def allocate(job, offer=None):
 
 
 def refresh_after_probe(rental, installed_code):
-    """Convert one verified reuse to a fresh restore after a live DP version check.
-
-    The caller probes the original phone and closes ADB first. Queue admission,
-    job authority, handoff and recovery are checked again before retiring its lease.
-    The provider restore still goes through Rental.prepare outside the transaction.
-    """
     from .dispatch import lock
 
     runner = rental.runner
@@ -478,7 +442,6 @@ def refresh_after_probe(rental, installed_code):
 def interrupted(job, message=LOST):
     t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
     if t.pool.get("removing"):
-        # An interrupted VMOS worker never confirmed that ADB closed.
         remove(t)
         job.result, job.active, job.options = "stopped", False, {}
         job.detail.update(phase="stopped", message="工作已中止，遊戲帳號已移除。")
@@ -493,7 +456,6 @@ def interrupted(job, message=LOST):
 
 
 def finish(job, t, runner, detail, device):
-    """Called after the ADB context has closed, under Dispatch, Tenant and Job locks."""
     lease = t.handover.get("vmos", {})
     slot = PoolSlot.objects.select_for_update().get(job=job, tenant=t, state="busy")
     linked = job.action == "link"
@@ -513,7 +475,6 @@ def finish(job, t, runner, detail, device):
         detail.update(result="stopped", phase="paused", message="已暫停管理，不會自動續跑。")
     if (not slot.device and not lease.get("submitted") and not job.stop
             and getattr(runner, "pool_unavailable", False)):
-        # Re-quote failed BEFORE any purchase. No automatic replay after submission.
         from .models import Dispatch
         slot.delete()
         Dispatch.objects.filter(pk=1).update(vmos_inventory=None, vmos_at=timezone.now())
@@ -556,7 +517,6 @@ def finish(job, t, runner, detail, device):
         finish_memory(runner, detail["result"])
     slot.job = None
     slot.receipt = lease
-    # Only a verified menu return can move a running task across phones.
     migrate = (job.action == "run" and getattr(runner, "pool_drain", False)
                and not job.stop and success and 0 < detail["done"] < detail["count"])
     if not manual_stop and (getattr(runner, "pool_conflict", False) or detail["result"] == "error"):
@@ -567,7 +527,6 @@ def finish(job, t, runner, detail, device):
                       message=(reason or "登入或戰鬥狀態不明。") + " 已暫停管理。核對後才可恢復。")
     if (linked and detail["result"] == "success" and job.options.get("afterLink")
             and not job.stop and not t.pool.get("paused")):
-        # The player requested a run. Only verified binding may release that run.
         slot.state = "idle"
         t.phone_state = device
         job.action = "run"

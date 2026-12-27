@@ -1,4 +1,3 @@
-"""Exercise learned pauses with synthetic frames and a simulated monotonic clock."""
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -148,7 +147,6 @@ class PassiveWaitTests(TestCase):
                 self.assertTrue(review(35, 0))
                 memory.wait_miss.assert_not_called()
                 if cue == "battle":
-                    # A hand preempts even an outstanding review.
                     self.now = 36
                     session.finish_wait("battle")
                 else:

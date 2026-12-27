@@ -1,4 +1,3 @@
-"""Train compact rank features using annotated reference captures. No network I/O."""
 import sys
 from pathlib import Path
 import cv2 as cv

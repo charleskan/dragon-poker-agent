@@ -1,4 +1,3 @@
-"""VMOS home digits rendered locally in an independent font. No player captures."""
 from unittest import TestCase
 
 import cv2 as cv
@@ -70,7 +69,7 @@ class VmosHudTests(TestCase):
 
     def test_missing_fields_are_omitted(self):
         frame = home("", "", "")
-        draw(frame, "1", 518, 808)  # Paid stones alone cannot indicate the total.
+        draw(frame, "1", 518, 808)
         self.assertEqual(read_stats(frame), {})
         draw(frame, "14", 518, 789)
         self.assertEqual(read_stats(frame), {"stones": 14})
@@ -79,8 +78,8 @@ class VmosHudTests(TestCase):
 
     def test_damaged_numbers_do_not_return_a_partial_value(self):
         frame = home()
-        frame[65:78, 75:86] = 0  # Blank middle digit of the level.
-        frame[84:92, 54:70] = 255  # Joined digits in the card count.
+        frame[65:78, 75:86] = 0
+        frame[84:92, 54:70] = 255
         self.assertEqual(read_stats(frame), {"stones": 709})
 
     def test_incomplete_or_invalid_fraction(self):

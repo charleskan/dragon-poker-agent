@@ -1,4 +1,3 @@
-"""Exercise the app-only CLI offline, including release metadata and v2 wire formats."""
 from copy import deepcopy
 from io import BytesIO, StringIO
 import json

@@ -1,4 +1,3 @@
-"""The next target can appear before the rest of the menu settles."""
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch

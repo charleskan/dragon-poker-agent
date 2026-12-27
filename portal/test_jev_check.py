@@ -1,4 +1,3 @@
-"""Offline checks of the fixed, worker-only synthetic Jev probe."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import os

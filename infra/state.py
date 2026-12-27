@@ -1,4 +1,3 @@
-"""Distinguish a clean first deployment from a lost Terraform state."""
 import json
 import os
 from urllib.request import Request, urlopen
@@ -11,8 +10,6 @@ STATE = "prod/default.tfstate"
 def check_state(token, fetch=urlopen):
     if not token:
         raise ValueError("Missing CI access token")
-    # Check live objects, then include previous versions. Never treat an HTTP
-    # error, missing permission, old version, or orphan lock as a clean project.
     for versions in ("false", "true"):
         url = ENDPOINT + "?prefix=prod%2F&maxResults=2&versions=" + versions
         request = Request(url, headers={"Authorization": "Bearer " + token})

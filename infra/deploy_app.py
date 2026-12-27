@@ -1,4 +1,3 @@
-"""Deploy the existing production Job then Service, or verify the release read-only."""
 from http.client import HTTPException
 import json
 import os
@@ -26,7 +25,7 @@ JOB_OUTPUT = {"uid", "generation", "createTime", "updateTime", "creator", "lastM
 
 
 class Drift(ValueError):
-    """Only report fixed diagnostics, never response bodies or live environment values."""
+    pass
 
 
 def check(ok, message):
@@ -48,8 +47,6 @@ def ready(name, resource):
           and not resource.get("reconciling"), "資源正在刪除或 reconciling。")
     check(resource["generation"] == resource["observedGeneration"]
           and re.fullmatch("[1-9][0-9]*", str(resource["generation"])), "generation 與 observedGeneration 不符。")
-    # v2 declares terminalCondition on both resources. For a Job without it,
-    # require one explicit Ready signal. Never override a failed terminal state.
     conditions = [c for c in resource.get("conditions", []) if c.get("type") == "Ready"]
     if "terminalCondition" in resource or name == WEB:
         conditions.append(resource["terminalCondition"])
@@ -77,14 +74,11 @@ def environment(web, pins):
 def web_template(service):
     t = service["template"]
     scaling = service.get("scaling", {})
-    # This checks the invoker setting, not owner-managed IAM bindings.
     check(service.get("invokerIamDisabled", False) is False, "invokerIamDisabled 必須為 false。")
     check(service.get("ingress", "INGRESS_TRAFFIC_ALL") == "INGRESS_TRAFFIC_ALL", "ingress 不符。")
     for field in ("defaultUriDisabled", "iapEnabled", "sshEnabled", "customAudiences",
                   "multiRegionSettings", "buildConfig"):
         check(not service.get(field), f"{field} 不符。")
-    # Terraform caps revision scaling. A simultaneous service-wide ceiling
-    # cannot increase that cap. The image PATCH must leave both policies intact.
     check(scaling.get("scalingMode", "AUTOMATIC") in {"AUTOMATIC", "SCALING_MODE_UNSPECIFIED"}
           and scaling.get("minInstanceCount", 0) == 0, "服務必須自動擴縮，最少零個實例。")
     revision_scale = t["scaling"]
@@ -92,7 +86,6 @@ def web_template(service):
           "版本的 scaling 必須為零至兩個實例。")
     check(t["maxInstanceRequestConcurrency"] == 32, "maxInstanceRequestConcurrency 必須為 32。")
     check(t.get("timeout", "300s") == "300s", "Web timeout 必須為 300s。")
-    # An omitted traffic spec also means 100% latest. Status uses a short revision name.
     revision = service["latestReadyRevision"]
     short = revision.rsplit("/", 1)[-1]
     check(revision == service["latestCreatedRevision"] and re.fullmatch("drapo-web-[a-z0-9-]+", short),
@@ -108,8 +101,6 @@ def web_template(service):
 
 
 def job_template(job):
-    # Unlike Services, Jobs have no updateMask. Refuse unknown inputs and especially
-    # startExecutionToken/runExecutionToken, which would also start a new execution.
     execution = job["template"]
     t = execution["template"]
     only(job, JOB_FIELDS | JOB_OUTPUT, "Job")
@@ -117,7 +108,6 @@ def job_template(job):
     only(t, {"containers", "serviceAccount", "maxRetries", "timeout", "executionEnvironment"}, "template.template")
     check(t.get("executionEnvironment", "EXECUTION_ENVIRONMENT_GEN2") == "EXECUTION_ENVIRONMENT_GEN2",
           "executionEnvironment 不符。")
-    # maxRetries is a oneof. Omitting it means three retries, not zero.
     check(execution["taskCount"] == execution["parallelism"] == 1, "taskCount 和 parallelism 必須為 1。")
     check(t["maxRetries"] == 0 and t["timeout"] == "21600s", "maxRetries 必須為零，timeout 必須為 21600s。")
     return t
@@ -139,7 +129,6 @@ def validate(name, resource, pins, images):
         port = container["ports"][0]
         check(port["containerPort"] == 8080 and port.get("name", "http1") in ("", "http1"),
               "ports 必須使用 HTTP/1 和 8080。")
-        # Cloud Run may materialize its default TCP startup probe.
         if "startupProbe" in container:
             probe = container["startupProbe"]
             check(probe.get("initialDelaySeconds", 0) == 0 and probe["timeoutSeconds"] == 240
@@ -171,7 +160,6 @@ def read(name, token, pins, images):
 
 
 def update(name, resource, container, image, token):
-    # A repeated field must end the mask. Send the complete validated list.
     url = API + name
     container["image"] = image
     if name == WEB:
@@ -208,7 +196,6 @@ def report(message):
 def deploy(token, pins, target):
     check(os.environ["GH_TOKEN"], "缺少 GH_TOKEN。")
     old = REPO + release.digest(os.environ["PREVIOUS_SHA"], token)
-    # Check both before either write. Keep the original etags through the rollout.
     live = {name: read(name, token, pins, {old, target}) for name in (WORKER, WEB)}
     for name, (resource, container) in live.items():
         label = name.rsplit("/", 1)[-1]
@@ -223,7 +210,6 @@ def deploy(token, pins, target):
 
 
 def verify(token, pins, target):
-    # Re-read both even after a successful PATCH or a skipped component.
     for name in (WORKER, WEB):
         resource, _ = read(name, token, pins, {target})
         line = f"- {resource['name']} generation={resource['generation']}"

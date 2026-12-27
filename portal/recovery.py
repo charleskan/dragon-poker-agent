@@ -1,5 +1,3 @@
-"""Bounded menu or hand advice through codex-proxy. No model-supplied gestures."""
-
 import json
 import os
 from pathlib import Path
@@ -45,8 +43,6 @@ for an information dialog, maintenance for server downtime, connection_error for
 a failed connection, protected for an account, transaction or confirmation prompt.
 If unsure use unknown. Missing areas were masked deliberately."""
 
-# A positive list is important here. Seeing no obvious password is not enough
-# to send a screenshot. Copy only notice-related text boxes in the centre.
 NOTICE = re.compile(
     r"お知らせ|メンテナンス|通信|接続|エラー|読み込|ロード中|しばらく|待ちくださ|再試行|"
     r"混雑|障害|準備中|開催|終了し|更新中|閉じる|とじる|ガイド|説明|遊び方|チュートリアル|"
@@ -62,8 +58,6 @@ SENSITIVE = re.compile(
     r"google|apple|https?|www\.|[@￥¥$]|[0-9]{6,}",
     re.I,
 )
-# HUD counters and navigation labels also appear behind ordinary notices.
-# They must stay black, but do not by themselves identify a protected dialog.
 PRIVATE_LINE = re.compile(
     r"フレンド|ショップ|ガチャ|[竜龍]石|[0-9]{4,}|[a-z0-9_-]*\d[a-z0-9_-]{5,}", re.I
 )
@@ -87,8 +81,6 @@ DISABLED = (
 def executable():
     if os.environ.get("DRAPO_CODEX_RECOVERY") == "off":
         return None
-    # The operator's wrapper supplies proxy settings only to the CLI.
-    # Never fall through to a direct connection or a user-supplied command.
     path = Path.home() / ".local/bin/codex-proxy"
     try:
         info = path.stat()
@@ -121,8 +113,6 @@ def menu_view(image):
     if (h, w) != (1200, 540):
         image = cv.resize(image, (540, 1200), interpolation=cv.INTER_LINEAR)
     rows = recognize(image)
-    # The home screen has a paid-balance label behind notices. Treat even a
-    # weak reading of it as a veto on all inputs. Never include that line.
     observe_only = False
     for row in rows:
         text = row["text"]
@@ -166,8 +156,6 @@ def menu_view(image):
         for key, boxes in buttons.items()
         if len(boxes) == 1 and (key != "next" or guide) and (key != "retry" or connection)
     }
-    # Only a positively identified notice plus controls, never an isolated
-    # navigation label on an unfamiliar dungeon, store or results screen.
     if observe_only or not any(NOTICE.search(t) and t.casefold() not in LABELS for t in features):
         targets = {}
     return Menu(png.tobytes(), targets, image, tuple(sorted(features)))
@@ -284,8 +272,6 @@ def _ask(binary, png, cancelled, *, choices=()):
             "-c",
             f'service_tier="{TIER}"',
         ]
-        # Keep the normal OpenAI login and endpoint. A per-invocation provider
-        # profile avoids repeated WebSocket handshakes through this HTTP proxy.
         for setting in (
             'model_provider="drapo"',
             'model_providers.drapo.name="OpenAI"',
@@ -337,7 +323,6 @@ def _ask(binary, png, cancelled, *, choices=()):
 
 
 def diagnose(image, cancelled, report):
-    """Report only fixed status codes. Raw model output never enters job state."""
     if cancelled():
         return "stop"
     if not _SLOT.acquire(blocking=False):
@@ -369,7 +354,6 @@ def diagnose(image, cancelled, report):
 
 
 class Agent:
-    """One job's action budget. Its trace is isolated from the gameplay timeline."""
 
     def __init__(self, folder, job, operation, *, limit, control, report, cancelled, context):
         self.folder = folder

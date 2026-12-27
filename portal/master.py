@@ -1,8 +1,3 @@
-"""Worker journal for an admin-requested VMOS master replacement.
-
-Provider calls never hold database locks. Only a verified worker-signed record
-can authorize a fresh restore or identify a former image for deletion.
-"""
 from contextlib import contextmanager
 from datetime import datetime
 import hmac
@@ -45,7 +40,6 @@ def _check(kind, record):
 
 def _current(record):
     if record == {}:
-        # The configured bootstrap ID is authoritative.
         return dict(generation=0, template=fingerprint(_config()["backup"]))
     return _check("image", record)
 
@@ -65,7 +59,6 @@ def _available(client, image):
 
 
 def check_source():
-    """Read only. Check the configured source and active clone without touching the phone."""
     client = Client.worker()
     _available(client, active_image())
     pad = MasterProvider(client).source(_config()["masterSource"])
@@ -74,7 +67,6 @@ def check_source():
 
 
 def _unused(template):
-    """Admission is frozen. Check unfinished paid orders and clone receipts too."""
     require(not Job.objects.filter(active=True).exclude(execution="").exclude(action="credentials").exists())
     now = timezone.now()
     for slot in PoolSlot.objects.exclude(state="retired").filter(template=template):
@@ -121,7 +113,6 @@ def _done(image):
 
 
 def interrupted(execution):
-    """Caller holds Dispatch. Never replay a write with an unknown outcome."""
     image = MasterImage.objects.select_for_update().filter(pk=1).first()
     if image and ((image.state == "running" and image.execution == execution)
                   or (image.state == "queued" and execution == "starting")):
@@ -142,7 +133,6 @@ class Rotation:
             require(self.execution and row.execution == self.execution)
             image = MasterImage.objects.select_for_update().get(pk=1, state="running", execution=self.execution)
             require(self.revision is None or image.revision == self.revision)
-            # Preserve a received batch even if stop arrived during the POST.
             if not receipt:
                 require(not self.stop.is_set() and image.actor and image.actor.is_active and image.actor.is_superuser)
             image.step = step
@@ -151,7 +141,6 @@ class Rotation:
             self.revision = image.revision
 
     def check_version(self, image, old, game):
-        """A failed or stale publication must never release the update gate."""
         name, code = game
         step, self.step = self.step, "outdated"
         require(valid_version(name, code))
@@ -186,7 +175,6 @@ class Rotation:
             self.step = "backup"
             pending = _check("pending", image.pending)
             require(pending["parent"] == old["template"] and pending.get("batch"))
-            # A legacy backup receipt cannot prove which game build was captured.
             self.step = "changed_version"
             require(valid_version(pending.get("game_version"), pending.get("version_code")))
         else:
@@ -233,7 +221,6 @@ class Rotation:
                 _predecessor(old, image.previous)
             _unused(old["template"])
             self.check_version(image, old, game)
-            # Atomically release waiting jobs with the verified build and keep one rollback image.
             image.cleanup, image.previous = image.previous, _seal("image", old)
             image.current, image.pending = _seal("image", new), {}
             image.update_required, image.blocked_version = False, None
@@ -245,7 +232,6 @@ class Rotation:
             self.clean()
 
     def clean(self):
-        """Delete only a verified grandparent, after preserving the current and previous images."""
         with self.change("cleanup") as image:
             current = _check("image", image.current)
             previous = _predecessor(current, image.previous)
@@ -259,8 +245,6 @@ class Rotation:
         inventory = self.provider.available()
         require(active in inventory)
         if legacy:
-            # Old workers may already have deleted the previous image before losing the ACK.
-            # Preserve it if it still exists. A legacy marker never authorizes a delete.
             missing = not any(fingerprint(key) == previous["template"] for key in inventory)
             if not missing:
                 _available(self.client, previous)
@@ -296,7 +280,6 @@ def run(execution, stop):
     try:
         rotation.execute()
     except Exception:
-        # Never send a provider response, identifier, or exception string to Web.
         with transaction.atomic():
             dispatch.lock()
             image = MasterImage.objects.select_for_update().filter(pk=1, state="running", execution=execution).first()

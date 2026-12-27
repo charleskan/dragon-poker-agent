@@ -1,5 +1,3 @@
-"""Synthetic images and mock processes only. No actual CLI or network."""
-
 import json
 import os
 from pathlib import Path

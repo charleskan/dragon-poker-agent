@@ -1,10 +1,3 @@
-"""Read only the local game UI for a transfer. Never return text or images.
-
-Coordinates are in the same 540 x 1200 space as the menu reader. Native
-Android fields take priority. A painted game dialog also needs field geometry,
-independent labels and signs of focus before the worker may type anything.
-"""
-
 from base64 import b64decode
 from dataclasses import dataclass
 import re
@@ -32,8 +25,6 @@ DENIED = re.compile(
 )
 CONFIRM = re.compile(r"(?:本当に)?機種変更を(?:行って|実行して|して)よろしいですか[?。]?")
 COMPLETE = re.compile(
-    # OCR can split a negative or pending sentence immediately after 完了.
-    # Match the joined message up to punctuation or the end of the dialog.
     r"(?:ユーザー情報の?変更|機種変更|引き?継ぎ)(?:が|は)?完了(?:致しました|いたしました|しました)?(?=[。!！]|$)"
 )
 SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
@@ -134,8 +125,6 @@ def native(nodes):
 
 
 def rectangles(image):
-    # White, aligned input bars in a dark modal. Never infer a text field just
-    # from an approximate tap coordinate. Exclude underlines and noisy panels.
     white = cv.inRange(image, (196, 196, 196), (255, 255, 255))
     bars = []
     for contour in cv.findContours(white, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]:
@@ -149,14 +138,12 @@ def rectangles(image):
             and cv.contourArea(contour) > w * h * 0.82
         ):
             ink = white[y + 3 : y + h - 3, x + 4 : x + w - 4] == 0
-            # A narrow caret alone is not a populated field.
             columns = np.count_nonzero(ink.any(axis=0))
             bars.append((x, y, w, h, columns > 4, 1 <= columns <= 4 and ink.sum() >= 8))
     return sorted(bars, key=lambda b: b[1])
 
 
 def line(crop, lang):
-    # A single title/button label. Nothing from an input box is passed here.
     large = cv.resize(crop, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC)
     src = cv.copyMakeBorder(large, 20, 20, 20, 20, cv.BORDER_CONSTANT, value=255)
     res = subprocess.run(
@@ -171,7 +158,6 @@ def line(crop, lang):
 
 
 def title_button(image):
-    # Look for an isolated bright Japanese line on the lower-right title bar.
     mask = cv.inRange(image, (145, 145, 145), (255, 255, 255))
     mask[:785, :] = mask[1154:, :] = mask[:, :260] = 0
     groups = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((3, 9), np.uint8))
@@ -190,8 +176,6 @@ def title_button(image):
 
 
 def red_ok(image, after):
-    # The OK glyphs are white on a red control. Require an exact OCR match
-    # inside a unique button in the verified dialog, never a generic red tap.
     red = cv.inRange(image, (0, 0, 116), (95, 100, 255))
     glyphs = cv.inRange(image, (115, 115, 115), (255, 255, 255))
     groups = cv.morphologyEx(red, cv.MORPH_CLOSE, np.ones((15, 36), np.uint8))
@@ -273,8 +257,6 @@ def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
         and not edits
         and not bars
     ):
-        # Re-read a stylised confirmation on a plain background. Never guess a
-        # missing character in the device-change question.
         prompt = np.full(image.shape[:2], 255, np.uint8)
         prompt[300:535, 75:465] = 255 - cv.inRange(image[300:535, 75:465], (120,) * 3, (255,) * 3)
         body += "".join(r["text"] for r in recognize(prompt) if r["confidence"] >= 0.65)
