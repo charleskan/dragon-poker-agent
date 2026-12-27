@@ -74,6 +74,9 @@ class Exploration:
         self.seen = {}
         self.listed = set()
         self.checked = set()
+        self.checked_tiers = set()
+        log = getattr(visit.runner, "screen_log", None)
+        self.counts = log.counts if log and isinstance(log.counts, dict) else {}
         for title, until, *names in prior.get("exploring", ()):
             key = (title, until)
             if key in self.catalogue:
@@ -82,9 +85,7 @@ class Exploration:
         self.feedback = self.title = ""
 
     def count(self, key, amount):
-        log = getattr(self.visit.runner, "screen_log", None)
-        if log and isinstance(log.counts, dict):
-            log.counts[key] = log.counts.get(key, 0) + amount
+        self.counts[key] = self.counts.get(key, 0) + amount
 
     def merge(self, screen, reports):
         changed = False
@@ -111,9 +112,12 @@ class Exploration:
                 changed |= name not in names
                 names.add(name)
                 identity = (title, name)
+                self.checked_tiers.add(identity)
                 if identity not in self.known:
                     self.known.add(identity)
                     self.count("new_tiers", 1)
+        self.counts.update(checked_titles=len(self.checked), checked_tiers=len(self.checked_tiers),
+                           listed_pending=len(self.listed - self.checked))
         current = activity_snapshot(self.catalogue, self.visit.memory.version)
         changed |= current["observations"] != (self.visit.activities or {}).get("observations")
         self.feedback = ("Invalid end time. Use ISO 8601 or null." if invalid_date else

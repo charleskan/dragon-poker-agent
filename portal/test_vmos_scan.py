@@ -225,6 +225,7 @@ class AgentScan(TestCase):
         self.assertEqual(self.agent.call_count, 1)
         self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
         self.assertEqual((warm["cache_moves"], warm["empty_cache_moves"]), (3, 1))
+        self.assertEqual((warm["checked_titles"], warm["checked_tiers"]), (1, 2))
         self.assertEqual(warm["nav_replays"], 3)
         self.assertNotIn("locked", str(self.visit.activities["observations"]))
         changed = run(self.b, [30,30,90,90,210,210,30], [
@@ -264,6 +265,7 @@ class AgentScan(TestCase):
         self.assertFalse(self.visit.phone.actions)
 
     def test_prior_tiers_do_not_mask_entrances_checked_this_visit(self):
+        self.visit.runner.screen_log.counts = {}
         data = {}
         record(data, self.report(tier("old", 10), title="A").event)
         record(data, self.report(tier("old", 10), title="B").event)
@@ -274,6 +276,8 @@ class AgentScan(TestCase):
         scan(self.visit)
         self.assertIn('still to check this visit: ["A", "B"]', self.agent.call_args_list[1].kwargs["goal"])
         self.assertIn('still to check this visit: ["B"]', self.agent.call_args_list[2].kwargs["goal"])
+        counts = self.visit.runner.screen_log.counts
+        self.assertEqual((counts["checked_titles"], counts["checked_tiers"], counts["listed_pending"]), (1, 1, 1))
 
     def test_resuming_preserves_first_star_spelling_and_only_reported_rows(self):
         original = [tier("月 （銀★4）", 48), tier("月 銀★8", 78), tier("月 金★2銀★8", 114), tier("月 金★6銀★4", 138)]
@@ -285,11 +289,13 @@ class AgentScan(TestCase):
         prior["observations"][0]["levels"].extend(variants + [tier("old", 138)])
         self.a.activities = dict(prior, exploring=[[self.title, None, [x["name"] for x in variants[:3]]]])
         self.visit.runner.screen_log.counts = {}
-        self.agent.side_effect = [self.report(variants[-1]), tool("finish")]
+        self.agent.side_effect = [self.report(), self.report(variants[-1]), self.report(original[-1]), tool("finish")]
         scan(self.visit)
         self.assertEqual(self.visit.activities["keys"], before["keys"])
         self.assertEqual(self.visit.activities["observations"][0]["levels"], original)
         self.assertNotIn("new_tiers", self.visit.runner.screen_log.counts)
+        counts = self.visit.runner.screen_log.counts
+        self.assertEqual((counts["checked_titles"], counts["checked_tiers"], counts["listed_pending"]), (1, 1, 0))
 
     def test_star_format_does_not_hide_different_marks_ranks_prices_or_access(self):
         data = {}

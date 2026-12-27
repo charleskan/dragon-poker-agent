@@ -165,6 +165,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                   "nav_miss_similar_page nav_miss_unchanged nav_miss_loop nav_miss_repeat_pending").items() if v})
     if data.get("action") == "events":
         usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
+        usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
               and row.get("has_image") and type(row.get("incident_id")) is int]
     home = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") in ("login", "download")

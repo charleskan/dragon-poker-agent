@@ -14,7 +14,7 @@ MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
-             "reported_rows", "tier_conflicts")
+             "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
