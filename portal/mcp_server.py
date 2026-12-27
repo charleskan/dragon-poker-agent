@@ -26,7 +26,7 @@ from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, normalize_phase, recent_decisions
+from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -127,7 +127,7 @@ def _log(job):
     if isinstance(data.get("usage"), dict):
         fields = ("calls", "navigation", "outcome", "wait", "micro_usd", "elapsed_ms", "unpriced",
                   "navigation_micro_usd", "wait_micro_usd", "outcome_micro_usd",
-                  "input_tokens", "images_sent", "images_repeated", "public_hits", "new_tiers",
+                  "input_tokens", "images_sent", "images_repeated", *SCAN_KEYS,
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
                   "nav_replays", "battle_ms", "local_observe_ms", *REPLAY_KEYS, *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
@@ -261,6 +261,21 @@ def _mutate(request, operation, *args):
         close_old_connections()
 
 
+def _coverage(grant):
+    if not (grant.all_stages and grant.scan_events):
+        return {}
+    data = grant.tenant.activities
+    if not isinstance(data, dict) or not isinstance(data.get("observations"), list):
+        return {}
+    rows = [r["levels"] for r in data["observations"] if isinstance(r, dict) and isinstance(r.get("levels"), list)]
+    pages = data.get("scanCache", {})
+    pages = pages.get("pages") if isinstance(pages, dict) else None
+    saved = [v for v in pages.values() if isinstance(v, list)] if isinstance(pages, dict) else []
+    return dict(titles=len(rows), titles_without_tiers=rows.count([]), tiers=sum(map(len, rows)),
+                exploring=bool(data.get("exploring")), reached_home=data.get("complete") is True,
+                cached_pages=len(saved), empty_pages=saved.count([]))
+
+
 def _stop(grant, job_id):
     if str(job_id) not in grant.job_ids:
         raise HTTPException(404, "Unknown test job")
@@ -348,7 +363,7 @@ def tools(*, test=False):
                                        victories=wins, replay_ids=list(frames),
                                        micro_usd=usage.get("micro_usd") if priced else None,
                                        usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))
-                return dict(web_code_version=worker_version(), blockers=blockers,
+                return dict(web_code_version=worker_version(), blockers=blockers, coverage=_coverage(grant),
                             master={k: master[k] for k in ("state", "gameVersion", "versionCode", "updateRequired")},
                             recent=recent)
             finally:

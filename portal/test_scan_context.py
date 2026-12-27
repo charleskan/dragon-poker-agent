@@ -18,7 +18,9 @@ class ScanContextTests(TestCase):
         }
         goal = scan_goal(catalogue, {active: {"初", "EX+"}, done: set(catalogue[done]), old: set()}, "Try scrolling.", "天空")
         self.assertIn("Try scrolling.", goal)
-        self.assertIn('"reviewed":[{"title":"天空"', goal)
+        self.assertIn('"reported":[{"title":"天空"', goal)
+        self.assertIn("including overlaps and rows known from earlier scans", goal)
+        self.assertNotIn("Skip duplicates", goal)
         self.assertIn('"levels":["初","EX+"]},"海"]', goal)
         self.assertIn('"incomplete":["森"]', goal)
         self.assertNotIn("unrelated", goal)
@@ -63,3 +65,4 @@ class ScanContextTests(TestCase):
             self.assertEqual("Call exactly one offered tool" in system, phase != "events")
             self.assertEqual("at most one other tool" in system, phase == "events")
             self.assertEqual("record_event" in system, phase == "events")
+            self.assertEqual("all readable visible tiers" in system, phase == "events")

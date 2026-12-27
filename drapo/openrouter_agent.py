@@ -49,7 +49,8 @@ _SAFE = _COMMON + "Never enter data, change accounts, grant consent, pay, spend 
 _SYSTEM = _SAFE + _SINGLE_CALL
 _EVENTS = _SAFE + (
     "Never claim rewards or exchange points while scanning. "
-    "Call record_event once per visible event needing updates, batching all reports in this response. "
+    "Call record_event once per visible event with new information or visible difficulty rows. "
+    "Include all readable visible tiers in order, even if already reported. Batch reports in this response. "
     "Then optionally call at most one other tool (gesture, wait, screenshot, finish or stop). "
     "With no reports, call exactly one other tool. "
 )
@@ -109,7 +110,7 @@ def _event_tool():
                                                         additionalProperties=False)))
     return dict(type="function", function=dict(
         name="record_event", description=(
-            "Save one visible event or additional difficulty rows without touching the phone. "
+            "Save one visible event with all readable tiers on this page, including overlaps. "
             "Repeat for each event in this frame. You may also call one navigation or completion tool."),
         parameters=dict(type="object", properties=fields, required=["title", "levels"], additionalProperties=False)))
 

@@ -162,6 +162,11 @@ def scan(visit):
         proposal = session.recovery()()
         visit.check()
         reports = getattr(proposal, "events", ()) or ((proposal.event,) if proposal.choice == "record_event" else ())
+        if reports and session.review_source == "model":
+            for report in reports:
+                if report["levels"]:
+                    progress.count("tier_reports", 1)
+                    progress.count("reported_rows", len(report["levels"]))
         changed = reports and progress.merge(screen, reports)
         if changed:
             last = None
@@ -196,6 +201,10 @@ def scan(visit):
                 session.stale_screen = screen
                 continue
             visit._act(fresh, gesture, visit.menu_max_age)
+            if session.review_source == "local" and cached is not None:
+                progress.count("cache_moves", 1)
+                if not cached:
+                    progress.count("empty_cache_moves", 1)
             last = (fingerprint(fresh.image), gesture)
             redirected = False
             session.acknowledge(decision)

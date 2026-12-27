@@ -103,6 +103,18 @@ class TestRunTransport(TransactionTestCase):
             wake.assert_not_called()
             recover.assert_not_called()
 
+    def test_only_account_wide_scanners_see_catalogue_counts(self):
+        self.t.activities = dict(observations=[dict(title="secret", levels=[{}, {}]), dict(levels=[])],
+                                 complete=True, scanCache=dict(pages={"private": [], "other": [{}]}))
+        self.t.save()
+        for all_stages, scan_events in [(True, False), (False, True), (True, True)]:
+            self.grant.all_stages, self.grant.scan_events = all_stages, scan_events
+            self.grant.save()
+            info = self.call("get_test_diagnostics")["coverage"]
+            self.assertEqual(info, dict(titles=2, titles_without_tiers=1, tiers=2, exploring=False,
+                                       reached_home=True, cached_pages=2, empty_pages=1)
+                             if all_stages and scan_events else {})
+
     def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
         def create():
             return Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,

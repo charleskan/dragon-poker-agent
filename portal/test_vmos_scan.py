@@ -215,10 +215,12 @@ class AgentScan(TestCase):
         frames = [30,30,90,90,150,150,30]
         cold = run(self.a, frames, [tap, swipe, back, finish])
         self.assertEqual(cold["new_tiers"], 2)
+        self.assertEqual((cold["tier_reports"], cold["reported_rows"]), (2, 2))
         self.assertEqual(self.agent.call_count, 4)
         warm = run(self.b, frames, [finish])
         self.assertEqual(self.agent.call_count, 1)
         self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
+        self.assertEqual((warm["cache_moves"], warm["empty_cache_moves"]), (3, 1))
         self.assertEqual(warm["nav_replays"], 3)
         self.assertNotIn("locked", str(self.visit.activities["observations"]))
         changed = run(self.b, [30,30,90,90,210,210,30], [

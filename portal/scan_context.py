@@ -6,11 +6,12 @@ import json
 _JST = timezone(timedelta(hours=9))
 _GOAL = (
     "Explore Special. Scroll through all events and difficulty lists. Never select a level or depart. "
-    "Report each new or rechecked visible title once, then add further levels under the same title. "
+    "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
+    "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
     "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "
     "Save partial rows with null for unread times or costs and unknown for unclear access. "
     "If a page is only for rewards or exchange with no dungeon entrance, leave it and skip revisiting it. "
-    "Do not revisit for missing metadata. Skip duplicates. If stuck, change approach. Return home and finish after exploring."
+    "Do not revisit for missing metadata. If stuck, change approach. Return home and finish after exploring."
 )
 
 
@@ -28,7 +29,7 @@ def scan_goal(catalogue, seen, feedback, previous_title):
         elif not seen[key]:
             group = "incomplete"
         else:
-            group = "reviewed"
+            group = "reported"
         entry = title
         if title == previous_title or counts[title] > 1:
             entry = dict(title=title, until=until)
@@ -39,7 +40,7 @@ def scan_goal(catalogue, seen, feedback, previous_title):
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
     if observed:
-        parts.append("This scan has collected records, possibly cached. Reviewed may cover only some tiers. "
+        parts.append("This scan has collected records, possibly cached. Reported titles may have unread tiers. "
                      "Check new entries and unread pages. Once the Special list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
