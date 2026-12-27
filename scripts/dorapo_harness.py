@@ -52,18 +52,19 @@ def job(data):
     return fields(data, "error status job_id id action active result phase count done victories worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
 
 
-@server.tool(description="Dorapo live status, real test grant, active build, blockers, recent job IDs and costs. Start here.")
+@server.tool(description="Dorapo live status, grant, build, blockers, recent jobs and costs. last_stamina is a dated observation and can predate battle costs. Start here.")
 def dorapo_status() -> dict:
     scope = request("get_test_scope")
     if "error" in scope:
         return fields(scope, "error status")
     status = request("get_test_diagnostics")
+    stamina = fields(status.get("last_stamina", {}), "value observed_at before_battle")
     rows = []
     for item in status.get("recent", [])[:3]:
         frames = [n for n in item.get("replay_ids", []) if type(n) is int][:4]
         rows.append(dict(job(item), replay_ids=frames))
     return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
-                        stage_count=len(scope.get("stages", [])), recent=rows,
+                        stage_count=len(scope.get("stages", [])), recent=rows, **({"last_stamina": stamina} if stamina else {}),
                         coverage=fields(status.get("coverage", {}), "titles titles_without_tiers listed_without_tiers tiers reported_tiers unreviewed_tiers partial_titles exploring reached_home cached_pages empty_pages"),
                         master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
                         diagnostics=fields(status, "error status web_code_version"),

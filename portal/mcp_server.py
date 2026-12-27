@@ -1,5 +1,6 @@
 from base64 import b64encode
 from collections import Counter
+from datetime import datetime
 import re
 from uuid import UUID
 
@@ -344,6 +345,25 @@ def _mutate(request, operation, *args):
         close_old_connections()
 
 
+def _last_stamina(grant):
+    if not grant.sync_role:
+        return {}
+    profile = grant.tenant.profile
+    row = profile.get("stp") if isinstance(profile, dict) else None
+    if not isinstance(row, dict) or row.get("source") != "device":
+        return {}
+    stamina, before = row.get("value"), row.get("beforeBattle", False)
+    if type(stamina) is not int or stamina < 0 or type(before) is not bool:
+        return {}
+    try:
+        at = datetime.fromisoformat(row.get("at"))
+    except (TypeError, ValueError):
+        return {}
+    if at.tzinfo is None:
+        return {}
+    return dict(last_stamina=dict(value=stamina, observed_at=at.isoformat(), before_battle=before))
+
+
 def _coverage(grant):
     if not (grant.all_stages and grant.scan_events):
         return {}
@@ -470,7 +490,7 @@ def tools(*, test=False):
                                        usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))
                 return dict(web_code_version=worker_version(), blockers=blockers, coverage=_coverage(grant),
                             master={k: master[k] for k in ("state", "gameVersion", "versionCode", "updateRequired")},
-                            recent=recent)
+                            recent=recent, **_last_stamina(grant))
             finally:
                 close_old_connections()
 

@@ -103,6 +103,23 @@ class TestRunTransport(TransactionTestCase):
             wake.assert_not_called()
             recover.assert_not_called()
 
+    def test_last_stamina_requires_role_sync_and_a_dated_device_observation(self):
+        reading = dict(value=0, source="device", at="2026-12-27T16:00:00+00:00", beforeBattle=True)
+        self.t.profile = dict(stp=reading, private="hidden")
+        self.t.save()
+        self.grant.sync_role = False
+        self.grant.save()
+        self.assertNotIn("last_stamina", self.call("get_test_diagnostics"))
+        self.grant.sync_role = True
+        self.grant.save()
+        self.assertEqual(self.call("get_test_diagnostics")["last_stamina"],
+                         dict(value=0, observed_at=reading["at"], before_battle=True))
+        for field in [dict(value=True), dict(value=-1), dict(source="manual"), dict(at="bad"),
+                      dict(at="2026-12-27T16:00:00"), dict(beforeBattle="false")]:
+            self.t.profile = dict(stp={**reading, **field})
+            self.t.save()
+            self.assertNotIn("last_stamina", self.call("get_test_diagnostics"))
+
     def test_only_account_wide_scanners_see_catalogue_counts(self):
         self.t.activities = dict(observations=[dict(title="secret", levels=[{}, {}]), dict(levels=[])],
                                  complete=True, scanCache=dict(pages={"private": [], "other": [{}]}))
