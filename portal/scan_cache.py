@@ -35,6 +35,16 @@ def _public(report):
     return dict(title=_label(report["title"]), until=until, levels=levels)
 
 
+def conflicting_tiers(reports):
+    prices = {}
+    for report in reports:
+        for level in report["levels"]:
+            if level.get("stp") is not None:
+                key = report["title"].strip(), report.get("until"), level["name"].strip()
+                prices.setdefault(key, set()).add(level["stp"])
+    return {key for key, values in prices.items() if len(values) > 1}
+
+
 def _pages(data):
     if not isinstance(data, dict):
         return
@@ -42,7 +52,9 @@ def _pages(data):
         if not isinstance(reports, list):
             continue
         try:
-            yield key, [_public(report) for report in reports]
+            page = [_public(report) for report in reports]
+            if not conflicting_tiers(page):
+                yield key, page
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
 

@@ -63,6 +63,17 @@ class CatalogueCache(TestCase):
             self.a.save()
             self.assertIsNone(ScanCache(self.b, "12", {}).lookup("home"))
 
+    def test_old_pages_with_conflicting_prices_require_a_fresh_read(self):
+        for key, cost in (("conflict", 20), ("repeat", 40), ("unknown", None)):
+            self.cache.observe(key, self.report)
+            self.cache.observe(key, dict(self.report, levels=[dict(name="神", stp=cost)]))
+            self.cache.finish_screen(key)
+        self.save()
+        for cache in (ScanCache(self.a, "12", self.a.activities), ScanCache(self.b, "12", {})):
+            self.assertIsNone(cache.lookup("conflict"))
+            self.assertTrue(cache.lookup("repeat"))
+            self.assertTrue(cache.lookup("unknown"))
+
     def test_resume_pending_and_retire_unseen_only_on_finish(self):
         self.cache.finish_screen("old")
         self.save()

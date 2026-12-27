@@ -263,6 +263,28 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
 
+    def test_same_name_different_costs_rechecks_only_conflicting_tiers_before_moving(self):
+        self.visit.runner.screen_log.counts = {}
+        reports = (self.report(tier("初", 10), tier("月", 20)).event, self.report(tier(" 月 ", 30)).event)
+        self.agent.side_effect = [tool("tap", points=(300, 600), events=reports),
+                                  self.report(tier("月 ★2", 20), tier("月 ★3", 30)), tool("finish")]
+        scan(self.visit)
+        self.assertIn("Different STP", self.agent.call_args_list[1].kwargs["goal"])
+        self.assertEqual(self.visit.runner.screen_log.counts["tier_conflicts"], 1)
+        self.assertEqual(self.visit.activities["observations"][0]["levels"],
+                         [tier("初", 10), tier("月 ★2", 20), tier("月 ★3", 30)])
+        self.assertFalse(self.visit.phone.actions)
+        self.assertFalse(self.visit.scan_error)
+
+    def test_unclear_repeated_labels_never_overwrite_a_valid_row_or_force_more_retries(self):
+        report = self.report(tier("初", 10), tier("月", 20), tier("月", 30)).event
+        self.agent.side_effect = [tool("finish", events=(report,)), tool("finish", events=(report,))]
+        scan(self.visit)
+        self.assertEqual(self.agent.call_count, 2)
+        self.assertEqual(self.visit.activities["observations"][0]["levels"], [tier("初", 10)])
+        self.assertTrue(self.visit.scan_error)
+        self.assertFalse(self.visit.activities["scanCache"]["pages"])
+
     def test_scan_reports_model_cost_without_catalogue_changes(self):
         self.agent.side_effect = [tool("tap", points=(300, 600)), tool("finish")]
         scan(self.visit)

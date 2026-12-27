@@ -10,6 +10,8 @@ _GOAL = (
     "Scroll through all dungeon events and difficulty lists. Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
+    "Include visible difficulty markers such as stars, color or rank in each tier name, even for one row. "
+    "Distinguish repeated labels using what you can see. Never infer a tier from STP. "
     "Keep the full banner title including category across pages of the same event. "
     "Reuse a known title only when the banner matches, never from matching tiers or costs alone. "
     "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "

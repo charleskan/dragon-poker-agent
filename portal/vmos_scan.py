@@ -5,7 +5,7 @@ from drapo.discovery import snapshot
 from drapo.registration import Unrecognized
 from .cloud_vision import event_key
 from .menu_session import device_action
-from .scan_cache import ScanCache, fingerprint
+from .scan_cache import ScanCache, conflicting_tiers, fingerprint
 from .scan_context import scan_goal
 from .vmos_observer import same_menu
 
@@ -137,6 +137,7 @@ def scan(visit):
     log = getattr(visit.runner, "screen_log", None)
     last = None
     redirected = False
+    retried = set()
     while monotonic() < deadline:
         frame = visit.capture()
         screen = fingerprint(frame.image)
@@ -173,6 +174,13 @@ def scan(visit):
                     progress.count("reported_rows", len(report["levels"]))
                 else:
                     progress.count("title_reports", 1)
+        conflicts = conflicting_tiers(reports) if reports else set()
+        if conflicts:
+            progress.count("tier_conflicts", len(conflicts))
+            reports = tuple(dict(r, levels=[
+                level for level in r["levels"]
+                if (r["title"].strip(), r.get("until"), level["name"].strip()) not in conflicts
+            ]) for r in reports)
         changed = reports and progress.merge(screen, reports)
         if changed:
             last = None
@@ -181,11 +189,20 @@ def scan(visit):
             visit.update()
         if cached or changed:
             session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
+        if conflicts:
+            if conflicts - retried and proposal.choice != "stop":
+                retried.update(conflicts)
+                progress.feedback = ("Different STP values share one tier name. Re-read visible distinguishing marks "
+                                     "before leaving. Skip ambiguous rows if still unclear.")
+                session.stale_screen = screen
+                continue
+            visit.scan_error = "部分同名難度的 STP 不一致，尚未核實。"
         if proposal.choice == "finish":
             session.observed("home")
         decision = session.resolve(proposal)
         if decision.choice == "finish":
-            progress.cache.finish_screen(screen)
+            if not conflicts:
+                progress.cache.finish_screen(screen)
             session.progress()
             progress.finish()
             return
@@ -214,7 +231,8 @@ def scan(visit):
             last = (fingerprint(fresh.image), gesture)
             redirected = False
             session.acknowledge(decision)
-            progress.cache.finish_screen(screen)
+            if not conflicts:
+                progress.cache.finish_screen(screen)
             progress.feedback = ""
             visit.pause(1)
     raise Unrecognized("活動掃描已達工作時限。")
