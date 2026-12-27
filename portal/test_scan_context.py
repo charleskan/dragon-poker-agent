@@ -33,15 +33,15 @@ class ScanContextTests(TestCase):
 
     def test_prior_names_only_for_unambiguous_current_activity(self):
         key = ("天空", None)
-        catalogue = {key: {"old": {}, "verified": {}}, ("海", None): {"unrelated": {}}}
+        catalogue = {key: {"旧版【初】": {}, "verified": {}}, ("海", None): {"unrelated": {}}}
         seen = {key: {"verified"}}
         goal = scan_goal(catalogue, seen, "", "天空")
-        self.assertIn('["old"]', goal)
+        self.assertIn('["旧版【初】"]', goal)
         self.assertNotIn("unrelated", goal)
-        catalogue[("天空", "2030-03-02T00:00:00+00:00")] = {"other": {}}
+        catalogue[("天空", "2030-03-02T00:00:00+00:00")] = {"新版【初】": {}}
         goal = scan_goal(catalogue, seen, "", "天空")
-        self.assertNotIn("old", goal)
-        self.assertNotIn("other", goal)
+        self.assertNotIn("旧版【初】", goal)
+        self.assertNotIn("新版【初】", goal)
 
     def test_resuming_saved_exploration_is_distinct_from_only_having_a_prior_catalogue(self):
         key = ("天空", None)
