@@ -181,20 +181,21 @@ def _history(jobs, *, inspect_frames=False):
     if inspect_frames:
         import cv2 as cv
         import numpy as np
+        from drapo.skills import SkillReader
         from drapo.window import black_playfield, menu_pixels
 
+        skills = SkillReader()
         ids = [row["id"] for row in rows[:MAX_IMAGES] if row["has_image"]]
         for pk, raw in _incidents(jobs).filter(_has_image(), pk__in=ids).values_list("pk", "screenshot").iterator(chunk_size=4):
             if not raw or len(raw) > MAX_IMAGE_BYTES or bytes(raw[:3]) != b"\xff\xd8\xff" or bytes(raw[-2:]) != b"\xff\xd9":
                 continue
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
-                inspected[pk] = black_playfield(menu_pixels(frame))
+                inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
-        if row["incident_id"] in inspected:
-            row["black_playfield"] = inspected[row["incident_id"]]
+        row.update(inspected.get(row["incident_id"], {}))
         row["phase"] = normalize_phase(row["phase"])
         decisions = recent_decisions(row["decisions"])
         row["decisions"] = [d for d in decisions[:-10] if d["called"] or d.get("template_source")] + decisions[-10:]

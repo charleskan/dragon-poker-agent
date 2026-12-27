@@ -85,6 +85,35 @@ class EntryTransfer(TestCase):
         with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
             self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))
 
+    def test_scroll_revisit_requires_a_newly_visible_verified_entrance(self):
+        from .menu_session import Observation, Step
+        from .visual_memory import menu_vector
+        page = fixture.menu("OPEN")
+        for y in (175, 460, 740, 1010):
+            page[y:y+8, 40:300] = 95
+        for name in ("A", "B"):
+            self.demonstrate(name, [(page, replace(self.tap, target="zone " + name)),
+                                    (fixture.menu(name), replace(self.tap, target="$event"))])
+        for earlier, preceding, visible, allowed in (
+                ("swipe", "swipe", False, True), ("tap", "swipe", False, False),
+                ("swipe", "tap", False, False), ("swipe", "swipe", True, False)):
+            route = self.route("C")
+            session = route.menu_session
+            previous = fixture.menu("CLOSED")
+            if visible:
+                previous = page.copy()
+                previous[700:820] = 160
+            session.before = Observation(previous, 2, 2, 2)
+            session.pending = Step(route.shared_key, preceding, menu_vector(previous))
+            session.completed = [(Step(route.shared_key, earlier, menu_vector(page)), menu_vector(previous))]
+            with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
+                decision = fixture.read(route, page, 3)
+                self.assertEqual(not model.called, allowed)
+                if allowed:
+                    self.assertEqual(session.replay[0], "entry")
+                    self.assertEqual(session.live_tap(decision, page).points, (500, 300))
+                    self.assertIsNone(session.live_tap(decision, previous))
+
     def test_normal_dungeons_cannot_vote_for_special_event_taps_or_the_reverse(self):
         from drapo.quests import CATALOGUE
         special = self.quest

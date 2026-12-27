@@ -66,6 +66,14 @@ class SkillReader:
         if len(set(known))!=len(known) or len(known)<2:
             self.equipped=()
 
+    def battle_indicators(self, image):
+        if image.shape != (1200, 540, 3):
+            return {}
+        gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+        label = max(similarity(gray, t, 468, 46) for t in self.labels)
+        seats = sum(similarity(gray, self.cpu, x, 834 - 70) >= .88 for x in SEATS)
+        return dict(sp_label=round(label, 4), cpu_seats=seats)
+
     def slot_skill(self, gray, x, y):
         attack=any(similarity(gray,t,x,y,radius=8)>=.88 for t in self.badges)
         fusion=self.fusion and similarity(gray,self.fusion['fusion'],x,y,radius=8)>=.94

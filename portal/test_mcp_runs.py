@@ -139,6 +139,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn("black_playfield", self.call("get_job_log", **args)["incidents"][0])
         rows = self.call("get_job_log", inspect_frames=True, **args)["incidents"]
         self.assertEqual([r["black_playfield"] for r in rows], [False, False, True])
+        self.assertTrue(all(r["cpu_seats"] == 0 and r["sp_label"] < .9 for r in rows))
         self.assertNotIn("screenshot", str(rows))
         self.call("get_job_log", job_id=str(jobs[1].pk), inspect_frames=True, error=True)
 

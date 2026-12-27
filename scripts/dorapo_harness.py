@@ -163,6 +163,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         rows = [row for row in data.get("incidents", []) if type(row.get("black_playfield")) is bool]
         result["inspected_frames"] = len(rows)
         result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"] and type(r.get("incident_id")) is int]
+        result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
+                                       if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result)
 
 

@@ -263,6 +263,7 @@ class MenuSession:
             elif not self.waiting.elapsed_ms:
                 self.waiting.elapsed_ms = max(1, round(1000 * (at - self.waiting.at)))
         revisit = ""
+        scroll_only = False
         previous_action = self.pending.action if self.pending else last_action
 
         if self.pending and self.before and self._unchanged(safe, catalogue_screen):
@@ -271,6 +272,8 @@ class MenuSession:
                 return WAIT
             revisit = "unchanged"
         elif self.pending and self.completed and any(self.vector):
+            scroll_only = (phase == "event_run" and self.opening and self.before is not None
+                           and self.pending.action == "swipe")
             screen = sha256(safe).digest()
             suspect = None
             for i, (step, _) in enumerate(self.completed):
@@ -288,6 +291,7 @@ class MenuSession:
                     break
                 if similar(step.vector, self.vector):
                     revisit = "similar_page"
+                    scroll_only &= step.action == "swipe"
                     if phase == "event_run" and not step.detour and _same_tap(step, safe):
                         suspect = i
             else:
@@ -335,7 +339,7 @@ class MenuSession:
             step = None
             if predicted and not revisit:
                 replay_key, step = predicted
-            elif not revisit:
+            elif not revisit or (revisit == "similar_page" and scroll_only):
                 previous = self.pending.edge if phase in ("event_run", "results") and self.pending else None
                 misses = []
                 for scope in self.scopes:
@@ -357,7 +361,9 @@ class MenuSession:
                         break
                     if phase in ("event_run", "results"):
                         misses.append(miss)
-                if misses and not step:
+                if revisit and not self._revealed_entry(step):
+                    step = None
+                elif misses and not step:
                     reasons = ("ambiguous", "target_missing", "visual_mismatch", "no_memory")
                     self.lookup_miss = next((r for r in reasons if r in misses), None)
             if phase == "events" and isinstance(step, tuple):
@@ -445,6 +451,15 @@ class MenuSession:
 
     def _tried(self, key):
         return any(prior.replay == key for prior, _ in self.completed)
+
+    def _revealed_entry(self, step):
+        import cv2 as cv
+        from .targets import match_target
+
+        if not isinstance(step, tuple) or step[0] != "tap" or not step[-1] or step[-1][0] != "entry":
+            return False
+        edge = self.memory.entries[step[-1]][1]
+        return match_target(cv.cvtColor(self.before.image, cv.COLOR_BGR2GRAY), edge)[1] == "target_missing"
 
     def _persistent_target(self, key, points, vector):
         from .targets import locate
