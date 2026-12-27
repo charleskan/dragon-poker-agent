@@ -245,6 +245,20 @@ class TestRunTransport(TransactionTestCase):
         self.grant.refresh_from_db()
         self.assertEqual(self.grant.used_rounds, 0)
 
+    def test_stage_history_uses_only_closed_runs_within_the_grant(self):
+        self.grant.stage_ids = ["grass"]
+        self.grant.save()
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 result="error", detail={"id": "grass"})
+        self.assertFalse(self.call("get_test_scope")["stages"][0]["previous_job"])
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        self.assertTrue(self.call("get_test_scope")["stages"][0]["previous_job"])
+        job.active = True
+        job.result = "running"
+        job.save()
+        self.assertFalse(self.call("get_test_scope")["stages"][0]["previous_job"])
+
     def test_dispatch_scope_requires_current_consent_without_exposing_it(self):
         from .pool_api import new_pool
 

@@ -118,7 +118,7 @@ def dorapo_progress(page: int = 0) -> dict:
     return bounded(dict(page=page, available=len(recent), jobs=rows))
 
 
-@server.tool(description="List up to eight authorized real game stages and stamina costs per page.")
+@server.tool(description="List up to eight authorized stages and stamina costs. previous_job means a closed run with this ID under this grant, including failures.")
 def dorapo_stages(page: int = 0) -> dict:
     scope = request("get_test_scope")
     if "error" in scope:
@@ -126,7 +126,7 @@ def dorapo_stages(page: int = 0) -> dict:
     start = max(0, page) * 8
     stages = scope.get("stages", [])
     return bounded(dict(rounds=scope.get("rounds"), total=len(stages),
-                        stages=[fields(s, "id title level stp expired unlock") for s in stages[start:start+8]]))
+                        stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
 @server.tool(description="Launch a real paid Dorapo batch. Use rounds=1 to test a new route or omit for the granted batch size. Reuse the same UUID nonce and count on retry.")

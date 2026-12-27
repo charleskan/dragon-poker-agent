@@ -399,6 +399,10 @@ def tools(*, test=False):
                 quests = catalogue_for(t)
                 stages = catalogue({k: q for k, q in quests.items() if not q.unlock and not q.expired()}
                                    if grant.all_stages else {k: quests[k] for k in grant.stage_ids if k in quests})
+                prior = _grant_jobs(grant).filter(action="run", active=False).order_by().values_list("detail__id", flat=True)
+                previous = {key for key in prior.distinct() if isinstance(key, str)}
+                for stage in stages:
+                    stage["previous_job"] = stage["id"] in previous
                 available = jobs.test_slots(t).exists() if t.pool else bool(t.device and jobs.lease_current(t))
                 automatic = bool(grant.pool_grant and grant.pool_grant == jobs.test_pool_grant(t, grant.user))
                 return dict(rounds=grant.rounds, expires=grant.expires.isoformat() if grant.expires else None,
