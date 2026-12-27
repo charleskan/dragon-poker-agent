@@ -426,7 +426,7 @@ async function masterBackup(owner){
   assert.equal(await owner.locator('[data-act=pool-enrol],[data-form=pool-capacity]').count(),0)
   await layout(owner)
   await update.click()
-  assert.match(await read(owner,'[data-form=pool-master]'),/保留上一版/)
+  assert.match(await read(owner,'[data-form=pool-master]'),/核對遊戲版本及備份後才會啟用，再刪除舊的受管備份，僅保留現役版本/)
   assert.ok(!await confirm.isChecked())
   await form.locator('[type=submit]').click()
   assert.ok(await confirm.evaluate(el=>el.validity.valueMissing))
@@ -456,12 +456,15 @@ async function masterBackup(owner){
     master={...master,state,step,generation,revision:revision===0?3:revision+5}
     if(state==='cleanup_pending')Object.assign(master,{gameVersion:'3.7.5',versionCode:375,previousGeneration:1,
       previousGameVersion:'3.7.4',previousVersionCode:374,updateRequired:false,blockedVersion:null})
+    if(state==='ready')Object.assign(master,{previousGeneration:null,previousGameVersion:null,previousVersionCode:null})
     if(action==='resume')await owner.locator('dialog [data-act=pool]').click()
     await shown(state,generation)
+    if(state==='cleanup_pending')assert.match(await read(owner,'.master-meta'),/待清理的上一版[\s\S]+3\.7\.4（374）/)
   }
   assert.ok(await update.isEnabled())
   assert.equal(await resume.count(),0)
-  assert.match(await read(owner,'.master-meta'),/3\.7\.5（375）[\s\S]+3\.7\.4（374）/)
+  assert.match(await read(owner,'.master-meta'),/3\.7\.5（375）[\s\S]+尚無/)
+  assert.doesNotMatch(await read(owner,'.master-meta'),/3\.7\.4（374）/)
   assert.doesNotMatch(await read(owner,'#pool-master'),/版本代碼須高於/)
   await layout(owner)
   master={...master,state:'review',step:'changed_version',revision:14}
