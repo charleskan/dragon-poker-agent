@@ -183,10 +183,9 @@ def _history(jobs, *, inspect_frames=False, job=None):
         import numpy as np
         from drapo.skills import SkillReader
         from drapo.window import black_playfield, menu_pixels
-        from .entry import entry_tap
         from .game_memory import game_version
-        from .jev_menu import menu_image
-        from .visual_memory import menu_vector, scan_entries
+        from .replay_frame import scan_probe
+        from .visual_memory import scan_entries
 
         skills = SkillReader()
         entries = (scan_entries(job.tenant, game_version(job.tenant), verified_before=job.created)
@@ -198,11 +197,8 @@ def _history(jobs, *, inspect_frames=False, job=None):
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
                 inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
-                if entries and frame.shape == (1200, 540, 3):
-                    safe = menu_image(frame)
-                    tap = entry_tap(entries, menu_vector(safe), safe)
-                    if tap:
-                        inspected[pk].update(scan_x=tap[3][0], scan_y=tap[3][1])
+                if job and frame.shape == (1200, 540, 3):
+                    inspected[pk].update(scan_probe(entries, frame, inspect_miss=job.action == "events"))
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")

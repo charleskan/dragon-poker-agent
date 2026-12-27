@@ -88,6 +88,7 @@ class EntryTransfer(TestCase):
     def test_scan_inspection_only_sees_prior_common_entrances_to_special_dungeons(self):
         from drapo.quests import CATALOGUE
         from .entry import entry_tap
+        from .replay_frame import scan_probe
         from .visual_memory import menu_vector, scan_entries
 
         self.teach("A")
@@ -102,9 +103,13 @@ class EntryTransfer(TestCase):
         self.assertEqual(len(entries), 2)
         self.assertTrue(all(key[0] == "entry" for key in entries))
         self.assertEqual(entry_tap(entries, menu_vector(page), page)[3], (500, 300))
+        self.assertEqual(scan_probe(entries, page), {"scan_x": 500, "scan_y": 300})
         prior = scan_entries(self.a, "42", verified_before=cutoff)
         self.assertEqual(len(prior), 1)
         self.assertIsNone(entry_tap(prior, menu_vector(page), page))
+        self.assertEqual(scan_probe(prior, page, inspect_miss=True),
+                         dict(scan_sources=1, scan_best=1., scan_aligned=1, scan_buttons=1, scan_agree=True))
+        self.assertEqual(scan_probe({}, page, inspect_miss=True)["scan_sources"], 0)
         self.assertFalse(scan_entries(self.b, "42"))
         self.assertFalse(scan_entries(self.a, "43"))
 

@@ -15,6 +15,33 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
+def scan_probe(entries, frame, *, inspect_miss=False):
+    safe = menu_image(normalize(frame))
+    vector = menu_vector(safe)
+    tap = entry_tap(entries, vector, safe)
+    if tap:
+        return dict(scan_x=tap[3][0], scan_y=tap[3][1])
+    if not inspect_miss:
+        return {}
+    gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
+    view = np.frombuffer(vector, np.uint8).astype(np.float32)
+    aligned, matches, scores = set(), [], []
+    for source, edge, _ in entries.values():
+        ref = np.frombuffer(source, np.uint8).astype(np.float32)
+        score = float(view @ ref / max(1., np.linalg.norm(view) * np.linalg.norm(ref)))
+        scores.append(score)
+        if similar(source, vector, whole=True):
+            aligned.add(edge["example"])
+            point, reason = match_target(gray, edge)
+            if point:
+                matches.append((edge, point))
+            if reason == "ambiguous":
+                return dict(scan_ambiguous=True)
+    return dict(scan_sources=len(entries), scan_best=round(max(scores, default=0.), 4),
+                scan_aligned=len(aligned), scan_buttons=len({e["example"] for e, _ in matches}),
+                scan_agree=bool(matches and common_taps(matches)))
+
+
 def _transfer(job, memory, gray, vector):
     rows = VisualTransition.active(job.tenant, version=memory.version).filter(
         scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",
