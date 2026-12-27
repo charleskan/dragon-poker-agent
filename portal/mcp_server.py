@@ -31,7 +31,7 @@ from .screen_log import MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS,
 
 
 TEST_TOOLS = ("get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
-              "replay_test_frame")
+              "replay_test_frame", "get_test_diagnostics")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -285,6 +285,47 @@ def tools(*, test=False):
                 return dict(rounds=grant.rounds, expires=grant.expires.isoformat(), automatic_pool=automatic,
                             original_device_available=available, stages=stages,
                             missing=[k for k in grant.stage_ids if k not in quests])
+            finally:
+                close_old_connections()
+
+        @service.get("/diagnostics", operation_id="get_test_diagnostics",
+                     description="Read dispatch blockers, active backup, recent granted jobs, Gemini cost and replayable frame IDs.")
+        def diagnostics(request: Request):
+            from .master_api import summary
+            from .worker_version import worker_version
+
+            close_old_connections()
+            try:
+                grant = _grant(request)
+                tenant = grant.tenant
+                master = summary()
+                campaign = _grant_jobs(grant)
+                blockers = []
+                if tenant.pool and master["updateRequired"]:
+                    blockers.append("master_update_required")
+                if grant.pool_grant:
+                    if grant.pool_grant != jobs.test_pool_grant(tenant, grant.user):
+                        blockers.append("dispatch_consent_changed")
+                elif not (jobs.test_slots(tenant).exists() if tenant.pool else tenant.device and jobs.lease_current(tenant)):
+                    blockers.append("original_device_unavailable")
+                if Job.objects.filter(tenant=tenant, active=True).exists():
+                    blockers.append("account_busy")
+                recent = []
+                for job in campaign.order_by("-created")[:10]:
+                    log = _log(job)
+                    usage = log.get("usage_total", {})
+                    priced = bool(log.get("usage")) and usage.get("unpriced") == 0 and all(
+                        "micro_usd" in row and row.get("unpriced") == 0 for row in log["usage"].values())
+                    wins = log.get("victories")
+                    frames = _incidents(campaign.filter(pk=job.pk)).filter(
+                        _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
+                    recent.append(dict(_summary(job), worker_version=log.get("worker_version"),
+                                       victories=wins, replay_ids=list(frames),
+                                       micro_usd=usage.get("micro_usd") if priced else None,
+                                       usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))
+                return dict(web_code_version=worker_version(), blockers=blockers,
+                            master={k: master[k] for k in ("state", "gameVersion", "versionCode", "updateRequired")},
+                            recent=recent)
             finally:
                 close_old_connections()
 

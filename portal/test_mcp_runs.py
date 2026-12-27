@@ -51,12 +51,37 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
-                                 "get_job_screenshot", "replay_test_frame"})
+                                 "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
+
+    def test_cloud_diagnostics_are_scoped_and_read_only(self):
+        from .models import VisualTransition
+        self.t.provider = "vmos"
+        self.t.device = None
+        self.t.save()
+        detail = dict(id="grass", victories=2, done=2, usage={"1": dict(unpriced=0, micro_usd=12000)})
+        job, other = [Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                         detail=detail) for _ in range(2)]
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        frame = ScreenIncident.objects.create(job=job, phase="event_run", screenshot=b"private")
+        ScreenIncident.objects.create(job=other, phase="event_run", screenshot=b"private")
+        before = VisualTransition.objects.count()
+        with patch("portal.dispatch.wake") as wake, patch("drapo.vision_agent.recover") as recover:
+            result = self.call("get_test_diagnostics")
+            self.assertIn("original_device_unavailable", result["blockers"])
+            row, = result["recent"]
+            self.assertEqual(row["replay_ids"], [frame.pk])
+            self.assertEqual(row["usd_per_win"], .006)
+            self.assertNotIn("private", str(result))
+            self.assertNotIn(str(other.pk), str(result))
+            self.assertEqual(VisualTransition.objects.count(), before)
+            wake.assert_not_called()
+            recover.assert_not_called()
 
     def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
         def create():
