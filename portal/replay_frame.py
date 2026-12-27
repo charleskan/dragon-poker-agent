@@ -15,40 +15,6 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
-def scan_probe(entries, frame, *, inspect_miss=False):
-    safe = menu_image(normalize(frame))
-    vector = menu_vector(safe)
-    tap = entry_tap(entries, vector, safe)
-    if tap:
-        return dict(scan_x=tap[3][0], scan_y=tap[3][1])
-    if not inspect_miss:
-        return {}
-    gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
-    aligned, matches, windows, controls = set(), [], [], []
-    ambiguous = False
-    for source, edge, _ in entries.values():
-        whole = similar(source, vector, whole=True)
-        if whole:
-            aligned.add(edge["example"])
-        point, reason = match_target(gray, edge)
-        if reason == "ambiguous":
-            ambiguous = True
-        if not point:
-            continue
-        controls.append((edge, point))
-        if whole:
-            matches.append((edge, point))
-        if sum(similar(source[i:i+256], vector[i:i+256]) for i in range(0, len(vector), 256)) >= 3:
-            windows.append((edge, point))
-    result = dict(scan_sources=len(entries), scan_aligned=len(aligned), scan_ambiguous=ambiguous)
-    for label, rows in (("buttons", matches), ("unique", controls), ("three", windows)):
-        votes = len({edge["example"] for edge, _ in rows})
-        result["scan_" + label] = votes
-        if votes >= 2 and not ambiguous and (points := common_taps(rows)):
-            result["scan_" + label + "_point"] = min(points)
-    return result
-
-
 def _transfer(job, memory, gray, vector):
     rows = VisualTransition.active(job.tenant, version=memory.version).filter(
         scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",

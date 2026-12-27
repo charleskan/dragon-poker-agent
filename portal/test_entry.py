@@ -85,41 +85,6 @@ class EntryTransfer(TestCase):
         with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
             self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))
 
-    def test_scan_inspection_only_sees_prior_common_entrances_to_special_dungeons(self):
-        from drapo.quests import CATALOGUE
-        from .entry import entry_tap
-        from .replay_frame import scan_probe
-        from .visual_memory import menu_vector, scan_entries
-
-        self.teach("A")
-        special = self.quest
-        self.quest = CATALOGUE["green"]
-        self.teach(self.quest.jp)
-        self.quest = special
-        cutoff = timezone.now()
-        self.teach("B")
-        page = fixture.menu("OPEN")
-        entries = scan_entries(self.a, "42")
-        self.assertEqual(len(entries), 2)
-        self.assertTrue(all(key[0] == "entry" for key in entries))
-        self.assertEqual(entry_tap(entries, menu_vector(page), page)[3], (500, 300))
-        self.assertEqual(scan_probe(entries, page), {"scan_x": 500, "scan_y": 300})
-        prior = scan_entries(self.a, "42", verified_before=cutoff)
-        self.assertEqual(len(prior), 1)
-        self.assertIsNone(entry_tap(prior, menu_vector(page), page))
-        counters = scan_probe(prior, page, inspect_miss=True)
-        self.assertEqual((counters["scan_sources"], counters["scan_aligned"], counters["scan_unique"]), (1, 1, 1))
-        self.assertNotIn("scan_unique_point", counters)
-        changed = page.copy()
-        changed[660:850, 50:510] = 155
-        shadow = scan_probe(entries, changed, inspect_miss=True)
-        self.assertEqual(shadow["scan_unique_point"], (500, 300))
-        self.assertNotIn("scan_x", shadow)
-        self.assertNotIn("scan_three_point", shadow)
-        self.assertEqual(scan_probe({}, page, inspect_miss=True)["scan_sources"], 0)
-        self.assertFalse(scan_entries(self.b, "42"))
-        self.assertFalse(scan_entries(self.a, "43"))
-
     def test_scroll_revisit_requires_a_newly_visible_verified_entrance(self):
         from .menu_session import Observation, Step
         from .visual_memory import menu_vector
