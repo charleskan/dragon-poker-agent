@@ -188,13 +188,14 @@ class MCPDiagnostics(TransactionTestCase):
     def test_scan_diagnostics_keep_safe_warning_and_classified_incident(self):
         warning = "未能核對活動詳情或地下城入口。模型與本地選單核對結果不一致，沒有送出操作。未能確認已返回角色首頁。"
         message = "已同步角色首頁。看到 2 個活動，核對到 1 個難度。" + warning
-        self.job.detail.update(message=message, scanPartial=True, scanStage="collab",
+        self.job.detail.update(message=message, scanPartial=True, scanStage="collab", phase="events",
                                events=[{"t": 23, "text": warning, "tone": "warn"}])
         self.job.save()
         ScreenIncident.objects.filter(pk=self.incident.pk).update(
             phase="collab", decisions=[{"model": "local", "action": "stop", "outcome": "stopped",
                                          "reason": "model_disagreement", "raw": "PRIVATE"}])
         data = self.read("get_job_log", job_id=self.job_id)
+        self.assertEqual(data["phase"], "events")
         self.assertEqual(data["message"], message)
         self.assertEqual(data["events"][0]["text"], warning)
         incident, = data["incidents"]

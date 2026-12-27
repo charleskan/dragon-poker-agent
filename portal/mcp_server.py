@@ -34,7 +34,7 @@ TEST_TOOLS = ("retry_test_scan", "compare_test_home", "scan_test_events", "sync_
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
-    "transfer", "handoff", "download", "role", "inventory", "discover", "navigate", "battle",
+    "transfer", "handoff", "download", "role", "inventory", "discover", "events", "navigate", "battle",
     "results", "returned",
 }
 LABELS = {
