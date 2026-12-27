@@ -20,6 +20,7 @@ class ScanContextTests(TestCase):
         self.assertIn("Try scrolling.", goal)
         self.assertIn('"reported":[{"title":"天空"', goal)
         self.assertIn("including overlaps and rows known from earlier scans", goal)
+        self.assertIn("full banner title including category", goal)
         self.assertNotIn("Skip duplicates", goal)
         self.assertIn('"levels":["初","EX+"]},"海"]', goal)
         self.assertIn('"incomplete":["森"]', goal)

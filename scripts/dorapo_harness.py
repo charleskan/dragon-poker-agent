@@ -62,7 +62,7 @@ def dorapo_status() -> dict:
         rows.append(dict(job(item), replay_ids=frames))
     return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
                         stage_count=len(scope.get("stages", [])), recent=rows,
-                        coverage=fields(status.get("coverage", {}), "titles titles_without_tiers tiers exploring reached_home cached_pages empty_pages"),
+                        coverage=fields(status.get("coverage", {}), "titles titles_without_tiers tiers reported_tiers unreviewed_tiers exploring reached_home cached_pages empty_pages"),
                         master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
                         diagnostics=fields(status, "error status web_code_version"),
                         blockers=[s for s in status.get("blockers", []) if s in {

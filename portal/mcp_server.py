@@ -282,12 +282,23 @@ def _coverage(grant):
     data = grant.tenant.activities
     if not isinstance(data, dict) or not isinstance(data.get("observations"), list):
         return {}
-    rows = [r["levels"] for r in data["observations"] if isinstance(r, dict) and isinstance(r.get("levels"), list)]
+    rows = [r for r in data["observations"] if isinstance(r, dict) and isinstance(r.get("levels"), list)]
+    tiers = sum(len(r["levels"]) for r in rows)
+    finished = data.get("complete") is True
+    progress = data.get("exploring")
+    reported = tiers if finished else 0
+    if not finished and isinstance(progress, list):
+        for row in rows:
+            match = next((p for p in progress if isinstance(p, list) and p[:2] == [row.get("title"), row.get("until")]), None)
+            if match and len(match) == 2:
+                reported += len(row["levels"])
+            elif match and isinstance(match[2], list):
+                reported += sum(isinstance(t, dict) and t.get("name") in match[2] for t in row["levels"])
     pages = data.get("scanCache", {})
     pages = pages.get("pages") if isinstance(pages, dict) else None
     saved = [v for v in pages.values() if isinstance(v, list)] if isinstance(pages, dict) else []
-    return dict(titles=len(rows), titles_without_tiers=rows.count([]), tiers=sum(map(len, rows)),
-                exploring=bool(data.get("exploring")), reached_home=data.get("complete") is True,
+    return dict(titles=len(rows), titles_without_tiers=sum(not r["levels"] for r in rows), tiers=tiers,
+                reported_tiers=reported, unreviewed_tiers=tiers-reported, exploring=bool(progress), reached_home=finished,
                 cached_pages=len(saved), empty_pages=saved.count([]))
 
 

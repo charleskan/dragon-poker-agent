@@ -8,6 +8,8 @@ _GOAL = (
     "Explore Special. Scroll through all events and difficulty lists. Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
+    "Keep the full banner title including category across pages of the same event. "
+    "Reuse a known title only when the banner matches, never from matching tiers or costs alone. "
     "Read exact game names, end time (Japan), STP and this account's access. Never copy player text. "
     "Save partial rows with null for unread times or costs and unknown for unclear access. "
     "If a page is only for rewards or exchange with no dungeon entrance, leave it and skip revisiting it. "
