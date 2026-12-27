@@ -1,0 +1,106 @@
+import json
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("Dorapo")
+endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
+
+
+def request(name, **params):
+    try:
+        token = (Path.home() / ".config/dragon-poker-agent/test.token").read_text().strip()
+        response = httpx.post(endpoint, timeout=45, trust_env=False, follow_redirects=False,
+                              headers={"Authorization": "Bearer " + token,
+                                       "Accept": "application/json, text/event-stream"},
+                              json=dict(jsonrpc="2.0", id=str(uuid4()), method="tools/call",
+                                        params=dict(name=name, arguments=params)))
+        if response.status_code != 200:
+            return {"error": "http", "status": response.status_code}
+        result = response.json().get("result", {})
+        if result.get("isError") or "content" not in result:
+            return {"error": "request_rejected", "tool": name}
+        value = json.loads(result["content"][0]["text"])
+        return value if isinstance(value, dict) else {"error": "invalid_result"}
+    except (OSError, httpx.HTTPError, ValueError, IndexError, KeyError, TypeError):
+        return {"error": "unavailable", "tool": name}
+
+
+def fields(data, keys):
+    return {k: data[k] for k in keys.split() if k in data and
+            (data[k] is None or type(data[k]) in (bool, int, float) or
+             isinstance(data[k], str) and len(data[k]) <= 80)}
+
+
+def bounded(data):
+    if len(json.dumps(data, ensure_ascii=False).encode()) > 4096:
+        return {"error": "summary_too_large"}
+    return data
+
+
+def job(data):
+    return fields(data, "error status job_id id active result phase count done victories worker_version seconds micro_usd usd_per_win")
+
+
+@server.tool(description="Dorapo live status, real test grant, active build, blockers, recent job IDs and costs. Start here.")
+def dorapo_status() -> dict:
+    scope = request("get_test_scope")
+    if "error" in scope:
+        return fields(scope, "error status")
+    status = request("get_test_diagnostics")
+    rows = []
+    for item in status.get("recent", [])[:3]:
+        frames = [n for n in item.get("replay_ids", []) if type(n) is int][:4]
+        rows.append(dict(job(item), replay_ids=frames))
+    return bounded(dict(fields(scope, "expires rounds automatic_pool original_device_available"),
+                        stage_count=len(scope.get("stages", [])), recent=rows,
+                        master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
+                        diagnostics=fields(status, "error status web_code_version"),
+                        blockers=[s for s in status.get("blockers", []) if s in {
+                            "master_update_required", "dispatch_consent_changed", "account_busy",
+                            "original_device_unavailable"}]))
+
+
+@server.tool(description="List up to eight authorized real game stages and stamina costs per page.")
+def dorapo_stages(page: int = 0) -> dict:
+    scope = request("get_test_scope")
+    if "error" in scope:
+        return fields(scope, "error status")
+    start = max(0, page) * 8
+    stages = scope.get("stages", [])
+    return bounded(dict(rounds=scope.get("rounds"), total=len(stages),
+                        stages=[fields(s, "id level stp expired unlock") for s in stages[start:start+8]]))
+
+
+@server.tool(description="Launch a paid real Dorapo batch only within the current grant. Reuse the same UUID nonce on retry.")
+def dorapo_start(stage_id: str, nonce: UUID) -> dict:
+    return bounded(dict(job(request("start_test_run", stage_id=stage_id, nonce=str(nonce))), nonce=str(nonce)))
+
+
+@server.tool(description="Stop a single real test job in the current grant.")
+def dorapo_stop(job_id: UUID) -> dict:
+    return job(request("stop_test_run", job_id=str(job_id)))
+
+
+@server.tool(description="Inspect a real Dorapo run. Only counters, current progress, and retained frame IDs are returned.")
+def dorapo_job(job_id: UUID) -> dict:
+    data = request("get_job_log", job_id=str(job_id))
+    usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation outcome wait nav_replays replayed replay_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
+    frames = [row["id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
+              and row.get("has_image") and type(row.get("id")) is int]
+    return bounded(dict(job(data), usage=usage, replay_ids=frames[:16]))
+
+
+@server.tool(description="Replay a retained real navigation frame in the cloud. No image, source code or raw log is returned.")
+def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
+    data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id)
+    if "error" in data:
+        return fields(data, "error status")
+    return bounded({name: fields(data.get(name, {}), "action miss source_count route_count")
+                    for name in ("private", "shared")})
+
+
+if __name__ == "__main__":
+    server.run()
