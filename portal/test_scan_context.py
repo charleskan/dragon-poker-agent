@@ -21,6 +21,8 @@ class ScanContextTests(TestCase):
         self.assertIn('"reported":[{"title":"天空"', goal)
         self.assertIn("including overlaps and rows known from earlier scans", goal)
         self.assertIn("full banner title including category", goal)
+        self.assertIn("complete written tier name alone", goal)
+        self.assertIn("Only for repeated labels without distinct written ranks", goal)
         self.assertIn("Prefer Dungeon and adventure menus", goal)
         self.assertIn("special dungeon list is exhausted", goal)
         self.assertNotIn("Explore Special.", goal)
