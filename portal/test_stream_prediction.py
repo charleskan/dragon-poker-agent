@@ -102,7 +102,7 @@ class PredictionObserver(SimpleTestCase):
         self.assertFalse(await self.review(1.4, 90, hud=hud))
         self.assertFalse(await self.review(2.5, 90, hud=hud))
         self.assertTrue(await self.review(3.3, 90, hud=hud))
-        self.assertTrue(await self.review(3.4, 90, hud=hud))
+        self.assertTrue(await self.review(4.1, 90, hud=hud))
         self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
                          ["black_waits", "entry_waits", "entry_expiries"])
 
@@ -228,12 +228,12 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
         initial_get = self.get
         frames = 0
 
-        async def transition(*args):
+        async def transition(*args, **kwargs):
             nonlocal frames
             if self.phone.act.called:
                 frames += 1
                 self.frame.image[:] = 0 if frames <= 2 else 100
-            return await initial_get(*args)
+            return await initial_get(*args, **kwargs)
 
         def read(_):
             playing = labels.called and self.phone.act.call_count == 1
