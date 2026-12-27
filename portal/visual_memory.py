@@ -203,10 +203,10 @@ class Memory:
         if verified_before is not None:
             rows = rows.filter(verified__lt=verified_before)
         self.entries = {}
+        navigation = [g for g in self.goals if g.startswith("event_run:")]
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             foreign = Q(scope__startswith="g:", knowledge__example__gt="")
-            navigation = [g for g in self.goals if g.startswith("event_run:")]
             if self.quest and navigation:
                 normal = [q for q in CATALOGUE.values() if not q.event]
                 known = {self._scopes(g, quest=q)[0]: digest(q.jp) for q in normal for g in navigation}
@@ -216,21 +216,25 @@ class Memory:
                     foreign &= Q(*(Q(scope=s, knowledge__example=t) for s, t in known.items()), _connector=Q.OR)
                 else:
                     foreign = Q(pk__in=[])
-                self.entries = entry_examples(rows.filter(foreign).exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
             rows = rows.filter(Q(scope__in=scopes) | foreign)
         examples, candidates, relevant = {}, {}, {}
+        entrance = False
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
                 "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound", "cue"):
             direct = not self.goals or scope in scopes
             if direct:
                 relevant[pk] = (stamp, failures)
+            elif target == "$event" and bound:
+                entrance = True
             if example and scope.startswith("g:") and source and relation and target and dest:
                 edge = (source, relation, target, dest)
                 examples.setdefault(edge, set()).add(example)
                 if not direct and self.quest and bound and bound == binding(target, self.quest):
                     by_event = candidates.setdefault(edge, {})
                     by_event[example] = max((stamp, pk, failures, cue), by_event.get(example, ()))
+        if entrance and self.quest and navigation:
+            self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
         self.general = {edge for edge, events in examples.items() if len(events) >= 2}
         for edge in self.general & candidates.keys():
             ranked = sorted(candidates[edge].values(), reverse=True)
