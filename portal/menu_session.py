@@ -456,7 +456,7 @@ class MenuSession:
         return locate(cv.cvtColor(self.before.image, cv.COLOR_BGR2GRAY), edge) == points
 
     def _handoff(self, image):
-        if self.log is not None and (self.review_source != "model" or self.phase in ("event_run", "results")):
+        if self.log is not None and (self.review_source != "model" or self.phase in ("events", "event_run", "results")):
             self.log.unknown(self.phase, image=None if self.phase == "login" else image)
         return Decision("unknown", 0, 0, None)
 

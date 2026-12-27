@@ -358,6 +358,22 @@ class ScreenLogTests(TestCase):
         self.assertEqual(row.attempts, 3)
         self.assertEqual([d["frame_ids"] for d in row.decisions], [[1], [2]])
 
+    def test_scan_handoffs_track_page_changes_during_model_navigation(self):
+        from .menu_session import MenuSession
+
+        session = MenuSession()
+        session.log, session.phase, session.review_source = self.log, "events", "model"
+        session._handoff(self.public)
+        session._handoff(self.public.copy())
+        self.assertEqual(self.job.screen_incidents.count(), 1)
+        changed = self.public.copy()
+        changed[400:900] = 60
+        session._handoff(changed)
+        self.assertEqual(self.job.screen_incidents.count(), 2)
+        with patch("portal.diagnostic_image.sensitive", return_value=True):
+            session._handoff(changed)
+        self.assertIsNone(self.job.screen_incidents.latest("pk").screenshot)
+
     def test_first_frame_survives_similar_observations_and_execution_confirmation(self):
         self.log.unknown("home", self.public)
         initial = self.job.screen_incidents.get()
