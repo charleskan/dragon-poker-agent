@@ -4,6 +4,14 @@ from math import isfinite
 import cv2 as cv
 
 
+def menu_pixels(image):
+    return cv.resize(image, (108, 240), interpolation=cv.INTER_AREA)[20:213].copy()
+
+
+def black_playfield(pixels):
+    return pixels.shape == (193, 108, 3) and not pixels[24:-4].any()
+
+
 @dataclass(frozen=True)
 class TimestampedFrame:
     at: float
@@ -73,7 +81,7 @@ class FrameWindow:
             self.last_pts = pts
         while self.items and self.items[0].at < received - self.seconds:
             self.items.popleft()
-        pixels = cv.resize(image, (108, 240), interpolation=cv.INTER_AREA)[20:213].copy()
+        pixels = menu_pixels(image)
         pixels.setflags(write=False)
         self.items.append(
             TimestampedFrame(at, received, number, sequence, self.epoch, cue, tuple(key), pixels, pts)

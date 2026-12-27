@@ -79,24 +79,23 @@ class EntryTransfer(TestCase):
         with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
             self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))
 
-    def test_only_a_unique_second_example_may_support_an_existing_anchor(self):
-        from .entry import entry_tap
+    def test_normal_dungeons_cannot_vote_for_special_event_taps_or_the_reverse(self):
+        from drapo.quests import CATALOGUE
+        special = self.quest
         self.teach("A")
+        self.quest = CATALOGUE["green"]
+        self.teach(self.quest.jp)
+        self.quest = special
+        menu = fixture.menu("OPEN")
+        route = self.route("B")
+        self.assertEqual(len(route.memory.entries), 1)
+        self.assertIsNone(route.memory.recommend(V08Route.shared_key, menu, screen=menu))
         self.teach("B")
-        entries = self.route("C").memory.entries
-        first, second = entries
-        vector, edge, row = entries[second]
-        entries[second] = bytes(len(vector)), edge, row
-        page = fixture.menu("OPEN")
-        self.assertIsNone(entry_tap(entries, vector, page))
-        step = entry_tap(entries, vector, page, corroborate=True)
-        self.assertEqual(step[3:], ((500, 300), first))
-        self.assertIsNone(entry_tap(entries, bytes(len(vector)), page, corroborate=True))
-        for response in ((None, "ambiguous"), ((500, 700), ""), (None, "target_missing")):
-            with patch("portal.entry.match_target", side_effect=[((500, 300), ""), response]):
-                self.assertIsNone(entry_tap(entries, vector, page, corroborate=True))
-        entries[second] = bytes(len(vector)), dict(edge, example=entries[first][1]["example"]), row
-        self.assertIsNone(entry_tap(entries, vector, page, corroborate=True))
+        route = self.route("C")
+        self.assertEqual(len(route.memory.entries), 2)
+        normal = Memory(self.a, {}, CATALOGUE["blue"], goals=V08Route.goals({}))
+        self.assertFalse(normal.general)
+        self.assertFalse(normal.entries)
 
     def test_only_direct_same_event_entrance_to_a_different_tier_is_a_candidate(self):
         page = fixture.menu("LIST")

@@ -4,7 +4,6 @@ import cv2 as cv
 import numpy as np
 from django.utils import timezone
 
-from .cloud_vision import event_quests
 from .entry import entry_tap
 from .jev_menu import menu_image
 from .menus import normalize
@@ -12,27 +11,6 @@ from .models import VisualTransition
 from .targets import bounds, common_taps, match_target
 from .visual_memory import Memory, menu_vector, similar
 from .vmos_route import V08Route
-
-
-def _waits(job, memory, vector):
-    data = job.tenant.activities
-    if not memory.quest.event or not memory.version or not data or data.get("build") != memory.version:
-        return {}
-    goal = V08Route.loadout_key(job.detail)
-    scopes = {memory._scopes(goal, quest=q)[1] for q in event_quests(data, vmos=True)}
-    scopes.discard(memory._scopes(goal)[1])
-    prior = VisualTransition.active(job.tenant, version=memory.version).filter(
-        verified__lt=job.created, scope__in=scopes, action="wait", successor="battle",
-        knowledge__relation="wait", knowledge__object="battle", knowledge__duration_ms__gt=0,
-    ).values_list("scope", "vector", "knowledge__duration_ms")
-    available, matched = set(), {}
-    for scope, source, ms in prior:
-        if not source or len(source) != len(vector) or not any(bytes(source)):
-            continue
-        available.add(scope)
-        if bytes(source) == vector or similar(bytes(source), vector):
-            matched[scope] = min(ms, matched.get(scope, ms))
-    return dict(wait_stages=len(available), wait_matches=len(matched), wait_ms=min(matched.values(), default=None))
 
 
 def _transfer(job, memory, gray, vector):
@@ -115,9 +93,6 @@ def replay_frame(job, quest, raw):
     transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
     transfer["prior_same_event"] = bool(step and step[-1][0] in ("related", "sibling"))
     if quest.event:
-        transfer.update(_waits(job, memory, vector))
-        proposal = memory.recommend(V08Route.shared_key, vector, screen=image, corroborate=True) if not step else None
-        transfer["corroborated_point"] = proposal[3] if proposal and proposal[-1][0] in ("entry", "related") else None
         siblings = {k: v for k, v in memory.entries.items() if k[0] == "sibling"}
         transfer["sibling_links"] = len(siblings)
         transfer["sibling_match"] = bool(entry_tap(siblings, vector, image))

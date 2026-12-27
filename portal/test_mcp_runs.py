@@ -115,6 +115,27 @@ class TestRunTransport(TransactionTestCase):
                                        reached_home=True, cached_pages=2, empty_pages=1)
                              if all_stages and scan_events else {})
 
+    def test_optional_frame_check_is_scoped_and_does_not_return_pixels(self):
+        import cv2 as cv
+        import numpy as np
+        jobs = [Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                   detail={"id": "grass"}) for _ in range(2)]
+        self.grant.job_ids = [str(jobs[0].pk)]
+        self.grant.save()
+        image = np.zeros((1200, 540, 3), np.uint8)
+        image[:190] = 200
+        image[1060:] = 215
+        for y, phase in [(1190, "event_run"), (580, "event_run"), (700, "results")]:
+            image[y:y+5, 50:400] = 18
+            raw = cv.imencode(".jpg", image)[1].tobytes()
+            ScreenIncident.objects.create(job=jobs[0], phase=phase, screenshot=raw)
+        args = {"job_id": str(jobs[0].pk)}
+        self.assertNotIn("black_playfield", self.call("get_job_log", **args)["incidents"][0])
+        rows = self.call("get_job_log", inspect_frames=True, **args)["incidents"]
+        self.assertEqual([r["black_playfield"] for r in rows], [False, False, True])
+        self.assertNotIn("screenshot", str(rows))
+        self.call("get_job_log", job_id=str(jobs[1].pk), inspect_frames=True, error=True)
+
     def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
         def create():
             return Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,

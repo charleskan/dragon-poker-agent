@@ -132,8 +132,8 @@ def dorapo_stop(job_id: UUID) -> dict:
 
 
 @server.tool(description="Inspect a real Dorapo run. Only counters, current progress, and retained frame IDs are returned.")
-def dorapo_job(job_id: UUID) -> dict:
-    data = request("get_job_log", job_id=str(job_id))
+def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
+    data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
     usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait public_hits new_tiers nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
     if data.get("action") == "events":
         usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves tier_reports reported_rows"))
@@ -154,7 +154,12 @@ def dorapo_job(job_id: UUID) -> dict:
             if misses:
                 counts["nav_misses"] = misses
             rounds["setup" if number == "0" else number] = dict(micro_usd=cost, **counts)
-    return bounded(dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4]))
+    result = dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4])
+    if inspect_frames:
+        rows = [row for row in data.get("incidents", []) if type(row.get("black_playfield")) is bool]
+        result["inspected_frames"] = len(rows)
+        result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"] and type(r.get("incident_id")) is int]
+    return bounded(result)
 
 
 @server.tool(description="Read-only comparison of a paused job's retained home JPEG with the current reference. Cannot verify identity.")
@@ -172,7 +177,7 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
               for name in ("private", "shared")}
     result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
                                 "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match "
-                                "linked_matches linked_anchors linked_agree ambiguous_prefix wait_stages wait_matches wait_ms")
+                                "linked_matches linked_anchors linked_agree ambiguous_prefix")
     return bounded(result)
 
 

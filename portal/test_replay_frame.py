@@ -46,29 +46,6 @@ class TestFrameReplay(TestCase):
         self.assertEqual(result["shared"]["transfer"], dict(
             templates=2, events=2, matched_events=2, page_events=2, labels=2,
             descriptions=2, agrees=True, updated_since_start=1, prefix_events=0, prior_transfer=False,
-            prior_same_event=False, sibling_links=0, sibling_match=False, corroborated_point=None,
+            prior_same_event=False, sibling_links=0, sibling_match=False,
             linked_matches=0, linked_anchors=0, linked_agree=False))
         self.assertNotIn("open-B", str(result))
-
-    def test_prior_waits_only_count_identical_loadouts_on_other_verified_stages(self):
-        from .replay_frame import _waits
-        from .visual_memory import menu_vector
-        from .vmos_scan import activity_snapshot
-        route = self.route("A")
-        vector = menu_vector(fixture.menu("PREPARING"))
-        goal = route.loadout_key(route.loadout)
-        route.memory.wait_result(goal, vector, 1700, "battle", None, None)
-        route.memory.flush()
-        key = ("A", self.quest.until.isoformat())
-        tier = dict(name=self.quest.difficulty, stp=12, access="open")
-        self.a.activities = activity_snapshot({key: {tier["name"]: tier}}, route.memory.version)
-        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail=route.loadout)
-        other = self.route("B").memory
-        self.assertEqual(_waits(job, other, vector), dict(wait_stages=1, wait_matches=1, wait_ms=1700))
-        self.assertEqual(_waits(job, route.memory, vector)["wait_stages"], 0)
-        self.assertEqual(_waits(job, other, bytes(len(vector)))["wait_matches"], 0)
-        job.detail = dict(route.loadout, deckGroup=3)
-        self.assertEqual(_waits(job, other, vector)["wait_stages"], 0)
-        job.detail = route.loadout
-        VisualTransition.objects.update(verified=timezone.now())
-        self.assertEqual(_waits(job, other, vector)["wait_stages"], 0)

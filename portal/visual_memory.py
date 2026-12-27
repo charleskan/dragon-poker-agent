@@ -195,6 +195,8 @@ class Memory:
         return not stop.is_set()
 
     def refresh(self, *, verified_before=None):
+        from drapo.quests import CATALOGUE
+
         rows = VisualTransition.active(self.tenant, version=self.version)
         if self.game:
             rows = rows | VisualTransition.active(None, version=self.version, shared=True)
@@ -202,7 +204,17 @@ class Memory:
             rows = rows.filter(verified__lt=verified_before)
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
-            rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
+            foreign = Q(scope__startswith="g:", knowledge__example__gt="")
+            navigation = [g for g in self.goals if g.startswith("event_run:")]
+            if self.quest and navigation:
+                normal = [q for q in CATALOGUE.values() if not q.event]
+                normal_scopes = {self._scopes(g, quest=q)[0] for q in normal for g in navigation}
+                normal_titles = {digest(q.jp) for q in normal}
+                if self.quest.event:
+                    foreign &= ~Q(scope__in=normal_scopes) & ~Q(knowledge__example__in=normal_titles)
+                else:
+                    foreign &= Q(scope__in=normal_scopes, knowledge__example__in=normal_titles)
+            rows = rows.filter(Q(scope__in=scopes) | foreign)
         if self.quest and self.quest.event and any(g.startswith("event_run:") for g in self.goals):
             self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
         examples, candidates, relevant = {}, {}, {}
@@ -480,8 +492,7 @@ class Memory:
             return (best[2], best[3], None, point, best), ""
         return None, miss
 
-    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True,
-                  corroborate=False):
+    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True):
         self.last_miss = ""
         self.last_adaptive = None
         if not self.version or not (self.confirmed or self.entries) or not hints_enabled():
@@ -530,7 +541,7 @@ class Memory:
                 return self._miss_reason(miss or "target_missing")
         if not keys:
             if opening and self.entries and screen is not None and goal.startswith("event_run:"):
-                entry = entry_tap(self.entries, vector, screen, corroborate=corroborate)
+                entry = entry_tap(self.entries, vector, screen)
                 if entry:
                     return entry
             if not miss:

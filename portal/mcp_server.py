@@ -174,12 +174,27 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
-def _history(jobs):
+def _history(jobs, *, inspect_frames=False):
     rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
+    inspected = {}
+    if inspect_frames:
+        import cv2 as cv
+        import numpy as np
+        from drapo.window import black_playfield, menu_pixels
+
+        ids = [row["id"] for row in rows[:MAX_IMAGES] if row["has_image"]]
+        for pk, raw in _incidents(jobs).filter(_has_image(), pk__in=ids).values_list("pk", "screenshot").iterator(chunk_size=4):
+            if not raw or len(raw) > MAX_IMAGE_BYTES or bytes(raw[:3]) != b"\xff\xd8\xff" or bytes(raw[-2:]) != b"\xff\xd9":
+                continue
+            frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+            if frame is not None:
+                inspected[pk] = black_playfield(menu_pixels(frame))
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
+        if row["incident_id"] in inspected:
+            row["black_playfield"] = inspected[row["incident_id"]]
         row["phase"] = normalize_phase(row["phase"])
         decisions = recent_decisions(row["decisions"])
         row["decisions"] = [d for d in decisions[:-10] if d["called"] or d.get("template_source")] + decisions[-10:]
@@ -462,7 +477,7 @@ def tools(*, test=False):
             close_old_connections()
 
     @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
-    def job_log(request: Request, job_id: UUID):
+    def job_log(request: Request, job_id: UUID, inspect_frames: bool = False):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
         10 recent decisions plus earlier retained model calls and crop sources per incident.
         Menu frame_ids and frame_ages_ms are ordered oldest to newest.
@@ -479,7 +494,7 @@ def tools(*, test=False):
             job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
-            return {**_log(job), **_history(jobs)}
+            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames)}
         finally:
             close_old_connections()
 
