@@ -138,6 +138,7 @@ class MenuSession:
         self.review_source = None
         self.phase = None
         self.catalogue_moves = {}
+        self.opening = True
         self.catalogue_screen = None
         self.stale_screen = None
         self.pending = None
@@ -338,7 +339,8 @@ class MenuSession:
                 misses = []
                 for scope in self.scopes:
                     step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
-                                            prepared=self.predictions.get(scope))
+                                            prepared=self.predictions.get(scope),
+                                            opening=self.opening and "ambiguous" not in misses)
                     miss = memory.last_miss
                     if not step and phase == "event_run" and miss == "ambiguous":
                         step = self._replay_preview(scope, image, safe)
@@ -430,7 +432,7 @@ class MenuSession:
         if not raw:
             return None
         preview = menu_image(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR))
-        step = self.memory.recommend(scope, preview, screen=preview)
+        step = self.memory.recommend(scope, preview, screen=preview, opening=False)
         if not step or step[0] != "tap":
             return None
         edge = self.memory.edges.get(step[-1], {})
@@ -639,6 +641,16 @@ class MenuSession:
         from .targets import locate, variation
         import cv2 as cv
 
+        if self.replay and self.replay[0] == "entry":
+            from .entry import entry_tap
+            from .visual_memory import menu_vector
+
+            safe = menu_image(normalize(image))
+            step = entry_tap(self.memory.entries, menu_vector(safe), safe)
+            if step and step[-1] == self.replay:
+                return replace(decision, points=step[3])
+            self._nav_miss("stale_frame")
+            return None
         edge = self.memory.edges.get(self.replay)
         if not edge or not edge.get("template"):
             return decision
@@ -675,6 +687,8 @@ class MenuSession:
                 and decision.target not in ("$deck", "$sp")
                 and (self.phase != "events" or not decision.target.startswith("$"))):
             self.key = self.shared_key
+        if self.phase == "event_run" and (self.key != self.shared_key or (edge or {}).get("target", "").startswith("$")):
+            self.opening = False
         self._local(decision.choice, "acknowledged", template_source=source)
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
                     edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else ())
@@ -684,6 +698,8 @@ class MenuSession:
             self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
+            if self.replay[0] == "entry":
+                self.memory.count("transfer_replays")
             if self.phase == "results":
                 self.memory.count("result_replays")
             if any(self.replay in keys for _, keys, _ in self.predictions.values()):

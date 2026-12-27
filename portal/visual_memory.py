@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from drapo.registration import Unrecognized
 from drapo.vision_agent import GESTURES
+from .entry import entry_examples, entry_tap
 from .game_memory import hints_enabled, stage_key
 from .models import Knowledge, Tenant, VisualTransition
 from .targets import binding, common_taps, demonstrated_variation, digest, match_target
@@ -145,6 +146,7 @@ class Memory:
         if version == self.version:
             return
         self.version = version
+        self.entries = {}
         self.edges = {}
         self.by_subject = {}
         self.last_miss = ""
@@ -201,6 +203,8 @@ class Memory:
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
+        if self.quest and self.quest.event and any(g.startswith("event_run:") for g in self.goals):
+            self.entries = entry_examples(rows, self.tenant, self.quest, _SCREEN)
         examples, candidates, relevant = {}, {}, {}
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
@@ -475,10 +479,10 @@ class Memory:
             return (best[2], best[3], None, point, best), ""
         return None, miss
 
-    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None):
+    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True):
         self.last_miss = ""
         self.last_adaptive = None
-        if not self.version or not self.confirmed or not hints_enabled():
+        if not self.version or not (self.confirmed or self.entries) or not hints_enabled():
             return self._miss_reason("no_memory")
         navigation = screen is not None and goal.startswith(("loadout:", "event_run:"))
         _, vector, keys = self._context(goal, image, page=navigation)
@@ -523,6 +527,10 @@ class Memory:
             if miss == "ambiguous" or route and context:
                 return self._miss_reason(miss or "target_missing")
         if not keys:
+            if opening and self.entries and screen is not None and goal.startswith("event_run:"):
+                entry = entry_tap(self.entries, vector, screen)
+                if entry:
+                    return entry
             if not miss:
                 scopes = self._scopes(goal)
                 known = any(k[0] in scopes and k[2] != "wait" for k in self.confirmed)
@@ -563,6 +571,9 @@ class Memory:
         self.count("replay_success" if verified else "replayed")
 
     def learn(self, goal, image, action, successor, *, expires_at=None, landmark=None, points=(), after=None, edge=None, replay=None):
+        if replay and replay[0] == "entry":
+            self.count("transfer_success")
+            return replay
         if not self.version or action not in _MENU_ACTIONS or successor not in _DESTINATIONS:
             return
         if edge and goal.startswith("results:") and edge.get("target", "").startswith("$"):

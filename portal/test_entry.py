@@ -1,0 +1,75 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2 as cv
+from django.test import TestCase
+from django.utils import timezone
+
+from . import test_semantic_memory as fixture
+from .models import VisualTransition
+from .replay_frame import replay_frame
+from .visual_memory import Memory
+from .vmos_route import V08Route
+
+
+class EntryTransfer(TestCase):
+    setUp = fixture.SemanticMemory.setUp
+    route = fixture.SemanticMemory.route
+    demonstrate = fixture.SemanticMemory.demonstrate
+
+    def teach(self, name, shared=True, end="$event"):
+        opening = replace(self.tap, state="page " + name, target="button " + name, shared=shared)
+        target = replace(self.tap, state="list " + name, target=end)
+        self.demonstrate(name, [(fixture.menu("OPEN"), opening), (fixture.menu(name), target)])
+
+    def test_independent_event_prefixes_agree_without_same_descriptions_or_new_training(self):
+        self.teach("A")
+        self.teach("B")
+        route = self.route("C")
+        session = route.menu_session
+        page = fixture.menu("OPEN")
+        with patch("drapo.vision_agent.recover", side_effect=AssertionError), self.assertNumQueries(0):
+            action = fixture.read(route, page)
+            self.assertEqual(action.points, (500, 300))
+            self.assertIsNone(session.live_tap(action, fixture.menu("CLOSED")))
+            self.assertEqual(session.live_tap(action, page).points, action.points)
+            session.acknowledge(action)
+            self.assertEqual(route.memory.counts["transfer_replays"], 1)
+            self.assertNotIn("transfer_success", route.memory.counts)
+            session.observed("battle")
+            self.assertEqual(route.memory.counts["transfer_success"], 1)
+        self.assertFalse(route.memory.changes)
+        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
+        result = replay_frame(job, route.quest, cv.imencode(".jpg", page)[1].tobytes())
+        self.assertTrue(result["shared"]["transfer"]["prior_transfer"])
+        VisualTransition.objects.filter(knowledge__target="button B").update(verified=timezone.now())
+        result = replay_frame(job, route.quest, cv.imencode(".jpg", page)[1].tobytes())
+        self.assertFalse(result["shared"]["transfer"]["prior_transfer"])
+
+    def test_no_transfer_after_selection_or_to_normal_quests_or_same_event_variants(self):
+        self.teach("A")
+        self.teach("B")
+        image = fixture.menu("OPEN")
+        shared = V08Route.shared_key
+        route = self.route("C")
+        self.assertIsNone(route.memory.recommend(shared, image, screen=image, opening=False))
+        self.assertFalse(Memory(self.a, {}, replace(self.quest, until=None), goals=V08Route.goals({})).entries)
+        self.assertFalse(self.route("C", tenant=self.b).memory.entries)
+        self.assertIsNone(self.route("B", "next").memory.recommend(shared, image, screen=image))
+
+    def test_no_transfer_from_private_or_unconnected_or_parameter_controls(self):
+        self.teach("A")
+        self.teach("B", shared=False)
+        self.teach("D", end="$difficulty")
+        page = fixture.menu("OPEN")
+        self.assertIsNone(self.route("C").memory.recommend(V08Route.shared_key, page, screen=page))
+
+    def test_conflicting_votes_abstain(self):
+        self.teach("A")
+        self.teach("B")
+        route = self.route("C")
+        page = fixture.menu("OPEN")
+        from .entry import entry_tap
+        with patch("portal.entry.match_target", side_effect=[((500, 300), ""), ((500, 700), "")]):
+            self.assertIsNone(entry_tap(route.memory.entries, next(iter(route.memory.entries.values()))[0], page))

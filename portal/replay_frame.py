@@ -78,7 +78,10 @@ def replay_frame(job, quest, raw):
         result[name]["prior_action"] = step[0] if step else None
         result[name]["prior_miss"] = memory.last_miss
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
-    result["shared"]["transfer"] = _transfer(job, memory, gray, vector)
+    transfer = _transfer(job, memory, gray, vector)
+    transfer["prefix_events"] = len({edge["example"] for _, edge, _ in memory.entries.values()})
+    transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
+    result["shared"]["transfer"] = transfer
     return result
 
 
