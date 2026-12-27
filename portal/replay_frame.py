@@ -24,30 +24,46 @@ def scan_sources(tenant):
     version = game_version(tenant)
     data = tenant.activities
     if tenant.provider != "vmos" or not version or not isinstance(data, dict) or data.get("build") != version:
-        return {}
+        return []
     cache = data.get("scanCache")
     if not isinstance(cache, dict) or not isinstance(cache.get("pages"), dict):
-        return {}
+        return []
     memory = Memory(tenant, {}, goals=("events",))
     scopes = {memory._scopes(f"events:public:{key}:0")[0] for key, reports in cache["pages"].items() if reports == []}
     rows = VisualTransition.active(tenant, version=version).filter(
         scope__in=scopes, scope__startswith="g:", action="tap", consecutive_failures=0)
-    links, frontier = {}, {"event_list"}
-    counts = Counter(empty=len(scopes))
-    for data, target, template, dest in rows.values_list("vector", "knowledge__target", "knowledge__template", "successor"):
-        counts["tap"] += 1
-        counts["list"] += dest == "event_list"
-        if len(data) != _SCREEN + 4 or not template or not target or target.startswith("$"):
+    links, path = {}, []
+    for row in rows.filter(knowledge__target__gt="").select_related("knowledge"):
+        edge = row.knowledge
+        if len(row.vector) != _SCREEN + 4 or not edge.template or edge.target.startswith("$"):
             continue
-        counts["named"] += 1
-        source = "#" + sha256(bytes(data)[:-4]).hexdigest()[:23]
-        links.setdefault(dest, set()).add(source)
-    counts["direct"] = len(links.get("event_list", ()))
+        vector = bytes(row.vector)[:-4]
+        info = dict(target=edge.target, offset=edge.offset, template=bytes(edge.template))
+        links.setdefault(row.successor, []).append((vector, info, row.verified))
+    frontier = [("event_list", 1, None)]
     while frontier:
-        sources = links.pop(frontier.pop(), ())
-        counts["connected"] += len(sources)
-        frontier.update(sources)
-    return dict(counts)
+        dest, depth, at = frontier.pop()
+        for vector, edge, verified in links.pop(dest, ()):
+            stamp = max(at, verified) if at else verified
+            path.append((depth, vector, edge, stamp))
+            frontier.append(("#" + sha256(vector).hexdigest()[:23], depth+1, stamp))
+    return path
+
+
+def scan_match(path, frame, created):
+    image = menu_image(normalize(frame))
+    vector = menu_vector(image)
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+    match = {}
+    for depth, source, edge, stamp in path:
+        if not similar(source, vector, whole=True):
+            continue
+        point, reason = match_target(gray, edge)
+        if reason == "ambiguous" or point and match:
+            return {}
+        if point:
+            match = dict(scan_depth=depth, scan_point=point, scan_prior=stamp < created)
+    return match
 
 
 def _transfer(job, memory, gray, vector):

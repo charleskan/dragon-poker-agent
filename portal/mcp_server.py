@@ -242,7 +242,7 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
-def _history(jobs, *, inspect_frames=False, scan=False):
+def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None):
     rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
     inspected = {}
@@ -263,6 +263,9 @@ def _history(jobs, *, inspect_frames=False, scan=False):
                 if scan:
                     from .scan_stars import star_rows
                     inspected[pk]["star_rows"] = star_rows(frame)
+                    if path:
+                        from .replay_frame import scan_match
+                        inspected[pk].update(scan_match(path, frame, created))
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
@@ -447,11 +450,7 @@ def tools(*, test=False):
                 grant = _grant(request)
                 campaign = _grant_jobs(grant)
                 if evidence:
-                    result = dict(evidence=_evidence(campaign, evidence))
-                    if evidence == "grant" and grant.all_stages and grant.scan_events:
-                        from .replay_frame import scan_sources
-                        result["scan_sources"] = scan_sources(grant.tenant)
-                    return result
+                    return dict(evidence=_evidence(campaign, evidence))
                 tenant = grant.tenant
                 master = summary()
                 blockers = []
@@ -612,7 +611,14 @@ def tools(*, test=False):
             job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
-            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events")}
+            path = ()
+            if test and inspect_frames and job.action == "events":
+                grant = _grant(request)
+                if grant.all_stages and grant.scan_events:
+                    from .replay_frame import scan_sources
+                    path = scan_sources(grant.tenant)
+            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
+                                            path=path, created=job.created)}
         finally:
             close_old_connections()
 
