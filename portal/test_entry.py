@@ -43,8 +43,14 @@ class EntryTransfer(TestCase):
             self.assertEqual(route.memory.counts["transfer_success"], 1)
         self.assertFalse(route.memory.changes)
         job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
-        result = replay_frame(job, route.quest, cv.imencode(".jpg", page)[1].tobytes())
+        raw = cv.imencode(".jpg", page)[1].tobytes()
+        previous = [(12, raw), (11, cv.imencode(".jpg", fixture.menu("CLOSED"))[1].tobytes()), (10, b"")]
+        result = replay_frame(job, route.quest, raw, previous=previous)
         self.assertTrue(result["shared"]["transfer"]["prior_transfer"])
+        same, other = result["shared"]["transfer"]["prior_views"]
+        self.assertTrue(same["exact"] and same["unchanged"] and same["same_point"])
+        self.assertEqual(other["incident_id"], 11)
+        self.assertFalse(other["exact"] or other["unchanged"] or other["target_present"])
         VisualTransition.objects.filter(knowledge__target="button B").update(verified=timezone.now())
         result = replay_frame(job, route.quest, cv.imencode(".jpg", page)[1].tobytes())
         self.assertFalse(result["shared"]["transfer"]["prior_transfer"])

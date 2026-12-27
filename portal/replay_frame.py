@@ -8,8 +8,10 @@ from .entry import entry_tap
 from .jev_menu import menu_image
 from .menus import normalize
 from .models import VisualTransition
+from .screen_log import MAX_IMAGE_BYTES
 from .targets import bounds, common_taps, match_target
 from .visual_memory import Memory, menu_vector, similar
+from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
@@ -53,7 +55,21 @@ def _transfer(job, memory, gray, vector):
                 agrees=bool(aligned))
 
 
-def replay_frame(job, quest, raw):
+def _prior_views(previous, image, vector, edge, point):
+    for pk, raw in previous:
+        if not raw or len(raw) > MAX_IMAGE_BYTES or bytes(raw[:3]) != b"\xff\xd8\xff" or bytes(raw[-2:]) != b"\xff\xd9":
+            continue
+        frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+        if frame is None:
+            continue
+        prior = menu_image(normalize(frame))
+        match, reason = match_target(cv.cvtColor(prior, cv.COLOR_BGR2GRAY), edge)
+        yield dict(incident_id=pk, exact=np.array_equal(prior, image), unchanged=bool(same_menu(prior, image)),
+                   similar=similar(menu_vector(prior), vector), target_present=bool(match), same_point=match == point,
+                   ambiguous=reason == "ambiguous")
+
+
+def replay_frame(job, quest, raw, *, previous=()):
     image = menu_image(normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)))
     vector = menu_vector(image)
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
@@ -92,6 +108,9 @@ def replay_frame(job, quest, raw):
     transfer["prefix_events"] = len({edge["example"] for k, (_, edge, _) in memory.entries.items() if k[0] == "entry"})
     transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
     transfer["prior_same_event"] = bool(step and step[-1][0] in ("related", "sibling"))
+    if transfer["prior_transfer"]:
+        edge = memory.entries[step[-1]][1]
+        transfer["prior_views"] = list(_prior_views(previous, image, vector, edge, step[3]))
     if quest.event:
         siblings = {k: v for k, v in memory.entries.items() if k[0] == "sibling"}
         transfer["sibling_links"] = len(siblings)

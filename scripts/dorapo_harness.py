@@ -136,6 +136,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
     usage = fields(data.get("usage_total", {}), "micro_usd unpriced navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait public_hits new_tiers nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions nav_miss_target_missing nav_miss_ambiguous nav_miss_stale_frame")
     usage.update(fields(data.get("usage_total", {}), "black_waits black_expiries"))
+    usage.update({k: v for k, v in fields(data.get("usage_total", {}),
+                  "nav_miss_similar_page nav_miss_unchanged nav_miss_loop nav_miss_repeat_pending").items() if v})
     if data.get("action") == "events":
         usage.update(fields(data.get("usage_total", {}), "cache_moves empty_cache_moves tier_reports reported_rows"))
     frames = [row["incident_id"] for row in data.get("incidents", []) if row.get("phase") == "event_run"
@@ -180,6 +182,10 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
                                 "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match "
                                 "linked_matches linked_anchors linked_agree ambiguous_prefix")
+    views = data.get("shared", {}).get("transfer", {}).get("prior_views", [])
+    if views:
+        result["prior_views"] = [fields(row, "incident_id exact unchanged similar target_present same_point ambiguous")
+                                 for row in views[:8]]
     return bounded(result)
 
 

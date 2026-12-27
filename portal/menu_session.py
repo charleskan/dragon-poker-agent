@@ -262,14 +262,14 @@ class MenuSession:
                 self.waiting.elapsed_ms = 0
             elif not self.waiting.elapsed_ms:
                 self.waiting.elapsed_ms = max(1, round(1000 * (at - self.waiting.at)))
-        revisit = False
+        revisit = ""
         previous_action = self.pending.action if self.pending else last_action
 
         if self.pending and self.before and self._unchanged(safe, catalogue_screen):
             if not self.frames:
                 self.frames.observe(safe, seq, at)
                 return WAIT
-            revisit = True
+            revisit = "unchanged"
         elif self.pending and self.completed and any(self.vector):
             screen = sha256(safe).digest()
             suspect = None
@@ -284,10 +284,10 @@ class MenuSession:
                     del self.completed[i:]
                     self.pending = None
                     self.predictions.clear()
-                    revisit = True
+                    revisit = "loop"
                     break
                 if similar(step.vector, self.vector):
-                    revisit = True
+                    revisit = "similar_page"
                     if phase == "event_run" and not step.detour and _same_tap(step, safe):
                         suspect = i
             else:
@@ -311,7 +311,7 @@ class MenuSession:
             self.expires_at = datetime.fromisoformat(event["until"])
         self.landmark = None
         self.landmarks = {}
-        self.lookup_miss = None
+        self.lookup_miss = (revisit or None) if phase == "event_run" else None
         self.learned = None
         self.replay = None
         self.hint = ""
@@ -324,7 +324,7 @@ class MenuSession:
             self.key = f"events:catalogue:{visit}"
             self.shared_key = shared_key = f"events:public:{visit}"
             if not catalogue_known or not catalogue_screen or catalogue_screen == self.stale_screen:
-                revisit = True
+                revisit = "catalogue"
             if self.before and self._unchanged(safe, catalogue_screen):
                 self.goal += " The view is unchanged since the previous gesture. Check for unread data or move on."
         if memory is not None:
@@ -379,6 +379,7 @@ class MenuSession:
                     self.goal += f" The tap at {points} was already tried on this route. Check for a loop."
                     return self._handoff(image)
                 if self.pending and key is not None and key == self.pending.replay:
+                    self.lookup_miss = "repeat_pending"
                     self.review_source = "model"
                     return self._handoff(image)
                 if action == "download" and "download" in options:

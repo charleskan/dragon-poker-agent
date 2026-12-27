@@ -424,7 +424,8 @@ def tools(*, test=False):
                 if not quest:
                     raise HTTPException(404, "Stage no longer available")
                 from .replay_frame import replay_frame
-                return replay_frame(job, quest, raw)
+                previous = _incidents(scoped).filter(_has_image(), phase="event_run", pk__lt=incident_id).order_by("-pk")
+                return replay_frame(job, quest, raw, previous=previous.values_list("pk", "screenshot")[:MAX_IMAGES])
             finally:
                 close_old_connections()
 

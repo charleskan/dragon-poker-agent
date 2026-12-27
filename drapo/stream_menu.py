@@ -47,6 +47,11 @@ class ScreenObserver:
                 session.black_until = 0.
                 memory.count("black_expiries")
             return self.ready(frame, session, memory, battle=False)
+        if not battle and session.black_until:
+            session.black_until = 0.
+            if self.anchor is not None:
+                self.anchor = frame
+                self.review_at = max(self.review_at, frame.at + self.NAV_REVIEW)
         if self.ready(frame, session, memory, battle=battle):
             return True
         if not session.predictions or frame.at < self.next_probe:

@@ -19,6 +19,7 @@ REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_repla
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",
+    "nav_miss_similar_page", "nav_miss_unchanged", "nav_miss_loop", "nav_miss_repeat_pending",
 )
 PHASES = frozenset(("event_run", "loadout", "home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
@@ -74,7 +75,8 @@ def sanitize_decision(record):
                  confidence=round(confidence, 4) if type(confidence) in (float, int) and 0 <= confidence <= 1 else None,
                  elapsed_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 600_000 else 0,
                  timestamp=when, called=record.get("called") is True)
-    if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "no_progress"):
+    if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "no_progress",
+                                     "similar_page", "unchanged", "loop", "repeat_pending"):
         entry["memory_miss"] = record["memory_miss"]
     if record.get("template_source") in ("none", "model", "inferred"):
         entry["template_source"] = record["template_source"]

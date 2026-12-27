@@ -54,6 +54,20 @@ class PredictionObserver(SimpleTestCase):
         self.assertTrue(await self.review(10.5, 0, battle=True))
         self.memory.count.assert_called_once_with("black_waits")
 
+    async def test_first_fade_gets_its_own_settle_interval_without_renewing_for_the_next_flash(self):
+        self.session.phase = "event_run"
+        self.session.pending = Step("goal", "tap", sent_at=0)
+        self.session.predictions = {}
+        self.session.wait_until = None
+        self.assertFalse(await self.review(0, 0))
+        self.assertFalse(await self.review(2.95, 12))
+        self.assertFalse(await self.review(3.1, 65))
+        self.assertFalse(await self.review(3.3, 0))
+        self.assertFalse(await self.review(3.6, 165))
+        self.assertTrue(await self.review(4.4, 165))
+        self.assertEqual(self.observer.next_probe, 0)
+        self.memory.count.assert_called_once_with("black_waits")
+
     async def test_target_interrupts_animation_and_wait_before_learned_duration(self):
         self.session.predict.side_effect = lambda image: image[0, 0, 0] == 150
         self.assertFalse(await self.review(0, 0))
