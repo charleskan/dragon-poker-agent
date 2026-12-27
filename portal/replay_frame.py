@@ -5,7 +5,7 @@ import numpy as np
 from django.utils import timezone
 
 from drapo.quests import CATALOGUE
-from .entry import entry_examples, entry_tap
+from .entry import entry_tap
 from .jev_menu import menu_image
 from .menus import normalize
 from .models import VisualTransition
@@ -16,11 +16,6 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
-def _ordinary(memory):
-    return {memory._scopes(V08Route.shared_key, quest=q)[0]: digest(q.jp)
-            for q in CATALOGUE.values() if not q.event}
-
-
 def _transfer(job, memory, gray, vector):
     rows = VisualTransition.active(job.tenant, version=memory.version).filter(
         scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",
@@ -28,7 +23,8 @@ def _transfer(job, memory, gray, vector):
     totals = Counter()
     events, matches, pages = set(), set(), []
     linked = []
-    ordinary = _ordinary(memory)
+    ordinary = {memory._scopes(V08Route.shared_key, quest=q)[0]: digest(q.jp)
+                for q in CATALOGUE.values() if not q.event}
     for row in rows.select_related("knowledge"):
         edge = row.knowledge
         if memory.quest.event:
@@ -127,16 +123,6 @@ def replay_frame(job, quest, raw, *, previous=()):
         siblings = {k: v for k, v in memory.entries.items() if k[0] == "sibling"}
         transfer["sibling_links"] = len(siblings)
         transfer["sibling_match"] = bool(entry_tap(siblings, vector, image))
-    elif quest in CATALOGUE.values():
-        rows = VisualTransition.active(job.tenant, version=memory.version).filter(
-            verified__lt=job.created).exclude(scope__in=memory._scopes(V08Route.shared_key))
-        expanded = entry_examples(rows, job.tenant, quest, len(vector), scroll_scopes=_ordinary(memory))
-        transfer["via_scroll"] = len(expanded.keys() - memory.entries.keys())
-        memory.entries = expanded
-        vote = entry_tap(expanded, vector, image)
-        probe = memory.recommend(V08Route.shared_key, vector, screen=image)
-        transfer["scroll_vote"] = vote[3] if vote else None
-        transfer["scroll_entry"] = probe[3] if probe and probe[-1][0] == "entry" else None
     result["shared"]["transfer"] = transfer
     return result
 

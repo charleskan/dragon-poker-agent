@@ -145,7 +145,7 @@ class EntryTransfer(TestCase):
             self.assertEqual(info["sibling_match"], expected)
             self.assertEqual(info["sibling_links"], int(expected))
 
-    def test_scroll_connects_ordinary_examples_only_for_historical_review(self):
+    def test_scroll_connects_verified_ordinary_taps_without_becoming_a_borrowed_action(self):
         from drapo.quests import CATALOGUE
         from .targets import describe
         from .visual_memory import menu_vector
@@ -159,16 +159,18 @@ class EntryTransfer(TestCase):
             row = describe(replace(self.tap, target="$event"), listing)
             memory.learn(shared, listing, "tap", "battle", points=self.tap.points, edge=row)
             memory.flush()
-        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
-        raw = cv.imencode(".jpg", opening)[1].tobytes()
-        def probe():
-            return replay_frame(job, CATALOGUE["grass"], raw)["shared"]["transfer"]
-        info = probe()
-        self.assertEqual(info["via_scroll"], 2)
-        self.assertFalse(info["prior_transfer"])
-        self.assertEqual(info["scroll_entry"], (500, 300))
-        VisualTransition.objects.filter(action="swipe").update(verified=timezone.now())
-        self.assertEqual(probe()["via_scroll"], 0)
+        memory = Memory(self.a, {}, CATALOGUE["grass"], goals=V08Route.goals({}))
+        self.assertEqual(len(memory.entries), 2)
+        step = memory.recommend(shared, opening, screen=opening)
+        self.assertEqual((step[0], step[3], step[-1][0]), ("tap", (500, 300), "entry"))
+        self.assertIsNone(memory.recommend(shared, scroll, screen=scroll))
+        self.assertIsNone(memory.recommend(shared, listing, screen=listing))
+        self.assertFalse(Memory(self.b, {}, CATALOGUE["grass"], goals=V08Route.goals({})).entries)
+        move = VisualTransition.objects.filter(action="swipe").first()
+        VisualTransition.objects.filter(pk=move.pk).update(consecutive_failures=1)
+        memory.refresh()
+        self.assertEqual(len(memory.entries), 1)
+        self.assertIsNone(memory.recommend(shared, opening, screen=opening))
 
     def test_two_verified_normal_routes_can_share_only_the_region_entrance(self):
         from drapo.quests import CATALOGUE

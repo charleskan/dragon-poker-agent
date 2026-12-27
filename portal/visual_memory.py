@@ -204,6 +204,7 @@ class Memory:
             rows = rows.filter(verified__lt=verified_before)
         self.entries = {}
         navigation = [g for g in self.goals if g.startswith("event_run:")]
+        scroll_scopes = None
         if self.goals:
             scopes = {s for goal in self.goals for s in self._scopes(goal)}
             foreign = Q(scope__startswith="g:", knowledge__example__gt="")
@@ -214,6 +215,8 @@ class Memory:
                     foreign &= ~Q(scope__in=known.keys()) & ~Q(knowledge__example__in=known.values())
                 elif self.quest in normal:
                     foreign &= Q(*(Q(scope=s, knowledge__example=t) for s, t in known.items()), _connector=Q.OR)
+                    scroll_scopes = {s: t for s, t in known.items() if s.startswith("g:") and s not in scopes}
+                    foreign |= Q(tenant=self.tenant, scope__in=scroll_scopes, action="swipe", consecutive_failures=0)
                 else:
                     foreign = Q(pk__in=[])
             rows = rows.filter(Q(scope__in=scopes) | foreign)
@@ -234,7 +237,8 @@ class Memory:
                     by_event = candidates.setdefault(edge, {})
                     by_event[example] = max((stamp, pk, failures, cue), by_event.get(example, ()))
         if entrance and self.quest and navigation:
-            self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN)
+            self.entries = entry_examples(rows.exclude(scope__in=scopes), self.tenant, self.quest, _SCREEN,
+                                          scroll_scopes=scroll_scopes)
         self.general = {edge for edge, events in examples.items() if len(events) >= 2}
         for edge in self.general & candidates.keys():
             ranked = sorted(candidates[edge].values(), reverse=True)
