@@ -111,16 +111,17 @@ class TestRunTransport(TransactionTestCase):
             self.grant.all_stages, self.grant.scan_events = all_stages, scan_events
             self.grant.save()
             info = self.call("get_test_diagnostics")["coverage"]
-            self.assertEqual(info, dict(titles=2, titles_without_tiers=1, tiers=2, partial_titles=0, exploring=False,
+            self.assertEqual(info, dict(titles=2, titles_without_tiers=1, listed_without_tiers=1, tiers=2, partial_titles=0, exploring=False,
                                        reported_tiers=2, unreviewed_tiers=0, reached_home=True, cached_pages=2, empty_pages=1)
                              if all_stages and scan_events else {})
         self.t.activities = dict(observations=[dict(title="old", levels=[dict(name="A"), dict(name="B")]),
                                               dict(title="other", levels=[dict(name="A")])],
-                                 exploring=[["old", None, ["A", "A"]]])
+                                 exploring=[["old", None, ["A", "A"]], ["other", None, []]])
         self.t.save()
         info = self.call("get_test_diagnostics")["coverage"]
         self.assertEqual((info["tiers"], info["reported_tiers"], info["unreviewed_tiers"]), (3, 1, 2))
         self.assertEqual(info["partial_titles"], 1)
+        self.assertEqual((info["titles_without_tiers"], info["listed_without_tiers"]), (0, 1))
 
     def test_evidence_uses_scope_history_before_worker_filter_and_counts_unsuccessful_costs(self):
         event = "scan-" + "c"*24

@@ -74,6 +74,16 @@ class CatalogueCache(TestCase):
             self.assertTrue(cache.lookup("repeat"))
             self.assertTrue(cache.lookup("unknown"))
 
+    def test_conflicting_star_suffixes_cannot_be_replayed_from_local_or_shared_pages(self):
+        for key, cost in (("conflict", 110), ("repeat", 114)):
+            self.cache.observe(key, dict(self.report, levels=[dict(name="月 金★2銀★8", stp=114)]))
+            self.cache.observe(key, dict(self.report, levels=[dict(name="月 （金★2 銀★8）", stp=cost)]))
+            self.cache.finish_screen(key)
+        self.save()
+        for cache in (ScanCache(self.a, "12", self.a.activities), ScanCache(self.b, "12", {})):
+            self.assertIsNone(cache.lookup("conflict"))
+            self.assertTrue(cache.lookup("repeat"))
+
     def test_resume_pending_and_retire_unseen_only_on_finish(self):
         self.cache.finish_screen("old")
         self.save()

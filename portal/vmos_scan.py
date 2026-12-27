@@ -5,9 +5,19 @@ from drapo.discovery import snapshot
 from drapo.registration import Unrecognized
 from .cloud_vision import event_key
 from .menu_session import device_action
-from .scan_cache import ScanCache, conflicting_tiers, fingerprint
+from .scan_cache import ScanCache, conflicting_tiers, fingerprint, tier_key, tier_name
 from .scan_context import scan_goal
 from .vmos_observer import same_menu
+
+
+def existing_name(levels, name, cost, access):
+    if name in levels or cost is None or "★" not in name:
+        return name
+    clean = tier_name(name)
+    matches = [old for old, row in levels.items()
+               if row["stp"] == cost and tier_name(old) == clean
+               and (access == "unknown" or row["access"] in (access, "unknown"))]
+    return matches[0] if len(matches) == 1 else name
 
 
 def record(catalogue, report):
@@ -24,13 +34,15 @@ def record(catalogue, report):
     if until and (title, None) in catalogue:
         catalogue.setdefault((title, until), {}).update(catalogue.pop((title, None)))
     levels = catalogue.setdefault((title, until), {})
+    names = {}
     for entry in report["levels"]:
-        name = entry["name"].strip()
-        prior = levels.get(name, {})
         cost, access = entry.get("stp"), entry.get("access", "unknown")
+        label = entry["name"].strip()
+        name = names[label] = existing_name(levels, label, cost, access)
+        prior = levels.get(name, {})
         levels[name] = dict(name=name, stp=prior.get("stp") if cost is None else cost,
                             access=prior.get("access", "unknown") if access == "unknown" else access)
-    return title, until
+    return (title, until), names
 
 
 def activity_snapshot(catalogue, version):
@@ -55,14 +67,16 @@ class Exploration:
         prior = visit.prior_activities
         self.cache = ScanCache(visit.runner.tenant, visit.memory.version, prior)
         self.catalogue = {}
+        labels = {}
         for report in prior.get("observations", []):
-            record(self.catalogue, report)
+            key, names = record(self.catalogue, report)
+            labels[key] = names
         self.seen = {}
         self.listed = set()
         for title, until, *names in prior.get("exploring", ()):
             key = (title, until)
             if key in self.catalogue:
-                self.seen[key] = set(names[0] if names else self.catalogue[key])
+                self.seen[key] = ({labels[key].get(n, n) for n in names[0]} if names else set(self.catalogue[key]))
         self.known = {(title, name) for (title, _), levels in self.catalogue.items() for name in levels}
         self.feedback = self.title = ""
 
@@ -76,9 +90,10 @@ class Exploration:
         invalid_date = False
         for report in reports:
             try:
-                key = record(self.catalogue, report)
+                key, labels = record(self.catalogue, report)
             except ValueError:
-                key = record(self.catalogue, dict(report, until=None))
+                report = dict(report, until=None)
+                key, labels = record(self.catalogue, report)
                 invalid_date = True
             self.title, until = key
             if not report["levels"]:
@@ -88,8 +103,7 @@ class Exploration:
                 self.seen.setdefault(key, set()).update(self.seen.pop((self.title, None)))
             changed |= key not in self.seen
             names = self.seen.setdefault(key, set())
-            for level in report["levels"]:
-                name = level["name"].strip()
+            for name in labels.values():
                 changed |= name not in names
                 names.add(name)
                 identity = (self.title, name)
@@ -99,7 +113,8 @@ class Exploration:
         current = activity_snapshot(self.catalogue, self.visit.memory.version)
         changed |= current["observations"] != (self.visit.activities or {}).get("observations")
         self.feedback = ("Invalid end time. Use ISO 8601 or null." if invalid_date else
-                         "Catalogue updated." if changed else "No new catalogue information. Move on.")
+                         "Catalogue updated." if changed else
+                         "Page already read. Scroll if more rows are unseen, otherwise return to the next entrance.")
         if changed:
             self.visit.scan_stage = "difficulty" if any(r["levels"] for r in reports) else "event_list"
             exploring = [[*k, sorted(names)] for k, names in self.seen.items()]
@@ -179,7 +194,7 @@ def scan(visit):
             progress.count("tier_conflicts", len(conflicts))
             reports = tuple(dict(r, levels=[
                 level for level in r["levels"]
-                if (r["title"].strip(), r.get("until"), level["name"].strip()) not in conflicts
+                if tier_key(r, level) not in conflicts
             ]) for r in reports)
         changed = reports and progress.merge(screen, reports)
         if changed:

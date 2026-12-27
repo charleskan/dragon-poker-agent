@@ -69,6 +69,9 @@ class ScanContextTests(TestCase):
         self.assertIn('Already listed this visit: ["天空"]', listed)
         self.assertIn("Old rows may be gone", listed)
         self.assertNotIn("No titles listed this visit", listed)
+        self.assertNotIn("Prioritize listed entrances", listed)
+        goal = scan_goal(catalogue, {a: {"初"}, b: set()}, "", "", {"天空", "森"})
+        self.assertIn('Prioritize listed entrances with no tiers yet: ["森"]', goal)
 
     def test_repeated_titles_keep_distinct_dates(self):
         old = ("天空", "2030-03-02T00:00:00+00:00")

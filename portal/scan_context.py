@@ -55,12 +55,16 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=()):
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
     if listed:
+        unread = {title for (title, _), names in seen.items() if title in listed and not names}
+        if unread:
+            parts.append("Prioritize listed entrances with no tiers yet: " + json.dumps(sorted(unread), ensure_ascii=False))
         parts.append("Already listed this visit: " + json.dumps(sorted(listed), ensure_ascii=False))
     else:
         parts.append("No titles listed this visit. Batch all visible dungeon titles with your next gesture from the list.")
     if observed:
         parts.append("Resume saved exploration, possibly cached. Reported titles may have unread tiers. "
-                     "Prioritize new entries and unread pages including partial titles. Old rows may be gone. "
+                     "Prioritize new entries and unread pages. Old rows may be gone. "
+                     "Do not revisit a checked page to find old names or satisfy partial counts. "
                      "Once the special dungeon list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")

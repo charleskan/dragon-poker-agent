@@ -1,11 +1,28 @@
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
+import re
 
 import cv2 as cv
 
 from .menus import normalize
 from .models import Tenant
+
+_STARS = r"[^\W\d_]?★[0-9]+(?:\s*[^\W\d_]?★[0-9]+)*"
+_RANK = re.compile(rf"(?<!\S)(?:\(({_STARS})\)|（({_STARS})）|({_STARS}))\Z")
+
+
+def tier_name(text):
+    name = text.strip()
+    match = _RANK.search(name)
+    if not match:
+        return name
+    rank = "".join(match.group(match.lastindex).split())
+    return (name[:match.start()].rstrip() + " " + rank).strip()
+
+
+def tier_key(report, level):
+    return report["title"].strip(), report.get("until"), tier_name(level["name"])
 
 
 def fingerprint(image):
@@ -40,8 +57,7 @@ def conflicting_tiers(reports):
     for report in reports:
         for level in report["levels"]:
             if level.get("stp") is not None:
-                key = report["title"].strip(), report.get("until"), level["name"].strip()
-                prices.setdefault(key, set()).add(level["stp"])
+                prices.setdefault(tier_key(report, level), set()).add(level["stp"])
     return {key for key, values in prices.items() if len(values) > 1}
 
 

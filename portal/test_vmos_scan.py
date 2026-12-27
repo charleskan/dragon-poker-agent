@@ -263,6 +263,30 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
 
+    def test_resuming_preserves_first_star_spelling_and_only_reported_rows(self):
+        original = [tier("月 （銀★4）", 48), tier("月 銀★8", 78), tier("月 金★2銀★8", 114), tier("月 金★6銀★4", 138)]
+        variants = [tier("月 銀★4", 48), tier("月 (銀★8)", 78), tier("月 (金★2 銀★8)", 114), tier("月 （金★6 銀★4）", 138)]
+        data = {}
+        record(data, self.report(*original).event)
+        before = activity_snapshot(data, "12")
+        prior = activity_snapshot(data, "12")
+        prior["observations"][0]["levels"].extend(variants + [tier("old", 138)])
+        self.a.activities = dict(prior, exploring=[[self.title, None, [x["name"] for x in variants[:3]]]])
+        self.visit.runner.screen_log.counts = {}
+        self.agent.side_effect = [self.report(variants[-1]), tool("finish")]
+        scan(self.visit)
+        self.assertEqual(self.visit.activities["keys"], before["keys"])
+        self.assertEqual(self.visit.activities["observations"][0]["levels"], original)
+        self.assertNotIn("new_tiers", self.visit.runner.screen_log.counts)
+
+    def test_star_format_does_not_hide_different_marks_ranks_prices_or_access(self):
+        data = {}
+        rows = [tier("月 金★2銀★8", 114), tier("月 銀★8金★2", 114), tier("月 赤★2銀★8", 114),
+                tier("月 金★2銀★9", 114), tier("月【初】 金★2銀★8", 114), tier("月 金★2 銀★8", 90),
+                tier("月 (金★2銀★8)", None), tier("月 （金★2 銀★8）", 114, "locked")]
+        record(data, self.report(*rows).event)
+        self.assertEqual(list(data[self.title, None].values()), rows)
+
     def test_same_name_different_costs_rechecks_only_conflicting_tiers_before_moving(self):
         self.visit.runner.screen_log.counts = {}
         reports = (self.report(tier("初", 10), tier("月", 20)).event, self.report(tier(" 月 ", 30)).event)
@@ -327,7 +351,7 @@ class AgentScan(TestCase):
         self.assertEqual([a["op"] for _, a in self.visit.phone.actions], ["swipe", "back"])
         self.assertEqual(self.agent.call_count, 5)
         self.assertIn("unchanged", self.agent.call_args_list[2].kwargs["goal"])
-        self.assertIn("No new catalogue", self.agent.call_args_list[3].kwargs["goal"])
+        self.assertIn("Page already read", self.agent.call_args_list[3].kwargs["goal"])
         self.assertIn("EX", self.agent.call_args_list[3].kwargs["goal"])
         self.assertIn("Event list", self.agent.call_args_list[3].kwargs["hint"])
         self.visit.memory.recommend.assert_not_called()
