@@ -263,6 +263,18 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
 
+    def test_prior_tiers_do_not_mask_entrances_checked_this_visit(self):
+        data = {}
+        record(data, self.report(tier("old", 10), title="A").event)
+        record(data, self.report(tier("old", 10), title="B").event)
+        self.a.activities = dict(activity_snapshot(data, "12"), exploring=[["A", None, ["old"]], ["B", None, ["old"]]])
+        reports = tuple(self.report(title=t).event for t in ("B", "A"))
+        self.agent.side_effect = [tool("tap", points=(300, 600), events=reports),
+                                  self.report(tier("old", 10), title="A"), tool("finish")]
+        scan(self.visit)
+        self.assertIn('still to check this visit: ["A", "B"]', self.agent.call_args_list[1].kwargs["goal"])
+        self.assertIn('still to check this visit: ["B"]', self.agent.call_args_list[2].kwargs["goal"])
+
     def test_resuming_preserves_first_star_spelling_and_only_reported_rows(self):
         original = [tier("月 （銀★4）", 48), tier("月 銀★8", 78), tier("月 金★2銀★8", 114), tier("月 金★6銀★4", 138)]
         variants = [tier("月 銀★4", 48), tier("月 (銀★8)", 78), tier("月 (金★2 銀★8)", 114), tier("月 （金★6 銀★4）", 138)]

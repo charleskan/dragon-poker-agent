@@ -73,6 +73,7 @@ class Exploration:
             labels[key] = names
         self.seen = {}
         self.listed = set()
+        self.checked = set()
         for title, until, *names in prior.get("exploring", ()):
             key = (title, until)
             if key in self.catalogue:
@@ -95,18 +96,21 @@ class Exploration:
                 report = dict(report, until=None)
                 key, labels = record(self.catalogue, report)
                 invalid_date = True
-            self.title, until = key
-            if not report["levels"]:
-                self.listed.add(self.title)
+            title, until = key
+            if report["levels"]:
+                self.title = title
+                self.checked.add(title)
+            else:
+                self.listed.add(title)
             self.cache.observe(screen, dict(report, until=until))
-            if until and (self.title, None) in self.seen:
-                self.seen.setdefault(key, set()).update(self.seen.pop((self.title, None)))
+            if until and (title, None) in self.seen:
+                self.seen.setdefault(key, set()).update(self.seen.pop((title, None)))
             changed |= key not in self.seen
             names = self.seen.setdefault(key, set())
             for name in labels.values():
                 changed |= name not in names
                 names.add(name)
-                identity = (self.title, name)
+                identity = (title, name)
                 if identity not in self.known:
                     self.known.add(identity)
                     self.count("new_tiers", 1)
@@ -165,7 +169,7 @@ def scan(visit):
         if cached_change or last and last[0] != screen:
             last = None
             redirected = False
-        goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title, progress.listed)
+        goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title, progress.listed, progress.checked)
         if redirected:
             goal += f" The last {last[1]['op']} had no effect. Choose a different route or return home."
         elif (not cached_change and session.before and session.pending and session.pending.action == "tap"

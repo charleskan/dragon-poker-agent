@@ -22,6 +22,7 @@ class ScanContextTests(TestCase):
         self.assertIn("including overlaps and rows known from earlier scans", goal)
         self.assertIn("full banner title including category", goal)
         self.assertIn("complete written tier name alone", goal)
+        self.assertIn("weekday restrictions", goal)
         self.assertIn("Only for repeated labels without distinct written ranks", goal)
         self.assertIn("Prefer Dungeon and adventure menus", goal)
         self.assertIn("special dungeon list is exhausted", goal)
@@ -57,27 +58,34 @@ class ScanContextTests(TestCase):
         self.assertIn("unread pages", resumed)
         self.assertIn("possibly cached", resumed)
 
-    def test_partial_titles_are_distinct_from_known_and_newly_listed_titles(self):
+    def test_prior_unseen_labels_are_not_an_instruction_to_keep_reopening_a_list(self):
         a, b = ("天空", None), ("森", None)
         catalogue = {a: {"初": {}, "竜": {}}, b: {"上": {}}}
         seen = {a: {"初"}, b: {"上"}}
         first = scan_goal(catalogue, seen, "", "森")
-        self.assertIn('"partial":[{"title":"天空","until":null,"unreviewed":1}]', first)
+        self.assertNotIn("unreviewed", first)
+        self.assertNotIn("partial", first)
         self.assertIn("No titles listed this visit", first)
         self.assertNotIn("竜", first)
         listed = scan_goal(catalogue, seen, "", "森", {"天空"})
         self.assertIn('Already listed this visit: ["天空"]', listed)
         self.assertIn("Old rows may be gone", listed)
         self.assertNotIn("No titles listed this visit", listed)
-        self.assertNotIn("Prioritize listed entrances", listed)
+        self.assertIn('still to check this visit: ["天空"]', listed)
         goal = scan_goal(catalogue, {a: {"初"}, b: set()}, "", "", {"天空", "森"})
-        self.assertIn('Prioritize listed entrances with no tiers yet: ["森"]', goal)
+        self.assertIn('still to check this visit: ["森"]', goal)
+        goal = scan_goal(catalogue, seen, "", "天空", {"天空", "森"}, {"天空"})
+        self.assertIn('still to check this visit: ["森"]', goal)
+        self.assertIn('Tiers read this visit: ["天空"]', goal)
+        goal = scan_goal(catalogue, seen, "", "森", {"天空", "森"}, {"天空", "森"})
+        self.assertIn("All listed entrances checked this visit", goal)
+        self.assertNotIn("still to check", goal)
 
     def test_repeated_titles_keep_distinct_dates(self):
         old = ("天空", "2030-03-02T00:00:00+00:00")
         new = ("天空", "2030-04-02T00:00:00+00:00")
         goal = scan_goal({old: {}, new: {}}, {new: set()}, "", "")
-        self.assertIn('"recheck"', goal)
+        self.assertIn('"known"', goal)
         self.assertIn(old[1], goal)
         self.assertIn(new[1], goal)
 

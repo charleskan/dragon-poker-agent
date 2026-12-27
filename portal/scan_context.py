@@ -14,6 +14,7 @@ _GOAL = (
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
     "Use the complete written tier name alone when it identifies the row. "
+    "Include identifying badges printed beside the name, such as weekday restrictions. Never guess from today's date. "
     "Only for repeated labels without distinct written ranks, append visible star counts and colors. "
     "Never infer a tier from STP. "
     "Keep the full banner title including category across pages of the same event. "
@@ -25,7 +26,7 @@ _GOAL = (
 )
 
 
-def scan_goal(catalogue, seen, feedback, previous_title, listed=()):
+def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
     counts = Counter(title for title, _ in catalogue)
     observed = bool(seen)
     if not previous_title and len(counts) == 1:
@@ -34,20 +35,15 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=()):
     prior = []
     for key, levels in catalogue.items():
         title, until = key
-        unread = len(levels.keys() - seen.get(key, set()))
         if key not in seen:
-            group = "recheck"
+            group = "known"
         elif not seen[key]:
             group = "incomplete"
-        elif unread:
-            group = "partial"
         else:
             group = "reported"
         entry = title
-        if title == previous_title or counts[title] > 1 or group == "partial":
+        if title == previous_title or counts[title] > 1:
             entry = dict(title=title, until=until)
-            if group == "partial":
-                entry["unreviewed"] = unread
             if title == previous_title:
                 entry["levels"] = [name for name in levels if name in seen.get(key, ())]
                 if counts[title] == 1:
@@ -55,16 +51,21 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=()):
         progress.setdefault(group, []).append(entry)
     parts = [_GOAL, "Now " + datetime.now(_JST).isoformat(timespec="minutes")]
     if listed:
-        unread = {title for (title, _), names in seen.items() if title in listed and not names}
-        if unread:
-            parts.append("Prioritize listed entrances with no tiers yet: " + json.dumps(sorted(unread), ensure_ascii=False))
+        missing = {title for (title, _), names in seen.items() if title in listed and not names}
+        remaining = missing or set(listed).difference(checked)
+        if remaining:
+            parts.append("On the list choose an entrance still to check this visit: " + json.dumps(sorted(remaining), ensure_ascii=False))
+        else:
+            parts.append("All listed entrances checked this visit. Look for new entries further down the list or return home if at the end.")
         parts.append("Already listed this visit: " + json.dumps(sorted(listed), ensure_ascii=False))
     else:
         parts.append("No titles listed this visit. Batch all visible dungeon titles with your next gesture from the list.")
+    if checked:
+        parts.append("Tiers read this visit: " + json.dumps(sorted(checked), ensure_ascii=False))
     if observed:
-        parts.append("Resume saved exploration, possibly cached. Reported titles may have unread tiers. "
-                     "Prioritize new entries and unread pages. Old rows may be gone. "
-                     "Do not revisit a checked page to find old names or satisfy partial counts. "
+        parts.append("Resume saved exploration, possibly cached. Scroll for unread pages before leaving a difficulty list. "
+                     "After leaving, do not reopen a checked entrance unless you see evidence of missed rows. "
+                     "Old rows may be gone. "
                      "Once the special dungeon list is exhausted with no remaining "
                      "entrances or pages to check, return home and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
