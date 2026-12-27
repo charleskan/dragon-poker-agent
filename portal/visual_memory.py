@@ -78,6 +78,18 @@ def menu_vector(image):
     return embedding(np.split(image[96:1176], 4))
 
 
+def scan_entries(tenant, version, *, verified_before=None):
+    from drapo.quests import CATALOGUE
+
+    if not version or not tenant.enabled or tenant.provider != "vmos":
+        return {}
+    ordinary = [digest(q.jp) for q in CATALOGUE.values() if not q.event]
+    rows = VisualTransition.active(tenant, version=version).exclude(knowledge__example__in=ordinary)
+    if verified_before is not None:
+        rows = rows.filter(verified__lt=verified_before)
+    return entry_examples(rows, tenant, None, _SCREEN)
+
+
 def similar(left, right, *, whole=False):
     if not left or len(left) != len(right) or len(left) % 256:
         return False

@@ -174,7 +174,7 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
-def _history(jobs, *, inspect_frames=False):
+def _history(jobs, *, inspect_frames=False, job=None):
     rows = list(_incidents(jobs).annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
     inspected = {}
@@ -183,8 +183,14 @@ def _history(jobs, *, inspect_frames=False):
         import numpy as np
         from drapo.skills import SkillReader
         from drapo.window import black_playfield, menu_pixels
+        from .entry import entry_tap
+        from .game_memory import game_version
+        from .jev_menu import menu_image
+        from .visual_memory import menu_vector, scan_entries
 
         skills = SkillReader()
+        entries = (scan_entries(job.tenant, game_version(job.tenant), verified_before=job.created)
+                   if job and job.action in ("events", "run") else {})
         ids = [row["id"] for row in rows[:MAX_IMAGES] if row["has_image"]]
         for pk, raw in _incidents(jobs).filter(_has_image(), pk__in=ids).values_list("pk", "screenshot").iterator(chunk_size=4):
             if not raw or len(raw) > MAX_IMAGE_BYTES or bytes(raw[:3]) != b"\xff\xd8\xff" or bytes(raw[-2:]) != b"\xff\xd9":
@@ -192,6 +198,11 @@ def _history(jobs, *, inspect_frames=False):
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
                 inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
+                if entries and frame.shape == (1200, 540, 3):
+                    safe = menu_image(frame)
+                    tap = entry_tap(entries, menu_vector(safe), safe)
+                    if tap:
+                        inspected[pk].update(scan_x=tap[3][0], scan_y=tap[3][1])
     incidents = []
     for row in sorted(rows[:MAX_IMAGES], key=lambda row: -row["id"]):
         row["incident_id"] = row.pop("id")
@@ -507,7 +518,7 @@ def tools(*, test=False):
             job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
-            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames)}
+            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames, job=job)}
         finally:
             close_old_connections()
 

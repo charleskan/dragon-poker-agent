@@ -10,7 +10,7 @@ from .targets import binding, common_taps, digest, match_target
 
 def entry_examples(rows, tenant, quest, vector_size):
     paths, frontier, tiers, siblings = {}, set(), set(), []
-    event = digest(quest.jp)
+    event = digest(quest.jp) if quest else ""
     rows = rows.filter(tenant=tenant, scope__startswith="g:", action="tap", knowledge__example__gt="").filter(
         Q(knowledge__target__in=("$event", "$difficulty")) | Q(knowledge__bound="common"))
     for row in rows.select_related("knowledge"):
