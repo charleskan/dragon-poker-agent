@@ -215,7 +215,8 @@ class Memory:
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
         examples, candidates, relevant = {}, {}, {}
         # Only read labels outside the requested scopes. A general relation needs
-        # different events, and only its latest matching target needs pixels.
+        # different events. Keep the latest matching example per event so a
+        # newer layout cannot hide a previously verified appearance.
         for pk, stamp, failures, scope, source, relation, target, dest, example, bound in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
                 "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound"):
@@ -226,11 +227,13 @@ class Memory:
                 edge = (source, relation, target, dest)
                 examples.setdefault(edge, set()).add(example)
                 if not direct and self.quest and bound and bound == binding(target, self.quest):
-                    candidates[edge] = max((stamp, pk, failures), candidates.get(edge, ()))
+                    by_event = candidates.setdefault(edge, {})
+                    by_event[example] = max((stamp, pk, failures), by_event.get(example, ()))
         self.general = {edge for edge, events in examples.items() if len(events) >= 2}
         for edge in self.general & candidates.keys():
-            stamp, pk, failures = candidates[edge]
-            relevant[pk] = (stamp, failures)
+            # Bound pixel fetches to two events, the minimum for transfer.
+            for stamp, pk, failures in sorted(candidates[edge].values(), reverse=True)[:2]:
+                relevant[pk] = (stamp, failures)
         cache = {pk: row for pk, row in self.cache.items()
                  if relevant.get(pk) == (row.verified, row.failure_count)}
         for row in rows.filter(pk__in=relevant.keys() - cache.keys()).select_related("knowledge"):
@@ -436,6 +439,28 @@ class Memory:
             frontier = frontier - seen - {"", None}
         return set()
 
+    def consistent_target(self, goal, key, gray, point, *, locations=None):
+        """Reject different live positions for the same verified, bound control."""
+        edge = self.edges[key]
+        if not edge.get("bound") or not goal.startswith("event_run:"):
+            return True
+        now = timezone.now()
+        matches = [(edge, point)]
+        for other in self.by_subject.get(edge["subject"], ()):
+            alt = self.edges[other]
+            if (other == key or not alt.get("template")
+                    or any(alt.get(k) != edge.get(k) for k in ("relation", "target", "object", "bound"))
+                    or not self._active_edge(goal, other, now)):
+                continue
+            label = (alt["template"], tuple(alt["offset"]), alt.get("variation"), alt.get("target"))
+            hit = locations.get(label) if locations is not None else None
+            pos, reason = hit or match_target(gray, alt)
+            if reason == "ambiguous":
+                return False
+            if pos:
+                matches.append((alt, pos))
+        return len(matches) == 1 or point in common_taps(matches)
+
     def _match_targets(self, goal, screen, groups, now, *, context=()):
         gray = None
         locations = {}
@@ -471,6 +496,8 @@ class Memory:
                     return None, "ambiguous"
             best = max(matches, key=lambda k: (self.history[k].rank(), self.history[k].verified))
             point, reason = matches[best]
+            if not self.consistent_target(goal, best, gray, point, locations=locations):
+                return None, "ambiguous"
             self.last_adaptive = best if reason == "adaptive" else None
             return (best[2], best[3], None, point, best), ""
         return None, miss

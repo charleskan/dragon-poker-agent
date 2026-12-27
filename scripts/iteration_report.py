@@ -8,7 +8,7 @@ without experiment labels can be inspected but cannot qualify. Declare the
 split before testing. A job cannot prove its own memory was cold or that a
 victory counter corresponds to a real win.
 
-Qualification requires three consecutive complete warm/holdout jobs on
+The legacy acceptance check requires three consecutive complete warm/holdout jobs on
 the same worker version, including both cohorts and no holdout stage used
 for development on that version. Each needs matching victory counts, >=90%
 navigation replay, >=98% replay success, <=2 model calls and <=US$0.02
@@ -44,9 +44,15 @@ def _metrics(jobs):
     done = sum(j.get("done", 0) for j in jobs)
     count = sum(j.get("count", 0) for j in jobs)
     priced = all("micro_usd" in t and t.get("unpriced") == 0 for t in totals)
+    wins = [j.get("victories") for j in jobs]
+    valid = all(type(w) is int and 0 <= w <= j.get("done", 0) <= j.get("count", 0)
+                for w, j in zip(wins, jobs))
+    victories = sum(wins) if valid else None
     measured = all("calls" in t for t in totals)
     timed = all(j.get("seconds", 0) > 0 for j in jobs)
-    return dict(jobs=len(jobs), done=done, count=count,
+    return dict(jobs=len(jobs), done=done, count=count, victories=victories,
+                system2_usd_per_win=_ratio(total("micro_usd"), victories * 1_000_000)
+                if priced and victories else None,
                 completion_percent=100 * done / count if count else None,
                 seconds_per_round=_ratio(sum(j["seconds"] for j in jobs), done) if timed else None,
                 calls_per_round=_ratio(total("calls"), done) if measured else None,
@@ -90,6 +96,7 @@ def report(records):
     seen = set()
     batches = []
     streak = 0
+    prior_stages = set()
     for record, job in entries:
         job_id = job["job_id"]
         if job_id in seen:
@@ -125,7 +132,11 @@ def report(records):
             streak = 0
         if not reasons:
             streak += 1
-        batches.append(dict(job_id=job["job_id"], stage=stage, version=version, cohort=cohort,
+        # A held-out difficulty may already have supplied memory on an older build.
+        # Absence from this ledger cannot establish that a stage is unseen.
+        prior = stage in prior_stages
+        prior_stages.add(stage)
+        batches.append(dict(stage_seen_earlier=prior, job_id=job["job_id"], stage=stage, version=version, cohort=cohort,
                             result=job.get("result"), complete=_complete(job), seconds=job.get("seconds"),
                             baseline_seconds_per_round=baseline, reasons=reasons, **metrics))
     summaries = [dict(version=v, stage=s, cohort=c, failures=sum(not _complete(j) for j in jobs),

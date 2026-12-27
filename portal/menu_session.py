@@ -676,7 +676,7 @@ class MenuSession:
         safe = menu_image(normalize(image))
         gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
         points = locate(gray, edge)
-        if not points:
+        if not points or not self.memory.consistent_target(self.key, self.replay, gray, points):
             self._local("tap", "rejected", "stale")
             self._nav_miss("stale_frame")
             return None

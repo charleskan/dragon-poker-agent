@@ -28,6 +28,8 @@ def tool(client, name, **arguments):
     if result.get("isError"):
         raise RuntimeError(text[:300])
     data = json.loads(text)
+    if name == "get_test_scope" and "original_device_available" in data:
+        return data
     if "job_id" not in data:
         raise RuntimeError(data.get("detail", "Missing job ID"))
     return data
@@ -60,8 +62,10 @@ def run(plan, path, call, pause=sleep):
             last = summary["batches"][-1]
             if summary["accepted"] or not last["complete"] or not last["version"]:
                 break
-            if last["cohort"] != "cold" and last["reasons"]:
-                break  # Diagnose the build before spending more or exposing the holdout.
+            # Keep legacy performance thresholds in the report. A successful
+            # exploratory route can require more reasoning than a familiar one.
+            if last["system2_usd_per_win"] is None or "missing_experiment_labels" in last["reasons"]:
+                break
         batch = plan[len(records)]
         pending = state.setdefault("pending", {"nonce": str(uuid4())})
         if "job_id" not in pending:
@@ -90,11 +94,16 @@ def run(plan, path, call, pause=sleep):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("plan", type=Path, help="JSON array of batches")
+    parser.add_argument("plan", nargs="?", type=Path, help="JSON array of batches")
+    parser.add_argument("--scope", action="store_true", help="Read the grant without starting a job")
     parser.add_argument("--stop", action="store_true", help="Stop this experiment's active job only")
     parser.add_argument("--report", action="store_true", help="Read saved metrics offline")
     args = parser.parse_args()
-    path = args.plan.with_suffix(".progress.json")
+    if args.scope and (args.stop or args.report or args.plan):
+        parser.error("Use --scope by itself")
+    if not args.scope and not args.plan:
+        parser.error("Expected a plan file")
+    path = args.plan.with_suffix(".progress.json") if args.plan else None
     if args.report:
         print(json.dumps(report(json.loads(path.read_text())["records"]), indent=2))
         return
@@ -103,6 +112,13 @@ def main():
         parser.error("A dedicated test grant is required")
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"}
     with httpx.Client(headers=headers, timeout=30, trust_env=False) as client:
+        if args.scope:
+            scope = tool(client, "get_test_scope")
+            for stage in scope["stages"]:
+                cost = stage.get("stp")
+                stage["batch_stp"] = cost * scope["rounds"] if type(cost) is int and cost > 0 else None
+            print(json.dumps(scope, ensure_ascii=False, indent=2))
+            return
         if args.stop:
             pending = json.loads(path.read_text()).get("pending", {})
             if not pending.get("job_id"):

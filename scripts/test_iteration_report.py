@@ -60,3 +60,15 @@ class Benchmark(TestCase):
         self.assertEqual(result["streak"], 0)
         self.assertIsNone(result["groups"][0]["usd_per_round"])
         self.assertIn("incomplete_or_victory_mismatch", result["batches"][0]["reasons"])
+
+    def test_cost_charges_losses_and_flags_earlier_stage_exposure(self):
+        failed = batch(2, micro_usd=12000)
+        failed["job"].update(result="error", done=1, victories=0)
+        result = report([batch(1), failed, batch(3, "holdout", version="b")])
+        self.assertEqual(result["groups"][0]["system2_usd_per_win"], .024)
+        self.assertIsNone(result["batches"][1]["system2_usd_per_win"])
+        self.assertTrue(result["batches"][2]["stage_seen_earlier"])
+        missing = batch(2)
+        del missing["job"]["victories"]
+        for bad in (batch(2, unpriced=1), missing):
+            self.assertIsNone(report([batch(1), bad])["groups"][0]["system2_usd_per_win"])

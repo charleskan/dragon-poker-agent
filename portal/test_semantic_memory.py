@@ -91,6 +91,22 @@ class SemanticMemory(TestCase):
                 model.assert_called_once()
                 self.assertIn("events -> open $event -> tiers", other.menu_session.hint)
 
+    def test_new_event_reuses_either_verified_style_and_defers_conflicts(self):
+        self.demonstrate("A", [(menu("ONI"), self.tap)])
+        self.demonstrate("B", [(menu("XXXXX"), self.tap)])
+        both = np.maximum(menu("ONI", 550), menu("XXXXX", 770))
+        for label, y in (("ONI", 550), ("XXXXX", 770)):
+            route = self.route("C", tenant=self.b)
+            with patch("drapo.vision_agent.recover") as model, self.assertNumQueries(0):
+                action = read(route, menu(label, y))
+                model.assert_not_called()
+                self.assertEqual(action.points, (500, y))
+                self.assertIsNone(route.menu_session.live_tap(action, both))
+        for view in (both, menu("UNKNOWN"), np.maximum(menu("ONI", 450), menu("ONI", 650))):
+            with patch("drapo.vision_agent.recover") as model:
+                read(self.route("D", tenant=self.b), view)
+                model.assert_called_once()
+
     def test_parameterized_tap_does_not_become_global_results_memory(self):
         route = self.route("A")
         frame = SimpleNamespace(image=menu("GROUP"), number=1, captured=1)

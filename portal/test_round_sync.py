@@ -14,6 +14,7 @@ from .game_memory import finish_memory
 from .models import Job, Tenant, VisualTransition
 from .screen_log import ScreenLog
 from .test_vmos_play_menu import OfflineStream, tool
+from .targets import binding, digest
 from .visual_memory import Memory
 from .vmos_route import V08Route
 
@@ -108,9 +109,12 @@ class RoundSync(TransactionTestCase):
         b.refresh()
         self.assertEqual(len(b.general), 1)
         self.assertEqual(len(b.cache), 1)
-        teach("new", self.quest.difficulty)
-        b.refresh()
-        self.assertEqual(len(b.cache), 1)
+        for event, expected in (("new", {"festival", "new"}), ("third", {"new", "third"})):
+            teach(event, self.quest.difficulty)
+            b.refresh()
+            self.assertEqual(len(b.cache), 2)
+            self.assertEqual({edge["example"] for edge in b.edges.values()}, {digest(e) for e in expected})
+            self.assertEqual({edge["bound"] for edge in b.edges.values()}, {binding("$difficulty", self.quest)})
 
     def test_stale_cancelled_or_revoked_worker_cannot_publish(self):
         a = self.a
