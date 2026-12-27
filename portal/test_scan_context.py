@@ -63,8 +63,9 @@ class ScanContextTests(TestCase):
         catalogue = {a: {"初": {}, "竜": {}}, b: {"上": {}}}
         seen = {a: {"初"}, b: {"上"}}
         first = scan_goal(catalogue, seen, "", "森")
-        self.assertNotIn("unreviewed", first)
-        self.assertNotIn("partial", first)
+        self.assertNotIn('"unreviewed":', first)
+        self.assertNotIn('"partial":', first)
+        self.assertIn('"reported":["天空"', first)
         self.assertIn("No titles listed this visit", first)
         self.assertNotIn("竜", first)
         listed = scan_goal(catalogue, seen, "", "森", {"天空"})
