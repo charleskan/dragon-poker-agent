@@ -131,15 +131,23 @@ def scan(visit):
     visit.activities = None
     deadline = visit.navigation_deadline
     log = getattr(visit.runner, "screen_log", None)
+    last = None
+    redirected = False
     while monotonic() < deadline:
         frame = visit.capture()
         screen = fingerprint(frame.image)
         cached = progress.cache.lookup(screen)
+        cached_change = False
         if cached:
             if progress.cache.is_public(screen):
                 progress.count("public_hits", 1)
-            progress.merge(screen, cached)
+            cached_change = progress.merge(screen, cached)
+        if cached_change or last and last[0] != screen:
+            last = None
+            redirected = False
         goal = scan_goal(progress.catalogue, progress.seen, progress.feedback, progress.title)
+        if redirected:
+            goal += f" The last {last[1]['op']} had no effect. Choose a different route or return home."
         step = session.read(frame.image, goal=goal, options={}, seq=frame.seq, at=frame.captured,
                             phase="events", memory=visit.memory, reader=None, rows=[],
                             last_action=session.last_input.get("op") if session.last_input else None,
@@ -151,6 +159,9 @@ def scan(visit):
         visit.check()
         reports = getattr(proposal, "events", ()) or ((proposal.event,) if proposal.choice == "record_event" else ())
         changed = reports and progress.merge(screen, reports)
+        if changed:
+            last = None
+            redirected = False
         if cached or changed:
             session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
         if proposal.choice == "finish":
@@ -170,7 +181,17 @@ def scan(visit):
         visit._check_menu(fresh)
         action = session.ground(decision, fresh.image, seq=fresh.seq, at=fresh.captured, rows=[])
         if action:
-            visit._act(fresh, device_action(action), visit.menu_max_age)
+            gesture = device_action(action)
+            if (last == (screen, gesture) and gesture["op"] in ("tap", "swipe")
+                    and fingerprint(fresh.image) == screen):
+                if redirected:
+                    raise Unrecognized("活動畫面沒有變化，未重複送出操作。")
+                redirected = True
+                session.stale_screen = screen
+                continue
+            visit._act(fresh, gesture, visit.menu_max_age)
+            last = (fingerprint(fresh.image), gesture)
+            redirected = False
             session.acknowledge(decision)
             progress.cache.finish_screen(screen)
             progress.feedback = ""
