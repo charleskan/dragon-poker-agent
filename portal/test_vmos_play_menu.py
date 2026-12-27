@@ -88,6 +88,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
             await self.run_stream()
         goal = model.call_args.kwargs["goal"]
         self.assertIn("Check STP in the game", goal)
+        self.assertIn("Prefer Dungeon and adventure menus", goal)
         self.assertNotIn("None STP", goal)
         self.phone.act.assert_not_called()
 
@@ -115,6 +116,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
             await self.run_stream()
         self.assertEqual(model.call_count, 3)
         self.assertIn(self.route.quest.jp, model.call_args_list[0].kwargs["goal"])
+        self.assertTrue(all("Prefer Dungeon" not in c.kwargs["goal"] for c in model.call_args_list))
         self.phone.act.assert_called_once()
         self.assertEqual(self.events[-1]["completed"], 0)
         self.memory.learn.assert_not_called()

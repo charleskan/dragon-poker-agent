@@ -4,9 +4,12 @@ import json
 
 
 _JST = timezone(timedelta(hours=9))
+DUNGEON_HINT = (
+    "Prefer Dungeon and adventure menus to find selectable difficulties or STP. "
+    "Home's Special banners can lead to promotions, rankings or rewards. "
+)
 _GOAL = (
-    "Find special dungeons with selectable difficulties or STP. Prefer Dungeon and adventure menus. "
-    "Home's Special banners can lead to promotions, rankings or rewards. Follow actual dungeon entrances. "
+    "Find special dungeons. " + DUNGEON_HINT +
     "Scroll through all dungeon events and difficulty lists. Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "

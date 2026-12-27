@@ -6,6 +6,7 @@ from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
+from .scan_context import DUNGEON_HINT
 from .settlement import RETURN_GOAL, terminal_tap, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
@@ -99,8 +100,9 @@ class V08Route(CloudRoute):
         else:
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
             cost = ("Check STP in the game." if quest.stp is None else f"Budget at most {quest.stp} STP.")
+            hint = DUNGEON_HINT if quest.event and self.menu_session.opening else ""
             goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
-                    f"{cost} Main deck group {deck or 'unchanged'}, "
+                    f"{hint}{cost} Main deck group {deck or 'unchanged'}, "
                     f"SP equipment group {sp or 'unchanged'}. Set requested groups on departure. "
                     "Mark gestures shared when they apply to all players regardless of deck and SP. "
                     "Wait during loading. Stop if locked, closed, over budget or short of STP. "
