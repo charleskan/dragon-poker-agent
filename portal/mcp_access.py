@@ -72,7 +72,7 @@ def authenticate(header):
 @sensitive_variables()
 def test_grant(request):
     from .accounts import audit, tenant_for
-    from .jobs import catalogue_for
+    from .jobs import catalogue_for, test_pool_grant
 
     data = request.data
     action = data.get("action")
@@ -82,7 +82,7 @@ def test_grant(request):
     if action == "issue":
         if not user.has_usable_password():
             raise Problem("請先設定登入密碼。", 403)
-        if data.keys() - {"action", "game_id", "stage_ids", "rounds", "hours", "budget_micro_usd"}:
+        if data.keys() - {"action", "game_id", "stage_ids", "rounds", "hours", "budget_micro_usd", "automatic_pool"}:
             raise Problem("請檢查測試授權設定。")
         try:
             game_id = UUID(str(data.get("game_id")))
@@ -91,6 +91,12 @@ def test_grant(request):
         tenant = tenant_for(request, game_id, operate=True)
         if tenant.provider != "vmos":
             raise Problem("請選擇 VMOS 測試帳號。")
+        automatic = data.get("automatic_pool", False)
+        if type(automatic) is not bool:
+            raise Problem("請核對派機選項。")
+        pool_grant = test_pool_grant(tenant, user) if automatic else None
+        if automatic and not pool_grant:
+            raise Problem("只有已綁定並啟用自動管理的帳號持有人可授權自動派機。", 403)
         stages = data.get("stage_ids")
         if not isinstance(stages, list) or not stages or not all(isinstance(k, str) for k in stages):
             raise Problem("請選擇測試關卡。")
@@ -109,8 +115,8 @@ def test_grant(request):
         row, _ = MCPTestGrant.objects.update_or_create(user=user, defaults=dict(
             digest=sha256(value.encode("ascii")).hexdigest(), auth_hash=user.get_session_auth_hash(),
             tenant=tenant, stage_ids=list(dict.fromkeys(stages)), rounds=rounds,
-            expires=timezone.now() + timedelta(hours=hours), budget_micro_usd=budget, job_ids=[]))
-        audit(user, "mcp_test_issue", tenant, f"{rounds} 輪/批, {hours}h")
+            expires=timezone.now() + timedelta(hours=hours), budget_micro_usd=budget, pool_grant=pool_grant, job_ids=[]))
+        audit(user, "mcp_test_issue", tenant, f"{rounds} 輪/批, {hours}h, " + ("自動派機" if automatic else "只用原機"))
     elif action in ("status", "revoke") and set(data) == {"action"}:
         if row and action == "revoke":
             audit(user, "mcp_test_revoke", row.tenant)
@@ -122,7 +128,7 @@ def test_grant(request):
         return {"grant": None}
     result = dict(grant=dict(game_id=str(row.tenant_id), stage_ids=row.stage_ids, rounds=row.rounds,
                              used_rounds=row.used_rounds, expires=row.expires.isoformat(),
-                             budget_micro_usd=row.budget_micro_usd), endpoint=settings.ORIGIN + "/mcp/test")
+                             budget_micro_usd=row.budget_micro_usd, automatic_pool=bool(row.pool_grant)), endpoint=settings.ORIGIN + "/mcp/test")
     if value:
         result["token"] = value
     return result

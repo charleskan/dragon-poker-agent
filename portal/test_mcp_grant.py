@@ -51,6 +51,25 @@ class TestGrantAccess(TestCase):
         self.assertIsNone(authenticate_test(new))
         self.assertEqual(authenticate(read), self.admin)
 
+    def test_automatic_dispatch_requires_explicit_consent_and_never_returns_pool_grant(self):
+        from .pool_api import new_pool
+
+        old = self.issue()
+        self.assertIsNone(authenticate_test(old).pool_grant)
+        self.data["automatic_pool"] = True
+        self.assertEqual(send(self.client, URL, self.data).status_code, 403)
+        self.assertIsNone(authenticate_test(old).pool_grant)
+        self.game.handover["pool"] = dict(new_pool(self.admin), saved=True, bound=True)
+        self.game.signature = b"linked"
+        self.game.save()
+        token = self.issue()
+        self.assertEqual(authenticate_test(token).pool_grant, self.game.pool["grant"])
+        status = send(self.client, URL, {"action": "status"})
+        self.assertTrue(status.json()["grant"]["automatic_pool"])
+        self.assertNotIn(self.game.pool["grant"], status.content.decode())
+        self.data.pop("automatic_pool")
+        self.assertIsNone(authenticate_test(self.issue()).pool_grant)
+
     def test_only_selected_scanned_tiers_are_authorized(self):
         from .cloud_vision import event_key
         stages = [dict(jp="Event", level=name, row=i, cost=10, until=None)
@@ -64,7 +83,7 @@ class TestGrantAccess(TestCase):
 
     def test_invalid_campaign_does_not_reset_existing_budget(self):
         token = self.issue()
-        for changes in (dict(budget_micro_usd=0), dict(hours=False), dict(max_rounds=2), dict(rounds=11),
+        for changes in (dict(automatic_pool=1), dict(budget_micro_usd=0), dict(hours=False), dict(max_rounds=2), dict(rounds=11),
                         dict(stage_ids=[]), dict(stage_ids=["*"]), dict(stage_ids=[{}]), dict(hours=169),
                         dict(job_ids=[]), dict(game_id="bad")):
             with self.subTest(changes=changes):

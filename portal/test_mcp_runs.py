@@ -96,11 +96,28 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual([s["id"] for s in result["stages"]], ["grass"])
         self.assertEqual(result["missing"], ["old-stage"])
         self.assertFalse(result["original_device_available"])
+        self.assertFalse(result["automatic_pool"])
         self.assertEqual(result["rounds"], 3)
         self.assertNotIn("device", result)
         wake.assert_not_called()
         self.grant.refresh_from_db()
         self.assertEqual(self.grant.used_rounds, 0)
+
+    def test_dispatch_scope_requires_current_consent_without_exposing_it(self):
+        from .pool_api import new_pool
+
+        pool = dict(new_pool(self.owner), saved=True, bound=True)
+        self.t.provider, self.t.signature = "vmos", b"verified"
+        self.t.handover["pool"] = pool
+        self.t.save()
+        self.grant.pool_grant = pool["grant"]
+        self.grant.save()
+        scope = self.call("get_test_scope")
+        self.assertTrue(scope["automatic_pool"])
+        self.assertNotIn(pool["grant"], str(scope))
+        self.t.pool["grant"] = "changed"
+        self.t.save()
+        self.assertFalse(self.call("get_test_scope")["automatic_pool"])
 
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))

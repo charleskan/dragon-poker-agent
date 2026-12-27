@@ -107,6 +107,28 @@ class SemanticMemory(TestCase):
                 read(self.route("D", tenant=self.b), view)
                 model.assert_called_once()
 
+    def test_repeated_event_view_does_not_evict_a_distinct_demonstration(self):
+        # Concurrent workers can independently learn the same control before refresh.
+        routes = [self.route(event) for event in "ABC"]
+        for route, label in zip(routes, ("ONI", "XXXXX", "XXXXX")):
+            with patch("drapo.vision_agent.recover", return_value=self.tap) as model:
+                route.menu_session.acknowledge(read(route, menu(label)))
+                model.assert_called_once()
+            route.menu_session.observed("battle")
+            route.memory.flush()
+        old = menu("ONI", 700)
+        new = menu("XXXXX", 450)
+        for view, y in ((old, 700), (new, 450)):
+            route = self.route("D", tenant=self.b)
+            self.assertEqual(len(route.memory.cache), 2)
+            with patch("drapo.vision_agent.recover") as model:
+                action = read(route, view)
+                model.assert_not_called()
+                self.assertEqual(action.points, (500, y))
+        with patch("drapo.vision_agent.recover") as model:
+            read(self.route("D", tenant=self.b), np.maximum(old, new))
+            model.assert_called_once()
+
     def test_parameterized_tap_does_not_become_global_results_memory(self):
         route = self.route("A")
         frame = SimpleNamespace(image=menu("GROUP"), number=1, captured=1)

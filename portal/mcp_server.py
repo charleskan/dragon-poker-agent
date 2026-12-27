@@ -281,7 +281,8 @@ def tools(*, test=False):
                 quests = catalogue_for(t)
                 stages = catalogue({k: quests[k] for k in grant.stage_ids if k in quests})
                 available = jobs.test_slots(t).exists() if t.pool else bool(t.device and jobs.lease_current(t))
-                return dict(rounds=grant.rounds, expires=grant.expires.isoformat(),
+                automatic = bool(grant.pool_grant and grant.pool_grant == jobs.test_pool_grant(t, grant.user))
+                return dict(rounds=grant.rounds, expires=grant.expires.isoformat(), automatic_pool=automatic,
                             original_device_available=available, stages=stages,
                             missing=[k for k in grant.stage_ids if k not in quests])
             finally:

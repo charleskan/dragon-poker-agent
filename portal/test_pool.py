@@ -595,7 +595,7 @@ class PoolTest(TestCase):
                          ["createMoneyOrder", "clonePadBackup", "clonePadBackup", "clonePadBackup"])
 
     def test_mcp_test_run_uses_only_bound_slot_and_does_not_migrate(self):
-        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"], rounds=3, job_ids=[])
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=None, stage_ids=["grass"], rounds=3, job_ids=[])
         nonce = uuid4()
 
         def start():
@@ -626,9 +626,52 @@ class PoolTest(TestCase):
         self.assertEqual(self.cloud.submissions, orders)
         self.assertEqual(start().pk, job.pk)
 
+    def test_mcp_dispatch_consent_replaces_expired_phone_once(self):
+        self.link(self.t)
+        PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"],
+                                rounds=3, job_ids=[], pool_grant=None)
+        nonce = uuid4()
+
+        def launch():
+            return jobs.start_test_run(self.u, self.t.pk, "grass", 3, nonce, grant)
+
+        with self.assertRaises(Problem):
+            launch()
+        grant.pool_grant = self.t.pool["grant"]
+        task = launch()
+        grant.job_ids.append(str(task.pk))
+        self.assertNotIn("sameSlot", task.options)
+        self.assertTrue(task.options["testRun"])
+        self.cloud.created = pad("replacement")
+        job, rental = self.claim()
+        self.assertEqual(job.pk, task.pk)
+        rental.prepare()
+        self.assertEqual(rental.receive(time.monotonic()+1, None, None), ["Rowan", "synthetic-pass"])
+        self.complete(job, rental, 3)
+        self.assertEqual(job.result, "success")
+        self.assertEqual(launch().pk, task.pk)
+        self.assertEqual([s for s, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"] * 2)
+
+    def test_mcp_dispatch_checks_current_owner_consent_even_on_existing_phone(self):
+        self.link(self.t)
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"],
+                                rounds=1, job_ids=[], pool_grant=self.t.pool["grant"])
+        for changes in (dict(grant="changed"), dict(saved=False), dict(automatic=False),
+                        dict(paused=True), dict(bound=False), dict(owner=-1)):
+            self.t.refresh_from_db()
+            before = self.t.pool.copy()
+            self.t.pool.update(changes)
+            self.t.save()
+            with self.subTest(changes=changes), self.assertRaises(Problem):
+                jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+            self.t.pool.update(before)
+            self.t.save()
+        self.assertFalse(Job.objects.filter(active=True).exists())
+
     def test_mcp_test_stop_and_retry_do_not_touch_a_console_run(self):
         self.link(self.t)
-        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"], rounds=1, job_ids=[])
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=None, stage_ids=["grass"], rounds=1, job_ids=[])
         task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
         grant.job_ids.append(str(task.pk))
         stopped = jobs.stop_test_run(self.u, self.t.pk, task.pk, grant)

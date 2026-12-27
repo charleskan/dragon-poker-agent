@@ -105,6 +105,7 @@ async function testGrant(action='status',payload={}){
   const summary=grant?`<section class="stack">
     <b>${Date.parse(grant.expires)<=Date.now()?'已到期':'已授權'} · ${e(game?account(game):grant.game_id)}</b>
     <p>每批 ${grant.rounds} 輪。到期時間 ${date(grant.expires,true)}。</p>
+    <p>${grant.automatic_pool?'自動派機，可能產生日租及引繼':'只用原機'}</p>
     <p>${grant.budget_micro_usd==null?'未設定 Gemini 費用門檻':'Gemini 費用門檻 US$ '+grant.budget_micro_usd/1e6}</p>
     <details><summary>授權關卡 ID（${grant.stage_ids.length}）</summary>${grant.stage_ids.map(id=>`<p><code>${e(id)}</code></p>`).join('')}</details>
     ${button('test-revoke','撤銷測試權杖','stop','danger')}</section>`:''
@@ -127,6 +128,8 @@ async function testGrant(action='status',payload={}){
       ${label('有效時數','<input type="number" name="hours" min="1" max="168" value="6" required>')}
       ${label('Gemini 門檻（US$）','<input type="number" name="budget" min="0.000001" step="0.000001" placeholder="選填">')}
     </div>
+    <label class="tick"><input type="checkbox" name="automatic_pool" disabled>
+      允許自動派機及引繼。無可用手機時可租用 V08（每部每日 US$1），日租另計，不受 Gemini 費用門檻限制。未勾選只用原機。</label>
     <small>授權期間不限批次。若設定費用門檻，每批開始前會檢查累計費用。最後一批可能超過門檻。</small>`:
     '<p>目前沒有可操作且已綁定的 VMOS 帳號。</p>'}`,choices?'產生測試權杖':'','test-grant')
   if(games.length===1){
@@ -136,10 +139,14 @@ async function testGrant(action='status',payload={}){
 }
 async function testStages(select){
   const id=select.value,box=$('#test-stages')
+  const automatic=select.form.elements.automatic_pool
+  automatic.checked=false
+  automatic.disabled=true
   box.textContent=id?'正在載入可測試關卡…':''
   if(!id)return
   const game=await api(path(id))
   if(!select.isConnected||select.value!==id)return
+  automatic.disabled=!(game.poolOwner&&game.selfService&&game.saved&&game.linked&&!game.paused)
   const rounds=select.form.elements.rounds
   rounds.max=Math.min(10,game.limit||10)
   if(rounds.valueAsNumber>Number(rounds.max))rounds.value=rounds.max
@@ -807,7 +814,7 @@ async function submitAdmin(op,fd,d,tid,revision){
     const stage_ids=fd.getAll('stage_ids')
     if(!stage_ids.length)throw new Error('請選擇至少一個測試關卡。')
     return testGrant('issue',{game_id:d.game_id,stage_ids,rounds:Number(d.rounds),
-      hours:Number(d.hours),budget_micro_usd:d.budget?Math.round(Number(d.budget)*1e6):null})
+      hours:Number(d.hours),automatic_pool:fd.has('automatic_pool'),budget_micro_usd:d.budget?Math.round(Number(d.budget)*1e6):null})
   }
   if(op==='pool-master')return submitMaster(fd,revision)
   if(op==='game'){

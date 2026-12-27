@@ -215,11 +215,10 @@ class Memory:
             rows = rows.filter(Q(scope__in=scopes) | Q(scope__startswith="g:", knowledge__example__gt=""))
         examples, candidates, relevant = {}, {}, {}
         # Only read labels outside the requested scopes. A general relation needs
-        # different events. Keep the latest matching example per event so a
-        # newer layout cannot hide a previously verified appearance.
-        for pk, stamp, failures, scope, source, relation, target, dest, example, bound in rows.values_list(
+        # different events, even when their views are identical.
+        for pk, stamp, failures, scope, source, relation, target, dest, example, bound, cue in rows.values_list(
                 "pk", "verified", "failure_count", "scope", "knowledge__subject", "knowledge__relation",
-                "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound"):
+                "knowledge__target", "knowledge__object", "knowledge__example", "knowledge__bound", "cue"):
             direct = not self.goals or scope in scopes
             if direct:
                 relevant[pk] = (stamp, failures)
@@ -228,11 +227,15 @@ class Memory:
                 examples.setdefault(edge, set()).add(example)
                 if not direct and self.quest and bound and bound == binding(target, self.quest):
                     by_event = candidates.setdefault(edge, {})
-                    by_event[example] = max((stamp, pk, failures), by_event.get(example, ()))
+                    by_event[example] = max((stamp, pk, failures, cue), by_event.get(example, ()))
         self.general = {edge for edge, events in examples.items() if len(events) >= 2}
         for edge in self.general & candidates.keys():
-            # Bound pixel fetches to two events, the minimum for transfer.
-            for stamp, pk, failures in sorted(candidates[edge].values(), reverse=True)[:2]:
+            # Prefer a different screen/tap cue for the second slot. Fall back
+            # to the next event when all cues coincide (a cue is not a crop).
+            ranked = sorted(candidates[edge].values(), reverse=True)
+            if len(ranked) > 2 and ranked[0][3] == ranked[1][3]:
+                ranked[1] = next((row for row in ranked[2:] if row[3] != ranked[0][3]), ranked[1])
+            for stamp, pk, failures, _ in ranked[:2]:
                 relevant[pk] = (stamp, failures)
         cache = {pk: row for pk, row in self.cache.items()
                  if relevant.get(pk) == (row.verified, row.failure_count)}

@@ -857,8 +857,19 @@ def launch(request, tid):
     return job_info(_launch(request, tid), request.user.is_superuser)
 
 
+def test_pool_grant(t, user):
+    """Only the operator of an already linked, automatically managed role can opt in."""
+    from .pool import operator
+
+    p = t.pool
+    if (p.get("bound") and p.get("automatic") and p.get("saved") and not p.get("paused")
+            and not t.removing and t.signature and operator(t, user)):
+        return p.get("grant")
+    return None
+
+
 def test_slots(t):
-    """The test grant covers an existing idle assignment only."""
+    """Find a usable original phone without allocating a replacement."""
     from .models import PoolSlot
     from .pool import DRAIN
 
@@ -867,7 +878,7 @@ def test_slots(t):
 
 
 def start_test_run(user, tid, stage_id, count, nonce, grant):
-    """Called under the MCP grant lock. Only the existing phone may be used."""
+    """Called under the MCP grant lock. Dispatch policy comes from the grant only."""
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or stage_id not in grant.stage_ids or count != grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
@@ -970,8 +981,12 @@ def _launch(request, tid, *, grant=None):
                 raise Problem(dispatch.UPDATE_REQUIRED, 409)
             if Job.objects.filter(tenant=t, active=True).exists():
                 raise Problem("這個帳號已有工作正在執行。", 409)
+            automatic_pool = grant and grant.pool_grant
             if grant:
-                if t.provider != "vmos" or not t.device or (t.pool and not t.pool.get("bound")):
+                if automatic_pool:
+                    if automatic_pool != test_pool_grant(t, request.user):
+                        raise Problem("自動派機授權已變更，請重新核對測試帳號。", 403)
+                elif t.provider != "vmos" or not t.device or (t.pool and not t.pool.get("bound")):
                     raise Problem("測試只可使用已綁定的 VMOS 原機。", 409)
                 prefs = t.preferences
                 data.update(revision=t.revision, sp=prefs.get("sp") if prefs.get("sp") in modes(t.profile) else "off",
@@ -999,7 +1014,7 @@ def _launch(request, tid, *, grant=None):
                     raise Problem("請先恢復管理。", 403)
                 if not t.pool.get("automatic") or not t.pool.get("saved"):
                     raise Problem("請先保存引繼資料。", 409)
-                if grant:
+                if grant and not automatic_pool:
                     recovery = test_slots(t).select_for_update().first()
                     if not recovery:
                         raise Problem("原機不可用，沒有另行租機。", 409)

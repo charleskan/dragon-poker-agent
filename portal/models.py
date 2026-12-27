@@ -185,6 +185,8 @@ class MCPTestGrant(models.Model):
     stage_ids = models.JSONField()
     rounds = models.PositiveSmallIntegerField()
     budget_micro_usd = models.PositiveBigIntegerField(null=True)
+    # A null grant pins this campaign to the original phone, including existing rows.
+    pool_grant = models.CharField(max_length=32, null=True, editable=False)
     expires = models.DateTimeField()
     job_ids = models.JSONField(default=list)
 
