@@ -221,6 +221,27 @@ class TestRunTransport(TransactionTestCase):
             self.call("stop_test_run", job_id=summary["job_id"])
             stop.assert_called_once()
 
+    def test_short_batch_preserves_nonce_count_and_grant_limit(self):
+        self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
+        self.t.save()
+        args = dict(stage_id="grass", nonce=str(uuid4()))
+        with patch("portal.dispatch.check_heartbeat"), patch("portal.dispatch.wake") as wake, \
+                patch("portal.jobs.lease_current", return_value=True):
+            self.call("start_test_run", error=True, **args, rounds=4)
+            self.assertTrue(self.rpc(name="get_test_scope", rounds=1).json()["result"]["isError"])
+            for invalid in (0, True, -1, 1.5, "1"):
+                with self.assertRaises(jobs.Problem):
+                    jobs.start_test_run(self.owner, self.t.pk, "grass", invalid, uuid4(), self.grant)
+            summary = self.call("start_test_run", **args, rounds=1)
+            self.assertEqual(summary["count"], 1)
+            self.assertEqual(self.call("start_test_run", **args, rounds=1), summary)
+            self.call("start_test_run", error=True, **args, rounds=2)
+            self.call("start_test_run", error=True, **args)
+        wake.assert_called_once()
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.rounds, 3)
+        self.assertEqual(self.grant.used_rounds, 1)
+
     def test_new_batch_after_nine_rounds_with_same_grant(self):
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
         self.t.save()

@@ -857,7 +857,8 @@ def test_slots(t):
 
 def start_test_run(user, tid, stage_id, count, nonce, grant):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
-            or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False)) or count != grant.rounds):
+            or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
+            or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant)

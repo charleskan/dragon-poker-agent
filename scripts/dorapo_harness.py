@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from pydantic import StrictInt
 
 server = FastMCP("Dorapo", log_level="WARNING")
 endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
@@ -103,9 +104,10 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock") for s in stages[start:start+8]]))
 
 
-@server.tool(description="Launch a paid real Dorapo batch only within the current grant. Reuse the same UUID nonce on retry.")
-def dorapo_start(stage_id: str, nonce: UUID) -> dict:
-    return bounded(dict(job(request("start_test_run", stage_id=stage_id, nonce=str(nonce))), nonce=str(nonce)))
+@server.tool(description="Launch a real paid Dorapo batch. Use rounds=1 to test a new route or omit for the granted batch size. Reuse the same UUID nonce and count on retry.")
+def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None) -> dict:
+    options = {} if rounds is None else {"rounds": rounds}
+    return bounded(dict(job(request("start_test_run", stage_id=stage_id, nonce=str(nonce), **options)), nonce=str(nonce)))
 
 
 @server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")

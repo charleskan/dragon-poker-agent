@@ -219,14 +219,15 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _start(grant, stage_id, nonce, action="run", previous=None):
+def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
+    count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     history = _grant_jobs(grant)
     prior = history.filter(request_key=nonce).first()
     if prior:
         if prior.action != action or (action == "run" and (
-                prior.detail.get("id") != stage_id or prior.detail.get("count") != grant.rounds)):
+                prior.detail.get("id") != stage_id or prior.detail.get("count") != count)):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -241,7 +242,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None):
         if spent >= grant.budget_micro_usd:
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
-        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, grant.rounds, nonce, grant)
+        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant)
     else:
         job = jobs.start_test_operation(grant, action, nonce, previous)
     grant.job_ids.append(str(job.pk))
@@ -399,9 +400,9 @@ def tools(*, test=False):
             return _mutate(request, _start, None, nonce, "sync")
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
-        def start(request: Request, nonce: UUID, stage_id: str):
-            """Start a real paid batch on the granted game. Reuse its UUID nonce for retries."""
-            return _mutate(request, _start, stage_id, nonce)
+        def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):
+            """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
+            return _mutate(request, _start, stage_id, nonce, "run", None, rounds)
 
         @service.post("/runs/{job_id}/stop", operation_id="stop_test_run")
         def stop(request: Request, job_id: UUID):
@@ -484,13 +485,21 @@ def tools(*, test=False):
 
 class _DrapoMCP(FastApiMCP):
     async def _execute_api_tool(self, client, tool_name, arguments, operation_map, http_request_info=None):
-        if tool_name not in self.allowed or set(arguments) != {p["name"] for p in operation_map[tool_name]["parameters"]}:
+        if tool_name not in self.allowed:
+            raise ValueError("Invalid tool")
+        expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
+        if tool_name == "start_test_run" and "rounds" not in arguments:
+            expected.discard("rounds")
+        if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
         for key, value in arguments.items():
             if key == "stage_id":
                 if not isinstance(value, str):
                     raise ValueError("Invalid stage ID")
+            elif key == "rounds":
+                if type(value) is not int or not 1 <= value <= 10:
+                    raise ValueError("Invalid round count")
             elif key == "incident_id":
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid incident ID")

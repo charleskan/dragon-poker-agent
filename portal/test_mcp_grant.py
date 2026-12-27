@@ -5,7 +5,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from .mcp_access import authenticate, authenticate_test
-from .models import MCPTestGrant, Tenant
+from .models import Job, MCPTestGrant, Tenant
 from .tests import FAST, STRONG, send
 
 
@@ -52,7 +52,8 @@ class TestGrantAccess(TestCase):
         self.assertNotIn(token[7:], str(vars(row)))
         self.assertEqual(row.tenant, self.game)
         self.assertEqual(row.stage_ids, ["grass"])
-        row.job_ids = ["a", "b"]
+        row.job_ids = [str(Job.objects.create(tenant=self.game, actor=self.admin, action="run",
+                                              active=False, detail={"count": 3}).pk) for _ in range(2)]
         row.save(update_fields=["job_ids"])
         status = send(self.client, URL, {"action": "status"}).json()
         self.assertNotIn("token", status)

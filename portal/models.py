@@ -181,10 +181,9 @@ class MCPTestGrant(models.Model):
 
     @property
     def used_rounds(self):
-        if self.scan_events or self.sync_role:
-            return self.rounds * Job.objects.filter(pk__in=self.job_ids, action="run", tenant_id=self.tenant_id,
-                                                   actor_id=self.user_id).count()
-        return self.rounds * len(self.job_ids)
+        counts = Job.objects.filter(pk__in=self.job_ids, action="run", tenant_id=self.tenant_id,
+                                    actor_id=self.user_id).values_list("detail__count", flat=True)
+        return sum(n if type(n) is int else self.rounds for n in counts)
 
 
 class Throttle(models.Model):
