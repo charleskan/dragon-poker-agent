@@ -242,12 +242,17 @@ class Phone:
         require(response.status_code == 200 and response.content.startswith(b"\xff\xd8\xff"), "screen_unavailable")
         return decode(response.content)
 
-    def frame(self):
+    def frame(self, *, inspect=False):
         until = time.monotonic() + 6
         while True:
             frame = self.capture()
             if matches(frame[43:80, 15:126], self.base[43:80, 15:126], .96):
                 return frame
+            if inspect and matches(frame[65:80, 34:115], self.base[65:80, 34:115], .97):
+                label = cv.matchTemplate(frame[44:65, 47:111], self.base[45:64, 48:110], cv.TM_CCOEFF_NORMED)
+                level = read_stats(self.base).get("level")
+                if label.max() > .97 and level is not None and level == read_stats(frame).get("level"):
+                    return frame
             require(time.monotonic() < until and (frame[66:173, 39:498].min(axis=2) > 220).mean() > .70,
                     "role_changed")
             time.sleep(.7)
@@ -283,16 +288,21 @@ def live_view(call, directory, scope, latest):
         base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref["incident_id"])["jpeg"])
         initial = balance(base)
         phone = Phone(directory, job, base)
-        frame = phone.frame()
+        frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
         current = balance(frame)
         require(current["maximum"] == initial["maximum"], "role_changed")
         lines = read(frame)
-        tiers = visible_tiers(frame, scope["stages"], lines) if scope.get("all_stages") else []
         labels = {norm(r["text"]) for r in lines}
+        home = all(any(900 < r["y"] < 992 and r["x"] // 180 == column and name in norm(r["text"])
+                       for r in lines) for column, name in enumerate(("ダンジョン", "スペシ", "バトル")))
         view = next((v for k, v in (("スタミナ不足", "shortage"), ("コンティニューしますか", "revive"),
-                    ("レベルアップまで", "results"), ("みんなと冒険開始", "lobby"), ("デッキ選択", "intro"))
-                    if k in labels), "tiers" if tiers else "unknown")
+                    ("レベルアップまで", "results"), ("みんなと冒険開始", "lobby"), ("デッキ選択", "intro"),
+                    ("アイテム所持一覧", "inventory"), ("最新のデータをダウンロードします", "data_update"))
+                    if k in labels), "home" if home else "unknown")
+        tiers = visible_tiers(frame, scope["stages"], lines) if scope.get("all_stages") and view == "unknown" else []
+        if tiers:
+            view = "tiers"
         recent = call("get_test_diagnostics").get("recent", [])
         require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
                 "job_changed")
