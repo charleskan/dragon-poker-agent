@@ -29,6 +29,33 @@ class PredictionObserver(SimpleTestCase):
         frame = SimpleNamespace(at=at, pixels=image)
         return await self.observer.review(frame, image, self.session, self.memory, battle=battle, hud=hud)
 
+    async def repeated_wait(self, repeats=1, replay=None):
+        self.session.phase = "event_run"
+        self.session.pending = None
+        self.session.predictions = ()
+        self.session.review_source = "model"
+        self.session.waiting = SimpleNamespace(replay=replay)
+        self.session.wait_until = 1
+        self.observer.reviewed = np.full((193, 108, 3), 80, np.uint8)
+        for seq in range(repeats + 1):
+            self.session.frames.observe(self.observer.reviewed, seq, 0)
+        self.assertFalse(await self.review(0, 80))
+
+    async def test_repeated_model_wait_is_bounded(self):
+        await self.repeated_wait(12)
+        self.assertFalse(await self.review(3, 80))
+        self.assertFalse(await self.review(29.9, 80))
+        self.assertTrue(await self.review(30, 80))
+
+    async def test_change_interrupts_repeated_wait(self):
+        await self.repeated_wait()
+        self.assertFalse(await self.review(1, 140))
+        self.assertTrue(await self.review(2, 140))
+
+    async def test_replayed_wait_keeps_its_original_deadline(self):
+        await self.repeated_wait(replay=("wait", 1))
+        self.assertTrue(await self.review(3, 80))
+
     async def test_hud_wait_uses_the_existing_deadline_without_extending_on_motion(self):
         hud = Mock(return_value={"sp_label": .90, "cpu_seats": 2})
         self.memory.wait_for.return_value = ("motion", 4000)

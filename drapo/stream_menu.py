@@ -105,6 +105,10 @@ class ScreenObserver:
         waiting = ((session.wait_until is not None or self.expected and not battle)
                    and self.reviewed is not None and same_menu(self.reviewed, frame.pixels))
         review = self.review_at + self.expected if battle else self.review_at
+        if (not battle and waiting and session.phase == "event_run" and session.wait_until is not None
+                and session.review_source == "model" and session.waiting and session.waiting.replay is None
+                and session.duplicates):
+            review += min(self.REVIEW, interval * 2 ** min(session.duplicates, 4)) - interval
         if self.hud_until:
             review = min(review, self.hud_until)
             if at >= self.hud_until:
