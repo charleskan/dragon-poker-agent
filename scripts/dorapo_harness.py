@@ -209,6 +209,66 @@ def dorapo_evidence(latest_worker: bool = False) -> dict:
     return bounded(summary)
 
 
+@server.tool(description="Cost ceiling only, never acceptance. Supply three chronological single-round same-stage job groups, including retries and handoffs, and all setup scan IDs including failures. Charges full setup to these three trials.")
+def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
+    if len(trials) != 3 or not all(trials):
+        return {"error": "three_trials_required"}
+    ids = scans + [key for group in trials for key in group]
+    if len(set(ids)) != len(ids):
+        return {"error": "duplicate_job"}
+    version = stage = end = None
+    groups = []
+    complete = True
+    for index, group in enumerate([scans, *trials]):
+        costs = dict(micro_usd=0, navigation_micro_usd=0, wait_micro_usd=0, outcome_micro_usd=0)
+        for key in group:
+            data = request("get_job_log", job_id=str(key))
+            if data.get("job_id") != str(key) or data.get("active") is not False:
+                return {"error": "job_unavailable_or_active", "job_id": str(key)}
+            if not data.get("created") or not data.get("updated") or end and data["created"] < end:
+                return {"error": "unknown_or_overlapping_times"}
+            end = data["updated"]
+            version = version or data.get("worker_version")
+            if not version or version != data.get("worker_version"):
+                return {"error": "unknown_or_mixed_worker"}
+            if not index:
+                if data.get("action") != "events":
+                    return {"error": "expected_scan"}
+            else:
+                stage = stage or data.get("id")
+                if not stage or data.get("id") != stage or data.get("action") != "run" or data.get("count") != 1:
+                    return {"error": "expected_same_stage_single_round"}
+                if key == group[-1]:
+                    complete &= data.get("result") == "success" and data.get("done") == 1
+                elif data.get("done") != 0:
+                    return {"error": "extra_round"}
+            rows = data.get("usage") or {}
+            usage = data.get("usage_total") or {}
+            if not rows or any(not row or row.get("unpriced") or (
+                any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "micro_usd"))
+                and (row.get("unpriced") != 0 or type(row.get("micro_usd")) is not int)
+            ) for row in rows.values()):
+                return {"error": "unknown_cost", "job_id": str(key)}
+            if usage.get("micro_usd") != sum(row.get("micro_usd", 0) for row in rows.values()):
+                return {"error": "unknown_cost", "job_id": str(key)}
+            for name, total in costs.items():
+                value = usage.get(name)
+                category = name.removesuffix("_micro_usd")
+                missing = any(row.get(category) and name not in row for row in rows.values())
+                costs[name] = total + value if not missing and total is not None and type(value) is int else None
+        groups.append(costs)
+    setup, first, second, third = (g["micro_usd"] for g in groups)
+    result = dict(worker_version=version, stage_id=stage, scope="supplied_jobs_only", scans=groups[0],
+                  trials=groups[1:], total_micro_usd=setup + first + second + third, setup_split=3)
+    baseline = first * 3 + setup
+    if not complete or not baseline:
+        return dict(result, unavailable="incomplete_trial" if not complete else "zero_baseline")
+    savings = [(first - cost) * 3 for cost in (second, third)]
+    result["savings_fraction"] = sum(savings) / (2 * baseline)
+    result["score_upper_bound"] = 25 * sum(max(0, value) for value in savings) / baseline
+    return result
+
+
 @server.tool(description="Review the last ten authorized jobs across stages and builds, three per page. Scan coverage may be partial.")
 def dorapo_progress(page: int = 0) -> dict:
     history = request("get_test_diagnostics")
