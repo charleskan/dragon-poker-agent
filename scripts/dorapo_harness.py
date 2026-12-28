@@ -81,7 +81,7 @@ def bounded(data, optional=()):
 
 
 def job(data):
-    summary = fields(data, "error status job_id action active result phase count done victories worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
+    summary = fields(data, "error status job_id action active result phase count done victories sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
     if data.get("action") == "run":
         summary.update(fields(data, "id"))
     return summary
@@ -383,6 +383,20 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds"))
+
+
+@server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
+def dorapo_plays(job_id: UUID, page: StrictInt = 1) -> dict:
+    if not 1 <= page <= 11:
+        return {"error": "invalid_page"}
+    data = request("get_job_log", job_id=str(job_id), inspect_frames=True)
+    result = job(data)
+    rows = data.get("plays")
+    if not isinstance(rows, list):
+        return dict(result, evidence="unavailable")
+    start = (page - 1) * 6
+    return bounded(dict(result, page=page, retained=len(rows), plays_truncated=data.get("plays_truncated"),
+                        plays=rows[start:start + 6]))
 
 
 @server.tool(description="Read a retained test frame as structured evidence. Returns only exact, unique granted tiers, visible STP costs and clear counts. Missing values are unknown.")

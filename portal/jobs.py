@@ -28,6 +28,7 @@ from .game import modes, record, stamp, value
 from .http import Problem, api
 from .identity import Identity
 from .models import Job, MasterImage, Tenant
+from .plays import MAX_PLAYS, PlayTrace
 from .sync import Visit, Snapshot
 from .update import PACKS
 from .vmos_access import can_link, lease_current
@@ -370,6 +371,8 @@ class Runner(Panel):
         setup.run(until)
 
     def report(self, **data):
+        if trace := getattr(self, "play_trace", None):
+            trace.record(self.current, data)
         if "round_start" in data and (log := getattr(self, "screen_log", None)):
             log.start_round(getattr(self, "round_offset", 0) + data["round_start"])
         if self.tenant.pool and data.get("stopped") in {
@@ -446,6 +449,8 @@ class Runner(Panel):
             if not reader_available(READER):
                 raise RuntimeError("Local Vision reader missing")
             args = options(count, sp)
+            if trace := getattr(self, "play_trace", None):
+                trace.team = args.team
             if t.provider == "vmos" and settings.CLOUD:
                 from .screen_log import ScreenLog
                 self.screen_log = args.screen_log = ScreenLog(self.job_id, self.execution)
@@ -600,6 +605,10 @@ class Runner(Panel):
             return "incomplete", self.reason or "已達本次操作或時間上限"
 
 
+def _trace_plays(job):
+    return job.options.get("testRun") is True or job.options.get("tracePlays") is True
+
+
 def persist_pool(job, runner, kind, detail, device, profile):
     from . import dispatch, pool
     final = kind == "end"
@@ -619,6 +628,11 @@ def persist_pool(job, runner, kind, detail, device, profile):
         for key, value in detail.get("routes", {}).items():
             data["routes"][key] = data["routes"].get(key, 0) + value
     data["events"] = (before.get("events", []) + detail.get("events", []))[-70:]
+    if _trace_plays(job) and data["requestedAction"] == "run":
+        plays = before.get("plays", []) + detail.get("plays", [])
+        data["plays"] = plays[-MAX_PLAYS:]
+        if before.get("plays_truncated") or len(plays) > MAX_PLAYS:
+            data["plays_truncated"] = True
     with transaction.atomic():
         if final:
             dispatch.lock()
@@ -641,6 +655,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 t.activities = runner.activities
             t.preferences = checked_preferences(runner, t.profile, runner.activities)
             again = pool.finish(current, t, runner, data, device)
+            if again and _trace_plays(job) and data["requestedAction"] == "run":
+                current.options["tracePlays"] = True
             current.active = again
             current.result = "pending" if again else data["result"]
             if not again:
@@ -755,6 +771,8 @@ def persist(job, runner, kind, detail, device, profile):
 def execute(job, runner, choice):
     close_old_connections()
     runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
+    if job.action == "run" and _trace_plays(job):
+        runner.play_trace = PlayTrace(runner.round_offset, job.detail.get("sent", 0))
     runner.loadout = {k: job.detail[k] for k in ("deckGroup", "spGroup") if k in job.detail}
 
     def play():

@@ -617,7 +617,14 @@ def tools(*, test=False):
                 if grant.all_stages and grant.scan_events:
                     from .replay_frame import scan_sources
                     path = scan_sources(grant.tenant)
-            return {**_log(job), **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
+            result = _log(job)
+            if test and inspect_frames and job.action == "run" and isinstance(job.detail, dict):
+                from .plays import MAX_PLAYS, safe_plays
+                rows = job.detail.get("plays")
+                if isinstance(rows, list):
+                    result["plays"] = safe_plays(rows)
+                    result["plays_truncated"] = job.detail.get("plays_truncated") is True or len(rows) > MAX_PLAYS
+            return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
                                             path=path, created=job.created)}
         finally:
             close_old_connections()

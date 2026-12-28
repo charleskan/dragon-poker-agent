@@ -1,0 +1,128 @@
+from drapo.policy import LABELS
+
+MAX_PLAYS = 64
+TACTICS = ("rank", "skill", "protect_skill", "keep_mini", "complete_run")
+SKILLS = ("unknown", "none", "attack", "heal", "fusion")
+
+
+def _valid(row):
+    if type(row) is not dict:
+        return False
+    if not all(type(row.get(k)) is int and 0 < row[k] <= 2**31 - 1 for k in ("round", "seq", "slot")):
+        return False
+    hand, field, enabled = (row.get(k) for k in ("hand", "field", "enabled"))
+    if not all(type(v) is list and len(v) <= 4 for v in (hand, field, enabled)):
+        return False
+    if len(hand) != 4 or row["slot"] > 4 or row.get("rank") != hand[row["slot"] - 1]:
+        return False
+    if not all(type(c) is str and c in (*LABELS[1:], "?") for c in hand + field):
+        return False
+    if not all(type(i) is int and 1 <= i <= 4 for i in enabled) or len(set(enabled)) != len(enabled):
+        return False
+    if enabled and row["slot"] not in enabled:
+        return False
+    if row.get("outcome") not in ("seen_on_field", "unverified", "unknown"):
+        return False
+    strategy, reason = row.get("strategy"), row.get("reason")
+    if strategy == "recovery_agent":
+        return reason == strategy and not enabled
+    if strategy == "guided":
+        return reason == strategy and 0 < len(enabled) < 4 and row["outcome"] == "unknown"
+    if strategy == "unknown":
+        return reason == strategy and row["outcome"] == "unknown"
+    return (len(enabled) == 4 and "?" not in hand + field and len(set(hand)) == 4
+            and (strategy == "policy" and reason == "rank" or strategy == "tactics" and reason in TACTICS))
+
+
+def safe_plays(rows):
+    if type(rows) is not list:
+        return []
+    result = []
+    for row in rows[-MAX_PLAYS:]:
+        if not _valid(row):
+            continue
+        item = {k: row[k] for k in ("round", "seq", "hand", "field", "enabled", "slot", "rank",
+                                    "strategy", "reason", "outcome")}
+        if row.get("team") in ("cpu", "mixed", "human"):
+            item["team"] = row["team"]
+        skills = row.get("skills")
+        if type(skills) is list and len(skills) == 4 and all(s in SKILLS for s in skills):
+            item["skills"] = skills
+        protected = row.get("protected")
+        if type(protected) is list and len(protected) <= 4 and all(type(i) is int and 1 <= i <= 13 for i in protected):
+            item["protected"] = protected
+        for key in ("cpu_only", "low_hp", "fusion_target"):
+            if type(row.get(key)) is bool:
+                item[key] = row[key]
+        result.append(item)
+    return result
+
+
+class PlayTrace:
+    def __init__(self, offset, sent):
+        self.offset = offset
+        self.round = offset + 1
+        self.seq = sent
+        self.team = None
+        self.pending = None
+        self.slots = set()
+
+    def record(self, detail, data):
+        if "round_start" in data or "returned" in data or "victory" in data:
+            if "round_start" in data:
+                self.round = self.offset + data["round_start"]
+            elif "returned" in data and type(data.get("results")) is int:
+                self.round = self.offset + data["results"] + 1
+            self.pending = None
+            self.slots.clear()
+        elif data.get("play") in ("seen_on_field", "unverified"):
+            slot = data.get("slot")
+            if self.pending and type(slot) is int and self.pending["slot"] == slot:
+                self.pending["outcome"] = data["play"]
+            self.pending = None
+            self.slots.clear()
+        if not data.get("sent") or "pick" not in data:
+            return
+        self.seq += 1
+        self.pending = None
+        try:
+            clean = safe_plays([self.choice(data)])
+        except (LookupError, TypeError, ValueError):
+            clean = []
+        if not clean:
+            detail["plays_truncated"] = True
+            self.slots.update((1, 2, 3, 4))
+            return
+        row = clean[0]
+        plays = detail.setdefault("plays", [])
+        plays.append(row)
+        if len(plays) > MAX_PLAYS:
+            del plays[:-MAX_PLAYS]
+            detail["plays_truncated"] = True
+        if row["strategy"] in ("policy", "tactics", "recovery_agent"):
+            slot = row["slot"]
+            if slot not in self.slots:
+                self.pending = row
+            self.slots.add(slot)
+
+    def choice(self, data):
+        pick = data["pick"]
+        reason = data.get("reason")
+        enabled = list(data.get("enabled", ()))
+        if reason == "recovery_agent":
+            strategy = reason
+        elif 0 < len(enabled) < 4:
+            strategy = reason = "guided"
+        elif reason in TACTICS:
+            strategy = "tactics"
+        elif reason is None and len(enabled) == 4 and "score" in pick:
+            strategy, reason = "policy", "rank"
+        else:
+            strategy = reason = "unknown"
+        row = dict(round=self.round, seq=self.seq, hand=data["hand"], field=data["field"], enabled=enabled,
+                   slot=pick["slot"], rank=pick["rank"], strategy=strategy, reason=reason, outcome="unknown",
+                   team=data.get("team", self.team) if strategy != "recovery_agent" else None)
+        if situation := data.get("situation"):
+            row.update(skills=list(situation["skills"]), protected=list(situation["protected"]),
+                       cpu_only=situation["cpu_only"], low_hp=situation["low_hp"], fusion_target=situation["fusion_target"])
+        return row
