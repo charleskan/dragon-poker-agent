@@ -110,7 +110,43 @@ def observed_stamina(data, prior):
         return prior
 
 
-@server.tool(description="Start here. Grant, build, blockers, jobs and costs. last_stamina is historical. Set live=true for a read-only check of current STP, stones, menu and visible granted tiers on the original idle test phone.")
+def recent_refills(scope, recent):
+    if not scope.get("sync_role"):
+        return []
+    stages = {r["id"]: r for r in scope.get("stages", [])}
+    runs = {r["job_id"]: r for r in recent[:10] if r.get("action") == "run" and r.get("active") is False
+            and re.fullmatch(r"[a-f0-9-]{36}", r.get("job_id", ""))}
+    records = []
+    for source, run in runs.items():
+        root = token_path.parent
+        for path in (root / f"stp-{source}.json", *root.glob(f"stp-operator-{source}-*.json")):
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                    continue
+                state = json.loads(path.read_text())
+                stage = stages[state["stage"]]
+                operator = path.name.startswith("stp-operator-")
+                if operator:
+                    if state.get("source") != source or state.get("level") != stage["level"]:
+                        continue
+                elif run["id"] != state["stage"] or runs[state["job_id"]]["id"] != state["stage"]:
+                    continue
+                if (state.get("task") or state.get("uncertain") or state["cost"] != stage["stp"]
+                        or not stp_tools().refilled(state, state["after"])):
+                    continue
+                before, after = state["before"], state["after"]
+                item = dict(origin="operator" if operator else "worker_handoff", method=state["sent"][-1],
+                            stage_id=stage["id"], stp_before=before["stp"], stp_after=after["stp"],
+                            stone_delta=after["stones"] - before["stones"])
+                records.append(dict(item, **fields(state, "tickets_before tickets_after")))
+                if len(records) == 3:
+                    return records
+            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ImportError):
+                continue
+    return records
+
+
+@server.tool(description="Start here. Grant, build, blockers, jobs and costs. last_stamina is historical. recent_refills separates operator receipts from worker handoffs. Set live=true to read current STP, stones and tiers on the idle original phone.")
 def dorapo_status(live: StrictBool = False) -> dict:
     scope = request("get_test_scope")
     if "error" in scope:
@@ -128,6 +164,9 @@ def dorapo_status(live: StrictBool = False) -> dict:
                 if stamina.get("incident_id"):
                     break
     extra = {}
+    refills = recent_refills(scope, status.get("recent", []))
+    if refills:
+        extra["recent_refills"] = refills
     if live:
         try:
             with exclusive():
@@ -144,7 +183,7 @@ def dorapo_status(live: StrictBool = False) -> dict:
                         blockers=[s for s in status.get("blockers", []) if s in {
                             "master_update_required", "dispatch_consent_changed", "account_busy",
                             "original_device_unavailable", "order_pending", "order_review", "management_paused"}]),
-                   ("recent", "coverage") if live else ())
+                   ("recent_refills", "recent", "coverage") if live else ("recent_refills",))
 
 
 @server.tool(description="Summarize closed runs and scans in the grant, optionally only its latest tagged worker. First means round one of the first granted job for a stage ID. Known costs include failed jobs. Setup is separate from round counts.")
