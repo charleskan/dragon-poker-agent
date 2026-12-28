@@ -1,12 +1,16 @@
+import asyncio
+import fcntl
 import json
 import re
 import sys
+from base64 import b64decode
+from contextlib import contextmanager
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 
 server = FastMCP("Dorapo", log_level="WARNING")
 endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
@@ -17,7 +21,26 @@ DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed 
               "hud_waits hud_hands hud_resumed hud_expiries")
 
 
-def request(name, *, token=None, **params):
+@contextmanager
+def exclusive():
+    with (token_path.parent / "dorapo-stp.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def request(name, **params):
+    if name in ("start_test_run", "scan_test_events", "retry_test_scan", "sync_test_role"):
+        try:
+            with exclusive():
+                return _request(name, **params)
+        except BlockingIOError:
+            return {"error": "operator_busy"}
+        except OSError:
+            return {"error": "unavailable"}
+    return _request(name, **params)
+
+
+def _request(name, *, token=None, **params):
     try:
         if token is None:
             token = token_path.read_text().strip()
@@ -31,7 +54,10 @@ def request(name, *, token=None, **params):
         result = response.json().get("result", {})
         if result.get("isError") or "content" not in result:
             return {"error": "request_rejected", "tool": name}
-        value = json.loads(result["content"][0]["text"])
+        item = result["content"][0]
+        if name == "get_job_screenshot" and item.get("type") == "image":
+            return {"jpeg": b64decode(item["data"], validate=True)}
+        value = json.loads(item["text"])
         return value if isinstance(value, dict) else {"error": "invalid_result"}
     except (OSError, httpx.HTTPError, ValueError, IndexError, KeyError, TypeError):
         return {"error": "unavailable", "tool": name}
@@ -61,7 +87,30 @@ def job(data):
     return summary
 
 
-@server.tool(description="Dorapo live status, grant, build, blockers, recent jobs and costs. last_stamina is a dated observation and can predate battle costs. Start here.")
+def stp_tools():
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.append(root)
+    from scripts import dorapo_stp
+    return dorapo_stp
+
+
+def observed_stamina(data, prior):
+    try:
+        last = data["incidents"][0]
+        if (data.get("active") is not False or not last["has_image"] or last["phase"] not in ("results", "menu", "events")
+                or last["created"] <= (prior.get("observed_at") or "")):
+            return prior
+        ref = request("get_job_screenshot", job_id=data["job_id"], incident_id=last["incident_id"])
+        reader = stp_tools()
+        values = reader.balance(reader.decode(ref["jpeg"]))
+        return dict(value=values["stp"], maximum=values["maximum"], stones=values["stones"],
+                    observed_at=last["created"], incident_id=last["incident_id"], phase=last["phase"])
+    except Exception:
+        return prior
+
+
+@server.tool(description="Dorapo live status, grant, build, blockers, recent jobs and costs. last_stamina uses a dated observation from a closed job when available. Start here.")
 def dorapo_status() -> dict:
     scope = request("get_test_scope")
     if "error" in scope:
@@ -72,6 +121,12 @@ def dorapo_status() -> dict:
     for item in status.get("recent", [])[:3]:
         frames = [n for n in item.get("replay_ids", []) if type(n) is int][:4]
         rows.append(dict(job(item), replay_ids=frames))
+    if scope.get("sync_role"):
+        for row in rows:
+            if row.get("active") is False and row.get("job_id"):
+                stamina = observed_stamina(request("get_job_log", job_id=row["job_id"]), stamina)
+                if stamina.get("incident_id"):
+                    break
     return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
                         stage_count=len(scope.get("stages", [])), recent=rows, **({"last_stamina": stamina} if stamina else {}),
                         coverage=fields(status.get("coverage", {}), "titles titles_without_tiers listed_without_tiers tiers reported_tiers unreviewed_tiers partial_titles exploring reached_home cached_pages empty_pages"),
@@ -140,10 +195,62 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
-@server.tool(description="Launch a real paid Dorapo batch. Use rounds=1 to test a new route or omit for the granted batch size. Reuse the same UUID nonce and count on retry.")
-def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None) -> dict:
+def launch(stage_id, nonce, rounds, auto_recover):
     options = {} if rounds is None else {"rounds": rounds}
-    return bounded(dict(job(request("start_test_run", stage_id=stage_id, nonce=str(nonce), **options)), nonce=str(nonce)))
+    intent = dict(stage_id=stage_id, nonce=str(nonce), **options)
+    path = token_path.parent / f"start-{nonce}.json"
+    try:
+        with exclusive():
+            binding = dict(intent, auto_recover=auto_recover)
+            if path.exists():
+                if binding != json.loads(path.read_text()):
+                    return {"error": "nonce_options_changed"}
+            else:
+                with path.open("x") as output:
+                    json.dump(binding, output)
+            return job(_request("start_test_run", **intent))
+    except BlockingIOError:
+        return {"error": "operator_busy"}
+    except (OSError, ValueError):
+        return {"error": "unavailable"}
+
+
+@server.tool(description="Launch a paid live batch. For a single run with authorized automatic in-game STP recovery set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. Repeat identical options and nonce on timeout.")
+async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False) -> dict:
+    if auto_recover and rounds != 1:
+        return {"error": "recovery_requires_one_round"}
+    run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover)
+    result = dict(run, nonce=str(nonce))
+    if not auto_recover or "job_id" not in run:
+        return bounded(result)
+    for _ in range(60):
+        if run.get("active") is False:
+            if run.get("result") == "incomplete" and not run.get("victories"):
+                receipt = await asyncio.to_thread(dorapo_recover_stp, UUID(run["job_id"]), uuid5(nonce, "stp"), True)
+                result["recovery"] = receipt
+                if receipt.get("job_id"):
+                    result = dict(job(await asyncio.to_thread(request, "get_job_log", job_id=receipt["job_id"])),
+                                  nonce=str(nonce), recovery=receipt)
+            break
+        if run.get("phase") == "battle" or run.get("victories"):
+            break
+        await asyncio.sleep(5)
+        current = await asyncio.to_thread(request, "get_job_log", job_id=run["job_id"])
+        if current.get("job_id") == run["job_id"]:
+            run = job(current)
+            result.update(run)
+    return bounded(result)
+
+
+@server.tool(description="Recover stamina on the original test phone after a failed single run and resume the same stage once. Set use_stone=true only for authorized in-game refills. Retry with the same nonce. No purchases or revivals.")
+def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False) -> dict:
+    try:
+        with exclusive():
+            return bounded(stp_tools().recover(_request, token_path.parent, str(job_id), str(nonce), use_stone))
+    except BlockingIOError:
+        return {"error": "operator_busy"}
+    except OSError:
+        return {"error": "unavailable"}
 
 
 @server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")
@@ -227,6 +334,24 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds"))
+
+
+@server.tool(description="Read a retained test frame as structured evidence. Returns only exact, unique granted tiers, visible STP costs and clear counts. Missing values are unknown.")
+def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt) -> dict:
+    scope = request("get_test_scope")
+    if not scope.get("sync_role"):
+        return {"error": "scope_unavailable"}
+    data = request("get_job_log", job_id=str(job_id))
+    row = next((r for r in data.get("incidents", []) if r.get("incident_id") == incident_id and r.get("has_image")), None)
+    if not row or row["phase"] not in ("menu", "events", "event_run", "results"):
+        return {"error": "no_frame"}
+    ref = request("get_job_screenshot", job_id=str(job_id), incident_id=incident_id)
+    try:
+        reader = stp_tools()
+        tiers = reader.visible_tiers(reader.decode(ref["jpeg"]), scope["stages"])
+        return bounded(dict(incident_id=incident_id, observed_at=row["created"], tiers=tiers))
+    except Exception:
+        return {"error": "unreadable_frame"}
 
 
 @server.tool(description="Read-only comparison of a paused job's retained home JPEG with the current reference. Cannot verify identity.")
