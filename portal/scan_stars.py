@@ -5,7 +5,6 @@ import cv2 as cv
 import numpy as np
 
 from .menus import normalize
-from .scan_cache import tier_key, tier_name
 
 
 def _star(radius):
@@ -30,7 +29,7 @@ def _color(crop):
     return "?"
 
 
-def star_rows(frame):
+def badge_rows(frame):
     if frame.shape[:2] != (1200, 540):
         return []
     body = frame[142:1098]
@@ -54,11 +53,18 @@ def star_rows(frame):
             if "?" in colors:
                 return []
             starts.append(xs[line[0]])
-            rows.append("".join(f"{color}★{len(list(run))}" for color, run in groupby(colors)))
-    return rows if len(rows) > 1 and np.ptp(starts) <= 3 else []
+            badge = "".join(f"{color}★{len(list(run))}" for color, run in groupby(colors))
+            rows.append((int(np.median(ys[line])) + 153, badge))
+    return rows if len(rows) > 1 and np.ptp(starts) <= 5 else []
+
+
+def star_rows(frame):
+    return [badge for _, badge in badge_rows(frame)]
 
 
 def star_conflict(report, image):
+    from .scan_cache import tier_key, tier_name
+
     levels = report["levels"]
     if len(levels) < 2:
         return

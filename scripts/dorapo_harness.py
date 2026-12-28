@@ -110,8 +110,8 @@ def observed_stamina(data, prior):
         return prior
 
 
-@server.tool(description="Dorapo live status, grant, build, blockers, recent jobs and costs. last_stamina uses a dated observation from a closed job when available. Start here.")
-def dorapo_status() -> dict:
+@server.tool(description="Start here. Grant, build, blockers, jobs and costs. last_stamina is historical. Set live=true for a read-only check of current STP, stones, menu and visible granted tiers on the original idle test phone.")
+def dorapo_status(live: StrictBool = False) -> dict:
     scope = request("get_test_scope")
     if "error" in scope:
         return fields(scope, "error status")
@@ -127,14 +127,24 @@ def dorapo_status() -> dict:
                 stamina = observed_stamina(request("get_job_log", job_id=row["job_id"]), stamina)
                 if stamina.get("incident_id"):
                     break
-    return bounded(dict(fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
+    extra = {}
+    if live:
+        try:
+            with exclusive():
+                extra["live"] = stp_tools().live_view(_request, token_path.parent, scope, rows[0] if rows else None)
+        except BlockingIOError:
+            extra["live"] = {"error": "operator_busy"}
+        except Exception:
+            extra["live"] = {"error": "live_unavailable"}
+    return bounded(dict(extra, **fields(scope, "expires rounds all_stages scan_events sync_role automatic_pool original_device_available"),
                         stage_count=len(scope.get("stages", [])), recent=rows, **({"last_stamina": stamina} if stamina else {}),
                         coverage=fields(status.get("coverage", {}), "titles titles_without_tiers listed_without_tiers tiers reported_tiers unreviewed_tiers partial_titles exploring reached_home cached_pages empty_pages"),
                         master=fields(status.get("master", {}), "state gameVersion versionCode updateRequired"),
                         diagnostics=fields(status, "error status web_code_version"),
                         blockers=[s for s in status.get("blockers", []) if s in {
                             "master_update_required", "dispatch_consent_changed", "account_busy",
-                            "original_device_unavailable", "order_pending", "order_review", "management_paused"}]))
+                            "original_device_unavailable", "order_pending", "order_review", "management_paused"}]),
+                   ("recent", "coverage") if live else ())
 
 
 @server.tool(description="Summarize closed runs and scans in the grant, optionally only its latest tagged worker. First means round one of the first granted job for a stage ID. Known costs include failed jobs. Setup is separate from round counts.")
@@ -215,7 +225,7 @@ def launch(stage_id, nonce, rounds, auto_recover):
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For a single run with authorized automatic in-game STP recovery set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. Repeat identical options and nonce on timeout.")
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. Repeat identical options and nonce on timeout.")
 async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False) -> dict:
     if auto_recover and rounds != 1:
         return {"error": "recovery_requires_one_round"}
@@ -242,7 +252,7 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
     return bounded(result)
 
 
-@server.tool(description="Recover stamina on the original test phone after a failed single run and resume the same stage once. Set use_stone=true only for authorized in-game refills. Retry with the same nonce. No purchases or revivals.")
+@server.tool(description="Inspect or recover STP after a failed single run on the original phone. The legacy use_stone=true enables one free or single-ticket refill and resume. Retry with the same nonce. No stone spending, purchases or revivals.")
 def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False) -> dict:
     try:
         with exclusive():

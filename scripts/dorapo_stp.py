@@ -1,8 +1,9 @@
 import json
 import os
 import re
+import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -14,6 +15,7 @@ import numpy as np
 from drapo.skills import SkillReader
 from drapo.stamina import text_lines
 from drapo.vision import Reader
+from portal.scan_stars import badge_rows
 from portal.vmos import Inventory, device_key
 from portal.vmos_hud import read_stats
 from scripts.vmos_preflight import load_keys
@@ -49,7 +51,11 @@ def matches(a, b, threshold):
 
 
 def read(frame, digits=False):
-    return text_lines(cv.imencode(".png", frame)[1].tobytes(), reader=READER, digits=digits)
+    data = cv.imencode(".png", frame)[1].tobytes()
+    try:
+        return text_lines(data, reader=READER, digits=digits)
+    except subprocess.TimeoutExpired:
+        return text_lines(data, reader=READER, digits=digits)
 
 
 def balance(frame):
@@ -61,7 +67,7 @@ def balance(frame):
     strip = frame[82:98, 182:298]
     for contrast in (False, True):
         readings = []
-        for channel in (1, 0):
+        for channel in (1, 0, 2):
             band = strip[:, :, channel]
             if contrast:
                 bg = np.percentile(band, 40, axis=1, keepdims=True)
@@ -70,10 +76,9 @@ def balance(frame):
             digits = read(cv.resize(part, None, fx=6, fy=6, interpolation=cv.INTER_CUBIC), True)
             rows = [r["text"].replace(" ", "") for r in digits if r["confidence"] > .8]
             values = [v for v in rows if re.fullmatch(r"(?:0|[1-9][0-9]{0,3})/[1-9][0-9]{0,3}", v)]
-            if len(values) != 1:
-                break
-            readings.append(values[0])
-        if len(readings) == 2 and readings[0] == readings[1]:
+            if len(values) == 1:
+                readings.append(values[0])
+        if len(readings) >= 2 and len(set(readings)) == 1:
             current, maximum = map(int, readings[0].split("/"))
             return dict(stp=current, maximum=maximum, stones=stones)
     raise Halt("stp_unclear")
@@ -83,62 +88,126 @@ def norm(value):
     return re.sub(r"[\W_]", "", value)
 
 
-def visible_tiers(frame, stages):
+def tier_hits(frame, stages, lines):
     levels = {}
     for stage in stages:
         if stage.get("event") and stage.get("level"):
             levels.setdefault(norm(stage["level"]), []).append(stage)
-    rows = [(norm(r["text"]), r["y"]) for r in read(frame) if 244 < r["x"] and 155 < r["y"] < 1098]
+    labels = [r for r in lines if 244 < r["x"] and 155 < r["y"] < 1098]
+    rows = [(norm(r["text"]), r["y"]) for r in labels]
+    badges = badge_rows(frame)
+    missing = [(cy, badge) for cy, badge in badges if not any(
+        16 < cy - y < 52 and (s in levels or s + norm(badge) in levels) for s, y in rows)]
+    if missing:
+        crop = frame[185:1098, 252:]
+        zoom = read(cv.resize(crop, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+        for cy, badge in missing:
+            parts = sorted((r for r in zoom if 16 < cy - 185 - r["y"] * len(crop) / 1200 < 52),
+                           key=lambda r: r["x"])
+            title = "".join(r["text"] for r in parts)
+            if parts and norm(title + badge) in levels:
+                r = parts[0]
+                labels.append(dict(text=title, x=round(252 + r["x"] * 288 / 540),
+                                   y=round(185 + r["y"] * len(crop) / 1200),
+                                   w=round(r["w"] * 288 / 540), h=round(r["h"] * len(crop) / 1200)))
     strip = frame[185:1098, 272:419]
     costs = read(cv.resize(strip, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
     amounts = rows + [(norm(r["text"]), r["y"] * len(strip) / 1200 + 185) for r in costs]
-    found = []
-    for name, y in rows:
+    hits = []
+    for label in sorted(labels, key=lambda r: r["y"]):
+        name, y = norm(label["text"]), label["y"]
         candidates = levels.get(name)
+        stars = [(cy, badge) for cy, badge in badges if 16 < cy - y < 52]
+        ranked = False
+        if not candidates and len(stars) == 1:
+            cy, badge = stars[0]
+            candidates = levels.get(name + norm(badge))
+            ranked = True
         if not candidates or len(candidates) != 1:
             continue
         stage = candidates[0]
         item = dict(id=stage["id"], level=stage["level"][:80])
-        price = rf"STP(?:最大)?{stage['stp']}消費(?:全[0-9]+戦)?"
-        if any(25 < y2 - y < 65 and re.fullmatch(price, s) for s, y2 in amounts):
+        anchor = cy if ranked else y + 30
+        prices = {int(m[1]) for s, y2 in amounts if 5 < y2 - anchor < 36
+                  and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", s))}
+        if prices == {stage["stp"]}:
             item["stp"] = stage["stp"]
-        clears = [int(m[1]) for s, y2 in rows if 62 < y2 - y < 99 and (m := re.fullmatch(r"クリアー?回数([0-9]+)回", s))]
+        if ranked:
+            if "stp" not in item or not stage["level"].endswith(" " + badge):
+                continue
+            item.update(stars=badge, y=cy)
+        clears = [int(m[1]) for s, y2 in rows if 36 < y2 - anchor < 72 and (m := re.fullmatch(r"クリアー?回数([0-9]+)回", s))]
         if len(clears) == 1:
             item["clears"] = clears[0]
         if len(item) > 2:
-            found.append(item)
-    return found[:10]
+            hits.append((item, label))
+    ids = [v["id"] for v, _ in hits]
+    positions = [v["y"] for v, _ in hits if "y" in v]
+    return [(v, r) for v, r in hits if ids.count(v["id"]) == 1
+            and ("y" not in v or positions.count(v["y"]) == 1)]
 
 
-def choose(frame, base, stage):
+def visible_tiers(frame, stages, lines=None):
+    return [v for v, _ in tier_hits(frame, stages, read(frame) if lines is None else lines)][:10]
+
+
+def choose(frame, base, stage, stages, state):
     rows = read(frame)
+    prefix, _, stars = stage["level"].rpartition(" ")
+    ranked = bool(re.fullmatch(r"(?:[金銀]★[1-9][0-9]*)+", stars))
 
     def find(label, low, high):
         hits = [r for r in rows if low < r["y"] < high and norm(r["text"]) == norm(label)]
         return hits[0] if len(hits) == 1 else None
 
     if find("スタミナ不足", 490, 550):
-        require(any(norm(r["text"]) == norm(stage["level"]) for r in read(frame[150:190, 88:445])),
-                "stage_changed")
+        if ranked:
+            header = [norm(r["text"]) for r in read(frame[150:225, 88:445])]
+            require(state["sent"][:2] == ["tier", "intro"] and state.get("level") == stage["level"]
+                    and norm(stage["title"]) in header and state.get("subtitle") in header, "stage_changed")
+        else:
+            require(any(norm(r["text"]) == norm(stage["level"]) for r in read(frame[150:190, 88:445])),
+                    "stage_changed")
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
                 "unrecognized_shortage")
-        if (find("1日全回復無料残り1回", 540, 575) and find("スタミナを全回復させて", 575, 600)
-                and find("ダンジョンを開始します", 600, 620) and find("よろしいですか", 620, 645)):
-            return "free", yes
+        if find("ダンジョンを開始します", 600, 620) and find("よろしいですか", 620, 645):
+            if find("1日全回復無料残り1回", 540, 575) and find("スタミナを全回復させて", 575, 600):
+                return "free", yes
+            tickets = [int(m[1]) for r in rows if 540 < r["y"] < 575
+                       and (m := re.fullmatch(r"全回復チケット残り([1-9][0-9]*)枚", norm(r["text"])))]
+            if len(tickets) == 1 and find("全回復チケット1枚でスタミナを全回復させて", 575, 600):
+                state["tickets_before"] = tickets[0]
+                return "ticket", yes
+            raise Halt("unrecognized_refill")
         require(find("スタミナがありません", 560, 601) and find("スタミナを回復させますか", 598, 637),
                 "unrecognized_shortage")
         return "shortage", yes
-    if find(stage["level"], 125, 230):
-        ok = find("OK", 560, 770)
-        require(ok and ok["x"] > 300 and all(find(name, ok["y"] - 16, ok["y"] + 16)
-                for name in ("デッキ選択", "キャンセル")), "unrecognized_intro")
-        return "intro", ok
-    row = find(stage["level"], 245, 1048)
-    require(row and matches(frame[266:1048, 266:526], base[266:1048, 266:526], .96)
-            and any(0 < r["y"] - row["y"] < 70 and f"STP最大{stage['stp']}消費" in norm(r["text"])
-                    for r in rows), "unrecognized_view")
-    return "tier", row
+    intro = find(stage["title"], 144, 184) if ranked else find(stage["level"], 125, 230)
+    if ranked and intro:
+        suffix = norm(prefix).removeprefix(norm(stage["title"]))
+        subtitles = [norm(r["text"]) for r in rows if 192 < r["y"] < 218 and 117 < r["x"] < 292]
+        require(state["sent"] == ["tier"] and state.get("level") == stage["level"]
+                and prefix.startswith(stage["title"]) and suffix and len(subtitles) == 1 and subtitles[0]
+                and any(222 < r["y"] < 250 and norm(r["text"]).startswith(suffix) for r in rows), "stage_changed")
+        state["subtitle"] = subtitles[0]
+    if not intro:
+        require(matches(frame[266:1048, 266:526], base[266:1048, 266:526], .96), "unrecognized_view")
+        if ranked:
+            hits = [r for v, r in tier_hits(frame, stages, rows) if v["id"] == stage["id"]
+                    and v.get("stars") == stars and v.get("stp") == stage["stp"] and norm(r["text"]) == norm(prefix)]
+            require(len(hits) == 1, "ambiguous_tier")
+            row = hits[0]
+            state["level"] = stage["level"]
+        else:
+            row = find(stage["level"], 245, 1048)
+            require(row and any(0 < r["y"] - row["y"] < 70 and f"STP最大{stage['stp']}消費" in norm(r["text"])
+                                for r in rows), "unrecognized_view")
+        return "tier", row
+    ok = find("OK", 560, 770)
+    require(ok and ok["x"] > 300 and all(find(name, ok["y"] - 16, ok["y"] + 16)
+            for name in ("デッキ選択", "キャンセル")), "unrecognized_intro")
+    return "intro", ok
 
 
 class Phone:
@@ -166,14 +235,22 @@ class Phone:
         return self.inventory._request(method, "POST", json.dumps(data, separators=(",", ":")))
 
     def capture(self):
-        response = httpx.get(self.url, timeout=12, trust_env=False, follow_redirects=False)
+        try:
+            response = httpx.get(self.url, timeout=12, trust_env=False, follow_redirects=False)
+        except httpx.ReadTimeout:
+            response = httpx.get(self.url, timeout=12, trust_env=False, follow_redirects=False)
         require(response.status_code == 200 and response.content.startswith(b"\xff\xd8\xff"), "screen_unavailable")
         return decode(response.content)
 
     def frame(self):
-        frame = self.capture()
-        require(matches(frame[43:80, 15:126], self.base[43:80, 15:126], .96), "role_changed")
-        return frame
+        until = time.monotonic() + 6
+        while True:
+            frame = self.capture()
+            if matches(frame[43:80, 15:126], self.base[43:80, 15:126], .96):
+                return frame
+            require(time.monotonic() < until and (frame[66:173, 39:498].min(axis=2) > 220).mean() > .70,
+                    "role_changed")
+            time.sleep(.7)
 
     def touch(self, row):
         x, y = (int(row[k] + row[s] / 2) for k, s in (("x", "w"), ("y", "h")))
@@ -192,6 +269,37 @@ class Phone:
             require(detail["taskStatus"] in (1, 2, 9), "task_failed")
             time.sleep(.6)
         return False
+
+
+def live_view(call, directory, scope, latest):
+    try:
+        require(scope.get("sync_role") and scope.get("original_device_available"), "original_device_unavailable")
+        require(latest and latest.get("active") is False and latest.get("job_id"), "no_idle_job")
+        job = call("get_job_log", job_id=latest["job_id"])
+        require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
+        ref = next((r for r in reversed(job["incidents"]) if r.get("has_image") and
+                    r["phase"] in ("event_run", "menu", "events", "results")), None)
+        require(ref, "no_menu_reference")
+        base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref["incident_id"])["jpeg"])
+        initial = balance(base)
+        phone = Phone(directory, job, base)
+        frame = phone.frame()
+        observed = datetime.now(timezone.utc)
+        current = balance(frame)
+        require(current["maximum"] == initial["maximum"], "role_changed")
+        lines = read(frame)
+        tiers = visible_tiers(frame, scope["stages"], lines) if scope.get("all_stages") else []
+        labels = {norm(r["text"]) for r in lines}
+        view = next((v for k, v in (("スタミナ不足", "shortage"), ("コンティニューしますか", "revive"),
+                    ("レベルアップまで", "results"), ("みんなと冒険開始", "lobby"), ("デッキ選択", "intro"))
+                    if k in labels), "tiers" if tiers else "unknown")
+        recent = call("get_test_diagnostics").get("recent", [])
+        require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
+                "job_changed")
+        require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
+        return dict(observed_at=observed.isoformat(timespec="seconds"), view=view, **current, tiers=tiers)
+    except Halt as exc:
+        return {"error": str(exc)}
 
 
 def check(call, job_id, stage_id):
@@ -214,6 +322,12 @@ def attach(call, result, state, path):
     return result
 
 
+def refilled(state, after):
+    before = state["before"]
+    return (state["sent"][-1] in ("free", "ticket", "stone") and after["maximum"] == before["maximum"]
+            and after["stp"] >= before["maximum"] - state["cost"] and after["stp"] > before["stp"] + 1)
+
+
 def handoff(phone, call, stage, result, state, path):
     reader, skills = Reader(), SkillReader()
     for _ in range(14):
@@ -226,10 +340,11 @@ def handoff(phone, call, stage, result, state, path):
             return attach(call, result, state, path)
         if matches(frame[43:80, 15:126], phone.base[43:80, 15:126], .96):
             result["current"] = balance(frame)
-            if result["current"]["stp"] > state["before"]["stp"] + 1:
-                result["refill_observed"] = True
-            elif state["sent"][-1] == "shortage" and not state.get("attaching"):
+            if (state["sent"][-1] == "shortage" and not state.get("attaching")
+                    and result["current"]["stp"] < stage["stp"]):
                 return None
+            if refilled(state, result["current"]):
+                result["refill_observed"] = True
         time.sleep(.65)
     raise Halt("verify_departure")
 
@@ -261,13 +376,57 @@ def outcome(call, result, state, path):
         state["after"] = result["after"] = balance(after)
         save(path, state)
     before, after = state["before"], state["after"]
-    result["refill_observed"] = (after["maximum"] == before["maximum"] and
-                                 after["stp"] >= before["maximum"] - state["cost"] and
-                                 after["stp"] > before["stp"] + 1)
+    result["refill_observed"] = refilled(state, after)
     result["stone_delta"] = after["stones"] - before["stones"]
-    expected = {"free": 0, "stone": -1}.get(state["sent"][-1])
+    expected = {"free": 0, "ticket": 0, "stone": -1}.get(state["sent"][-1])
     require(result["refill_observed"] and result["stone_delta"] == expected, "check_balance")
     return dict(result, status="recovered")
+
+
+def settle(phone, state, path):
+    if state.get("task"):
+        require(phone.completed(state["task"]), "task_pending")
+        state.pop("task")
+        save(path, state)
+        time.sleep(1.5)
+    require(not state.get("uncertain"), "dispatch_unconfirmed")
+    return state["sent"][-1] if state["sent"] else None
+
+
+def advance(phone, stage, stages, result, state, path, use_stone, verify):
+    require(not state.get("task") and not state.get("uncertain"), "task_pending")
+    previous = state["sent"][-1] if state["sent"] else None
+    require(state["stage"] == stage["id"] and state["cost"] == stage["stp"]
+            and state["device"] == phone.device, "stage_changed")
+    frame = phone.frame()
+    current = balance(frame)
+    result["current"] = current
+    require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
+    step, row = choose(frame, phone.base, stage, stages, state)
+    result["view"] = step
+    allowed = {None: ("tier", "intro", "shortage"), "tier": ("intro", "shortage"),
+               "intro": ("shortage",), "shortage": ("free", "ticket")}
+    require(step in allowed.get(previous, ()), "unexpected_transition")
+    require(use_stone, "inspect_only")
+    if step == "shortage":
+        state["before"] = result["before"] = current
+    if step in ("free", "ticket"):
+        require(current["stones"] == state["before"]["stones"] and current["maximum"] == state["before"]["maximum"],
+                "balance_changed")
+        state["before"] = result["before"] = current
+        if step == "ticket":
+            result["tickets_before"] = state["tickets_before"]
+    verify()
+    start = time.monotonic()
+    fresh = phone.frame()
+    require(matches(frame[125:1070], fresh[125:1070], .98) and balance(fresh) == current, "screen_changed")
+    require(time.monotonic() - start < 3, "screen_stale")
+    state["sent"].append(step)
+    state["uncertain"] = True
+    save(path, state)
+    state["task"] = phone.touch(row)
+    state.pop("uncertain")
+    save(path, state)
 
 
 def recover(call, directory, job_id, nonce, use_stone):
@@ -276,7 +435,7 @@ def recover(call, directory, job_id, nonce, use_stone):
     try:
         state = json.loads(path.read_text()) if path.exists() else dict(nonce=nonce, sent=[])
         require(state["nonce"] == nonce, "use_original_nonce")
-        result.update({k: state[k] for k in ("before", "after", "sent", "job_id") if k in state})
+        result.update({k: state[k] for k in ("before", "after", "sent", "job_id", "tickets_before") if k in state})
         if "job_id" in result:
             return outcome(call, result, state, path)
         if state.get("attaching"):
@@ -310,41 +469,14 @@ def recover(call, directory, job_id, nonce, use_stone):
         require(state.setdefault("device", phone.device) == phone.device, "device_changed")
         result["sent"] = state["sent"]
         for _ in range(6):
-            if state.get("task"):
-                require(phone.completed(state["task"]), "task_pending")
-                state.pop("task")
-                save(path, state)
-                time.sleep(1.5)
-            require(not state.get("uncertain"), "dispatch_unconfirmed")
-            previous = state["sent"][-1] if state["sent"] else None
-            if previous in ("shortage", "free", "stone"):
+            previous = settle(phone, state, path)
+            if previous in ("shortage", "free", "ticket", "stone"):
                 require(use_stone, "inspect_only")
                 resumed = handoff(phone, call, stage, result, state, path)
                 if resumed:
                     return resumed
-            frame = phone.frame()
-            current = balance(frame)
-            result["current"] = current
-            require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
-            step, row = choose(frame, phone.base, stage)
-            result["view"] = step
-            allowed = {None: ("tier", "intro", "shortage"), "tier": ("intro", "shortage"),
-                       "intro": ("shortage",), "shortage": ("free", "stone")}
-            require(step in allowed.get(previous, ()), "unexpected_transition")
-            require(use_stone, "inspect_only")
-            if step in ("shortage", "free", "stone"):
-                state["before"] = result["before"] = current
-            start = time.monotonic()
-            fresh = phone.frame()
-            require(matches(frame[125:1070], fresh[125:1070], .98) and balance(fresh) == current, "screen_changed")
-            check(call, job_id, stage["id"])
-            require(time.monotonic() - start < 3, "screen_stale")
-            state["sent"].append(step)
-            state["uncertain"] = True
-            save(path, state)
-            state["task"] = phone.touch(row)
-            state.pop("uncertain")
-            save(path, state)
+            advance(phone, stage, scope["stages"], result, state, path, use_stone,
+                    lambda: check(call, job_id, stage["id"]))
         raise Halt("inspect_screen")
     except Halt as exc:
         result["status"] = str(exc)
