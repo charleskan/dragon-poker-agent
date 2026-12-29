@@ -16,12 +16,14 @@ def reader_available(reader=READER):
     return binary.is_file() and os.access(binary, os.X_OK)
 
 
-def text_lines(data, *, digits=False, reader=READER):
+def text_lines(data, *, digits=False, reader=READER, timeout=None):
     if os.getenv('DRAPO_COMPONENT') or os.getenv('DRAPO_OCR') == 'tesseract':
         from .linux_ocr import read
         return read(data, digits=digits)
     args = [reader, '--digits'] if digits else [reader]
-    out = subprocess.run(args, input=data, capture_output=True, timeout=1.8 if digits else 6, check=True)
+    if timeout is None:
+        timeout = 1.8 if digits else 6
+    out = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=True)
     return json.loads(out.stdout)
 
 

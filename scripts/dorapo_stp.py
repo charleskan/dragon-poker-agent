@@ -55,7 +55,7 @@ def read(frame, digits=False):
     try:
         return text_lines(data, reader=READER, digits=digits)
     except subprocess.TimeoutExpired:
-        return text_lines(data, reader=READER, digits=digits)
+        return text_lines(data, reader=READER, digits=digits, timeout=10)
 
 
 def balance(frame):
@@ -166,7 +166,8 @@ def choose(frame, base, stage, stages, state):
             require(state["sent"][:2] == ["tier", "intro"] and state.get("level") == stage["level"]
                     and norm(stage["title"]) in header and state.get("subtitle") in header, "stage_changed")
         else:
-            require(any(norm(r["text"]) == norm(stage["level"]) for r in read(frame[150:190, 88:445])),
+            header = cv.resize(frame[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
+            require(any(norm(r["text"]) == norm(stage["level"]) for r in read(header)),
                     "stage_changed")
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
