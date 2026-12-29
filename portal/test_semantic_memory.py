@@ -94,8 +94,30 @@ class SemanticMemory(TestCase):
         propose.assert_called_once()
         recheck.assert_called_once()
         self.assertEqual(route.memory.counts["tier_stale"], 1)
+        self.assertEqual(route.memory.counts["tier_reject_error"], 1)
         self.assertEqual(model.call_count, 2)
         self.assertFalse(route.memory.changes)
+
+    def test_tier_rejection_counts_one_reason_and_only_body_stability(self):
+        for reason in ("precondition", "deadline", "role", "badges", "focus", "body", "auth", "error"):
+            route = self.route("A")
+            route.screen_log = Mock(trace_selection=True, round="1")
+            session = route.menu_session
+            rule = dict(key="a" * 32, ref=55, points=self.tap.points, rejection=reason,
+                        stable_list=True, stable_preview=True)
+            with (self.subTest(reason=reason), patch("portal.tier_rule.propose", return_value=rule),
+                  patch("portal.tier_rule.recheck", return_value=False) as recheck):
+                tap = session.accept(read(route, menu("TIER")))
+                if reason == "precondition":
+                    route.screen_log.trace_selection = False
+                if reason == "deadline":
+                    session.clock = lambda: 25.
+                self.assertIsNone(session.live_tap(tap, menu("TIER")))
+                self.assertEqual(recheck.called, reason not in ("precondition", "deadline"))
+                expected = {"tier_stale": 1, "tier_reject_" + reason: 1}
+                if reason == "body":
+                    expected.update(tier_stable_list=1, tier_stable_preview=1)
+                self.assertEqual({k: v for k, v in route.memory.counts.items() if k.startswith("tier_")}, expected)
 
     def test_tier_rule_skips_normal_jobs_ambiguity_and_direct_replay(self):
         page = menu("TIER")

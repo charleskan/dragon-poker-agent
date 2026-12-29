@@ -1,6 +1,6 @@
 from base64 import b64encode
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from uuid import UUID
 
@@ -250,6 +250,30 @@ def _retained_jpeg(rows, incident_id):
     if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
         raise HTTPException(404, "No retained image")
     return bytes(raw)
+
+
+def _tier_followup(frames, job, stage, incident_id, created):
+    if (job.action != "run" or job.active or job.result != "success" or job.detail.get("id") != stage
+            or job.detail.get("count") != 1 or job.detail.get("done") != 1):
+        return
+    events = frames.filter(phase="event_run", pk=incident_id, attempts=1)
+    decisions = events.values_list("decisions", flat=True).first()
+    if (not isinstance(decisions, list) or len(decisions) >= MAX_DECISIONS
+            or any(not isinstance(d, dict) or d.get("outcome") == "failed" for d in decisions)
+            or [d.get("action") for d in decisions if d.get("called")] != ["tap"]):
+        return
+    rows = list(frames.filter(phase="selection").only("created", "decisions")[:2])
+    if len(rows) != 1 or not created < rows[0].created <= created + timedelta(seconds=20):
+        return
+    row = rows[0]
+    taps = _selections(row.decisions)
+    if (len(taps) != 1 or len(row.decisions) != 1 or taps[0]["target"] != "$difficulty"
+            or taps[0]["source"] != "model" or taps[0]["count"] != 1):
+        return
+    try:
+        return _retained_jpeg(frames, row.pk)
+    except HTTPException:
+        return
 
 
 def _loss_finish(job, phase="loss_return"):
@@ -663,7 +687,9 @@ def tools(*, test=False):
                             or not ref.job.created <= ref.created <= ref.job.updated
                             or refs.filter(job_id=ref.job_id).exclude(pk=ref.pk).exists()):
                         raise HTTPException(404, "No unique difficulty selection")
-                    return compare_tiers(job.tenant, quest, raw, created, reference=ref, sample=sample, tap=taps[0])
+                    followup = _tier_followup(frames, job, quest.key, incident_id, created)
+                    return compare_tiers(job.tenant, quest, raw, created, reference=ref, sample=sample, tap=taps[0],
+                                         followup=followup)
                 losses = _incidents(scoped).filter(pk=incident_id, phase__in=("results", "loss_return"))
                 if job.action == "run" and (phase := losses.values_list("phase", flat=True).first()):
                     return _loss_comparison(history, job, _retained_jpeg(losses, incident_id), phase)

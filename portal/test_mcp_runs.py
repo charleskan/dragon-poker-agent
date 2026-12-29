@@ -218,6 +218,39 @@ class TestRunTransport(TransactionTestCase):
         image[top:top+h, left:left+w] = reader.sp[:, :, None]
         self.assertGreaterEqual(reader.battle_indicators(image)["sp_label"], .90)
 
+    def test_tier_stability_only_uses_one_later_model_selection_from_the_same_completed_trial(self):
+        from .mcp_server import _tier_followup
+
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="success",
+                                 detail={"id": "trial", "count": 1, "done": 1})
+        frames = job.screen_incidents
+        observed = timezone.now() - timedelta(minutes=1)
+        cue = frames.create(phase="event_run", created=observed, attempts=1,
+                            decisions=[dict(called=True, action="tap", outcome="proposed")])
+        jpeg = b"\xff\xd8\xffretained\xff\xd9"
+        receipt = dict(target="$difficulty", source="model", count=1, round=1, x=400, y=540, frame=53, seq=2)
+        after = observed + timedelta(seconds=9)
+        row = frames.create(phase="selection", created=after, decisions=[receipt], screenshot=jpeg)
+
+        def compare():
+            return _tier_followup(frames, job, "trial", cue.pk, observed)
+
+        self.assertEqual(compare(), jpeg)
+        self.assertIsNone(_tier_followup(frames, job, "other", cue.pk, observed))
+        self.assertIsNone(_tier_followup(frames, job, "trial", row.pk, after))
+        for change in (dict(created=observed), dict(created=observed+timedelta(seconds=21)),
+                       dict(decisions=[dict(receipt, source="replay")]), dict(decisions=[dict(receipt, count=2)]),
+                       dict(screenshot=None)):
+            frames.filter(pk=row.pk).update(**change)
+            self.assertIsNone(compare())
+            row.save()
+        frames.filter(pk=cue.pk).update(attempts=2)
+        self.assertIsNone(compare())
+        cue.save()
+        self.assertEqual(compare(), jpeg)
+        frames.create(phase="selection", created=after, decisions=[receipt], screenshot=jpeg)
+        self.assertIsNone(compare())
+
     def test_granted_frame_replay_scopes_navigation_and_defeat_comparison(self):
         import cv2 as cv
         import numpy as np

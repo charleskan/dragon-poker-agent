@@ -735,14 +735,26 @@ class MenuSession:
         if self.replay and self.replay[0] == "tier_rule":
             from .tier_rule import recheck
             rule, self.tier_rule = self.tier_rule, None
+            reason = "precondition"
             if (rule and self.phase == "event_run" and self.frames and decision is self.learned
-                    and getattr(self.log, "trace_selection", False) is True and self.log.round == "1"
-                    and 0 <= self.clock() - self.frames[-1].at <= MENU_MAX_AGE
-                    and recheck(rule, normalize(image), self.memory)):
-                return decision
+                    and getattr(self.log, "trace_selection", False) is True and self.log.round == "1"):
+                age = self.clock() - self.frames[-1].at
+                if age > MENU_MAX_AGE:
+                    reason = "deadline"
+                elif 0 <= age <= MENU_MAX_AGE:
+                    if recheck(rule, normalize(image), self.memory):
+                        return decision
+                    reason = rule.get("rejection")
+                    if reason not in ("deadline", "role", "badges", "focus", "body", "auth", "error"):
+                        reason = "error"
             self.tier_rejected = True
             if rule:
                 self.memory.count("tier_stale")
+                self.memory.count("tier_reject_" + reason)
+                if reason == "body":
+                    for key in ("stable_list", "stable_preview"):
+                        if rule.get(key) is True:
+                            self.memory.count("tier_" + key)
             self._nav_miss("stale_frame")
             return None
         if self.phase == "results":

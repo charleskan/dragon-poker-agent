@@ -18,7 +18,9 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
-               "tier_no_source tier_mismatch tier_stale tier_sent ")
+               "tier_no_source tier_mismatch tier_stale tier_sent tier_reject_precondition tier_reject_deadline "
+               "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
+               "tier_reject_error tier_stable_list tier_stable_preview ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
@@ -594,6 +596,9 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 "posthoc reference_complete_before "
                 "source_inside target_inside")
         summary = {k: v for k, v in fields(row, keys).items() if type(v) in (int, bool)}
+        if isinstance(row.get("stability"), dict):
+            checks = fields(row["stability"], "role badges focus body stable_list stable_preview")
+            summary["stability"] = {k: v for k, v in checks.items() if type(v) is bool}
         for name in ("source", "target"):
             if isinstance(row.get(name), dict):
                 checks = fields(row[name], "main subtitle badge touch reference_cost current_cost")

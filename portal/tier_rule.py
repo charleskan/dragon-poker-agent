@@ -5,8 +5,10 @@ from time import monotonic
 
 import cv2 as cv
 import numpy as np
+from django.core.exceptions import ObjectDoesNotExist
 from django.utils import timezone
 
+from drapo.window import menu_pixels
 from .game_memory import game_version, hints_enabled
 from .models import Job, MCPTestGrant, ScreenIncident, VisualTransition
 from .scan_stars import badge_rows
@@ -48,7 +50,23 @@ def _tier_page(raw, identity, tiers, ranks, deadline):
                 amounts.append((int(match[1]), 185 + r["y"] * len(crop) / 1200))
     costs = {q.key: {n for n, top in amounts if 5 < top - y < 36} == {q.stp}
              for q, (y, _) in zip(tiers, rows)}
-    return cv.cvtColor(frame, cv.COLOR_BGR2GRAY), {q.key: y for q, (y, _) in zip(tiers, rows)}, costs
+    return frame, {q.key: y for q, (y, _) in zip(tiers, rows)}, costs
+
+
+def _snapshot(frame, rows, focus):
+    return dict(rows=rows, focus=focus, body=frame[142:1098].copy(), preview=menu_pixels(frame))
+
+
+def _stability(prior, image, identity, *, diagnostic=False):
+    body = prior["body"]
+    current = image[142:1098]
+    checks = dict(role=bool(identity.owns(image)), badges=badge_rows(image) == prior["rows"],
+                  focus=all(same_menu(body[y-177:y-106, 252:], image[y-35:y+36, 252:]) for y in prior["focus"]),
+                  body=bool(same_menu(body, current)))
+    if diagnostic or (checks["role"] and checks["badges"] and checks["focus"] and not checks["body"]):
+        checks.update(stable_list=bool(same_menu(body[:, 252:], current[:, 252:])),
+                      stable_preview=bool(same_menu(prior["preview"], menu_pixels(image))))
+    return checks
 
 
 def _catalogue(tenant, quest):
@@ -68,7 +86,7 @@ def _catalogue(tenant, quest):
 
 
 def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, tap=None,
-                  rule=None, deadline=float("inf")):
+                  rule=None, deadline=float("inf"), followup=None):
     from .vmos_route import V08Identity
 
     began = monotonic()
@@ -93,7 +111,7 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
         current = _tier_page(raw, identity, tiers, ranks, deadline)
         if isinstance(current, str):
             return finish(current)
-        after, now, costs = current
+        frame, now, costs = current
         stats.update(stars=len(now), costs=sum(costs.values()))
         if reference is None:
             return finish("reference_required")
@@ -104,7 +122,7 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
         earlier = _tier_page(sample, identity, tiers, ranks, deadline)
         if isinstance(earlier, str):
             return finish("reference_" + earlier)
-        before, old, prices = earlier
+        teacher, old, prices = earlier
         x, dy = tap["x"], tap["y"] - old[source]
         stats["source_inside"] = 273 <= x < 531 and -35 <= dy <= 11
         if not stats["source_inside"]:
@@ -112,6 +130,8 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
         translated = now[quest.key] + dy
         stats["target_inside"] = sum(y-35 <= translated <= y+11 for y in now.values()) == 1 and (
             now[quest.key]-35 <= translated <= now[quest.key]+11)
+        before = cv.cvtColor(teacher, cv.COLOR_BGR2GRAY)
+        after = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         for name, key in (("source", source), ("target", quest.key)):
             stats[name] = dict(_tier_regions(before, after, old[key], now[key], x, dy),
                                reference_cost=prices[key], current_cost=costs[key])
@@ -119,12 +139,19 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
             return finish("target_point")
         if not all(all(stats[name].values()) for name in ("source", "target")):
             return finish("row_mismatch")
+        rows, focus = list(zip(now.values(), ranks)), (now[source], now[quest.key])
         if rule is not None:
             points = round(x / .54), round(translated / 1.2)
             if not -35 <= round(points[1] * 1.2) - now[quest.key] <= 11:
                 return finish("target_point")
-            rule.update(points=points, rows=list(zip(now.values(), ranks)), focus=(now[source], now[quest.key]),
-                        body=raw[142:1098].copy())
+            rule.update(points=points, **_snapshot(frame, rows, focus))
+        elif followup is not None:
+            try:
+                later = cv.imdecode(np.frombuffer(followup, np.uint8), cv.IMREAD_COLOR)
+                if later is not None and later.shape == frame.shape:
+                    stats["stability"] = _stability(_snapshot(frame, rows, focus), later, identity, diagnostic=True)
+            except Exception:
+                pass
         stats["candidates"] = 1
         return finish()
     except TimeoutExpired:
@@ -271,14 +298,27 @@ def propose(session, image):
 def recheck(rule, image, memory):
     from .vmos_route import V08Identity
 
-    try:
-        if (monotonic() >= rule["deadline"] or not V08Identity(memory.signature).owns(image)
-                or badge_rows(image) != rule["rows"] or not same_menu(rule["body"], image[142:1098])):
-            return False
-        for y in rule["focus"]:
-            if not same_menu(rule["body"][y-177:y-106, 252:], image[y-35:y+36, 252:]):
-                return False
-        _, grant = _authorized(rule["log"], memory)
-        return grant.digest == rule["grant"] and monotonic() < rule["deadline"]
-    except Exception:
+    def reject(reason):
+        rule["rejection"] = reason
         return False
+
+    for key in ("rejection", "stable_list", "stable_preview"):
+        rule.pop(key, None)
+    try:
+        if monotonic() >= rule["deadline"]:
+            return reject("deadline")
+        checks = _stability(rule, image, V08Identity(memory.signature))
+        for key in ("role", "badges", "focus", "body"):
+            if not checks[key]:
+                if key == "body":
+                    rule.update(stable_list=checks["stable_list"], stable_preview=checks["stable_preview"])
+                return reject(key)
+        try:
+            _, grant = _authorized(rule["log"], memory)
+        except (ValueError, ObjectDoesNotExist):
+            return reject("auth")
+        if grant.digest != rule["grant"]:
+            return reject("auth")
+        return monotonic() < rule["deadline"] or reject("deadline")
+    except Exception:
+        return reject("error")

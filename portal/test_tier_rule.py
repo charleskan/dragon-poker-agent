@@ -12,7 +12,7 @@ from .cloud_vision import event_key, event_quests
 from .models import Job, Knowledge, MCPTestGrant, ScreenIncident, Tenant, VisualTransition
 from .screen_log import ScreenLog
 from .targets import binding, digest
-from .tier_rule import current_reference, propose, recheck
+from .tier_rule import compare_tiers, current_reference, propose, recheck
 from .visual_memory import Memory
 from .vmos_route import V08Route
 
@@ -75,12 +75,53 @@ class TierRule(TestCase):
         blocked = self.image.copy()
         blocked[485:500, 300:370] = 255
         self.assertFalse(recheck(rule, blocked, self.memory))
+        self.assertEqual(rule["rejection"], "focus")
+        self.assertNotIn("stable_list", rule)
         self.identity.owns.return_value = False
         self.assertFalse(recheck(rule, self.image, self.memory))
+        self.assertEqual(rule["rejection"], "role")
         self.identity.owns.return_value = True
         self.grant.delete()
         self.assertFalse(recheck(rule, self.image, self.memory))
+        self.assertEqual(rule["rejection"], "auth")
         self.ocr.assert_not_called()
+
+    def test_body_only_diagnostics_never_authorize(self):
+        rule = propose(self.session, self.image)
+        changed = self.image.copy()
+        changed[500:580, 20:100] = 255
+        self.assertFalse(recheck(rule, changed, self.memory))
+        self.assertEqual(rule["rejection"], "body")
+        self.assertIs(rule["stable_list"], True)
+        self.assertIs(rule["stable_preview"], False)
+        with patch("portal.tier_rule.menu_pixels", side_effect=ValueError):
+            self.assertFalse(recheck(rule, changed, self.memory))
+            self.assertEqual(rule["rejection"], "error")
+        with patch("portal.tier_rule.badge_rows", return_value=[]):
+            self.assertFalse(recheck(rule, changed, self.memory))
+            self.assertEqual(rule["rejection"], "badges")
+        self.assertNotIn("stable_preview", rule)
+        rule["deadline"] = 0
+        self.assertFalse(recheck(rule, self.image, self.memory))
+        self.assertEqual(rule["rejection"], "deadline")
+
+    def test_stability_compares_current_and_followup_not_teacher(self):
+        ref = self.refs[-1]
+        frame = self.image.copy()
+        frame[500:580, 20:100] = 255
+        raw = cv.imencode(".jpg", frame, [cv.IMWRITE_JPEG_QUALITY, 98])[1].tobytes()
+
+        def compare(followup, rule=None):
+            return compare_tiers(self.grant.tenant, self.memory.quest, raw, timezone.now(), reference=ref,
+                                 sample=ref.screenshot, tap=ref.decisions[0], followup=followup, rule=rule)["comparison"]
+
+        self.assertEqual(compare(raw)["stability"], dict(role=True, badges=True, focus=True, body=True,
+                                                         stable_list=True, stable_preview=True))
+        for later in (None, b"", b"invalid"):
+            result = compare(later)
+            self.assertEqual(result["candidates"], 1)
+            self.assertNotIn("stability", result)
+        self.assertNotIn("stability", compare(raw, rule={}))
 
     def test_conflicting_replays_cannot_be_ranked_by_similarity(self):
         ref = self.refs[1]
