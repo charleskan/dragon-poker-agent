@@ -2,7 +2,7 @@ import asyncio
 
 from portal.menu_session import device_action
 from portal.vmos_observer import same_menu
-from .window import black_playfield
+from .window import black_playfield, menu_pixels
 
 
 class MenuStep:
@@ -18,6 +18,24 @@ class MenuStep:
     def action(self, decision):
         return device_action(decision.gesture())
 
+    def matches(self, prior, image):
+        import cv2 as cv
+        from portal.jev_menu import menu_image
+        from portal.targets import describe, locate
+
+        decision = self.task.result()
+        if decision.choice not in ("tap", "swipe", "back"):
+            return True
+        current = menu_image(image)
+        if same_menu(prior.image, current):
+            return True
+        if decision.choice != "tap" or not getattr(decision, "target_box", None):
+            return False
+        info = describe(decision, prior.image)
+        return bool(info.get("template") and all(
+            locate(cv.cvtColor(frame, cv.COLOR_BGR2GRAY), info) == decision.points
+            for frame in (prior.image, current)))
+
 
 class ScreenObserver:
 
@@ -28,7 +46,6 @@ class ScreenObserver:
 
     @classmethod
     def menu_check(cls, window, image, identity, hud, prior):
-        from portal.jev_menu import menu_image
         from portal.menu_session import MENU_MAX_AGE
         from portal.vmos_hud import battle_hud, menu_header, read_stats
 
@@ -37,8 +54,11 @@ class ScreenObserver:
         if not window.items:
             return "wait_window"
         last = window.items[-1]
-        if prior is not None and (last.at - prior.at > MENU_MAX_AGE or not same_menu(prior.image, menu_image(image))):
-            return "reject_changed"
+        if prior is not None:
+            if last.at - prior.at > MENU_MAX_AGE:
+                return "reject_expired"
+            if not same_menu(menu_pixels(prior.image), last.pixels):
+                return "reject_changed"
         indicators = hud(image)
         if black_playfield(last.pixels) or battle_hud(indicators):
             return "reject"

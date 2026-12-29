@@ -313,6 +313,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     menu_step = discarded_request = None
     if navigating:
         from .stream_menu import ScreenObserver, MenuStep
+        from .window import menu_pixels
+        from portal.vmos_observer import same_menu
         from portal.menu_session import MenuSession, NavigationIncomplete
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
@@ -370,6 +372,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
     navigation_actions = 0
+    rejected_menu = None
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
     strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
@@ -484,15 +487,27 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             menu_blocked = board is not None or marker >= .58
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
             if check_menu and not board and marker < .66 and not runs.in_battle and entry_session is None:
+                if menu_step and menu_step.task.done() and menu_step.task.result().choice == "stop":
+                    raise NavigationIncomplete("Agent 回報無法完成目前目標。")
                 frames = learning.menu_session.frames
                 if menu_step:
                     menu_step.check_menu = True
                 check = "reject" if menu_step and not frames else observer.menu_check(
                     window, frame.image, identity, battle_indicators, frames[-1] if menu_step else None)
+                if check == "confirmed" and menu_step and menu_step.task.done() and learning.menu_session.replay is None:
+                    if not menu_step.matches(frames[-1], frame.image):
+                        check = "reject_target"
                 nav_count("nav_menu_" + check)
                 if check.startswith("wait"):
                     continue
                 menu_blocked = check != "confirmed"
+                if menu_blocked and menu_step and frames:
+                    source = menu_pixels(frames[-1].image)
+                    if rejected_menu is not None and same_menu(rejected_menu, source):
+                        discarded_request = menu_step.discard()
+                        menu_step = None
+                        raise NavigationIncomplete("相同選單再次無法核實，未送出操作。")
+                    rejected_menu = source
             if navigating and menu_blocked:
                 if menu_step:
                     nav_count("nav_discard_board" if board else "nav_discard_marker", menu_step)
@@ -504,6 +519,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     observer = ScreenObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
+                    rejected_menu = None
                     await asyncio.to_thread((entry_session or session).observed, 'battle')
                     entry_session = None
                     gate = Gate()
@@ -724,6 +740,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
                 if decision.choice == 'finish' and not in_round:
+                    rejected_menu = None
                     entry_session = session
                     observer = ScreenObserver()
                     event(device=phone.name, entered_battle=True)
@@ -765,6 +782,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq = await guarded_input(phone, menu_step.action(decision), frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
+                    rejected_menu = None
                     observer = ScreenObserver(previous=observer.reviewed if not in_round else None)
                     navigation_actions += 1
                     event(device=phone.name, navigation=decision.choice, sent=True)
