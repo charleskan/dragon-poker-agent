@@ -624,7 +624,8 @@ def tools(*, test=False):
                 close_old_connections()
 
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
-        def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
+        def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1),
+                   compare_stage_id: str | None = None):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns."""
             close_old_connections()
             try:
@@ -634,6 +635,20 @@ def tools(*, test=False):
                 job = scoped.select_related("tenant").first()
                 if not job:
                     raise HTTPException(404, "Unknown test job")
+                from .replay_frame import replay_frame
+                if compare_stage_id is not None:
+                    from django.utils import timezone
+                    from .cloud_vision import event_quests
+
+                    if not (grant.all_stages and grant.scan_events and grant.sync_role
+                            and job.action == "events" and not job.active and job.tenant.provider == "vmos"):
+                        raise HTTPException(403, "Scan comparison unavailable")
+                    quest = next((q for q in event_quests(job.tenant.activities, vmos=True)
+                                  if q.key == compare_stage_id and (not q.until or q.until > timezone.now())), None)
+                    if not quest:
+                        raise HTTPException(404, "Stage no longer available")
+                    raw = _retained_jpeg(_incidents(scoped).filter(phase="events"), incident_id)
+                    return replay_frame(job, quest, raw, history=history, compare=True)
                 losses = _incidents(scoped).filter(pk=incident_id, phase__in=("results", "loss_return"))
                 if job.action == "run" and (phase := losses.values_list("phase", flat=True).first()):
                     return _loss_comparison(history, job, _retained_jpeg(losses, incident_id), phase)
@@ -641,7 +656,6 @@ def tools(*, test=False):
                 quest = catalogue_for(job.tenant).get(job.detail.get("id"))
                 if not quest:
                     raise HTTPException(404, "Stage no longer available")
-                from .replay_frame import replay_frame
                 previous = _incidents(scoped).filter(_has_image(), phase="event_run", pk__lt=incident_id).order_by("-pk")
                 return replay_frame(job, quest, raw, history=history if grant.all_stages else None,
                                     previous=previous.values_list("pk", "screenshot")[:MAX_IMAGES])
@@ -773,12 +787,15 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames", "evidence"} - arguments.keys())
+        expected.difference_update({"rounds", "inspect_frames", "evidence", "compare_stage_id"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
         for key, value in arguments.items():
-            if key == "stage_id":
+            if key == "compare_stage_id":
+                if not isinstance(value, str) or not re.fullmatch(r"scan-[a-f0-9]{24}", value):
+                    raise ValueError("Invalid comparison stage")
+            elif key == "stage_id":
                 if not isinstance(value, str):
                     raise ValueError("Invalid stage ID")
             elif key == "rounds":
