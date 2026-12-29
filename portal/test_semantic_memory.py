@@ -57,7 +57,7 @@ class SemanticMemory(TestCase):
         route = self.route("A")
         route.screen_log = Mock(trace_selection=True, round="1")
         session = route.menu_session
-        rule = dict(key="a" * 32, ref=55, points=self.tap.points)
+        rule = dict(key="a" * 32, ref=55, points=self.tap.points, table_match=True)
         frame = SimpleNamespace(image=menu("TIER"), number=2, captured=5)
         with (patch("portal.tier_rule.propose", return_value=rule),
               patch("portal.tier_rule.recheck", return_value=True),
@@ -76,6 +76,7 @@ class SemanticMemory(TestCase):
         self.assertFalse(route.memory.changes)
         self.assertNotIn("replayed", route.memory.counts)
         self.assertEqual(route.memory.counts["tier_sent"], 1)
+        self.assertEqual(route.memory.counts["tier_table_match"], 1)
 
     def test_tier_rule_rejection_returns_to_model_without_a_second_attempt(self):
         route = self.route("A")

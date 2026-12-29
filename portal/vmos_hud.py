@@ -54,18 +54,46 @@ def left_stp(im):
     return (im[85:95, 183:275].min(axis=2) > 145).sum() >= 75
 
 
-def left_stp_rows(im):
-    strip = im[82:97, 182:294, 1]
+def _stp_ink(strip):
     bg = np.percentile(strip, 40, axis=1, keepdims=True)
-    ink = np.clip((strip - bg) * 255 / np.maximum(15, 185 - bg), 0, 255).astype(np.uint8)
+    return np.clip((strip - bg) * 255 / np.maximum(15, 185 - bg), 0, 255).astype(np.uint8)
+
+
+def _stp_votes(ink):
     readings = [_row(ink, t, 0) for t in (145, 165, 180, 190, 200)]
     return [text for text in readings if text]
+
+
+def left_stp_rows(im):
+    return _stp_votes(_stp_ink(im[82:97, 182:294, 1]))
 
 
 def parse_balance(rows, *, minimum):
     if len(rows) >= minimum and len(set(rows)) == 1 and re.fullmatch(
             r"(0|[1-9][0-9]{0,3})/[1-9][0-9]{1,3}", rows[0]):
         return tuple(map(int, rows[0].split("/")))
+
+
+def evidence_balance(image, stats):
+    if "stp" in stats or "capacity" in stats:
+        value, cap = stats.get("stp"), stats.get("capacity")
+        if type(value) is int and type(cap) is int and 0 <= value <= cap and 10 <= cap <= 9999:
+            return value, cap
+        return None
+    im = normalize(image)
+    if not left_stp(im):
+        return None
+    strip = im[82:97, 182:294]
+    views = {}
+    for channel in (strip[:, :, 1], strip[:, :, 0], strip.min(axis=2)):
+        ink = _stp_ink(channel)
+        key = ink.tobytes()
+        if key not in views:
+            views[key] = _stp_votes(ink)
+    if sum(len(votes) >= 2 for votes in views.values()) < 2:
+        return None
+    result = parse_balance([v for votes in views.values() for v in votes], minimum=4)
+    return result if result and result[0] <= result[1] else None
 
 
 def menu_header(stats, indicators):

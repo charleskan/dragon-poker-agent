@@ -1,9 +1,10 @@
 from unittest import TestCase
+from unittest.mock import patch
 
 import cv2 as cv
 import numpy as np
 
-from .vmos_hud import read_stats
+from .vmos_hud import evidence_balance, read_stats
 
 
 def draw(frame, text, right, top, pitch=11):
@@ -66,6 +67,24 @@ class VmosHudTests(TestCase):
 
     def test_zero_is_a_reading(self):
         self.assertEqual(read_stats(home("8", "0/12", "0")), dict(level=8, bag=0, bagLimit=12, stones=0))
+
+    def test_evidence_existing_balance_must_be_complete_and_valid(self):
+        self.assertEqual(evidence_balance(None, dict(stp=0, capacity=832)), (0, 832))
+        for stats in (dict(stp=668), dict(capacity=832), dict(stp=833, capacity=832),
+                      dict(stp=True, capacity=832), dict(stp=0, capacity=0)):
+            self.assertIsNone(evidence_balance(None, stats))
+
+    def test_evidence_requires_two_distinct_views_and_unanimous_votes(self):
+        frame = home()
+        ink = frame[85:95, 183:193]
+        ink[:] = (180, 160, 155)
+        votes = ["", "781/832", "781/832", "", ""]
+        for last, expected in (("", (781, 832)), ("782/832", None), ("781/", None)):
+            with patch("portal.vmos_hud._row", side_effect=votes * 2 + [last] + [""] * 4):
+                self.assertEqual(evidence_balance(frame, {}), expected)
+        ink[:] = 180
+        with patch("portal.vmos_hud._row", return_value="781/832"):
+            self.assertIsNone(evidence_balance(frame, {}))
 
     def test_missing_fields_are_omitted(self):
         frame = home("", "", "")

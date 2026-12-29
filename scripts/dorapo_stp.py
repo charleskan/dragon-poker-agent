@@ -318,6 +318,21 @@ def marker_evidence(frame):
                 menu_header=menu_header(stats, indicators), **indicators)
 
 
+def observed_balance(frame, stats=None):
+    from portal.vmos_hud import evidence_balance
+
+    if stats is None:
+        stats = read_stats(frame)
+    if type(stats.get("stones")) is int and (values := evidence_balance(frame, stats)):
+        return dict(stp=values[0], maximum=values[1], stones=stats["stones"])
+
+
+def checked_reading(frame):
+    values = balance(frame)
+    require(0 <= values["stp"] <= values["maximum"] and 10 <= values["maximum"] <= 9999, "stp_unclear")
+    return values
+
+
 def live_view(call, directory, scope, latest):
     context = {}
     try:
@@ -346,8 +361,8 @@ def live_view(call, directory, scope, latest):
             stats = read_stats(base)
             if type(stats.get("stones")) is not int:
                 continue
-            if "stp" in stats and "capacity" in stats:
-                maximum = stats["capacity"]
+            if values := observed_balance(base, stats):
+                maximum = values["maximum"]
                 break
             candidates.append((ref, base))
         else:
@@ -356,7 +371,7 @@ def live_view(call, directory, scope, latest):
             for ref, base in candidates:
                 ref_id = context["ref_id"] = ref["incident_id"]
                 try:
-                    maximum = balance(base)["maximum"]
+                    maximum = checked_reading(base)["maximum"]
                     break
                 except subprocess.TimeoutExpired:
                     timeout_ref = ref_id
@@ -378,7 +393,7 @@ def live_view(call, directory, scope, latest):
         phone = Phone(directory, ref, base)
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
-        current = balance(frame)
+        current = observed_balance(frame) or checked_reading(frame)
         require(current["maximum"] == maximum, "role_changed")
         lines = read(frame)
         labels = {norm(r["text"]) for r in lines}

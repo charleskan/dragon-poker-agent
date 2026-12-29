@@ -86,13 +86,14 @@ class TierRule(TestCase):
         self.assertEqual(rule["rejection"], "auth")
         self.ocr.assert_not_called()
 
-    def test_body_only_diagnostics_never_authorize(self):
+    def test_preview_rejects_large_changes_even_with_a_stable_table(self):
         rule = propose(self.session, self.image)
         changed = self.image.copy()
         changed[500:580, 20:100] = 255
         self.assertFalse(recheck(rule, changed, self.memory))
         self.assertEqual(rule["rejection"], "body")
         self.assertIs(rule["stable_list"], True)
+        self.assertIs(rule["stable_table"], True)
         self.assertIs(rule["stable_preview"], False)
         with patch("portal.tier_rule.menu_pixels", side_effect=ValueError):
             self.assertFalse(recheck(rule, changed, self.memory))
@@ -105,6 +106,50 @@ class TierRule(TestCase):
         self.assertFalse(recheck(rule, self.image, self.memory))
         self.assertEqual(rule["rejection"], "deadline")
 
+    def test_only_small_motion_outside_table_can_use_fallback(self):
+        rule = propose(self.session, self.image)
+        motion = self.image.copy()
+        motion[500:510, 20:30] = 255
+        motion[200:210, 360:370] = 255
+        self.assertTrue(recheck(rule, motion, self.memory))
+        self.assertIs(rule["table_match"], True)
+        self.assertIs(rule["stable_list"], False)
+        self.assertTrue(recheck(rule, self.image, self.memory))
+        self.assertNotIn("table_match", rule)
+        for y, x, reason in ((390, 300, "body"), (521, 300, "body"), (485, 300, "focus"), (440, 450, "focus")):
+            with self.subTest(y=y):
+                changed = self.image.copy()
+                changed[y:y+10, x:x+10] = 255
+                self.assertFalse(recheck(rule, changed, self.memory))
+                self.assertEqual(rule["rejection"], reason)
+                self.assertNotIn("table_match", rule)
+                if reason == "body":
+                    self.assertIs(rule["stable_preview"], True)
+                    self.assertIs(rule["stable_table"], False)
+        with patch("portal.tier_rule.badge_rows", return_value=[(321, "銀★4"), self.rows[-1]]):
+            self.assertFalse(recheck(rule, motion, self.memory))
+            self.assertEqual(rule["rejection"], "badges")
+        with patch("portal.tier_rule.monotonic", side_effect=[rule["deadline"]-1, rule["deadline"]]):
+            self.assertFalse(recheck(rule, motion, self.memory))
+            self.assertEqual(rule["rejection"], "deadline")
+            self.assertNotIn("table_match", rule)
+        self.grant.delete()
+        self.assertFalse(recheck(rule, motion, self.memory))
+        self.assertEqual(rule["rejection"], "auth")
+        self.assertNotIn("table_match", rule)
+
+    def test_table_must_be_fully_visible_for_fallback(self):
+        rule = propose(self.session, self.image)
+        motion = self.image.copy()
+        motion[500:510, 20:30] = 255
+        for first, last in ((183, 470), (320, 1038)):
+            rows = [(first, "銀★4"), (last, "金★5")]
+            with patch("portal.tier_rule.badge_rows", return_value=rows):
+                rule.update(rows=rows, focus=(first, last))
+                self.assertFalse(recheck(rule, motion, self.memory))
+                self.assertIs(rule["stable_table"], False)
+                self.assertNotIn("table_match", rule)
+
     def test_stability_compares_current_and_followup_not_teacher(self):
         ref = self.refs[-1]
         frame = self.image.copy()
@@ -116,7 +161,7 @@ class TierRule(TestCase):
                                  sample=ref.screenshot, tap=ref.decisions[0], followup=followup, rule=rule)["comparison"]
 
         self.assertEqual(compare(raw)["stability"], dict(role=True, badges=True, focus=True, body=True,
-                                                         stable_list=True, stable_preview=True))
+                                                         stable_list=True, stable_preview=True, stable_table=True))
         for later in (None, b"", b"invalid"):
             result = compare(later)
             self.assertEqual(result["candidates"], 1)

@@ -743,6 +743,8 @@ class MenuSession:
                     reason = "deadline"
                 elif 0 <= age <= MENU_MAX_AGE:
                     if recheck(rule, normalize(image), self.memory):
+                        if rule.get("table_match") is True:
+                            self.memory.count("tier_table_match")
                         return decision
                     reason = rule.get("rejection")
                     if reason not in ("deadline", "role", "badges", "focus", "body", "auth", "error"):

@@ -57,6 +57,15 @@ def _snapshot(frame, rows, focus):
     return dict(rows=rows, focus=focus, body=frame[142:1098].copy(), preview=menu_pixels(frame))
 
 
+def _stable_table(prior, current):
+    ys = [y for y, _ in prior["rows"]]
+    if len(set(prior["focus"])) != 2 or not set(prior["focus"]).issubset(ys):
+        return False
+    top, end = ys[0] - 42 - 142, ys[-1] + 61 - 142
+    return bool(0 <= top < end <= len(current) and
+                same_menu(prior["body"][top:end, 252:], current[top:end, 252:]))
+
+
 def _stability(prior, image, identity, *, diagnostic=False):
     body = prior["body"]
     current = image[142:1098]
@@ -64,7 +73,8 @@ def _stability(prior, image, identity, *, diagnostic=False):
                   focus=all(same_menu(body[y-177:y-106, 252:], image[y-35:y+36, 252:]) for y in prior["focus"]),
                   body=bool(same_menu(body, current)))
     if diagnostic or (checks["role"] and checks["badges"] and checks["focus"] and not checks["body"]):
-        checks.update(stable_list=bool(same_menu(body[:, 252:], current[:, 252:])),
+        checks.update(stable_table=_stable_table(prior, current),
+                      stable_list=bool(same_menu(body[:, 252:], current[:, 252:])),
                       stable_preview=bool(same_menu(prior["preview"], menu_pixels(image))))
     return checks
 
@@ -302,23 +312,30 @@ def recheck(rule, image, memory):
         rule["rejection"] = reason
         return False
 
-    for key in ("rejection", "stable_list", "stable_preview"):
+    for key in ("rejection", "stable_list", "stable_preview", "stable_table", "table_match"):
         rule.pop(key, None)
     try:
         if monotonic() >= rule["deadline"]:
             return reject("deadline")
         checks = _stability(rule, image, V08Identity(memory.signature))
-        for key in ("role", "badges", "focus", "body"):
+        for key in ("role", "badges", "focus"):
             if not checks[key]:
-                if key == "body":
-                    rule.update(stable_list=checks["stable_list"], stable_preview=checks["stable_preview"])
                 return reject(key)
+        if not checks["body"]:
+            rule.update(stable_list=checks["stable_list"], stable_preview=checks["stable_preview"],
+                        stable_table=checks["stable_table"])
+            if checks["stable_preview"] is not True or checks["stable_table"] is not True:
+                return reject("body")
         try:
             _, grant = _authorized(rule["log"], memory)
         except (ValueError, ObjectDoesNotExist):
             return reject("auth")
         if grant.digest != rule["grant"]:
             return reject("auth")
-        return monotonic() < rule["deadline"] or reject("deadline")
+        if not monotonic() < rule["deadline"]:
+            return reject("deadline")
+        if not checks["body"]:
+            rule["table_match"] = True
+        return True
     except Exception:
         return reject("error")

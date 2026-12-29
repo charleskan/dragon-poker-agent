@@ -201,6 +201,15 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual([r["black_playfield"] for r in rows], [False, False, True])
         self.assertTrue(all(r["cpu_seats"] == 0 and r["sp_label"] < .9 for r in rows))
         self.assertNotIn("screenshot", str(rows))
+        with patch("portal.vmos_hud.read_stats", return_value=dict(stp=54, capacity=244, stones=1)):
+            self.grant.sync_role = False
+            self.grant.save()
+            self.assertNotIn("retained_stp", self.call("get_job_log", inspect_frames=True, **args)["incidents"][0])
+            self.grant.sync_role = True
+            self.grant.save()
+            row = self.call("get_job_log", inspect_frames=True, **args)["incidents"][0]
+            self.assertEqual(row["retained_stp"], dict(value=54, maximum=244))
+            self.assertNotIn("retained_stp", self.call("get_job_log", **args)["incidents"][0])
         self.call("get_job_log", job_id=str(jobs[1].pk), inspect_frames=True, error=True)
 
     def test_battle_indicators_require_a_common_seat_band(self):

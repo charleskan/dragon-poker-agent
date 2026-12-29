@@ -20,7 +20,7 @@ token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
                "tier_no_source tier_mismatch tier_stale tier_sent tier_reject_precondition tier_reject_deadline "
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
-               "tier_reject_error tier_stable_list tier_stable_preview ")
+               "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
@@ -114,7 +114,9 @@ def observed_stamina(data, prior):
             return prior
         ref = request("get_job_screenshot", job_id=data["job_id"], incident_id=last["incident_id"])
         reader = stp_tools()
-        values = reader.balance(reader.decode(ref["jpeg"]))
+        values = reader.observed_balance(reader.decode(ref["jpeg"]))
+        if not values:
+            return prior
         return dict(value=values["stp"], maximum=values["maximum"], stones=values["stones"],
                     observed_at=last["created"], incident_id=last["incident_id"], phase=last["phase"])
     except Exception:
@@ -168,7 +170,7 @@ def dorapo_status(live: StrictBool = False) -> dict:
     for item in status.get("recent", [])[:3]:
         frames = [n for n in item.get("replay_ids", []) if type(n) is int][:4]
         rows.append(dict(job(item), replay_ids=frames))
-    if scope.get("sync_role"):
+    if not live and scope.get("sync_role"):
         for row in rows:
             if row.get("active") is False and row.get("job_id"):
                 stamina = observed_stamina(request("get_job_log", job_id=row["job_id"]), stamina)
@@ -519,6 +521,10 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                           for s in safe_selections(r.get("selections"))]
             if selections:
                 result["selections"] = selections[:2]
+            observed = [dict(incident_id=r["incident_id"], observed_at=r["created"], **fields(r["retained_stp"], "value maximum"))
+                        for r in rows if isinstance(r.get("retained_stp"), dict) and r.get("created")]
+            if observed:
+                result["retained_stp"] = observed[:6]
             trace = data.get("reuse_trace")
             if isinstance(trace, list):
                 result["reuse_trace"] = [fields(row, "round key kind action") for row in trace[-12:]
@@ -532,7 +538,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds",
-                            "retained_target_gates"))
+                            "retained_target_gates", "retained_stp"))
 
 
 @server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
@@ -597,7 +603,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 "source_inside target_inside")
         summary = {k: v for k, v in fields(row, keys).items() if type(v) in (int, bool)}
         if isinstance(row.get("stability"), dict):
-            checks = fields(row["stability"], "role badges focus body stable_list stable_preview")
+            checks = fields(row["stability"], "role badges focus body stable_list stable_preview stable_table")
             summary["stability"] = {k: v for k, v in checks.items() if type(v) is bool}
         for name in ("source", "target"):
             if isinstance(row.get(name), dict):

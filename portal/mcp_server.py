@@ -353,7 +353,7 @@ def _loss_comparison(history, job, raw, phase="loss_return"):
     return {"defeat" if phase == "results" else "loss_return": counts}
 
 
-def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None):
+def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None, stamina=False):
     incidents = _incidents(jobs)
     if not inspect_frames:
         incidents = incidents.exclude(phase="selection")
@@ -374,6 +374,13 @@ def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None):
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
                 inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
+                if stamina and frame.shape == (1200, 540, 3):
+                    from .vmos_hud import battle_hud, evidence_balance, read_stats
+                    stats = read_stats(frame)
+                    if type(stats.get("stones")) is int and not battle_hud(inspected[pk]):
+                        values = evidence_balance(frame, stats)
+                        if values:
+                            inspected[pk]["retained_stp"] = dict(value=values[0], maximum=values[1])
                 if scan:
                     from .scan_stars import star_rows
                     inspected[pk]["star_rows"] = star_rows(frame)
@@ -801,8 +808,9 @@ def tools(*, test=False):
                 if isinstance(trace, list):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
+            stamina = test and inspect_frames and job.action == "run" and not job.active and _grant(request).sync_role
             return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
-                                            path=path, created=job.created)}
+                                         path=path, created=job.created, stamina=stamina)}
         finally:
             close_old_connections()
 
