@@ -23,6 +23,7 @@ class RecoveryDecision(Decision):
     intent: str = ""
     events: tuple[dict, ...] = ()
     win_box: tuple = ()
+    gain_box: tuple = ()
 
     def gesture(self):
         if self.choice == "back":

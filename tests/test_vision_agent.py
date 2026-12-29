@@ -139,6 +139,11 @@ class VisionAgentTests(TestCase):
         tap = tool("tap", x=150, y=300, win_box=[100, 400, 800, 500])
         self.assertEqual(self.recover(tap, phase="results").win_box, (100, 400, 800, 500))
         self.assertEqual(self.recover(tool("tap", x=150, y=300, win_box=[0]), phase="results").win_box, ())
+        gain = tool("tap", x=150, y=300, gain_box=[100, 400, 800, 500])
+        result = self.recover(gain, phase="results")
+        self.assertEqual((result.gain_box, result.win_box), ((100, 400, 800, 500), ()))
+        with self.assertRaises(VisionError):
+            self.recover(gain, phase="event_run")
         with self.assertRaises(VisionError):
             self.recover(tap, phase="event_run")
 

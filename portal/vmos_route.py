@@ -8,7 +8,7 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import LOSS_MENU, RETURN_GOAL, loss_menu_match, terminal_tap, verified_return
+from .settlement import LOSS_MENU, RETURN_GOAL, loss_menu_match, result_tap_matches, terminal_tap, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -105,7 +105,8 @@ class V08Route(CloudRoute):
                     "Wait during combat, animations, loading or uncertainty. The combat engine plays cards. "
                     "Call defeat without input on explicit final GAME OVER. Stop on revival or a conflicting login. "
                     "Never revive, spend, replay or start another battle. "
-                    "On victory, including earned rewards even without a CLEAR banner, advance through results. "
+                    "Advance free results only after explicit victory text or an actual positive gain proving victory. "
+                    "No gain, generic headings, menu and next controls do not prove a win. "
                     "Call victory only after this battle is won and you are back at the lobby or dungeon menu.")
             phase, key = "results", self.results_key
         else:
@@ -135,9 +136,19 @@ class V08Route(CloudRoute):
                 session.replay = loss_menu_match(self.memory, session)
                 if session.replay:
                     session.learned = RecoveryDecision("finish", None, None, None)
-            elif phase == "results" and self.battle_seen:
-                if verified_return(session):
+            elif phase == "results":
+                session.hint = ""
+                if session.win_confirmed:
+                    session.goal += " Victory evidence already confirmed this round. Verify return to a usable menu."
+                if self.battle_seen and verified_return(session):
                     session.learned = RecoveryDecision("victory", None, None, None)
-                else:
+                    return session.recovery()
+                if self.battle_seen:
                     terminal_tap(session)
+                if session.learned:
+                    tap = session.learned
+                    if (not self.battle_seen or session.stale_result or tap.choice != "tap" or not result_tap_matches(
+                            session, cv.cvtColor(session.frames[-1].image, cv.COLOR_BGR2GRAY), tap.points)):
+                        session.learned = session.replay = None
+                        session._handoff(frame.image)
             return session.recovery()

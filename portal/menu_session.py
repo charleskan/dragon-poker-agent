@@ -1,6 +1,6 @@
 from collections import deque
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 import os
@@ -66,6 +66,7 @@ class Step:
     win_box: tuple = ()
     detour: bool = False
     origin: str | None = None
+    selection: tuple | None = field(default=None, compare=False, repr=False)
 
 
 def _same_tap(step, image):
@@ -138,15 +139,18 @@ class MenuSession:
         self.until = None
         self.review_source = None
         self.phase = None
+        self.win_confirmed = False
+        self.result_tap = False
+        self.stale_result = False
         self.catalogue_moves = {}
         self.opening = True
         self.catalogue_screen = None
         self.stale_screen = None
         self.pending = None
         self.black_until = None
-        self.black_faded = False
         self.predictions = {}
         self.before = None
+        self.selection_incomplete = False
         self.completed = []
         self.last_input = None
         self.retry = False
@@ -513,6 +517,12 @@ class MenuSession:
             self.completed.append((step, None))
         if not self.completed:
             return False
+        if (cue == "battle" and self.phase == "event_run" and not self.selection_incomplete
+                and getattr(self.log, "trace_selection", False) is True):
+            try:
+                self.log.record_selections([s.selection for s, _ in self.completed if s.selection and not s.detour])
+            except Exception:
+                self.selection_incomplete = True
         for index, (prior, after) in enumerate(self.completed):
             if prior.detour:
                 continue
@@ -572,6 +582,22 @@ class MenuSession:
         return decision
 
     def accept(self, decision):
+        if self.phase == "results":
+            self.result_tap = False
+            if decision.choice == "tap":
+                win, gain = getattr(decision, "win_box", ()), getattr(decision, "gain_box", ())
+                if win or gain:
+                    left, top, right, bottom = win or gain
+                    x, y = decision.points
+                    if (win and gain) or (left <= x <= right and top <= y <= bottom):
+                        return RecoveryDecision("stop", None, None, None)
+                elif not self.win_confirmed and not (self.review_source == "local" and decision is self.learned):
+                    return RecoveryDecision("stop", None, None, None)
+                self.result_tap = True
+            elif decision.choice in ("swipe", "back") or (decision.choice == "victory" and
+                    (not self.win_confirmed or not self.before or not self.frames
+                     or same_menu(self.before.image, self.frames[-1].image))):
+                return RecoveryDecision("stop", None, None, None)
         if decision.choice == "rescan":
             self.retry = True
             return WAIT
@@ -580,8 +606,6 @@ class MenuSession:
         if decision.choice in ("finish", "victory"):
             if decision.choice == "victory" and self.review_source == "local":
                 self.memory.count("result_replays")
-            if decision.choice == "victory" and getattr(decision, "win_box", ()) and self._needs_proof():
-                self.pending = replace(self.pending, win_box=decision.win_box)
             self.review_source = None
             self.predictions.clear()
             self.discard_frames(preserve_wait=True)
@@ -594,10 +618,6 @@ class MenuSession:
             self.wait_until = min(self.until, self.clock() + ms / 1000)
             return WAIT
         return decision
-
-    def _needs_proof(self):
-        return (self.phase == "results" and self.before and self.pending
-                and self.pending.action == "tap" and not self.pending.win_box)
 
     def recovery(self, deadline=None):
         from .vmos_unknown import recover
@@ -618,8 +638,6 @@ class MenuSession:
         if miss:
             self._nav_miss(miss)
         frames = frames[-2:] if self.misses >= 2 else frames[-1:]
-        if self._needs_proof():
-            frames = (self.before, frames[-1])
         goal = self.goal
         if self.phase == "event_run" and miss == "ambiguous" and self.shared_key:
             self.teach_row = self.memory.row_candidates(self.key, self.shared_key, self.vector, frames[-1].image)
@@ -675,10 +693,27 @@ class MenuSession:
         return action
 
     def live_tap(self, decision, image):
+        current = self._live_tap(decision, image)
+        if self.phase == "results":
+            if current is None and self.stale_result:
+                raise NavigationIncomplete("結算畫面連續變動，未能核實操作。")
+            self.stale_result = current is None
+        return current
+
+    def _live_tap(self, decision, image):
         from .menus import normalize
         from .targets import locate, variation
         import cv2 as cv
 
+        if self.phase == "results":
+            if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
+                return None
+            if self.replay is None:
+                from .settlement import model_tap_matches
+                before, safe = self.frames[-1].image, menu_image(normalize(image))
+                if same_menu(before, safe) or model_tap_matches(before, safe, decision, self.win_confirmed):
+                    return decision
+                return None
         if self.replay and self.replay[0] in ("entry", "related", "sibling"):
             from .entry import entry_tap
             from .visual_memory import menu_vector
@@ -691,7 +726,7 @@ class MenuSession:
             return None
         edge = self.memory.edges.get(self.replay)
         if not edge or not edge.get("template"):
-            return decision
+            return None if self.phase == "results" else decision
         safe = menu_image(normalize(image))
         gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
         points = locate(gray, edge)
@@ -699,12 +734,42 @@ class MenuSession:
             self._local("tap", "rejected", "stale")
             self._nav_miss("stale_frame")
             return None
+        if self.phase == "results":
+            from .settlement import result_tap_matches
+            if not result_tap_matches(self, gray, points):
+                return None
         self.replay_variation = variation(gray, edge, points)
         return replace(decision, points=points)
+
+    def note_selection(self, decision, frame, action, seq):
+        try:
+            self._note_selection(decision, frame, action, seq)
+        except Exception:
+            self.selection_incomplete = True
+
+    def _note_selection(self, decision, frame, action, seq):
+        step = self.pending
+        if self.phase != "event_run" or not step:
+            return
+        edge = step.edge or {}
+        if step.replay and step.replay[0] in ("entry", "related", "sibling"):
+            kind, pk = step.replay
+            entry = self.memory.entries.get(("entry" if kind == "related" else kind, pk))
+            edge = entry[1] if entry else {}
+        target = edge.get("target") if step.replay else getattr(decision, "target", None)
+        tags = tuple(k for k, match in (("$difficulty", target), ("row_context", edge.get("bound"))) if k == match)
+        if tags:
+            receipt = dict(seq=seq, frame=frame.number, x=action["x"] // 2, y=action["y"] // 2,
+                           source="replay" if step.replay else "model")
+            captured = datetime.now(UTC) - timedelta(seconds=max(0, self.clock() - frame.captured))
+            self.pending = replace(step, selection=(tags, receipt, frame.image, captured))
 
     def acknowledge(self, decision):
         from .targets import describe, infer_button
 
+        if self.phase == "results" and decision.choice == "tap" and self.result_tap:
+            self.win_confirmed = True
+            self.result_tap = False
         edge = None
         source = None
         if self.phase == "events" or (self.phase in ("event_run", "results") and decision.choice == "tap"):
@@ -783,7 +848,6 @@ class MenuSession:
                 self.memory.wait_miss(wait.replay)
             wait = None
         self.black_until = None
-        self.black_faded = False
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
                             sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box,

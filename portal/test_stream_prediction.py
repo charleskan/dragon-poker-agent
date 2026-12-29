@@ -8,7 +8,7 @@ from django.test import SimpleTestCase
 from drapo.stream_menu import ScreenObserver
 from drapo.vision import Board
 from drapo.vision_agent import RecoveryDecision
-from .menu_session import MenuSession, Step
+from .menu_session import MenuSession, NavigationIncomplete, Step
 from .targets import describe
 from .test_semantic_memory import menu
 from .test_vmos_play_menu import OfflineStream, tool
@@ -119,17 +119,24 @@ class PredictionObserver(SimpleTestCase):
         self.session.wait_until = None
         return Mock(return_value={"sp_label": .95, "cpu_seats": 3})
 
-    async def test_entry_hud_is_bounded_by_the_existing_review_even_after_reconnecting(self):
+    async def test_entry_hud_blocks_prediction_with_one_deadline_across_motion_and_reconnect(self):
         hud = self.prepare_entry()
         self.assertFalse(await self.review(0, 0, hud=hud))
         self.assertFalse(await self.review(.3, 90, hud=hud))
+        self.session.predictions = {"goal": ("goal", (), 0)}
+        self.session.predict.return_value = True
         self.assertFalse(await self.review(1.1, 90, hud=hud))
-        self.assertEqual(self.observer.hud_until, 3.3)
+        self.assertEqual(self.observer.hud_until, 7.1)
         self.observer = ScreenObserver(hud_until=self.observer.hud_until)
         self.assertFalse(await self.review(1.4, 90, hud=hud))
-        self.assertFalse(await self.review(2.5, 90, hud=hud))
-        self.assertTrue(await self.review(3.3, 90, hud=hud))
-        self.assertTrue(await self.review(4.1, 90, hud=hud))
+        self.assertFalse(await self.review(7, 110, hud=hud))
+        self.assertTrue(await self.review(7.1, 130, hud=hud))
+        self.session.predict.assert_not_called()
+        self.assertEqual(self.observer.hud_until, 0)
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.session.predictions = {}
+        self.assertFalse(await self.review(8, 130, hud=hud))
+        self.assertTrue(await self.review(9, 130, hud=hud))
         self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
                          ["black_waits", "entry_waits", "entry_expiries"])
 
@@ -147,16 +154,23 @@ class PredictionObserver(SimpleTestCase):
         self.assertTrue(await self.review(3, 90, hud=hud))
         self.assertIsNone(self.observer.hud_until)
 
-    async def test_entry_without_a_fade_or_after_black_timeout_does_not_defer(self):
+    async def test_entry_without_a_fade_requires_a_tap_and_stops_on_unknown_hud(self):
         hud = self.prepare_entry()
+        self.session.pending = None
         self.assertFalse(await self.review(0, 90, hud=hud))
         self.assertTrue(await self.review(1, 90, hud=hud))
-        self.observer = ScreenObserver()
-        self.assertFalse(await self.review(2, 0, hud=hud))
-        self.assertTrue(await self.review(5, 0, hud=hud))
-        self.assertFalse(await self.review(5.2, 90, hud=hud))
-        self.assertTrue(await self.review(6, 90, hud=hud))
         hud.assert_not_called()
+        hud = self.prepare_entry()
+        self.observer = ScreenObserver()
+        self.assertFalse(await self.review(2, 90, hud=hud))
+        self.assertFalse(await self.review(5, 120, hud=hud))
+        self.assertEqual(self.observer.hud_until, 11)
+        hud.return_value = {}
+        self.assertTrue(await self.review(5.2, 120, hud=hud))
+        self.assertEqual(self.observer.hud_until, 0)
+        self.session.wait_until = 6
+        hud.return_value = {"sp_label": .99, "cpu_seats": 4}
+        self.assertTrue(await self.review(9, 120, hud=hud))
 
     async def test_black_loading_defers_both_prediction_and_review_once_per_tap(self):
         self.session.phase = "event_run"
@@ -274,8 +288,10 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
         self.get = transition
         reader.read.side_effect = read
         with patch("drapo.skills.SkillReader.battle_indicators", side_effect=indicators) as labels, \
-             patch("drapo.vision_agent.recover", side_effect=[tool("tap", 300, 400), tool("victory")]) as model:
-            self.assertEqual(await self.run_stream(reader=reader, limit=8), 1)
+             patch("drapo.vision_agent.recover", side_effect=[tool("tap", 300, 400), tool("victory")]) as model, \
+             self.assertRaises(NavigationIncomplete):
+            await self.run_stream(reader=reader, limit=8)
+        self.assertFalse(any("victory" in e for e in self.events))
         self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results"])
         self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("entry_")],
                          ["entry_waits", "entry_hands"])
@@ -335,7 +351,8 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
 
         reader.read.side_effect = read
         self.frame.image = menu("ROW")
-        with patch("drapo.vision_agent.recover", side_effect=[start, tool("victory")]):
-            self.assertEqual(await self.run_stream(reader=reader, limit=8), 1)
+        with patch("drapo.vision_agent.recover", side_effect=[start, tool("victory")]), self.assertRaises(NavigationIncomplete):
+            await self.run_stream(reader=reader, limit=8)
+        self.assertFalse(any("victory" in e for e in self.events))
         self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe"])
         self.memory.replayed.assert_not_called()

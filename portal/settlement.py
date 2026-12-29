@@ -7,7 +7,7 @@ from drapo.vision_agent import RecoveryDecision
 from .targets import bounds, contains, describe, locate
 from .visual_memory import similar
 
-RETURN_GOAL = "results:return-v1"
+RETURN_GOAL = "results:return-v2"
 LOSS_MENU = "loss_return:menu-v1"
 
 
@@ -40,6 +40,49 @@ def confirm_loss_menu(memory, session):
         return
     if session.log is not None:
         session.log.record_reuse(memory, key, kind, "finish")
+
+
+def result_tap_matches(session, gray, points):
+    memory = session.memory
+    key = session.replay
+    if not key or len(key) != 4 or key[2] != "tap" or key not in memory.edges:
+        return False
+    button = memory.edges[key]
+    if not button.get("template") or locate(gray, button) != points:
+        return False
+    if session.win_confirmed:
+        return True
+    if key[3] != "menu":
+        return False
+    scope = memory._scopes(RETURN_GOAL)[0]
+    now = timezone.now()
+    for proof, edge in memory.edges.items():
+        if proof[0] != scope or not memory._active_edge(RETURN_GOAL, proof, now):
+            continue
+        match = locate(gray, edge)
+        if not match or contains(bounds(edge, match), points):
+            continue
+        terminal = (key[0], proof[1], "tap", "menu")
+        other = memory.edges.get(terminal)
+        if (other and other.get("template") and memory._active_edge(session.key, terminal, now)
+                and locate(gray, other) == points):
+            return True
+    return False
+
+
+def model_tap_matches(before, current, decision, confirmed):
+    gray = cv.cvtColor(current, cv.COLOR_BGR2GRAY)
+    button = describe(decision, before)
+    if not button.get("template") or locate(gray, button) != decision.points:
+        return False
+    if confirmed:
+        return True
+    box = decision.win_box or decision.gain_box
+    if not box:
+        return False
+    center = ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+    proof = describe(RecoveryDecision("tap", None, None, None, target_box=box, points=center), before)
+    return bool(proof.get("template") and locate(gray, proof) == center)
 
 
 def terminal_tap(session):
@@ -83,7 +126,8 @@ def remember_return(session, learned, prior):
 
 def verified_return(session):
     prior = session.pending
-    if not prior or prior.action != "tap" or not any(session.vector) or _same_view(prior.vector, session.vector):
+    if (not session.win_confirmed or not prior or prior.action != "tap" or not any(session.vector)
+            or _same_view(prior.vector, session.vector) or not session.memory.edges):
         return False
     memory = session.memory
     proof_scope = memory._scopes(RETURN_GOAL)[0]

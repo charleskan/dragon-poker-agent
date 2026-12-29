@@ -458,6 +458,7 @@ class Runner(Panel):
             if t.provider == "vmos" and settings.CLOUD:
                 from .screen_log import ScreenLog
                 self.screen_log = args.screen_log = ScreenLog(self.job_id, self.execution)
+                self.screen_log.trace_selection = getattr(self, "trace_selection", False)
                 self.screen_log.counts = self.router.counts
                 if self.current is not None:
                     self.current["routes"] = self.router.counts
@@ -787,6 +788,7 @@ def execute(job, runner, choice):
     runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
     if job.action == "run" and _trace_plays(job):
         runner.play_trace = PlayTrace(runner.round_offset, job.detail.get("sent", 0))
+        runner.trace_selection = job.options.get("testRun") is True and choice["count"] == 1
     runner.loadout = {k: job.detail[k] for k in ("deckGroup", "spGroup") if k in job.detail}
 
     def play():

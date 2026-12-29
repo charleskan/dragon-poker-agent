@@ -93,9 +93,9 @@ class ScreenObserver:
             self.hud_until = 0.
 
     async def review(self, frame, image, session, memory, *, battle, hud=None):
-        if (not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
-                and black_playfield(frame.pixels)):
-            session.black_faded = False
+        entry = not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
+        if entry and black_playfield(frame.pixels):
+            self.end_hud(memory, "resumed", battle=False)
             if session.black_until is None:
                 session.black_until = frame.at + self.NAV_REVIEW
                 memory.count("black_waits")
@@ -108,12 +108,22 @@ class ScreenObserver:
                 memory.count("black_expiries")
             return self.ready(frame, session, memory, battle=False)
         if not battle and session.black_until:
-            session.black_faded = frame.at < session.black_until
             session.black_until = 0.
             if self.anchor is not None:
                 self.anchor = frame
                 self.review_at = max(self.review_at, frame.at + self.NAV_REVIEW)
-        if self.ready(frame, session, memory, battle=battle, hud=hud, image=image):
+        holding = not battle and self.hud_until
+        if holding or self.ready(frame, session, memory, battle=battle, hud=hud, image=image):
+            expired = holding and frame.at >= self.hud_until
+            if entry and not expired and self.hud_until != 0. and self.strong_hud(hud, image):
+                if self.hud_until is None:
+                    self.hud_until = frame.at + 2 * self.NAV_REVIEW
+                    memory.count("entry_waits")
+                return False
+            if holding:
+                self.end_hud(memory, "expiries" if expired else "resumed", battle=False)
+                self.anchor, self.reviewed = frame, frame.pixels
+                self.review_at = frame.at + self.NAV_REVIEW
             return True
         if not session.predictions or frame.at < self.next_probe:
             return False
@@ -127,6 +137,11 @@ class ScreenObserver:
         session.wait_until = None
         self.reviewed = frame.pixels
         return True
+
+    @staticmethod
+    def strong_hud(hud, image):
+        labels = hud(image) if hud else None
+        return bool(labels and labels.get("sp_label", 0) >= .90 and labels.get("cpu_seats", 0) >= 2)
 
     def ready(self, frame, session, memory, *, battle=True, hud=None, image=None):
         at = frame.at
@@ -166,14 +181,11 @@ class ScreenObserver:
             review = min(review, self.hud_until)
             if at >= self.hud_until:
                 self.end_hud(memory, "expiries", battle=battle)
-        entry = not battle and session.phase == "event_run" and session.pending and session.black_faded
-        if (battle or entry) and stable and not waiting and hud and self.hud_until != 0. and at < review:
-            labels = hud(image)
-            if labels.get("sp_label", 0) >= .90 and labels.get("cpu_seats", 0) >= 2:
-                if self.hud_until is None:
-                    self.hud_until = min(review, at + self.NAV_REVIEW) if entry else review
-                    memory.count("entry_waits" if entry else "hud_waits")
-                return False
+        if battle and stable and not waiting and self.hud_until != 0. and at < review and self.strong_hud(hud, image):
+            if self.hud_until is None:
+                self.hud_until = review
+                memory.count("hud_waits")
+            return False
         if stable and self.motion:
             session.finish_wait('results')
             self.motion = False

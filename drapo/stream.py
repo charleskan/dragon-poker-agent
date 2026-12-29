@@ -311,6 +311,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             skills.set_equipped(args.equipped)
     route=getattr(args,'calibrated',None) or Route(args.route)
     menu_step = discarded_request = None
+    discarded_result = None
+    discarded_hand = False
     if navigating:
         from .stream_menu import ScreenObserver, MenuStep
         from .window import menu_pixels
@@ -367,6 +369,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if step is not None:
                 key += "_done" if step.task.done() else "_pending"
             counts[key] = counts.get(key, 0) + 1
+
+    def discard_menu(reason):
+        nonlocal menu_step, discarded_request, discarded_result, discarded_hand
+        nav_count(reason, menu_step)
+        session = learning.menu_session
+        discarded_result = None
+        discarded_hand = False
+        if session.phase == 'results' and session.review_source == 'model':
+            discarded_result = (menu_step, session, runs.started)
+        discarded_request = menu_step.discard()
+        menu_step = None
 
     pending=None
     watching=None
@@ -446,9 +459,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     if menu_step:
-                        nav_count("nav_discard_reconnect", menu_step)
-                        discarded_request = menu_step.discard()
-                        menu_step = None
+                        discard_menu("nav_discard_reconnect")
                     if navigating:
                         observer = ScreenObserver(hud_until=observer.hud_until)
                         if battle_tick:
@@ -516,11 +527,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     rejected_menu = source
             if navigating and menu_blocked:
                 if menu_step:
-                    nav_count("nav_discard_board" if board else "nav_discard_marker", menu_step)
-                    discarded_request = menu_step.discard()
-                    menu_step = None
+                    discard_menu("nav_discard_board" if board else "nav_discard_marker")
                 session = learning.menu_session
                 if board:
+                    discarded_hand = True
                     observer.end_hud(learning.memory, "hands", battle=runs.in_battle)
                     observer = ScreenObserver()
                     session.finish_wait('battle')
@@ -536,6 +546,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name, page='depart', started=runs.started)
                 if runs.in_battle and session.phase and (board or not (session.waiting or session.battle_wait)):
                     session.progress()
+            if discarded_result and discarded_request.done() and (discarded_hand or not menu_blocked and window.items):
+                step, owner, started = discarded_result
+                task = discarded_request
+                discarded_result = discarded_request = None
+                if not task.cancelled() and task.exception() is None and task.result().choice == 'defeat':
+                    if (discarded_hand or owner is not learning.menu_session or step.task is not task
+                            or not runs.in_battle or entry_session is not None or started != runs.started
+                            or started != runs.finished + 1 or step.seq != seq or getattr(task.result(), "points", ())):
+                        raise NavigationIncomplete("戰敗訊號與本輪狀態不符，停止核對。")
+                    menu_step = step
             if getattr(args, "pool_guard", False) and page and page[0] in (
                     "start", "startup_retry", "startup_timeout"):
                 fail("session_conflict")
@@ -726,7 +746,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 in_round = runs.in_battle or entry_session is not None
                 frame.number, frame.captured = number, at
                 if not menu_step:
-                    if discarded_request and not discarded_request.done():
+                    if discarded_result or discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
@@ -784,6 +804,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     elif decision.choice != 'wait':
                         raise NavigationIncomplete("戰敗後僅可返回選單，沒有操作。")
                 if decision.choice == 'defeat':
+                    verify_menu_input()
                     if not runs.in_battle or entry_session is not None or runs.started != runs.finished + 1:
                         raise NavigationIncomplete("未能核對本輪已入戰，沒有記錄戰敗。")
                     runs.in_battle = False
@@ -827,16 +848,20 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         break
                     event(device=phone.name, round_start=runs.finished + 1)
                 elif decision.choice in ('tap', 'swipe', 'back'):
-                    if decision.choice == "tap" and session.replay is not None:
+                    if decision.choice == "tap" and (session.replay is not None or getattr(session, "phase", None) == "results"):
                         decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
                         if decision is None:
                             nav_count("nav_live_tap_rejected")
                             menu_step = None
                             continue
                     verify_menu_input()
-                    seq = await guarded_input(phone, menu_step.action(decision), frame,
+                    action = menu_step.action(decision)
+                    seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
+                    if (decision.choice == "tap" and not in_round and getattr(screen_log, "trace_selection", False) is True
+                            and callable(getattr(session, "note_selection", None))):
+                        session.note_selection(decision, frame, action, seq)
                     rejected_menu = None
                     observer = ScreenObserver(previous=observer.reviewed if not in_round else None)
                     navigation_actions += 1

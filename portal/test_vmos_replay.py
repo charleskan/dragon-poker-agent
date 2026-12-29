@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -35,7 +36,8 @@ class StreamReplay(OfflineStream, TestCase):
 
         answers = {
             "event_run": {0: tool("tap", 200, 300), 1: tool("tap", 700, 800), 2: tool("finish")},
-            "results": {2: tool("wait"), 3: tool("tap", 500, 750), 4: tool("victory")},
+            "results": {2: tool("wait"), 3: replace(tool("tap", 500, 750), target_box=(400, 700, 600, 800),
+                                                     win_box=(200, 250, 800, 350)), 4: tool("victory")},
         }
 
         def decide(history, *, phase, **kwargs):
@@ -60,10 +62,10 @@ class StreamReplay(OfflineStream, TestCase):
         first, inputs = self.play_job(tenant)
         self.assertEqual(first, ["tap", "tap", "finish", "wait", "tap", "victory"])
         self.assertEqual(self.memory.counts.get("replayed", 0), 0)
-        self.assertEqual(tenant.transitions.filter(success_count=1).count(), 3)
+        self.assertEqual(tenant.transitions.filter(success_count=1).count(), 4)
 
         second, replay = self.play_job(tenant)
-        self.assertEqual(second, ["finish", "wait", "victory"])
+        self.assertEqual(second, ["finish", "wait"])
         self.assertEqual(replay, inputs)
         self.assertEqual(self.memory.counts["memory"], 3)
         self.assertEqual(self.memory.counts["replayed"], 3)

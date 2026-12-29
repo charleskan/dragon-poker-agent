@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -6,6 +7,7 @@ from django.test import TestCase
 
 from drapo.quests import CATALOGUE
 from drapo.vision_agent import RecoveryDecision
+from .menu_session import NavigationIncomplete
 from .models import Tenant
 from .visual_memory import Memory
 from .vmos_route import V08Route
@@ -54,5 +56,85 @@ class SettlementReplay(TestCase):
             route = self.route()
             route.battle_seen = battle
             with patch("drapo.vision_agent.recover", return_value=RecoveryDecision("stop", None, None, None)):
-                route.menu_session.acknowledge(self.read(route, start, 1))
+                proposed = self.read(route, start, 1)
+                if not battle or start is lost:
+                    self.assertEqual(proposed.choice, "stop")
+                    self.assertIsNone(route.menu_session.replay)
+                    continue
+                route.menu_session.acknowledge(proposed)
                 self.assertEqual(self.read(route, end, 2).choice, "stop")
+
+    def test_reconnect_without_positive_evidence_never_credits_a_win(self):
+        route = self.route()
+        lost = self.reward.copy()
+        lost[360:480] = 0
+        verdict = RecoveryDecision("victory", None, None, None, win_box=self.tap.win_box)
+        with patch("drapo.vision_agent.recover", return_value=verdict) as model:
+            self.assertEqual(self.read(route, lost, 1).choice, "stop")
+            self.assertEqual(model.call_args.kwargs["hint"], "")
+            route.menu_session.discard_frames()
+            self.assertEqual(self.read(route, self.menu, 2).choice, "stop")
+        self.assertFalse(route.memory.changes)
+
+    def test_live_replay_rechecks_the_proof_before_input(self):
+        route = self.route()
+        tap = self.read(route, self.reward, 1)
+        lost = self.reward.copy()
+        lost[360:480] = 0
+        self.assertIsNone(route.menu_session.live_tap(tap, lost))
+        self.assertFalse(route.menu_session.win_confirmed)
+
+    def test_model_tap_tolerates_background_motion_but_not_lost_proof(self):
+        route = self.route()
+        session = route.menu_session
+        with patch.object(route.memory, "recommend", return_value=None), patch(
+                "drapo.vision_agent.recover", return_value=self.tap):
+            tap = self.read(route, self.reward, 1)
+            changed = self.reward.copy()
+            changed[500:710] = 0
+            self.assertEqual(session.live_tap(tap, changed), tap)
+            changed[360:480] = 0
+            self.assertIsNone(session.live_tap(tap, changed))
+            tap = self.read(route, self.reward, 2)
+            with self.assertRaises(NavigationIncomplete):
+                session.live_tap(tap, changed)
+        self.assertFalse(session.win_confirmed)
+
+    def test_no_unlocated_or_old_gesture_replay_after_confirmed_gain(self):
+        for action, points in (("tap", (200, 400)), ("swipe", (200, 400, 300, 200)), ("back", ())):
+            with self.subTest(action=action):
+                route = self.route()
+                session = route.menu_session
+                session.win_confirmed = True
+                key = ("old", "cue", action, "menu")
+                route.memory.edges[key] = {}
+                with patch.object(route.memory, "recommend", return_value=(action, "menu", None, points, key)), patch(
+                        "drapo.vision_agent.recover", return_value=RecoveryDecision("stop", None, None, None)) as model:
+                    self.assertEqual(self.read(route, self.reward, 1).choice, "stop")
+                    model.assert_called_once()
+                    self.assertIsNone(session.replay)
+
+    def test_model_cannot_use_a_button_as_a_reusable_win(self):
+        for tap in (replace(self.tap, win_box=()), replace(self.tap, win_box=self.tap.target_box)):
+            route = self.route()
+            with patch.object(route.memory, "recommend", return_value=None), patch(
+                    "drapo.vision_agent.recover", return_value=tap):
+                self.assertEqual(self.read(route, self.unknown, 1).choice, "stop")
+                self.assertFalse(route.menu_session.win_confirmed)
+
+    def test_gain_proves_one_round_without_teaching_a_victory_heading(self):
+        from .settlement import RETURN_GOAL
+
+        route = self.route()
+        scope = route.memory._scopes(RETURN_GOAL)[0]
+        before = {k for k in route.memory.edges if k[0] == scope}
+        gain = replace(self.tap, gain_box=self.tap.win_box, win_box=())
+        with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("victory", None, None, None),
+                                                             RecoveryDecision("stop", None, None, None)]):
+            session = route.menu_session
+            session.acknowledge(self.read(route, self.unknown, 1))
+            self.assertEqual(self.read(route, self.menu, 2).choice, "victory")
+            session.observed("menu")
+            session.progress()
+            self.assertEqual({k for k in route.memory.edges if k[0] == scope}, before)
+            self.assertEqual(self.read(route, self.unknown, 3).choice, "stop")

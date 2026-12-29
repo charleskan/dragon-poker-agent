@@ -98,11 +98,14 @@ def _tool(name, *, single=False, phase=None):
             props["target"]["description"] = "Visible result button label."
     if phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
-            description="Optional tight [left,top,right,bottom] around explicit victory text or earned "
-                        "reward heading proving this win. Never the tap button, player data or a counter. "
-                        "Omit if uncertain or also visible after a loss.")
+            description="Tight [left,top,right,bottom] around explicit victory or stage clear words ONLY. "
+                        "Never a reward heading, item, number, menu or button. Omit when absent.")
         if name == "victory":
             props["win_box"]["description"] += " Use only the first, pre-tap image of a pair."
+        else:
+            props["gain_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
+                description="Only without explicit victory words, box the actual positive EXP or gold increase "
+                            "or item earned proving victory in this battle. Never totals, unchanged values or headings.")
     parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
@@ -145,7 +148,9 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     )
     completion = completion_tool(phase)
     if phase == "results":
-        system += " On explicit final GAME OVER call defeat. Only after a confirmed win and return to the menu call victory."
+        system += (" On explicit final GAME OVER call defeat. For the first free results tap give win_box or gain_box. "
+                   "A menu, reward heading or next button never proves victory. Stop if unresolved. "
+                   "Only after a confirmed win and return to the menu call victory.")
     elif phase == "loss_return":
         system += (" Tap only ordinary post-defeat result navigation with target_box and target label. "
                    "Stop on revival, spending or conflicting login. "
@@ -284,7 +289,7 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                     annotations[name] = value.strip()
             if annotations.get("target") in ("$deck", "$sp"):
                 shared = False
-            for name in ("target_box", "win_box"):
+            for name in ("target_box", "win_box", "gain_box"):
                 crop = args.pop(name, None)
                 if (isinstance(crop, list) and len(crop) == 4
                         and all(type(v) is int and 0 <= v <= 1000 for v in crop)
