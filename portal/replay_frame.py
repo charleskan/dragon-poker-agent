@@ -53,50 +53,30 @@ def _current_button(tenant, image):
 
 
 def replay_outcome(raw, tenant):
-    from drapo.linux_ocr import single_line
-    from drapo.registration import clean
-    from .vmos_panels import reward_evidence
+    from .vmos_panels import caption_bands, caption_candidate, caption_views, reward_evidence, seen
 
     start = monotonic()
-    try:
-        frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_GRAYSCALE)
-    except cv.error:
-        return None
-    if frame is None or frame.shape != (1200, 540):
-        return None
-
-    def read(view):
-        line = single_line(view)
-        if not line or not .5 <= line[1] <= 1:
-            return "unknown"
-        text = clean(line[0]).upper().rstrip("!")
-        if text in ("DUNGEONCLEAR", "QUESTCLEAR"):
-            return "clear"
-        return "defeat" if text == "GAMEOVER" else "unknown"
-
-    def views(x, y, width, height, angle, slant):
-        matrix = cv.getRotationMatrix2D((x, y), angle, 1.)
-        matrix[:, 2] -= (x, y)
-        matrix[0] += slant * matrix[1]
-        matrix[:, 2] += (width // 2, height // 2)
-        band = cv.warpAffine(frame, matrix, (width, height), flags=cv.INTER_CUBIC)
-        gray = cv.bitwise_not(band)
-        contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)[1]
-        return read(gray), read(contrast)
-
-    flat = views(270, 448, 444, 50, 0, .16)
-    angled = views(264, 524, 472, 88, -17, .48)
-    words = set(flat + angled) - {"unknown"}
-    verdict = "unknown"
-    if len(words) == 1 and any(a == b and a in words for a, b in (flat, angled)):
-        verdict = words.pop()
-    began = monotonic()
     try:
         color = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
     except cv.error:
         return None
     if color is None or color.shape != (1200, 540, 3):
         return None
+    bands = tuple(caption_bands(cv.cvtColor(color, cv.COLOR_BGR2GRAY)))
+    flat, angled = map(caption_views, bands)
+    words = set(flat + angled) - {"unknown"}
+    verdict = "unknown"
+    if len(words) == 1 and any(a == b and a in words for a, b in (flat, angled)):
+        verdict = words.pop()
+    caption = dict(caption_direction="none")
+    best = max(caption_candidate(color), key=lambda item: item[0], default=None)
+    if best is not None:
+        score, band = best
+        straight = band.shape == bands[0].shape
+        a, b = flat if straight else angled
+        caption.update(caption_direction="flat" if straight else "angled", caption_score=round(float(score), 6),
+                       caption_verdict=verdict if a == b == verdict else "unknown")
+    began = monotonic()
     rewards = reward_evidence(color)
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))
     try:
@@ -104,7 +84,7 @@ def replay_outcome(raw, tenant):
     except Exception:
         button = "unavailable"
     return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],
-                verdict=verdict, rewards=rewards, button_current_only=button,
+                verdict=verdict, rewards=rewards, results_seen=seen(color, "results"), button_current_only=button, **caption,
                 elapsed_ms=round(1000*(monotonic()-start)))
 
 

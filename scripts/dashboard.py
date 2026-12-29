@@ -337,9 +337,13 @@ class Panel:
             self.update('已確認戰敗，等待返回選單',phase='results',tone='warn')
         elif 'returned' in data:
             d['done']=data['results']
-            if data.get('loss_returned'):
-                self.loss_returned=True
-                self.reason='戰敗後已回到選單，沒有再進場'
+            if data.get('loss_returned') or data.get('outcome_unknown'):
+                if data.get('outcome_unknown'):
+                    d['outcome_unknown']=True
+                    self.reason='已回到選單，勝負未確認，沒有再進場'
+                else:
+                    self.loss_returned=True
+                    self.reason='戰敗後已回到選單，沒有再進場'
                 label=getattr(self,'round_label',None) or f"第 {d['done']} 輪"
                 self.update(label+' · '+self.reason,phase='returned',tone='warn')
                 return

@@ -74,6 +74,20 @@ def result_tap_matches(session, gray, points):
     return False
 
 
+def neutral_tap_matches(before, current, decision):
+    from .vmos_panels import BOXES, seen
+
+    x, y = decision.points
+    left, top, width, height = BOXES["results"][1]
+    if not (left <= x*.54 < left+width and top <= y*1.2 < top+height):
+        return False
+    if not seen(before, "results") or not seen(current, "results"):
+        return False
+    button = describe(decision, before)
+    return bool(button.get("template") and all(
+        locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), button) == decision.points for image in (before, current)))
+
+
 def model_tap_matches(before, current, decision, confirmed):
     gray = cv.cvtColor(current, cv.COLOR_BGR2GRAY)
     button = describe(decision, before)
@@ -81,7 +95,7 @@ def model_tap_matches(before, current, decision, confirmed):
         return False
     if confirmed:
         return True
-    box = decision.win_box or decision.gain_box
+    box = decision.win_box
     if not box:
         return False
     center = ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)

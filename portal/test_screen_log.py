@@ -201,6 +201,35 @@ class ScreenLogTests(TestCase):
                               clear_before_gap=1, clear_gaps=1, clear_gap_samples=2, clear_gap_hits=1, clear_errors=1))
         self.assertFalse(ScreenIncident.objects.filter(job=self.job).exists())
 
+    def test_caption_is_one_band_from_only_the_last_confirmed_segment(self):
+        log = self.log
+        self.job.options = {"testRun": True}
+        self.job.save()
+        log.trace_selection = True
+        log.start_round(1)
+        image = np.zeros_like(self.public)
+        for x in range(60, 480, 16):
+            image[431:463, x:x+10] = 245
+        with self.assertNumQueries(0), patch("portal.diagnostic_image.recognize") as ocr:
+            log.observe_clear(1, played=True)
+            log.observe_clear(2, image)
+            self.assertIsNotNone(log._caption)
+            log.observe_clear(3)
+            log.observe_clear(4, image)
+            self.assertIsNone(log._caption)
+            log.observe_clear(5, played=True)
+            log.observe_clear(6, image)
+            log.observe_clear(None)
+            self.assertIsNone(log._caption)
+            log.observe_clear(7, image)
+            ocr.assert_not_called()
+        with patch("portal.diagnostic_image.recognize", return_value=[{"text": "CPU"}]):
+            log.flush_selections()
+            log.flush_selections()
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.phase, row.decisions), ("caption", [{"gap": True}]))
+        self.assertEqual(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED).shape, (50, 444))
+
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,

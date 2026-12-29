@@ -93,7 +93,12 @@ class V08Route(CloudRoute):
     def request(self, frame, in_battle, deadline):
         quest = self.quest
         groups = self.loadout or {}
-        if self.loss_return:
+        session = self.menu_session
+        if session.neutral_return:
+            goal = ("The result is unknown. The free next button was already tapped. Never tap again. "
+                    "Wait for transitions, stop on ambiguity and finish only at a usable lobby or dungeon menu.")
+            phase, key = "loss_return", "loss_return"
+        elif self.loss_return:
             goal = ("Final defeat was confirmed. Wait through GAME OVER and all transitions. "
                     "Only on ordinary results, tap the visible free next or return button. "
                     "Give its exact label as target and its tight target_box. "
@@ -105,8 +110,9 @@ class V08Route(CloudRoute):
                     "Wait during combat, animations, loading or uncertainty. The combat engine plays cards. "
                     "Call defeat without input on explicit final GAME OVER. Stop on revival or a conflicting login. "
                     "Never revive, spend, replay or start another battle. "
-                    "Advance free results only after explicit victory text or an actual positive gain proving victory. "
-                    "No gain, generic headings, menu and next controls do not prove a win. "
+                    "Rewards and positive gains never prove victory. Without confirmed victory, only tap the single "
+                    "free 次へ on ordinary results, giving its exact target label and tight target_box. "
+                    "Stop on retry options, multiple buttons or ambiguity. "
                     "Call victory only after this battle is won and you are back at the lobby or dungeon menu.")
             phase, key = "results", self.results_key
         else:
@@ -124,14 +130,13 @@ class V08Route(CloudRoute):
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
             key = self.loadout_key(groups)
-        session = self.menu_session
-        returning = self.loss_return or phase == "results" and self.battle_seen and session.win_confirmed
+        returning = phase == "loss_return" or phase == "results" and self.battle_seen and session.win_confirmed
         if returning and session.pending and self.screen_log is not None:
             self.screen_log.known()
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
-                            memory=None if self.loss_return else self.memory, screen_log=self.screen_log, deadline=deadline)
+                            memory=None if phase == "loss_return" else self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
             if phase == "results":
                 session.hint = ""
@@ -146,7 +151,7 @@ class V08Route(CloudRoute):
                 if session.learned:
                     session._handoff(frame.image)
                 session.replay = match
-                session.learned = RecoveryDecision("finish" if self.loss_return else "victory", None, None, None)
+                session.learned = RecoveryDecision("finish" if phase == "loss_return" else "victory", None, None, None)
                 return session.recovery()
             if phase == "results":
                 if self.battle_seen and verified_return(session):

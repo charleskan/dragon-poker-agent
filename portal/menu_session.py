@@ -141,6 +141,7 @@ class MenuSession:
         self.review_source = None
         self.phase = None
         self.win_confirmed = False
+        self.neutral_return = False
         self.result_tap = False
         self.stale_result = False
         self.catalogue_moves = {}
@@ -623,9 +624,13 @@ class MenuSession:
                     x, y = decision.points
                     if (win and gain) or (left <= x <= right and top <= y <= bottom):
                         return RecoveryDecision("stop", None, None, None)
-                elif not self.win_confirmed and not (self.review_source == "local" and decision is self.learned):
+                if self.win_confirmed or win or (self.review_source == "local" and decision is self.learned and self.replay):
+                    self.result_tap = "win"
+                elif (self.review_source == "model" and not self.replay and decision.target == "次へ"
+                      and decision.target_box):
+                    self.result_tap = "neutral"
+                else:
                     return RecoveryDecision("stop", None, None, None)
-                self.result_tap = True
             elif decision.choice in ("swipe", "back") or (decision.choice == "victory" and
                     (not self.win_confirmed or not self.before or not self.frames
                      or same_menu(self.before.image, self.frames[-1].image))):
@@ -769,8 +774,10 @@ class MenuSession:
             if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
                 return None
             if self.replay is None:
-                from .settlement import model_tap_matches
+                from .settlement import model_tap_matches, neutral_tap_matches
                 before, safe = self.frames[-1].image, menu_image(normalize(image))
+                if self.result_tap == "neutral":
+                    return decision if neutral_tap_matches(before, safe, decision) else None
                 if same_menu(before, safe) or model_tap_matches(before, safe, decision, self.win_confirmed):
                     return decision
                 return None
@@ -830,7 +837,8 @@ class MenuSession:
         from .targets import describe, infer_button
 
         if self.phase == "results" and decision.choice == "tap" and self.result_tap:
-            self.win_confirmed = True
+            self.neutral_return = self.result_tap == "neutral"
+            self.win_confirmed = self.result_tap == "win"
             self.result_tap = False
         edge = None
         source = None
@@ -918,7 +926,7 @@ class MenuSession:
                             origin=origin)
         self.discard_frames()
         self.predictions.clear()
-        if edge and self.memory is not None and self.phase in ("event_run", "results"):
+        if edge and not self.neutral_return and self.memory is not None and self.phase in ("event_run", "results"):
             for scope in self.scopes:
                 prediction = self.memory.predict(scope, edge)
                 if isinstance(prediction, tuple):

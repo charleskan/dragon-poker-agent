@@ -559,8 +559,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 raise NavigationIncomplete("結算返回期間出現手牌，沒有操作。")
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
-            if clear_probe and runs.in_battle and not win_return and not board and not pending and window.items:
-                observe_clear(at, frame.image)
+            if clear_probe and runs.in_battle and not win_return:
+                if board or pending:
+                    observe_clear(at)
+                elif window.items:
+                    observe_clear(at, frame.image)
             menu_blocked = board is not None or marker >= .58
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
             if (navigating and (runs.returning or win_return) and menu_step and menu_step.task.done()
@@ -846,13 +849,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
+                if session.neutral_return and proposal.choice not in ('finish', 'wait'):
+                    raise NavigationIncomplete("勝負未定，返回期間不再操作。")
                 if win_return and menu_step.check_menu and proposal.choice == 'tap':
                     raise NavigationIncomplete("結算返回期間出現戰鬥標記，沒有操作。")
                 returned = (runs.returning and proposal.choice == 'finish' or in_round and proposal.choice == 'victory')
                 if learning.recheck_return and not returned:
                     raise NavigationIncomplete("覆核仍未確認返回選單，沒有操作。")
                 if returned:
-                    proven = learning.loss_return if runs.returning else session.phase == 'results' and session.win_confirmed
+                    proven = (learning.loss_return or session.neutral_return if runs.returning
+                              else session.phase == 'results' and session.win_confirmed)
                     if (not proven or not session.pending or session.pending.action != 'tap'
                             or not session.frames or not session.before
                             or same_menu(session.before.image, session.frames[-1].image)
@@ -872,8 +878,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = None
                         continue
                     verify_menu_input()
-                    if runs.returning or (runs.in_battle and learning.battle_seen and entry_session is None
-                                          and runs.started == runs.finished + 1):
+                    if learning.loss_return or (runs.in_battle and learning.battle_seen and entry_session is None
+                                                and runs.started == runs.finished + 1):
                         confirm_return_menu(learning.memory, session)
                     learning.recheck_return = False
                 decision = session.accept(proposal)
@@ -884,7 +890,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         runs.returning = False
                         learning.loss_return = False
                         runs.finished += 1
-                        event(device=phone.name, returned='menu', loss_returned=True, results=runs.finished)
+                        outcome = dict(outcome_unknown=True) if session.neutral_return else dict(loss_returned=True)
+                        event(device=phone.name, returned='menu', results=runs.finished, **outcome)
                         break
                     if decision.choice == 'tap':
                         if (decision.target not in ('次へ', 'つぎへ', '戻る', 'ホームへ', 'メニューへ', 'NEXT')
@@ -939,6 +946,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         break
                     event(device=phone.name, round_start=runs.finished + 1)
                 elif decision.choice in ('tap', 'swipe', 'back'):
+                    if session.result_tap == "neutral" and (not runs.in_battle or not learning.battle_seen
+                            or entry_session is not None or runs.started != runs.finished + 1 or menu_step.check_menu):
+                        raise NavigationIncomplete("未能確認當局已入戰或已結算，沒有操作。")
                     if decision.choice == "tap" and (session.replay is not None or getattr(session, "phase", None) == "results"):
                         decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
                         if decision is None:
@@ -950,6 +960,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
+                    if session.neutral_return:
+                        runs.in_battle = learning.battle_seen = False
+                        runs.returning = True
+                        pending = watching = None
                     if (decision.choice == "tap" and not in_round and getattr(screen_log, "trace_selection", False) is True
                             and callable(getattr(session, "note_selection", None))):
                         session.note_selection(decision, frame, action, seq)
@@ -970,6 +984,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,
                     foreground=lambda device: require_foreground(device,screen_log),reconnects=restarts)
                 if swipe:
+                    if clear_probe:
+                        observe_clear(at)
                     first_board = None
                     seq,partial,slot,details=swipe
                     count+=1

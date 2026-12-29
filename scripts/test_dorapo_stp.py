@@ -61,6 +61,18 @@ class TestClosedRefill(TestCase):
                                                          called=False, reason="memory_hit")])
         return last
 
+    def test_unknown_return_is_not_a_loss_or_a_refill_trigger(self):
+        self.loss_menu()
+        self.run["outcome_unknown"] = True
+        self.assertFalse(stp.is_loss_menu(self.run))
+        self.assertTrue(stp.is_return_menu(self.run))
+        with self.assertRaisesRegex(stp.Halt, "no_menu_reference"):
+            stp.menu_frame(self.request, self.run)
+        self.balance.side_effect = [self.after]
+        receipt = self.recover()
+        self.assertEqual((receipt["status"], receipt["outcome_unknown"], receipt["victories"]), ("recovered", True, 0))
+        self.phone.assert_not_called()
+
     def test_loss_return_receipt_uses_only_completed_resume(self):
         from scripts import dorapo_harness as harness
 

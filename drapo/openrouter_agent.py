@@ -105,7 +105,7 @@ def _tool(name, *, single=False, phase=None):
         else:
             props["gain_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
                 description="Only without explicit victory words, box the actual positive EXP or gold increase "
-                            "or item earned proving victory in this battle. Never totals, unchanged values or headings.")
+                            "or item earned for reference only. Gains never prove victory.")
     parameters = dict(type="object", properties=props, required=required, additionalProperties=False)
     return dict(type="function", function=dict(name=name, description=_SINGLE.get(name) or _TOOLS[name],
                                               parameters=parameters))
@@ -148,11 +148,12 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     )
     completion = completion_tool(phase)
     if phase == "results":
-        system += (" On explicit final GAME OVER call defeat. For the first free results tap give win_box or gain_box. "
-                   "A menu, reward heading or next button never proves victory. Stop if unresolved. "
+        system += (" On explicit final GAME OVER call defeat. Give win_box only for visible victory words. "
+                   "Rewards, gains, menu and next buttons never prove victory. Without confirmed victory only tap "
+                   "a single free 次へ on ordinary results with exact target and tight target_box. Stop on ambiguity. "
                    "Only after a confirmed win and return to the menu call victory.")
     elif phase == "loss_return":
-        system += (" Tap only ordinary post-defeat result navigation with target_box and target label. "
+        system += (" Only when the goal explicitly permits a tap, give target_box and target label. "
                    "Stop on revival, spending or conflicting login. "
                    "Call finish only at the lobby or dungeon menu.")
     else:

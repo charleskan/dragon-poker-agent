@@ -89,7 +89,7 @@ def bounded(data, optional=()):
 
 
 def job(data):
-    summary = fields(data, "error status job_id action active result phase count done victories sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
+    summary = fields(data, "error status job_id action active result phase count done victories outcome_unknown sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
     if data.get("action") == "run":
         summary.update(fields(data, "id"))
     return summary
@@ -111,7 +111,7 @@ def observed_stamina(data, prior):
     try:
         last = data["incidents"][0]
         if (data.get("active") is not False or not last["has_image"]
-                or last["phase"] not in ("results", "menu", "events") and not stp_tools().is_loss_menu(data)
+                or last["phase"] not in ("results", "menu", "events") and not stp_tools().is_return_menu(data)
                 or last["created"] <= (prior.get("observed_at") or "")):
             return prior
         ref = request("get_job_screenshot", job_id=data["job_id"], incident_id=last["incident_id"])
@@ -220,7 +220,7 @@ def dorapo_evidence(latest_worker: bool = False) -> dict:
         if key not in report:
             continue
         group = report[key]
-        detail = fields(group, "jobs successful_jobs missing_worker incomplete_cost_jobs known_micro_usd unpriced calls "
+        detail = fields(group, "jobs successful_jobs unknown_jobs missing_worker incomplete_cost_jobs known_micro_usd unpriced calls "
                         "partial timeouts complete victories missing_wins setup_micro_usd first_stage_ids "
                         "missing_first_round usd_per_win")
         for cohort in ("first", "later"):
@@ -306,7 +306,7 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
                 if not stage or data.get("id") != stage or data.get("action") != "run" or data.get("count") != 1:
                     return {"error": "expected_same_stage_single_round"}
                 if key == group[-1]:
-                    complete &= data.get("result") == "success" and data.get("done") == 1
+                    complete &= data.get("result") == "success" and data.get("done") == 1 and not data.get("outcome_unknown")
                     if review := _outcome_review(data):
                         reviews[str(key)] = review
                 elif data.get("done") != 0:
@@ -405,7 +405,7 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
         return bounded(result)
     for _ in range(60):
         if run.get("active") is False:
-            if run.get("result") == "incomplete" and not run.get("victories"):
+            if run.get("result") == "incomplete" and not run.get("victories") and not run.get("outcome_unknown"):
                 receipt = await asyncio.to_thread(dorapo_recover_stp, UUID(run["job_id"]), uuid5(nonce, "stp"), True)
                 result["recovery"] = receipt
                 if receipt.get("job_id"):
@@ -497,6 +497,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
+        if type(data.get("caption_id")) is int and type(data.get("caption_gap")) is bool:
+            result.update(caption_id=data["caption_id"], caption_gap=data["caption_gap"])
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
         result["inspected_frames"] = len(rows)
         calls, reasons, badges, gates = {}, {}, {}, {}
@@ -620,6 +622,13 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 or any(row.get(key) not in ("clear", "defeat", "unknown") for key in keys.split())):
             return {"error": "outcome_unavailable"}
         summary = fields(row, keys + " elapsed_ms")
+        if type(row.get("results_seen")) is bool:
+            summary["results_seen"] = row["results_seen"]
+        if row.get("caption_direction") == "none":
+            summary["caption_direction"] = "none"
+        elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)
+              and -1 <= row["caption_score"] <= 2 and row.get("caption_verdict") in ("clear", "defeat", "unknown")):
+            summary.update(fields(row, "caption_direction caption_score caption_verdict"))
         if row.get("button_current_only") in ("unavailable", "missing", "ambiguous", "other", "next", "next_menu"):
             summary["button_current_only"] = row["button_current_only"]
         rewards = row.get("rewards")

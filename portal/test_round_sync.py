@@ -12,7 +12,7 @@ from .cloud_vision import connect
 from .game_memory import finish_memory
 from .models import Job, Tenant, VisualTransition
 from .screen_log import ScreenLog
-from .test_vmos_play_menu import OfflineStream, gain_tap, tool
+from .test_vmos_play_menu import OfflineStream, tool, win_tap
 from .targets import binding, digest
 from .visual_memory import Memory
 from .vmos_route import V08Route
@@ -138,7 +138,7 @@ class StreamBoundary(OfflineStream, SimpleTestCase):
         stop = Event()
         guard = SessionGuard(stop, 60)
         self.memory.checkpoint.return_value = False
-        actions = [tool("finish"), gain_tap(), tool("victory")]
+        actions = [tool("finish"), win_tap(), tool("victory")]
         with (patch.object(guard, "is_set", stop.is_set),
               patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"),
               patch("drapo.vision_agent.recover", side_effect=actions)):

@@ -8,6 +8,7 @@ import httpx
 
 from django.conf import settings
 from django.db import close_old_connections, transaction
+from django.db.models import F
 from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.responses import Response
 from fastapi_mcp import FastApiMCP
@@ -121,6 +122,8 @@ def _log(job):
         result["scanPartial"] = data["scanPartial"]
         if data["scanPartial"] and result["message"] and result["message"].endswith("活動掃描已達工作時限。"):
             result["scanTimeout"] = True
+    if data.get("outcome_unknown") is True:
+        result["outcome_unknown"] = True
     if "scanStage" in data:
         result["scanStage"] = _choice(data["scanStage"], {
             "home", "event_list", "collab", "difficulty", "return_home", "done"})
@@ -214,7 +217,8 @@ def _evidence(campaign, scope):
             "ordinary" if stage in CATALOGUE and not CATALOGUE[stage].event else "special" if stage else "unclassified")
         group = groups.setdefault(category, Counter())
         rows, total = log.get("usage", {}), log.get("usage_total", {})
-        group.update(jobs=1, successful_jobs=int(job.result == "success"), missing_worker=int(not version),
+        unknown = job.action == "run" and log.get("outcome_unknown") is True
+        group.update(jobs=1, successful_jobs=int(job.result == "success" and not unknown), missing_worker=int(not version),
                      incomplete_cost_jobs=int(not _priced(rows)), known_micro_usd=total.get("micro_usd", 0),
                      unpriced=total.get("unpriced", 0), calls=total.get("calls", 0))
         if job.action == "events":
@@ -222,7 +226,8 @@ def _evidence(campaign, scope):
                          complete=int(job.result == "success" and log.get("scanStage") == "done"
                                       and log.get("scanPartial") is False))
             continue
-        group.update(victories=log.get("victories", 0), missing_wins=int("victories" not in log),
+        group.update(victories=log.get("victories", 0), unknown_jobs=int(unknown),
+                     missing_wins=int(unknown or "victories" not in log),
                      setup_micro_usd=rows.get("0", {}).get("micro_usd", 0),
                      first_stage_ids=int(first), missing_first_round=int(first and not rows.get("1")))
         for number, row in rows.items():
@@ -248,7 +253,14 @@ def _evidence(campaign, scope):
 def _incidents(jobs):
     if not settings.CLOUD:
         return ScreenIncident.objects.none()
-    return ScreenIncident.objects.filter(job_id__in=jobs.values("pk"))
+    return ScreenIncident.objects.filter(job_id__in=jobs.values("pk")).exclude(phase="caption")
+
+
+def _captions(jobs):
+    if not settings.CLOUD:
+        return ScreenIncident.objects.none()
+    return ScreenIncident.objects.filter(_has_image(), phase="caption", job_id__in=jobs.filter(
+        action="run", active=False).values("pk"), created__gte=F("job__created"), created__lte=F("job__updated"))
 
 
 def _retained_jpeg(rows, incident_id):
@@ -284,11 +296,11 @@ def _tier_followup(frames, job, stage, incident_id, created):
 
 def _loss_finish(job, phase="loss_return"):
     detail = job.detail
-    if (not isinstance(detail, dict) or detail.get("plays_truncated") or detail.get("reuse_truncated")
+    if (not isinstance(detail, dict) or detail.get("outcome_unknown") or detail.get("plays_truncated") or detail.get("reuse_truncated")
             or any(type(detail.get(k)) is not int or detail[k] != n
                    for k, n in (("count", 1), ("done", 1), ("victories", 0)))):
         return
-    rows = list(job.screen_incidents.exclude(phase="selection").order_by("pk").only(
+    rows = list(job.screen_incidents.exclude(phase__in=("selection", "caption")).order_by("pk").only(
         "phase", "attempts", "decisions")[:MAX_IMAGES + 1])
     if not rows or len(rows) > MAX_IMAGES or rows[-1].phase != "loss_return":
         return
@@ -625,7 +637,7 @@ def tools(*, test=False):
                     wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
-                    metrics = {k: log[k] for k in ("scanPartial", "scanStage", "scanTimeout", "activityCount",
+                    metrics = {k: log[k] for k in ("outcome_unknown", "scanPartial", "scanStage", "scanTimeout", "activityCount",
                                                 "tierCount", "runnableTierCount") if k in log}
                     if job.action == "run" and (first := log.get("usage", {}).get("1")):
                         snapshot = _counts(first, ("navigation", "nav_replays", "transfer_replays", "transfer_success",
@@ -636,7 +648,8 @@ def tools(*, test=False):
                     recent.append(dict(_summary(job), **metrics, worker_version=log.get("worker_version"),
                                        victories=wins, replay_ids=list(frames),
                                        micro_usd=usage.get("micro_usd") if priced else None,
-                                       usd_per_win=usage["micro_usd"] / (wins * 1e6) if priced and wins else None))
+                                       usd_per_win=usage["micro_usd"] / (wins * 1e6)
+                                       if priced and wins and not log.get("outcome_unknown") else None))
                 return dict(web_code_version=worker_version(), blockers=blockers, coverage=_coverage(grant),
                             master={k: master[k] for k in ("state", "gameVersion", "versionCode", "updateRequired")},
                             recent=recent, **_last_stamina(grant))
@@ -836,6 +849,9 @@ def tools(*, test=False):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
+            if closed_run and (caption := _captions(jobs).only("decisions").first()):
+                result["caption_id"] = caption.pk
+                result["caption_gap"] = caption.decisions == [{"gap": True}]
             stamina = closed_run and _grant(request).sync_role
             return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
                                          path=path, created=job.created, stamina=stamina, closed_run=closed_run)}
@@ -850,7 +866,7 @@ def tools(*, test=False):
         try:
             jobs = _jobs(request, job_id)
             incidents = _incidents(jobs)
-            raw = _retained_jpeg(incidents if test else incidents.exclude(phase="selection"), incident_id)
+            raw = _retained_jpeg((incidents | _captions(jobs)) if test else incidents.exclude(phase="selection"), incident_id)
             return ImageContent(type="image", mimeType="image/jpeg", data=b64encode(raw).decode("ascii"))
         finally:
             close_old_connections()

@@ -52,9 +52,8 @@ class SettlementReplay(TestCase):
     def test_private_return_reuses_menu_without_reusing_outcome(self):
         self.tenant.signature = b"role"
         route = self.route()
-        gain = replace(self.tap, win_box=(), gain_box=self.tap.win_box)
         frame = SimpleNamespace(image=self.menu, number=2, captured=2)
-        with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("victory", None, None, None)]):
+        with patch("drapo.vision_agent.recover", side_effect=[self.tap, RecoveryDecision("victory", None, None, None)]):
             route.menu_session.acknowledge(self.read(route, self.unknown, 1))
             self.assertEqual(route.request(frame, True, 50)().choice, "victory")
             confirm_return_menu(route.memory, route.menu_session)
@@ -64,7 +63,8 @@ class SettlementReplay(TestCase):
             route = self.route()
             route.battle_seen, route.loss_return = not loss, loss
             session = route.menu_session
-            with patch("drapo.vision_agent.recover", return_value=replace(gain, gain_box=(), target="次へ") if loss else gain):
+            tap = replace(self.tap, win_box=(), target="次へ") if loss else self.tap
+            with patch("drapo.vision_agent.recover", return_value=tap):
                 session.acknowledge(self.read(route, self.unknown, 1))
             with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
                 self.assertEqual(route.request(frame, not loss, 50)().choice, "finish" if loss else "victory")
@@ -75,7 +75,7 @@ class SettlementReplay(TestCase):
             self.tenant.signature = actor
             route = self.route()
             route.battle_seen = battle
-            with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("stop", None, None, None)]):
+            with patch("drapo.vision_agent.recover", side_effect=[self.tap, RecoveryDecision("stop", None, None, None)]):
                 route.menu_session.acknowledge(self.read(route, self.unknown, 1))
                 route.recheck_return = retry
                 self.assertEqual(self.read(route, self.menu, 2).choice, "stop")
@@ -132,7 +132,7 @@ class SettlementReplay(TestCase):
                 session.live_tap(tap, changed)
         self.assertFalse(session.win_confirmed)
 
-    def test_no_unlocated_or_old_gesture_replay_after_confirmed_gain(self):
+    def test_no_unlocated_or_old_gesture_replay_after_confirmed_win(self):
         for action, points in (("tap", (200, 400)), ("swipe", (200, 400, 300, 200)), ("back", ())):
             with self.subTest(action=action):
                 route = self.route()
@@ -154,19 +154,22 @@ class SettlementReplay(TestCase):
                 self.assertEqual(self.read(route, self.unknown, 1).choice, "stop")
                 self.assertFalse(route.menu_session.win_confirmed)
 
-    def test_gain_proves_one_round_without_teaching_a_victory_heading(self):
-        from .settlement import RETURN_GOAL
-
+    def test_gain_only_next_requires_single_button_and_never_confirms_victory(self):
         route = self.route()
-        scope = route.memory._scopes(RETURN_GOAL)[0]
-        before = {k for k in route.memory.edges if k[0] == scope}
-        gain = replace(self.tap, gain_box=self.tap.win_box, win_box=())
-        with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("victory", None, None, None),
-                                                             RecoveryDecision("stop", None, None, None)]):
-            session = route.menu_session
-            session.acknowledge(self.read(route, self.unknown, 1))
-            self.assertEqual(self.read(route, self.menu, 2).choice, "victory")
-            session.observed("menu")
-            session.progress()
-            self.assertEqual({k for k in route.memory.edges if k[0] == scope}, before)
-            self.assertEqual(self.read(route, self.unknown, 3).choice, "stop")
+        session = route.menu_session
+        gain = replace(self.tap, gain_box=self.tap.win_box, win_box=(), target="次へ",
+                       points=(500, 935), target_box=(380, 910, 620, 960))
+        with patch.object(route.memory, "recommend", return_value=None), patch(
+                "drapo.vision_agent.recover", side_effect=[replace(gain, target="再挑戦"), gain]):
+            self.assertEqual(self.read(route, self.unknown, 1).choice, "stop")
+            self.assertEqual(self.read(route, self.unknown, 2), gain)
+        with patch("portal.vmos_panels.seen", side_effect=[True, False]):
+            self.assertIsNone(session.live_tap(gain, self.unknown))
+        with patch("portal.vmos_panels.seen", return_value=True):
+            self.assertEqual(session.live_tap(gain, self.unknown), gain)
+        session.acknowledge(gain)
+        session.discard_frames()
+        self.assertFalse(session.predictions)
+        self.assertTrue(session.neutral_return)
+        self.assertFalse(session.win_confirmed)
+        self.assertFalse(route.memory.changes)

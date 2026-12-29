@@ -22,8 +22,8 @@ def tool(name, *points):
     return RecoveryDecision(name, None, None, None, points=points)
 
 
-def gain_tap(x=500, y=600):
-    return RecoveryDecision("tap", None, None, None, points=(x, y), gain_box=(100, 160, 300, 220))
+def win_tap(x=500, y=600):
+    return RecoveryDecision("tap", None, None, None, points=(x, y), win_box=(100, 160, 300, 220))
 
 
 class OfflineStream:
@@ -182,7 +182,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
     async def test_auto_play_credits_entry_and_results_separately_at_victory(self):
         self.enterContext(patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"))
         finish_round = Event()
-        actions = iter([tool("tap", 500, 300), tool("finish"), gain_tap(), tool("victory")])
+        actions = iter([tool("tap", 500, 300), tool("finish"), win_tap(), tool("victory")])
         def recover(*args, **kwargs):
             self.memory.learn.assert_not_called()
             if kwargs["phase"] == "results":
@@ -312,7 +312,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(await self.interrupted_result(tool("tap", 200, 300), "pending"), ["results", "results"])
 
     async def test_rejected_return_does_not_credit_victory_or_allow_another_tap(self):
-        answers = [tool("finish"), gain_tap(), tool("victory"), gain_tap()]
+        answers = [tool("finish"), win_tap(), tool("victory"), win_tap()]
         with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="reject_changed"),
               patch("drapo.vision_agent.recover", side_effect=answers) as model,
               self.assertRaisesRegex(NavigationIncomplete, "覆核")):
@@ -322,7 +322,25 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def test_two_rounds_without_clear_banner_or_card_confirmation(self):
+    async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
+        reader = Mock(detail={})
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        reader.read.side_effect = lambda _: hand if self.phone.act.call_count == 1 else None
+        reader.played.return_value = False
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
+                               target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
+        answers = [tool("tap", 500, 300), tap, tool("finish")]
+        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"),
+              patch("portal.settlement.neutral_tap_matches", return_value=True),
+              patch("drapo.vision_agent.recover", side_effect=answers)):
+            self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8, act=self.advance), 1)
+        self.assertEqual(self.phone.act.call_count, 3)
+        self.assertEqual([e["results"] for e in self.events if e.get("outcome_unknown")], [1])
+        self.assertFalse(any({"victory", "defeat", "loss_returned"} & e.keys() for e in self.events))
+        self.memory.learn.assert_called_once()
+        self.assertEqual(self.memory.learn.call_args.args[3], "battle")
+
+    async def test_two_rounds_with_clear_banner_without_card_confirmation(self):
         self.enterContext(patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"))
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
@@ -333,18 +351,18 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         reader.read.side_effect = read
         reader.played.return_value = False
         self.route.outcome = Mock(side_effect=AssertionError("local clear check"))
-        answers = [tool("tap", 500, 300), gain_tap(300, 300), tool("victory")] * 2
+        answers = [tool("tap", 500, 300), win_tap(300, 300), tool("victory")] * 2
         with patch("drapo.vision_agent.recover", side_effect=answers) as model:
             self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8, idle=1, act=self.advance), 2)
         self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results", "results"] * 2)
         self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe", "tap"] * 2)
         self.assertEqual([e["results"] for e in self.events if "returned" in e], [1, 2])
 
-    async def test_hand_after_confirmed_gain_blocks_victory(self):
+    async def test_hand_after_confirmed_win_tap_blocks_victory(self):
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
         reader.read.side_effect = lambda _: hand if self.phone.act.called else None
-        with (patch("drapo.vision_agent.recover", side_effect=[tool("finish"), gain_tap()]),
+        with (patch("drapo.vision_agent.recover", side_effect=[tool("finish"), win_tap()]),
               self.assertRaisesRegex(NavigationIncomplete, "手牌")):
             await self.run_stream(reader=reader, act=self.advance)
         self.phone.act.assert_called_once()
@@ -404,7 +422,7 @@ class BattleObservationTests(OfflineStream, SimpleTestCase):
             return await original(*args)
 
         self.get = animate
-        with patch("drapo.vision_agent.recover", side_effect=[tool("finish"), gain_tap(), tool("victory")] * 3) as model:
+        with patch("drapo.vision_agent.recover", side_effect=[tool("finish"), win_tap(), tool("victory")] * 3) as model:
             self.assertEqual(await self.run_stream(runs=3, act=self.advance), 3)
         self.assertEqual(model.call_count, 9)
         for n in ("1", "2", "3"):

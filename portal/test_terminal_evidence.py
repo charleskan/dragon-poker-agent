@@ -17,7 +17,7 @@ class TerminalEvidence(TestCase):
         intermediate[120:760] = 0
         route = self.route()
         session = route.menu_session
-        first = replace(self.tap, win_box=(), gain_box=(200, 150, 400, 280))
+        first = replace(self.tap, win_box=(200, 150, 400, 280))
         with patch.object(route.memory, "recommend", return_value=None), patch(
                 "drapo.vision_agent.recover", side_effect=[first, self.tap, RecoveryDecision("victory", None, None, None)]):
             session.acknowledge(self.read(route, intermediate, 1))
@@ -70,7 +70,7 @@ class TerminalEvidence(TestCase):
             changed[620:660, 140:195] = 0
             self.assertEqual(self.read(route, changed, 4).choice, "victory")
 
-    def test_model_gain_needs_matching_button_proof_and_return_for_local_victory(self):
+    def test_model_win_needs_matching_button_proof_and_return_for_local_victory(self):
         moved = self.reward.copy()
         moved[900:1020, 216:324] = moved[780:900, 216:324]
         moved[780:900] = 0
@@ -86,7 +86,7 @@ class TerminalEvidence(TestCase):
                 (moved, (510, 800), self.unknown, "stop")):
             with self.subTest(point=point, expected=expected):
                 route = self.route()
-                tap = replace(self.tap, points=point, win_box=(), target_box=(), gain_box=(120, 170, 270, 250))
+                tap = replace(self.tap, points=point, target_box=(), win_box=(120, 170, 270, 250))
                 with patch.object(route.memory, "recommend", return_value=None), patch(
                         "drapo.vision_agent.recover", side_effect=[tap, RecoveryDecision("stop", None, None, None)]) as model:
                     route.menu_session.acknowledge(self.read(route, start, 1))

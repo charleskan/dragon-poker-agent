@@ -50,3 +50,13 @@ class DiagnosticImageTests(TestCase):
     def test_missing_local_reader_does_not_suppress_an_unrelated_error(self):
         self.read.side_effect = Unrecognized("unavailable")
         self.assertFalse(sensitive(self.image))
+        self.assertTrue(sensitive(self.image, caption=True))
+
+    def test_caption_requires_battle_context_and_no_private_input(self):
+        for text in ("", "メニュー", "CPU チャット", "CPU 別の端末", "CPU パスキー", "CPU name@example.com"):
+            self.read.return_value = [dict(text=text)]
+            self.assertTrue(sensitive(self.image, caption=True))
+        self.read.return_value = [dict(text="CPU")]
+        self.assertFalse(sensitive(self.image, caption=True))
+        self.image[444:478, 110:400] = 255
+        self.assertTrue(sensitive(self.image, caption=True))

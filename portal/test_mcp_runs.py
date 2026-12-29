@@ -353,6 +353,42 @@ class TestRunTransport(TransactionTestCase):
                 self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=expired.pk)
             replay.assert_called_once()
 
+    def test_unknown_outcome_visible_without_counting_a_win(self):
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="success",
+                                 detail=dict(id="grass", outcome_unknown=True, count=2, done=2, victories=1,
+                                             usage={"1": dict(calls=1, unpriced=0, micro_usd=3000),
+                                                    "2": dict(calls=1, unpriced=0, micro_usd=7000)}))
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        log = self.call("get_job_log", job_id=str(job.pk))
+        self.assertEqual((log["outcome_unknown"], log["done"], log["victories"]), (True, 2, 1))
+        recent, = self.call("get_test_diagnostics")["recent"]
+        self.assertIsNone(recent["usd_per_win"])
+        group = self.call("get_test_diagnostics", evidence="grant")["evidence"]["ordinary"]
+        self.assertEqual((group["jobs"], group["successful_jobs"], group["unknown_jobs"]), (1, 0, 1))
+        self.assertEqual((group["victories"], group["missing_wins"], group["known_micro_usd"]), (1, 1, 10000))
+        self.assertIsNone(group["usd_per_win"])
+
+    def test_caption_is_isolated_from_normal_history_and_replay(self):
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass"})
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        row = job.screen_incidents.create(phase="caption", screenshot=b"\xff\xd8\xffTEST\xff\xd9", decisions=[{"gap": True}])
+        args = dict(job_id=str(job.pk))
+        ref = dict(args, incident_id=row.pk)
+        self.assertNotIn("caption_id", self.call("get_job_log", inspect_frames=True, **args))
+        self.call("get_job_screenshot", error=True, **ref)
+        job.active = False
+        job.save()
+        self.assertNotIn("caption_id", self.call("get_job_log", **args))
+        data = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertEqual((data["caption_id"], data["caption_gap"], data["incidents"]), (row.pk, True, []))
+        self.assertEqual(self.rpc(name="get_job_screenshot", **ref).json()["result"]["content"][0]["type"], "image")
+        self.call("replay_test_frame", inspect_outcome=True, error=True, **ref)
+        row.created = job.created - timedelta(seconds=1)
+        row.save()
+        self.call("get_job_screenshot", error=True, **ref)
+
     def test_outcome_replay_is_scoped_opt_in_and_never_returns_text(self):
         import cv2 as cv
         import numpy as np
@@ -388,6 +424,8 @@ class TestRunTransport(TransactionTestCase):
                 self.assertGreaterEqual(reward.pop("elapsed_ms"), 0)
                 self.assertEqual(reward, dict(panel=False, complete=False))
                 self.assertEqual(data["outcome"].pop("button_current_only"), "unavailable")
+                self.assertIs(data["outcome"].pop("results_seen"), False)
+                self.assertEqual(data["outcome"].pop("caption_direction"), "none")
                 self.assertEqual(data, dict(outcome=dict(gray=gray, contrast=contrast, angled_gray=angled_gray,
                                                         angled_contrast=angled_contrast, verdict=verdict)))
             result.created = job.created - timedelta(seconds=1)
@@ -430,6 +468,28 @@ class TestRunTransport(TransactionTestCase):
             self.assertEqual(_current_button(self.t, image), "next_menu")
             match.return_value = None, "ambiguous"
             self.assertEqual(_current_button(self.t, image), "ambiguous")
+
+    def test_replay_scores_one_caption_and_checks_the_full_result_panel(self):
+        import cv2 as cv
+        import numpy as np
+        from .replay_frame import replay_outcome
+
+        raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        flat, angled = np.zeros((50, 444), np.uint8), np.zeros((88, 472), np.uint8)
+        with (patch("portal.vmos_panels.caption_candidate") as candidates,
+              patch("portal.vmos_panels.same", side_effect=[True, True, True, False, True, True, True, True, True]),
+              patch("portal.vmos_panels._reward_deltas", return_value=None),
+              patch("portal.replay_frame._current_button", return_value="next_menu"),
+              patch("drapo.linux_ocr.single_line") as read):
+            read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 2
+            for score, direction, verdict, seen in ((.8, "angled", "defeat", False), (.7, "flat", "unknown", True)):
+                candidates.return_value = [(.7, flat), (score, angled)]
+                row = replay_outcome(raw, self.t)
+                self.assertTrue(row["rewards"]["panel"])
+                self.assertIs(row["results_seen"], seen)
+                self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
+                                 (direction, score, verdict))
+            self.assertEqual(read.call_count, 8)
 
     def test_reward_replay_requires_all_fields_and_never_reports_totals(self):
         import numpy as np

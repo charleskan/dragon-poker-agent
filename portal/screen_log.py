@@ -186,6 +186,8 @@ class ScreenLog:
         self._clear_next = None
         self._clear_gap = False
         self._clear_hit = False
+        self._caption = None
+        self._caption_open = False
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -248,8 +250,15 @@ class ScreenLog:
     def observe_clear(self, at, image=None, *, played=False):
         if self.trace_selection is not True or self.round != "1":
             return
+        if image is None and at is not None and not played:
+            self._caption = None
+            self._caption_open = False
+            return
         row = self.usage.setdefault(self.round, {})
         if played or at is None:
+            self._caption = None
+            if played:
+                self._caption_open = True
             if self._clear_hit:
                 key = "clear_before_play" if played else "clear_before_gap"
                 row[key] = row.get(key, 0) + 1
@@ -270,6 +279,11 @@ class ScreenLog:
         except Exception:
             row["clear_errors"] = row.get("clear_errors", 0) + 1
             return
+        if self._caption_open:
+            from .vmos_panels import caption_candidate
+            for score, band in caption_candidate(image):
+                if self._caption is None or score > self._caption[0]:
+                    self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
         if self._clear_gap:
             row["clear_gap_samples"] = row.get("clear_gap_samples", 0) + 1
             row["clear_gap_hits"] = row.get("clear_gap_hits", 0) + int(hit)
@@ -286,6 +300,7 @@ class ScreenLog:
         if image is not None:
             self.failed = False
         else:
+            self._caption = None
             self._recent.clear()
         if phase:
             self.phase = phase
@@ -320,6 +335,7 @@ class ScreenLog:
 
     def flush_selections(self):
         pending, self._pending_selections = self._pending_selections, ()
+        caption, self._caption = self._caption, None
         if self.round != "1" or self.trace_selection is not True:
             return
         for rows, image, captured in pending:
@@ -332,6 +348,20 @@ class ScreenLog:
                     data = None
                 ScreenIncident.objects.create(job_id=self.job_id, phase="selection", created=captured,
                                               screenshot=data, decisions=rows)
+        if caption and not self.failed:
+            from .diagnostic_image import sensitive
+            _, image, band, captured, gap = caption
+            if sensitive(image, caption=True):
+                return
+            data = _jpeg(band)
+            with transaction.atomic():
+                if not data or not self._authorized() or not Job.objects.filter(
+                        pk=self.job_id, action="run", options__testRun=True, stop="").exists():
+                    return
+                rows = ScreenIncident.objects.filter(job_id=self.job_id)
+                if rows.filter(phase="caption").exists() or rows.filter(screenshot__isnull=False).count() >= MAX_IMAGES - 1:
+                    return
+                rows.create(job_id=self.job_id, phase="caption", created=captured, screenshot=data, decisions=[{"gap": gap}])
 
     def unknown(self, phase, image=None, *, final=False):
         normalized = normalize_phase(phase)

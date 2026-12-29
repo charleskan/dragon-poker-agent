@@ -421,7 +421,7 @@ def check(call, job_id, stage_id):
     status = call("get_test_diagnostics")
     require(status.get("blockers") == [] and status.get("recent"), "not_available")
     job = status["recent"][0]
-    require(job["job_id"] == job_id and job["id"] == stage_id and job["active"] is False
+    require(job["job_id"] == job_id and job["id"] == stage_id and job["active"] is False and not job.get("outcome_unknown")
             and job["phase"] == "off" and job["result"] == "incomplete" and job["victories"] == 0, "job_changed")
 
 
@@ -465,6 +465,10 @@ def handoff(phone, call, stage, result, state, path):
 
 
 def is_loss_menu(job):
+    return not job.get("outcome_unknown") and is_return_menu(job)
+
+
+def is_return_menu(job):
     if (job.get("action") != "run" or job.get("active") is not False or job.get("phase") != "off"
             or job.get("result") != "success" or job.get("moreIncidents") is not False
             or any(type(job.get(k)) is not int or job[k] != n for k, n in (("count", 1), ("done", 1), ("victories", 0)))):
@@ -487,7 +491,7 @@ def is_loss_menu(job):
 def menu_frame(call, job, *, resumed=False):
     last = job["incidents"][0]
     victory = last["phase"] == "results" and job.get("victories") == 1 and job.get("result") == "success"
-    require((last["phase"] == "menu" or victory or resumed and is_loss_menu(job)) and last["has_image"], "no_menu_reference")
+    require((last["phase"] == "menu" or victory or resumed and is_return_menu(job)) and last["has_image"], "no_menu_reference")
     ref = call("get_job_screenshot", job_id=job["job_id"], incident_id=last["incident_id"])
     return decode(ref["jpeg"])
 
@@ -532,7 +536,7 @@ def _live_after(call, directory, state, original, run, before, menu):
 def outcome(call, result, state, path):
     run = call("get_job_log", job_id=state["job_id"])
     require(run.get("job_id") == state["job_id"], "resume_unconfirmed")
-    result.update({k: run[k] for k in ("active", "result", "victories", "id") if k in run})
+    result.update({k: run[k] for k in ("active", "result", "victories", "outcome_unknown", "id") if k in run})
     if run["active"]:
         return dict(result, status="battle_attached")
     if "cost" not in state:
@@ -637,7 +641,8 @@ def recover(call, directory, job_id, nonce, use_stone):
                 return attach(call, result, state, path)
         job = call("get_job_log", job_id=job_id)
         require(job.get("action") == "run" and job.get("count") == 1 and job.get("incidents"), "not_single_run")
-        require(job.get("sent") == 0 and job.get("done") == 0 and job.get("usage_total", {}).get("battle_ms") == 0
+        require(not job.get("outcome_unknown") and job.get("sent") == 0 and job.get("done") == 0
+                and job.get("usage_total", {}).get("battle_ms") == 0
                 and all(row.get("phase") not in ("battle", "results") for row in job["incidents"]),
                 "battle_already_started")
         check(call, job_id, job["id"])

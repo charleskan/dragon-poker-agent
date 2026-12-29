@@ -27,7 +27,7 @@ def _positive(value, maximum=2**63 - 1):
 
 
 def _visible():
-    return ScreenIncident.objects.exclude(job__tenant__handover__has_key="removed").exclude(phase="selection")
+    return ScreenIncident.objects.exclude(job__tenant__handover__has_key="removed").exclude(phase__in=("selection", "caption"))
 
 
 def _has_image():

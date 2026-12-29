@@ -138,6 +138,7 @@ def job_info(job, admin):
         "seconds",
         "power",
         "victories",
+        "outcome_unknown",
         "legacy",
         "hand",
         "field",
@@ -600,6 +601,8 @@ class Runner(Panel):
                 note += warning
                 return "success", note
             self.profile = snapshot.merge(self.profile)
+            if self.current.get("outcome_unknown"):
+                return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
                     return "stopped", "已依要求停止"
@@ -667,7 +670,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
             if (current.options.get("testRun") and getattr(runner, "pool_drain", False)
                     and data["result"] == "success" and data["done"] < data["count"]):
                 data.update(result="incomplete", message="原機租期將結束，已停止測試，沒有另租手機。")
-            if data["result"] == "success" and job.action == "run" and data["done"] == data["count"]:
+            if (data["result"] == "success" and job.action == "run" and data["done"] == data["count"]
+                    and not data.get("outcome_unknown")):
                 data["message"] = f'已完成 {data["done"]} 輪'
             if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
                 t.profile = profile

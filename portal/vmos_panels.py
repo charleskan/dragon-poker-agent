@@ -99,6 +99,46 @@ def download_point(im):
     return x + w // 2 + dx, y + (h + 1) // 2 + dy
 
 
+def caption_bands(frame):
+    for x, y, width, height, angle, slant in ((270, 448, 444, 50, 0, .16), (264, 524, 472, 88, -17, .48)):
+        matrix = cv.getRotationMatrix2D((x, y), angle, 1.)
+        matrix[:, 2] -= (x, y)
+        matrix[0] += slant * matrix[1]
+        matrix[:, 2] += (width // 2, height // 2)
+        yield cv.warpAffine(frame, matrix, (width, height), flags=cv.INTER_CUBIC)
+
+
+def caption_candidate(image):
+    for band in caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY)):
+        light = band > 176
+        dark = band < 92
+        columns = (light.mean(axis=0) > .13) & (dark.mean(axis=0) > .16)
+        coverage = columns.mean()
+        if coverage < .48 or dark.mean() < .30 or not .12 < light.mean() < .60:
+            continue
+        if min(part.mean() for part in np.split(columns, 4)) < .18:
+            continue
+        yield coverage + light.mean() - light[[0, -1]].mean(), band
+
+
+def caption_views(band):
+    from drapo.linux_ocr import single_line
+    from drapo.registration import clean
+
+    def read(view):
+        line = single_line(view)
+        if not line or not .5 <= line[1] <= 1:
+            return "unknown"
+        text = clean(line[0]).upper().rstrip("!")
+        if text in ("DUNGEONCLEAR", "QUESTCLEAR"):
+            return "clear"
+        return "defeat" if text == "GAMEOVER" else "unknown"
+
+    gray = cv.bitwise_not(band)
+    contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)[1]
+    return read(gray), read(contrast)
+
+
 def seen(im, name):
     if im.shape != (1200, 540, 3):
         return False
