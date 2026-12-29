@@ -601,7 +601,7 @@ class Runner(Panel):
                 note += warning
                 return "success", note
             self.profile = snapshot.merge(self.profile)
-            if self.current.get("outcome_unknown"):
+            if self.current is not None and self.current.get("outcome_unknown"):
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():

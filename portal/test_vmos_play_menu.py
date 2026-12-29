@@ -325,7 +325,11 @@ class PlayMenus(OfflineStream, SimpleTestCase):
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
-        reader.read.side_effect = lambda _: hand if self.phone.act.call_count == 1 else None
+        def read(_):
+            playing = self.phone.act.call_count == 1
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+        reader.read.side_effect = read
         reader.played.return_value = False
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
