@@ -660,7 +660,8 @@ def tools(*, test=False):
 
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
         def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1),
-                   compare_stage_id: str | None = None, reference_incident_id: int | None = None):
+                   compare_stage_id: str | None = None, reference_incident_id: int | None = None,
+                   inspect_outcome: bool = False):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns."""
             close_old_connections()
             try:
@@ -671,6 +672,18 @@ def tools(*, test=False):
                 if not job:
                     raise HTTPException(404, "Unknown test job")
                 from .replay_frame import replay_frame
+                if inspect_outcome:
+                    from .replay_frame import replay_outcome
+                    if compare_stage_id is not None or reference_incident_id is not None:
+                        raise HTTPException(400, "Conflicting replay options")
+                    if job.action != "run" or job.active:
+                        raise HTTPException(404, "No closed run")
+                    frames = _incidents(scoped).filter(phase__in=("results", "loss_return"),
+                                                        created__range=(job.created, job.updated))
+                    outcome = replay_outcome(_retained_jpeg(frames, incident_id), job.tenant)
+                    if outcome is None:
+                        raise HTTPException(404, "Invalid retained frame")
+                    return dict(outcome=outcome)
                 if reference_incident_id is not None and compare_stage_id is None:
                     raise HTTPException(400, "Missing comparison stage")
                 if compare_stage_id is not None:
@@ -850,7 +863,7 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames", "evidence", "compare_stage_id", "reference_incident_id"} - arguments.keys())
+        expected.difference_update({"rounds", "inspect_frames", "inspect_outcome", "evidence", "compare_stage_id", "reference_incident_id"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -864,7 +877,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key == "inspect_frames":
+            elif key in ("inspect_frames", "inspect_outcome"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

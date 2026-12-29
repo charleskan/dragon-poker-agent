@@ -1,4 +1,5 @@
 from collections import Counter
+from time import monotonic
 
 import cv2 as cv
 import numpy as np
@@ -14,6 +15,97 @@ from .targets import bounds, common_taps, digest, match_target
 from .visual_memory import Memory, menu_vector, similar
 from .vmos_observer import same_menu
 from .vmos_route import V08Route
+
+
+def _current_button(tenant, image):
+    from types import SimpleNamespace
+    from .game_memory import game_version
+    from .vmos_route import V08Identity
+
+    version = game_version(tenant)
+    if (tenant.provider != "vmos" or not tenant.enabled or tenant.removing or not version
+            or not tenant.signature or not V08Identity(tenant.signature).owns(image)):
+        return "unavailable"
+    context = SimpleNamespace(version=version, signature=tenant.signature, quest=None, game=True)
+    scopes = Memory._scopes(context, V08Route.results_key)
+    rows = VisualTransition.active(tenant, version=version).filter(
+        scope__in=scopes, action="tap", consecutive_failures=0, knowledge__isnull=False)
+    gray = cv.cvtColor(menu_image(image), cv.COLOR_BGR2GRAY)
+    matches = []
+    for row in rows.select_related("knowledge"):
+        edge = row.knowledge
+        if not edge.template:
+            continue
+        info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
+                    target=edge.target, offset=edge.offset, bound=edge.bound)
+        point, reason = match_target(gray, info)
+        if reason == "ambiguous":
+            return "ambiguous"
+        if point:
+            matches.append((info, point, row.successor))
+    if not matches:
+        return "missing"
+    shared = common_taps([(info, point) for info, point, _ in matches])
+    if not shared:
+        return "ambiguous"
+    destinations = {dest for info, point, dest in matches if point in shared and info["target"] == "次へ"}
+    return "next_menu" if "menu" in destinations else "next" if destinations else "other"
+
+
+def replay_outcome(raw, tenant):
+    from drapo.linux_ocr import single_line
+    from drapo.registration import clean
+    from .vmos_panels import reward_evidence
+
+    start = monotonic()
+    try:
+        frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_GRAYSCALE)
+    except cv.error:
+        return None
+    if frame is None or frame.shape != (1200, 540):
+        return None
+
+    def read(view):
+        line = single_line(view)
+        if not line or not .5 <= line[1] <= 1:
+            return "unknown"
+        text = clean(line[0]).upper().rstrip("!")
+        if text in ("DUNGEONCLEAR", "QUESTCLEAR"):
+            return "clear"
+        return "defeat" if text == "GAMEOVER" else "unknown"
+
+    def views(x, y, width, height, angle, slant):
+        matrix = cv.getRotationMatrix2D((x, y), angle, 1.)
+        matrix[:, 2] -= (x, y)
+        matrix[0] += slant * matrix[1]
+        matrix[:, 2] += (width // 2, height // 2)
+        band = cv.warpAffine(frame, matrix, (width, height), flags=cv.INTER_CUBIC)
+        gray = cv.bitwise_not(band)
+        contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)[1]
+        return read(gray), read(contrast)
+
+    flat = views(270, 448, 444, 50, 0, .16)
+    angled = views(264, 524, 472, 88, -17, .48)
+    words = set(flat + angled) - {"unknown"}
+    verdict = "unknown"
+    if len(words) == 1 and any(a == b and a in words for a, b in (flat, angled)):
+        verdict = words.pop()
+    began = monotonic()
+    try:
+        color = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+    except cv.error:
+        return None
+    if color is None or color.shape != (1200, 540, 3):
+        return None
+    rewards = reward_evidence(color)
+    rewards["elapsed_ms"] = round(1000*(monotonic()-began))
+    try:
+        button = _current_button(tenant, color) if rewards["panel"] else "unavailable"
+    except Exception:
+        button = "unavailable"
+    return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],
+                verdict=verdict, rewards=rewards, button_current_only=button,
+                elapsed_ms=round(1000*(monotonic()-start)))
 
 
 def scan_sources(tenant):

@@ -27,14 +27,16 @@ class TestClosedRefill(TestCase):
             return (now - timedelta(minutes=minutes)).isoformat()
 
         job = dict(action="run", active=False, phase="off", count=1, id="level")
-        self.original = dict(job, job_id=self.source, result="incomplete", created=stamp(9), updated=stamp(8))
+        self.original = dict(job, job_id=self.source, result="incomplete", created=stamp(9), updated=stamp(8),
+                             incidents=[dict(phase="menu", has_image=True, incident_id=1)])
         self.run = dict(job, job_id=self.resume, result="success", done=1, victories=1, created=stamp(7),
-                        updated=stamp(1), incidents=[dict(created=stamp(2))])
+                        updated=stamp(1), moreIncidents=False,
+                        incidents=[dict(created=stamp(2), phase="results", has_image=True, incident_id=2)])
         self.scope = dict(sync_role=True, original_device_available=True, all_stages=True,
                           stages=[dict(id="level", stp=30)])
         self.status = dict(blockers=[], recent=[self.run, self.original])
         self.frame = np.random.default_rng(3).integers(0, 250, (1200, 540, 3), dtype=np.uint8)
-        self.enterContext(patch.object(stp, "menu_frame", return_value=self.frame))
+        self.enterContext(patch.object(stp, "decode", return_value=self.frame))
         self.enterContext(patch.object(stp, "read_stats", return_value={"stones": 20}))
         self.enterContext(patch.object(stp.time, "sleep"))
         self.balance = self.enterContext(patch.object(stp, "balance", side_effect=stp.Halt("stp_unclear")))
@@ -43,12 +45,59 @@ class TestClosedRefill(TestCase):
         self.phone.return_value.frame.return_value = self.frame
 
     def request(self, method, **params):
+        if method == "get_job_screenshot":
+            return {"jpeg": b"frame"}
         if method == "get_job_log":
             return {self.source: self.original, self.resume: self.run}[params["job_id"]]
         return {"get_test_scope": self.scope, "get_test_diagnostics": self.status}[method]
 
     def recover(self):
         return stp.recover(self.request, self.root, self.source, "retry", False)
+
+    def loss_menu(self):
+        self.run["victories"] = 0
+        last = self.run["incidents"][0]
+        last.update(phase="loss_return", decisions=[dict(model="local", action="finish", outcome="proposed",
+                                                         called=False, reason="memory_hit")])
+        return last
+
+    def test_loss_return_receipt_uses_only_completed_resume(self):
+        from scripts import dorapo_harness as harness
+
+        last = self.loss_menu()
+        with self.assertRaisesRegex(stp.Halt, "no_menu_reference"):
+            stp.menu_frame(self.request, self.run)
+        self.assertEqual(self.recover()["status"], "stp_unclear")
+        self.assertNotIn("after", json.loads(self.path.read_text()))
+        self.balance.side_effect = [self.after]
+        receipt = self.recover()
+        self.assertEqual((receipt["status"], receipt["after_source"], receipt["observed_at"]),
+                         ("recovered", "retained_menu", last["created"]))
+        self.assertEqual(self.recover()["after"], self.after)
+        with patch.object(harness, "token_path", self.root / "token"):
+            item, = harness.recent_refills(self.scope, self.status["recent"])
+        self.assertEqual(item["observed_at"], receipt["observed_at"])
+        self.phone.assert_not_called()
+
+    def test_loss_stamina_requires_latest_unambiguous_finish(self):
+        from scripts import dorapo_harness as harness
+
+        last = self.loss_menu()
+        last["decisions"][0].update(model="google/gemini-4-neon", called=True, reason="")
+        with patch.object(harness, "request", side_effect=self.request) as request, \
+                patch.object(stp, "observed_balance", return_value=self.after):
+            self.assertEqual(harness.observed_stamina(self.run, {})["incident_id"], last["incident_id"])
+            for changes in (dict(moreIncidents=True), dict(done=0), dict(victories=1), dict(active=True),
+                            dict(result="incomplete"), dict(updated=self.run["created"]),
+                            dict(incidents=[dict(last, phase="battle"), last]),
+                            dict(incidents=[dict(last, has_image=False), last]),
+                            dict(incidents=[dict(last, decisions=[dict(last["decisions"][0], action="tap")])]),
+                            dict(incidents=[dict(last, decisions=[])])):
+                job = dict(self.run, **changes)
+                self.assertEqual(harness.observed_stamina(job, {}), {})
+                with self.assertRaisesRegex(stp.Halt, "no_menu_reference"):
+                    stp.menu_frame(self.request, job, resumed=True)
+            request.assert_called_once()
 
     def test_live_read_only_then_idempotent(self):
         from scripts import dorapo_harness as harness

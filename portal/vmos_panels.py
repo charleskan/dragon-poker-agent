@@ -148,19 +148,37 @@ def _reward_digits(part, threshold):
     return int(raw) if re.fullmatch(rb"(0|[1-9][0-9]{0,10})", raw) else None
 
 
-def grass_rewards(im):
-    if not seen(im, "results"):
-        return False
+def _reward_deltas(im):
     fields = (im[557:584, 339:414, 0], im[557:584, 441:510, 1],
               im[589:616, 59:184, 0], im[589:616, 209:346, 1])
     totals = []
     for field in fields:
         low = _reward_digits(field, 160)
         if low is None or low != _reward_digits(field, 180):
-            return False
+            return None
         totals.append(low)
     xp, new_xp, gold, new_gold = totals
-    return new_xp - xp == 9 and new_gold - gold == 225
+    return new_xp - xp, new_gold - gold
+
+
+def grass_rewards(im):
+    return seen(im, "results") and _reward_deltas(im) == (9, 225)
+
+
+def reward_evidence(im):
+    boxes = BOXES["results"]
+    refs = patterns()["results"]
+    panel = len(refs) == len(boxes) and all(same(feature(crop(im, boxes[i])), refs[i]) for i in (0, 2))
+    result = dict(panel=panel, complete=False)
+    if not panel:
+        return result
+    deltas = _reward_deltas(im)
+    if deltas is not None:
+        xp, gold = deltas
+        kind = ("increased" if min(deltas) > 0 else "unchanged" if xp == gold == 0 else
+                "decreased" if max(deltas) < 0 else "mixed")
+        result.update(complete=True, xp_delta=xp, gold_delta=gold, change=kind)
+    return result
 
 
 def fraction(image):

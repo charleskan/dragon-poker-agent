@@ -353,6 +353,98 @@ class TestRunTransport(TransactionTestCase):
                 self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=expired.pk)
             replay.assert_called_once()
 
+    def test_outcome_replay_is_scoped_opt_in_and_never_returns_text(self):
+        import cv2 as cv
+        import numpy as np
+
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, detail={"id": "grass"})
+        image = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        result, loss, menu = [job.screen_incidents.create(phase=p, screenshot=image)
+                              for p in ("results", "loss_return", "event_run")]
+        job.save()
+        args = dict(job_id=str(job.pk), incident_id=result.pk)
+        with patch("drapo.linux_ocr.single_line") as read:
+            self.call("replay_test_frame", **args, inspect_outcome=True, error=True)
+            self.grant.job_ids = [str(job.pk)]
+            self.grant.save()
+            self.call("get_job_log", job_id=str(job.pk), inspect_frames=True)
+            self.call("replay_test_frame", **args)
+            for change in (dict(incident_id=menu.pk), dict(reference_incident_id=menu.pk),
+                           dict(compare_stage_id="scan-" + "a"*24)):
+                self.call("replay_test_frame", **(args | change), inspect_outcome=True, error=True)
+            read.assert_not_called()
+            win, lose = ("DUNGEON CLEAR!!", .9), ("GAME OVER", .9)
+            read.side_effect = [win, ("Quest Clear", .85), None, None,
+                                ("PRIVATE CLEAR", .99), None, lose, lose,
+                                win, win, lose, None, win, None, None, win]
+            for incident, gray, contrast, angled_gray, angled_contrast, verdict in (
+                    (result, "clear", "clear", "unknown", "unknown", "clear"),
+                    (loss, "unknown", "unknown", "defeat", "defeat", "defeat"),
+                    (loss, "clear", "clear", "defeat", "unknown", "unknown"),
+                    (result, "clear", "unknown", "unknown", "clear", "unknown")):
+                data = self.call("replay_test_frame", job_id=str(job.pk), incident_id=incident.pk, inspect_outcome=True)
+                self.assertGreaterEqual(data["outcome"].pop("elapsed_ms"), 0)
+                reward = data["outcome"].pop("rewards")
+                self.assertGreaterEqual(reward.pop("elapsed_ms"), 0)
+                self.assertEqual(reward, dict(panel=False, complete=False))
+                self.assertEqual(data["outcome"].pop("button_current_only"), "unavailable")
+                self.assertEqual(data, dict(outcome=dict(gray=gray, contrast=contrast, angled_gray=angled_gray,
+                                                        angled_contrast=angled_contrast, verdict=verdict)))
+            result.created = job.created - timedelta(seconds=1)
+            result.save()
+            self.call("replay_test_frame", **args, inspect_outcome=True, error=True)
+            job.active = True
+            job.save()
+            self.call("replay_test_frame", job_id=str(job.pk), incident_id=loss.pk, inspect_outcome=True, error=True)
+            self.assertEqual(read.call_count, 16)
+
+    def test_current_button_uses_only_own_active_templates_and_same_edge_for_next_menu(self):
+        import numpy as np
+        from .models import Knowledge
+        from .replay_frame import _current_button
+
+        self.t.provider = "vmos"
+        self.t.signature = b"tag"
+        self.t.handover["vmos"] = dict(installed_code=4)
+        image = np.zeros((1200, 540, 3), np.uint8)
+
+        def add(tenant, version, cue, label, dest):
+            row = tenant.transitions.create(game_version=version, scope="g:test", action="tap",
+                                            cue=cue, successor=dest, vector=b"")
+            Knowledge.objects.create(transition=row, target=label, template=b"template")
+
+        with patch("portal.vmos_route.V08Identity") as identity, patch(
+                "portal.visual_memory.Memory._scopes", return_value=("g:test", "private")), patch(
+                "portal.replay_frame.match_target", return_value=((250, 900), "")) as match:
+            identity.return_value.owns.return_value = False
+            self.assertEqual(_current_button(self.t, image), "unavailable")
+            identity.return_value.owns.return_value = True
+            add(self.other, "4", "a", "次へ", "menu")
+            add(self.t, "3", "b", "次へ", "menu")
+            self.assertEqual(_current_button(self.t, image), "missing")
+            match.assert_not_called()
+            add(self.t, "4", "c", "次へ", "#other")
+            add(self.t, "4", "d", "other", "menu")
+            self.assertEqual(_current_button(self.t, image), "next")
+            add(self.t, "4", "e", "次へ", "menu")
+            self.assertEqual(_current_button(self.t, image), "next_menu")
+            match.return_value = None, "ambiguous"
+            self.assertEqual(_current_button(self.t, image), "ambiguous")
+
+    def test_reward_replay_requires_all_fields_and_never_reports_totals(self):
+        import numpy as np
+        from .vmos_panels import reward_evidence
+
+        image = np.zeros((1200, 540, 3), np.uint8)
+        with patch("portal.vmos_panels.same", return_value=True), patch("portal.vmos_panels._reward_digits") as read:
+            for xp, gold, kind in ((7, 61, "increased"), (0, 0, "unchanged"), (0, 4, "mixed"), (-1, -2, "decreased")):
+                read.side_effect = [100, 100, 100+xp, 100+xp, 360, 360, 360+gold, 360+gold]
+                self.assertEqual(reward_evidence(image), dict(panel=True, complete=True, change=kind,
+                                                              xp_delta=xp, gold_delta=gold))
+            for final in (None, 370):
+                read.side_effect = [100, 100, 107, 107, 360, 360, 371, final]
+                self.assertEqual(reward_evidence(image), dict(panel=True, complete=False))
+
     def test_scope_exposes_only_authorized_stages_without_starting(self):
         self.grant.stage_ids = ["grass", "old-stage"]
         self.grant.save()

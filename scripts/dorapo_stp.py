@@ -464,10 +464,30 @@ def handoff(phone, call, stage, result, state, path):
     raise Halt("verify_departure")
 
 
-def menu_frame(call, job):
+def is_loss_menu(job):
+    if (job.get("action") != "run" or job.get("active") is not False or job.get("phase") != "off"
+            or job.get("result") != "success" or job.get("moreIncidents") is not False
+            or any(type(job.get(k)) is not int or job[k] != n for k, n in (("count", 1), ("done", 1), ("victories", 0)))):
+        return False
+    try:
+        last = job["incidents"][0]
+        if last["phase"] != "loss_return" or last["has_image"] is not True:
+            return False
+        finish, = last["decisions"]
+        start, at, end = (datetime.fromisoformat(t.replace("Z", "+00:00"))
+                          for t in (job["created"], last["created"], job["updated"]))
+        return (at.tzinfo is not None and start <= at <= end
+                and finish["action"] == "finish" and finish["outcome"] == "proposed"
+                and (finish["called"] is True and finish["model"] == "google/gemini-4-neon"
+                     or finish["called"] is False and finish["model"] == "local" and finish["reason"] == "memory_hit"))
+    except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def menu_frame(call, job, *, resumed=False):
     last = job["incidents"][0]
     victory = last["phase"] == "results" and job.get("victories") == 1 and job.get("result") == "success"
-    require((last["phase"] == "menu" or victory) and last["has_image"], "no_menu_reference")
+    require((last["phase"] == "menu" or victory or resumed and is_loss_menu(job)) and last["has_image"], "no_menu_reference")
     ref = call("get_job_screenshot", job_id=job["job_id"], incident_id=last["incident_id"])
     return decode(ref["jpeg"])
 
@@ -526,13 +546,13 @@ def outcome(call, result, state, path):
         require(original["job_id"] == result["source_job"] != run["job_id"] and original["active"] is False
                 and original["id"] == run["id"] == state["stage"] and original["count"] == run["count"] == 1,
                 "stage_changed")
-        before, menu = menu_frame(call, original), menu_frame(call, run)
+        before, menu = menu_frame(call, original), menu_frame(call, run, resumed=True)
         require(matches(before[43:80, 15:126], menu[43:80, 15:126], .96), "role_changed")
         try:
             after = balance(menu)
             source, observed = "retained_menu", run["incidents"][0]["created"]
         except (Halt, subprocess.TimeoutExpired) as exc:
-            if isinstance(exc, Halt) and str(exc) != "stp_unclear":
+            if run["incidents"][0]["phase"] == "loss_return" or isinstance(exc, Halt) and str(exc) != "stp_unclear":
                 raise
             after, observed = _live_after(call, path.parent, state, original, run, before, menu)
             source = "live_original"

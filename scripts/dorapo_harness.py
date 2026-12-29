@@ -110,7 +110,8 @@ def stp_tools():
 def observed_stamina(data, prior):
     try:
         last = data["incidents"][0]
-        if (data.get("active") is not False or not last["has_image"] or last["phase"] not in ("results", "menu", "events")
+        if (data.get("active") is not False or not last["has_image"]
+                or last["phase"] not in ("results", "menu", "events") and not stp_tools().is_loss_menu(data)
                 or last["created"] <= (prior.get("observed_at") or "")):
             return prior
         ref = request("get_job_screenshot", job_id=data["job_id"], incident_id=last["incident_id"])
@@ -599,8 +600,12 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
 
 @server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Filtering out newer examples cannot reconstruct overwritten memory.")
 def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None = None,
-                  reference_incident_id: StrictInt | None = None) -> dict:
+                  reference_incident_id: StrictInt | None = None, inspect_outcome: StrictBool = False) -> dict:
     options = {} if compare_stage_id is None else dict(compare_stage_id=compare_stage_id)
+    if inspect_outcome:
+        if compare_stage_id is not None or reference_incident_id is not None:
+            return {"error": "conflicting_replay_options"}
+        options["inspect_outcome"] = True
     if reference_incident_id is not None:
         if compare_stage_id is None:
             return {"error": "missing_comparison_stage"}
@@ -608,6 +613,26 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id, **options)
     if "error" in data:
         return fields(data, "error status")
+    if inspect_outcome:
+        row = data.get("outcome")
+        keys = "gray contrast angled_gray angled_contrast verdict"
+        if (not isinstance(row, dict) or type(row.get("elapsed_ms")) is not int or row["elapsed_ms"] < 0
+                or any(row.get(key) not in ("clear", "defeat", "unknown") for key in keys.split())):
+            return {"error": "outcome_unavailable"}
+        summary = fields(row, keys + " elapsed_ms")
+        if row.get("button_current_only") in ("unavailable", "missing", "ambiguous", "other", "next", "next_menu"):
+            summary["button_current_only"] = row["button_current_only"]
+        rewards = row.get("rewards")
+        if (isinstance(rewards, dict) and type(rewards.get("panel")) is bool
+                and type(rewards.get("elapsed_ms")) is int and rewards["elapsed_ms"] >= 0):
+            evidence = dict(panel=rewards["panel"], complete=False, elapsed_ms=rewards["elapsed_ms"])
+            if (evidence["panel"] and rewards.get("complete") is True
+                    and rewards.get("change") in ("increased", "unchanged", "decreased", "mixed")
+                    and all(type(rewards.get(k)) is int and abs(rewards[k]) < 10**11
+                            for k in ("xp_delta", "gold_delta"))):
+                evidence.update(fields(rewards, "complete change xp_delta gold_delta"))
+            summary["rewards"] = evidence
+        return {"outcome": summary}
     if compare_stage_id is not None:
         row = data.get("comparison")
         if not isinstance(row, dict):
