@@ -44,7 +44,7 @@ def _public_content(image):
     return safe
 
 
-def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, memory_miss=None):
+def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, memory_miss=None, target_gate=None):
     frames = tuple(history)
     if not frames or not all(_masked(f.image) for f in frames):
         if screen_log is not None:
@@ -84,6 +84,8 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
             diagnostics["win_box_supplied"] = bool(result.win_box)
     if memory_miss:
         diagnostics = dict(diagnostics or {}, memory_miss=memory_miss)
+        if phase == "event_run" and memory_miss == "target_missing" and target_gate:
+            diagnostics["target_gate"] = target_gate
     record_decision(screen_log, MODEL, result, outcome, reason, monotonic() - began, called, frames,
                     phase=phase, diagnostics=diagnostics)
     if phase == "login" and (reason == "blocked" or reason == "unavailable" and not called):

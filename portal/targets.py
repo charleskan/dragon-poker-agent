@@ -191,8 +191,6 @@ def _matches(gray, info, *, probe=None):
     threshold = .94
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
-        if probe is not None and not probe:
-            probe.update(peak=score, margin=score - threshold)
         if score < threshold:
             return
         adaptive = base[y, x] < threshold

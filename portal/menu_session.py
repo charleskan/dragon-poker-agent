@@ -158,6 +158,7 @@ class MenuSession:
         self.landmarks = {}
         self.replay = None
         self.lookup_miss = None
+        self.target_gate = None
         self.teach_row = ()
 
     reset = progress
@@ -323,6 +324,7 @@ class MenuSession:
         self.landmark = None
         self.landmarks = {}
         self.lookup_miss = (revisit or None) if phase == "event_run" else None
+        self.target_gate = None
         self.teach_row = ()
         self.learned = None
         self.replay = None
@@ -350,9 +352,10 @@ class MenuSession:
             elif not revisit or (revisit == "similar_page" and scroll_only):
                 previous = self.pending.edge if phase in ("event_run", "results") and self.pending else None
                 misses = []
+                gates = set() if phase == "event_run" else None
                 for scope in self.scopes:
                     step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
-                                            prepared=self.predictions.get(scope),
+                                            prepared=self.predictions.get(scope), target_gates=gates,
                                             opening=self.opening and "ambiguous" not in misses)
                     miss = memory.last_miss
                     if not step and phase == "event_run" and miss == "ambiguous":
@@ -374,6 +377,8 @@ class MenuSession:
                 elif misses and not step:
                     reasons = ("ambiguous", "target_missing", "visual_mismatch", "no_memory")
                     self.lookup_miss = next((r for r in reasons if r in misses), None)
+                    if self.lookup_miss == "target_missing" and gates:
+                        self.target_gate = next(iter(gates)) if len(gates) == 1 else "mixed"
             if phase == "events" and isinstance(step, tuple):
                 if (step[0], step[3]) in moves:
                     step = None
@@ -655,7 +660,8 @@ class MenuSession:
         if self.retry:
             goal += " The previous call was malformed. No input was sent."
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
-                       hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining, memory_miss=miss)
+                       hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining, memory_miss=miss,
+                       target_gate=self.target_gate)
 
     def ground(self, decision, image, *, seq, at, rows=None):
         self._remaining()

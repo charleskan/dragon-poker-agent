@@ -140,6 +140,7 @@ class StreamBoundary(OfflineStream, SimpleTestCase):
         self.memory.checkpoint.return_value = False
         actions = [tool("finish"), gain_tap(), tool("victory")]
         with (patch.object(guard, "is_set", stop.is_set),
+              patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"),
               patch("drapo.vision_agent.recover", side_effect=actions)):
             self.assertEqual(await self.run_stream(runs=2, stop=guard, act=self.advance), 1)
         self.assertTrue(stop.is_set())

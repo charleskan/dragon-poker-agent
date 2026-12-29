@@ -10,6 +10,7 @@ from django.test import TestCase
 from drapo.vision import Board
 from .game_memory import finish_memory
 from .models import Tenant
+from .settlement import RETURN_MENU
 from .test_vmos_play_menu import OfflineStream, tool
 from .visual_memory import Memory
 
@@ -46,7 +47,8 @@ class StreamReplay(OfflineStream, TestCase):
             return step
 
         reader.read.side_effect = read
-        with patch("drapo.vision_agent.recover", side_effect=decide):
+        with (patch("drapo.vision_agent.recover", side_effect=decide),
+              patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed")):
             self.assertEqual(asyncio.run(self.run_stream(reader=reader, limit=8, stop=runner.stop)), 1)
         finish_memory(runner, "success")
         actions = [call.args[0] for call in self.phone.act.call_args_list]
@@ -62,10 +64,15 @@ class StreamReplay(OfflineStream, TestCase):
         first, inputs = self.play_job(tenant)
         self.assertEqual(first, ["tap", "tap", "finish", "wait", "tap", "victory"])
         self.assertEqual(self.memory.counts.get("replayed", 0), 0)
-        self.assertEqual(tenant.transitions.filter(success_count=1).count(), 4)
+        private = self.memory._scopes(RETURN_MENU)[1]
+        first_rows = tenant.transitions.filter(success_count=1)
+        self.assertEqual(first_rows.exclude(scope=private).count(), 4)
+        self.assertEqual(first_rows.filter(scope=private, action="finish", successor="menu").count(), 1)
+        self.assertEqual(self.memory.counts["win_menu_learned"], 1)
 
         second, replay = self.play_job(tenant)
         self.assertEqual(second, ["finish", "wait"])
+        self.assertEqual(self.memory.counts["win_menu_replayed"], 1)
         self.assertEqual(replay, inputs)
         self.assertEqual(self.memory.counts["memory"], 3)
         self.assertEqual(self.memory.counts["replayed"], 3)

@@ -1,4 +1,8 @@
 from collections import Counter
+import json
+import re
+from subprocess import CalledProcessError, TimeoutExpired
+from time import monotonic
 
 import cv2 as cv
 import numpy as np
@@ -127,41 +131,101 @@ def _prior_views(previous, image, vector, edge, point):
                    ambiguous=reason == "ambiguous")
 
 
-def _prior_targets(memory, goal, vector, gray):
-    now = timezone.now()
-    context = set(memory._context(goal, vector, page=True)[2])
-    groups, best = {}, {}
-    for key in memory._route(goal, context, now):
-        edge = memory.edges[key]
-        if key in memory.borrowed or not memory._active_edge(goal, key, now):
+def _tier_sources(job, memory, history, tiers, gray, badges):
+    from .targets import binding
+
+    scopes = {memory._scopes(V08Route.shared_key, quest=q)[0]: q for q in tiers}
+    rows = VisualTransition.active(job.tenant, version=memory.version).filter(
+        scope__in=scopes, action="tap", consecutive_failures=0, expires_at=memory.quest.until,
+        knowledge__target="$difficulty", knowledge__example=digest(memory.quest.jp))
+    teachers = {}
+    jobs = history.filter(action="run", active=False, result="success", detail__count=1,
+                          detail__done=1, detail__id__in=[q.key for q in tiers]).order_by("created")
+    for stage, trace, end in jobs.values_list("detail__id", "detail__reuse_trace", "updated"):
+        for item in trace or ():
+            if isinstance(item, dict) and item.get("kind") == "model_verified" and item.get("action") == "tap":
+                teachers.setdefault((stage, item.get("key")), end)
+    for row in rows.select_related("knowledge").order_by("-verified")[:32]:
+        q = scopes[row.scope]
+        edge = row.knowledge
+        if edge.bound != binding("$difficulty", q) or not edge.template:
             continue
-        target = edge.get("target")
-        group = "$difficulty" if target == "$difficulty" else "named" if target and not target.startswith("$") else "other"
-        counts = groups.setdefault(group, Counter())
-        probe = {}
-        point, reason = match_target(gray, edge, probe=probe)
-        if point:
-            counts["located"] += 1
-        elif reason == "ambiguous":
-            counts["ambiguous"] += 1
-        else:
-            counts[probe.get("failed", "similarity")] += 1
-        if group not in best or probe["peak"] > best[group]["peak"]:
-            best[group] = probe
-    result = dict(restorable=bool(groups))
-    for group, counts in groups.items():
-        result[group] = dict(counts, candidates=sum(counts.values()), best_score=round(best[group]["peak"], 6),
-                             score_margin=round(best[group]["margin"], 6))
+        key = (row.scope, row.cue, row.action, row.successor)
+        token = digest(json.dumps([str(job.tenant_id), memory.version, key], separators=(",", ":")))[:32]
+        taught = teachers.get((q.key, token))
+        if not taught:
+            continue
+        point, reason = match_target(gray, dict(template=bytes(edge.template), offset=edge.offset,
+                                               variation=bytes(edge.variation or b""), target=edge.target))
+        y = badges[q.key]
+        aligned = bool(point and 244 < point[0] * .54 and y - 52 < point[1] * 1.2 < y + 36)
+        yield dict(stage=q.key, key=token, taught=taught, verified=row.verified,
+                   prior=taught < job.created and row.verified < job.created,
+                   located=bool(point), aligned=aligned, match=reason or "exact")
+
+
+def _tier_probe(job, memory, history, frame, gray):
+    from drapo.linux_ocr import read
+    from .cloud_vision import event_quests
+    from .scan_cache import tier_name
+    from .scan_stars import badge_rows
+    from .vmos_route import V08Identity
+
+    quest = memory.quest
+    data = job.tenant.activities
+    if not quest.vmos_event or not memory.version or not isinstance(data, dict) or data.get("build") != memory.version:
+        return dict(unknown="catalogue")
+    if not memory.signature or not V08Identity(memory.signature).owns(frame):
+        return dict(unknown="role")
+    tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
+                   key=lambda q: q.row)
+    names = [tier_name(q.difficulty).rpartition(" ") for q in tiers]
+    ranks = [rank for _, _, rank in names]
+    rows = badge_rows(frame)
+    if (quest.key not in {q.key for q in tiers} or not rows or len(set(ranks)) != len(tiers)
+            or [rank for _, rank in rows] != ranks):
+        return dict(unknown="badge_page", badges=len(rows), tiers=len(tiers))
+    badges = {q.key: y for q, (y, _) in zip(tiers, rows)}
+    result = dict(sources=list(_tier_sources(job, memory, history, tiers, gray, badges)), rows=[])
+
+    def labels(right):
+        crop = frame[185:1098, 252:right]
+        lines = read(cv.imencode(".png", crop)[1].tobytes())
+        return [(re.sub(r"[\W_]", "", r["text"]), 185 + r["y"] * len(crop) / 1200) for r in lines]
+
+    titles, costs = labels(540), labels(419)
+    for q, (base, _, badge) in zip(tiers, names):
+        y = badges[q.key]
+        name = re.sub(r"[\W_]", "", base)
+        title = bool(name and base.startswith(quest.jp) and sum(
+            text == name and 16 < y - top < 52 for text, top in titles) == 1)
+        prices = {int(m[1]) for text, top in titles + costs if 5 < top - y < 36
+                  and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text))}
+        result["rows"].append(dict(stage=q.key, badge=badge, title=title, cost=prices == {q.stp}))
+    if not all(r["title"] and r["cost"] for r in result["rows"]):
+        result["unknown"] = "ocr_incomplete"
+    elif not any(s["aligned"] for s in result["sources"]):
+        result["unknown"] = "source_unlocated" if result["sources"] else "no_teacher"
     return result
 
 
-def replay_frame(job, quest, raw, *, previous=()):
-    image = menu_image(normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)))
+def replay_frame(job, quest, raw, *, previous=(), history=None):
+    frame = normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR))
+    image = menu_image(frame)
     vector = menu_vector(image)
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
     goals = V08Route.goals(job.detail)
     memory = Memory(job.tenant, {}, quest, goals=goals)
     result = {}
+    if history is not None and job.action == "run":
+        began = monotonic()
+        try:
+            probe = _tier_probe(job, memory, history, frame, gray)
+        except TimeoutExpired:
+            probe = dict(unknown="ocr_timeout")
+        except (OSError, ValueError, CalledProcessError, cv.error):
+            probe = dict(unknown="unavailable")
+        result["tier_probe"] = dict(probe, elapsed_ms=round(1000 * (monotonic() - began)))
     scopes = ((V08Route.loadout_key(job.detail), "private"), (V08Route.shared_key, "shared"))
     for goal, name in scopes:
         step = memory.recommend(goal, vector, screen=image)
@@ -204,7 +268,6 @@ def replay_frame(job, quest, raw, *, previous=()):
         step = memory.recommend(goal, vector, screen=image)
         result[name]["prior_action"] = step[0] if step else None
         result[name]["prior_miss"] = memory.last_miss
-        result[name]["prior_targets"] = _prior_targets(memory, goal, vector, gray)
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
     transfer = _transfer(job, memory, gray, vector)
     transfer["prefix_events"] = len({edge["example"] for k, (_, edge, _) in memory.entries.items() if k[0] == "entry"})

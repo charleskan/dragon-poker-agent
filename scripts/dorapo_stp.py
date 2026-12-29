@@ -155,16 +155,26 @@ def choose(frame, base, stage, stages, state):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
     ranked = bool(re.fullmatch(r"(?:[金銀]★[1-9][0-9]*)+", stars))
+    sent = state["sent"]
+    retreat = sent in (["decline"], ["decline", "cancel"])
+    offset = 2 if sent[:2] == ["decline", "cancel"] else 1 if sent[:1] == ["decline"] else 0
+    route = sent[offset:]
 
-    def find(label, low, high):
-        hits = [r for r in rows if low < r["y"] < high and norm(r["text"]) == norm(label)]
+    def find(label, low, high, source=rows):
+        hits = [r for r in source if low < r["y"] < high and norm(r["text"]) == norm(label)]
         return hits[0] if len(hits) == 1 else None
+
+    def ordinary(source):
+        return (find("スタミナ不足", 490, 550, source) and find("スタミナがありません", 560, 601, source)
+                and find("スタミナを回復させますか", 598, 637, source))
+
+    if retreat:
+        require(ranked and prefix.startswith(stage["title"]) and ordinary(read(base)), "stage_changed")
 
     if find("スタミナ不足", 490, 550):
         if ranked:
             header = [norm(r["text"]) for r in read(frame[150:225, 88:445])]
-            require(state["sent"][:2] == ["tier", "intro"] and state.get("level") == stage["level"]
-                    and norm(stage["title"]) in header and state.get("subtitle") in header, "stage_changed")
+            require(norm(stage["title"]) in header, "stage_changed")
         else:
             header = cv.resize(frame[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
             require(any(norm(r["text"]) == norm(stage["level"]) for r in read(header)),
@@ -172,6 +182,13 @@ def choose(frame, base, stage, stages, state):
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
                 "unrecognized_shortage")
+        if ranked and not sent:
+            require(prefix.startswith(stage["title"]) and ordinary(rows) and ordinary(read(base))
+                    and matches(frame[125:1070], base[125:1070], .96), "unrecognized_shortage")
+            return "decline", no
+        if ranked:
+            require(route in (["tier", "intro"], ["tier", "intro", "shortage"])
+                    and state.get("level") == stage["level"] and state.get("subtitle") in header, "stage_changed")
         if find("ダンジョンを開始します", 600, 620) and find("よろしいですか", 620, 645):
             if find("1日全回復無料残り1回", 540, 575) and find("スタミナを全回復させて", 575, 600):
                 return "free", yes
@@ -181,19 +198,20 @@ def choose(frame, base, stage, stages, state):
                 state["tickets_before"] = tickets[0]
                 return "ticket", yes
             raise Halt("unrecognized_refill")
-        require(find("スタミナがありません", 560, 601) and find("スタミナを回復させますか", 598, 637),
-                "unrecognized_shortage")
+        require(ordinary(rows), "unrecognized_shortage")
         return "shortage", yes
     intro = find(stage["title"], 144, 184) if ranked else find(stage["level"], 125, 230)
     if ranked and intro:
         suffix = norm(prefix).removeprefix(norm(stage["title"]))
         subtitles = [norm(r["text"]) for r in rows if 192 < r["y"] < 218 and 117 < r["x"] < 292]
-        require(state["sent"] == ["tier"] and state.get("level") == stage["level"]
-                and prefix.startswith(stage["title"]) and suffix and len(subtitles) == 1 and subtitles[0]
+        require(prefix.startswith(stage["title"]) and suffix
                 and any(222 < r["y"] < 250 and norm(r["text"]).startswith(suffix) for r in rows), "stage_changed")
-        state["subtitle"] = subtitles[0]
+        if sent != ["decline"]:
+            require(route == ["tier"] and state.get("level") == stage["level"]
+                    and len(subtitles) == 1 and subtitles[0], "stage_changed")
+            state["subtitle"] = subtitles[0]
     if not intro:
-        require(matches(frame[266:1048, 266:526], base[266:1048, 266:526], .96), "unrecognized_view")
+        require(retreat or matches(frame[266:1048, 266:526], base[266:1048, 266:526], .96), "unrecognized_view")
         if ranked:
             hits = [r for v, r in tier_hits(frame, stages, rows) if v["id"] == stage["id"]
                     and v.get("stars") == stars and v.get("stp") == stage["stp"] and norm(r["text"]) == norm(prefix)]
@@ -206,8 +224,21 @@ def choose(frame, base, stage, stages, state):
                                 for r in rows), "unrecognized_view")
         return "tier", row
     ok = find("OK", 560, 770)
-    require(ok and ok["x"] > 300 and all(find(name, ok["y"] - 16, ok["y"] + 16)
-            for name in ("デッキ選択", "キャンセル")), "unrecognized_intro")
+    cancel = find("キャンセル", 560, 770)
+    require(ok and ok["x"] > 300 and cancel and abs(cancel["y"] - ok["y"]) < 16, "unrecognized_intro")
+    if not any(norm(r["text"]) == "デッキ選択" and 560 < r["y"] < 770 for r in rows):
+        zoom = read(cv.resize(frame[522:782, 24:519], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+        names = ["キャンセル", "デッキ選択", "OK"]
+        buttons = sorted((r for r in zoom if norm(r["text"]) in names), key=lambda r: r["x"])
+        require([r["text"] for r in buttons] == names and buttons[0]["x"] < buttons[1]["x"] < buttons[2]["x"]
+                and (max(r["y"] for r in buttons) - min(r["y"] for r in buttons)) * 260 / 1200 < 10
+                and all(abs(24 + r["x"] * 495 / 540 - original["x"]) < 8
+                        and abs(522 + r["y"] * 260 / 1200 - original["y"]) < 8
+                        for r, original in ((buttons[0], cancel), (buttons[2], ok))), "unrecognized_intro")
+    else:
+        require(find("デッキ選択", ok["y"] - 16, ok["y"] + 16), "unrecognized_intro")
+    if sent == ["decline"]:
+        return "cancel", cancel
     return "intro", ok
 
 
@@ -442,7 +473,8 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
     step, row = choose(frame, phone.base, stage, stages, state)
     result["view"] = step
-    allowed = {None: ("tier", "intro", "shortage"), "tier": ("intro", "shortage"),
+    allowed = {None: ("tier", "intro", "shortage", "decline"), "decline": ("cancel", "tier"), "cancel": ("tier",),
+               "tier": ("intro", "shortage"),
                "intro": ("shortage",), "shortage": ("free", "ticket")}
     require(step in allowed.get(previous, ()), "unexpected_transition")
     require(use_stone, "inspect_only")
@@ -506,7 +538,7 @@ def recover(call, directory, job_id, nonce, use_stone):
         phone = Phone(directory, job, base)
         require(state.setdefault("device", phone.device) == phone.device, "device_changed")
         result["sent"] = state["sent"]
-        for _ in range(6):
+        for _ in range(7):
             previous = settle(phone, state, path)
             if previous in ("shortage", "free", "ticket", "stone"):
                 require(use_stone, "inspect_only")

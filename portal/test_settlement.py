@@ -9,6 +9,7 @@ from drapo.quests import CATALOGUE
 from drapo.vision_agent import RecoveryDecision
 from .menu_session import NavigationIncomplete
 from .models import Tenant
+from .settlement import confirm_return_menu
 from .visual_memory import Memory
 from .vmos_route import V08Route
 
@@ -47,6 +48,37 @@ class SettlementReplay(TestCase):
             route.menu_session.observed("menu")
             route.menu_session.progress()
             self.assertIsNone(route.menu_session.pending)
+
+    def test_private_return_reuses_menu_without_reusing_outcome(self):
+        self.tenant.signature = b"role"
+        route = self.route()
+        gain = replace(self.tap, win_box=(), gain_box=self.tap.win_box)
+        frame = SimpleNamespace(image=self.menu, number=2, captured=2)
+        with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("victory", None, None, None)]):
+            route.menu_session.acknowledge(self.read(route, self.unknown, 1))
+            self.assertEqual(route.request(frame, True, 50)().choice, "victory")
+            confirm_return_menu(route.memory, route.menu_session)
+        self.assertEqual(route.memory.counts["win_menu_learned"], 1)
+        route.memory.flush()
+        for loss in (False, True):
+            route = self.route()
+            route.battle_seen, route.loss_return = not loss, loss
+            session = route.menu_session
+            with patch("drapo.vision_agent.recover", return_value=replace(gain, gain_box=(), target="次へ") if loss else gain):
+                session.acknowledge(self.read(route, self.unknown, 1))
+            with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
+                self.assertEqual(route.request(frame, not loss, 50)().choice, "finish" if loss else "victory")
+            self.assertEqual(session.replay[2:], ("finish", "menu"))
+            confirm_return_menu(route.memory, session)
+            self.assertEqual(route.memory.counts["loss_menu_replayed" if loss else "win_menu_replayed"], 1)
+        for actor, battle, retry in ((b"other", True, False), (b"role", False, False), (b"role", True, True)):
+            self.tenant.signature = actor
+            route = self.route()
+            route.battle_seen = battle
+            with patch("drapo.vision_agent.recover", side_effect=[gain, RecoveryDecision("stop", None, None, None)]):
+                route.menu_session.acknowledge(self.read(route, self.unknown, 1))
+                route.recheck_return = retry
+                self.assertEqual(self.read(route, self.menu, 2).choice, "stop")
 
     def test_same_button_and_return_do_not_prove_a_win(self):
         lost = self.reward.copy()

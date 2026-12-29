@@ -318,7 +318,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
-        from portal.settlement import confirm_loss_menu
+        from portal.settlement import confirm_return_menu
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -494,16 +494,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
-            if navigating and runs.returning and board:
-                raise NavigationIncomplete("戰敗返回期間出現手牌，沒有操作。")
+            win_return = (navigating and learning.menu_session.phase == 'results'
+                          and learning.menu_session.win_confirmed and learning.menu_session.pending is not None)
+            if navigating and (runs.returning or win_return) and board:
+                raise NavigationIncomplete("結算返回期間出現手牌，沒有操作。")
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
             menu_blocked = board is not None or marker >= .58
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
-            if (navigating and runs.returning and menu_step and menu_step.task.done()
-                    and menu_step.task.result().choice == 'finish' and not board and marker < .66):
+            if (navigating and (runs.returning or win_return) and menu_step and menu_step.task.done()
+                    and menu_step.task.result().choice == ('finish' if runs.returning else 'victory')
+                    and not board and marker < .66):
                 check_menu = menu_blocked = False
-            if check_menu and not board and marker < .66 and not runs.in_battle and entry_session is None:
+            if check_menu and not board and marker < .66 and (win_return or not runs.in_battle and entry_session is None):
                 if menu_step and menu_step.task.done() and menu_step.task.result().choice == "stop":
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
                 frames = learning.menu_session.frames
@@ -531,6 +534,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 session = learning.menu_session
                 if board:
                     discarded_hand = True
+                    learning.recheck_return = False
                     observer.end_hud(learning.memory, "hands", battle=runs.in_battle)
                     observer = ScreenObserver()
                     session.finish_wait('battle')
@@ -544,7 +548,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     runs.in_battle = True
                     learning.battle_seen = True
                     event(device=phone.name, page='depart', started=runs.started)
-                if runs.in_battle and session.phase and (board or not (session.waiting or session.battle_wait)):
+                if runs.in_battle and not win_return and session.phase and (board or not (session.waiting or session.battle_wait)):
                     session.progress()
             if discarded_result and discarded_request.done() and (discarded_hand or not menu_blocked and window.items):
                 step, owner, started = discarded_result
@@ -763,13 +767,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
-                if runs.returning and learning.recheck_return and proposal.choice != 'finish':
+                if win_return and menu_step.check_menu and proposal.choice == 'tap':
+                    raise NavigationIncomplete("結算返回期間出現戰鬥標記，沒有操作。")
+                returned = (runs.returning and proposal.choice == 'finish' or in_round and proposal.choice == 'victory')
+                if learning.recheck_return and not returned:
                     raise NavigationIncomplete("覆核仍未確認返回選單，沒有操作。")
-                if runs.returning and proposal.choice == 'finish':
-                    if (not learning.loss_return or not session.pending or session.pending.action != 'tap'
+                if returned:
+                    proven = learning.loss_return if runs.returning else session.phase == 'results' and session.win_confirmed
+                    if (not proven or not session.pending or session.pending.action != 'tap'
                             or not session.frames or not session.before
+                            or same_menu(session.before.image, session.frames[-1].image)
                             or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
-                        raise NavigationIncomplete("沒有確認戰敗結算已離開。")
+                        raise NavigationIncomplete("沒有確認結算已離開。")
                     check = observer.menu_check(window, frame.image, identity, battle_indicators,
                                                 session.frames[-1], returning=True)
                     nav_count("nav_menu_" + check)
@@ -777,14 +786,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         continue
                     if check != "confirmed":
                         if learning.recheck_return:
-                            raise NavigationIncomplete("未核實戰敗後返回的選單。")
+                            raise NavigationIncomplete("未核實結算後返回的選單。")
                         learning.recheck_return = True
                         session.discard_frames()
                         observer = ScreenObserver()
                         menu_step = None
                         continue
                     verify_menu_input()
-                    confirm_loss_menu(learning.memory, session)
+                    if runs.returning or (runs.in_battle and learning.battle_seen and entry_session is None
+                                          and runs.started == runs.finished + 1):
+                        confirm_return_menu(learning.memory, session)
+                    learning.recheck_return = False
                 decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")

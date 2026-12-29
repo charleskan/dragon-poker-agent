@@ -8,7 +8,7 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import LOSS_MENU, RETURN_GOAL, loss_menu_match, result_tap_matches, terminal_tap, verified_return
+from .settlement import RETURN_GOAL, RETURN_MENU, result_tap_matches, return_menu_match, terminal_tap, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -79,7 +79,7 @@ class V08Route(CloudRoute):
 
     @classmethod
     def goals(cls, groups):
-        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL, LOSS_MENU)
+        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL, RETURN_MENU)
 
     def checkpoint(self, stop):
         if self.screen_log is None:
@@ -125,22 +125,32 @@ class V08Route(CloudRoute):
             phase = "event_run"
             key = self.loadout_key(groups)
         session = self.menu_session
-        if self.loss_return and session.pending and self.screen_log is not None:
+        returning = self.loss_return or phase == "results" and self.battle_seen and session.win_confirmed
+        if returning and session.pending and self.screen_log is not None:
             self.screen_log.known()
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
                             memory=None if self.loss_return else self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
-            if self.loss_return and not self.recheck_return:
-                session.replay = loss_menu_match(self.memory, session)
-                if session.replay:
-                    session.learned = RecoveryDecision("finish", None, None, None)
-            elif phase == "results":
+            if phase == "results":
                 session.hint = ""
                 if session.win_confirmed:
                     session.goal += " Victory evidence already confirmed this round. Verify return to a usable menu."
+            if self.recheck_return:
+                if session.learned:
+                    session._handoff(frame.image)
+                session.learned = session.replay = None
+                return session.recovery()
+            if returning and (match := return_menu_match(self.memory, session)):
+                if session.learned:
+                    session._handoff(frame.image)
+                session.replay = match
+                session.learned = RecoveryDecision("finish" if self.loss_return else "victory", None, None, None)
+                return session.recovery()
+            if phase == "results":
                 if self.battle_seen and verified_return(session):
+                    session.replay = None
                     session.learned = RecoveryDecision("victory", None, None, None)
                     return session.recovery()
                 if self.battle_seen:

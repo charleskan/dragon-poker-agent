@@ -17,6 +17,7 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+RESULT_KEYS = "result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
@@ -448,7 +449,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     usage.update({k: v for k, v in fields(totals, " ".join("nav_miss_" + s for s in misses)).items() if v})
     if data.get("action") == "run":
         usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions "
-                           "result_replays loss_menu_learned loss_menu_replayed " + DEFER_KEYS))
+                            + RESULT_KEYS + DEFER_KEYS))
     if data.get("action") == "events":
         usage.update(fields(totals, "public_hits new_tiers cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
         usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
@@ -465,7 +466,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
                 cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
-            counts.update({k: v for k, v in fields(row, "result_replays loss_menu_learned loss_menu_replayed " + DEFER_KEYS).items() if v})
+            counts.update({k: v for k, v in fields(row, RESULT_KEYS + DEFER_KEYS).items() if v})
             missed = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
             if missed:
                 counts["nav_misses"] = missed
@@ -476,7 +477,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if inspect_frames:
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
         result["inspected_frames"] = len(rows)
-        calls, reasons, badges = {}, {}, {}
+        calls, reasons, badges, gates = {}, {}, {}, {}
         for row in reversed(rows):
             index = row["incident_id"]
             for decision in row.get("decisions", []):
@@ -487,6 +488,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                     calls.setdefault(action, []).append(index)
                 if miss in misses:
                     reasons.setdefault(miss, []).append(index)
+                gate = decision.get("target_gate")
+                if miss == "target_missing" and gate in ("similarity", "weighted", "strokes", "mixed"):
+                    gates.setdefault(gate, []).append(index)
             stars = row.get("star_rows")
             if (stars and isinstance(stars, list) and
                     all(isinstance(s, str) and re.fullmatch(r"(?:[金銀]★[0-9]+)+", s) for s in stars)):
@@ -495,6 +499,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["retained_calls"] = calls
         if reasons:
             result["retained_misses"] = reasons
+        if gates:
+            result["retained_target_gates"] = gates
         if badges:
             result["retained_star_rows"] = badges
         if data.get("action") == "run":
@@ -516,7 +522,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"]]
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
-    return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds"))
+    return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds",
+                            "retained_target_gates"))
 
 
 @server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
@@ -582,14 +589,6 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     result["retrospective_only"] = True
     for name in ("private", "shared"):
         row, summary = data.get(name, {}), result[name]
-        prior = row.get("prior_targets")
-        if isinstance(prior, dict) and type(prior.get("restorable")) is bool:
-            summary["prior_targets"] = dict(restorable=prior["restorable"])
-            keys = "candidates similarity weighted strokes ambiguous located best_score score_margin"
-            for group in ("$difficulty", "named", "other"):
-                if isinstance(prior.get(group), dict):
-                    summary["prior_targets"][group] = {k: v for k, v in fields(prior[group], keys).items()
-                                                       if type(v) in (int, float)}
         for key in ("point", "without_new_examples"):
             point = row.get(key)
             if isinstance(point, list) and len(point) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in point):
@@ -617,7 +616,17 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     if views:
         result["prior_views"] = [fields(row, "incident_id exact unchanged similar target_present same_point ambiguous")
                                  for row in views[:8]]
-    return bounded(result)
+    probe = data.get("tier_probe")
+    if isinstance(probe, dict):
+        summary = result["tier_probe"] = fields(probe, "elapsed_ms unknown badges tiers")
+        for group, limit, keys in (("rows", 6, "stage badge title cost"),
+                                   ("sources", 3, "stage key taught verified prior located aligned match")):
+            items = probe.get(group)
+            if isinstance(items, list):
+                summary[group] = [fields(item, keys) for item in items[:limit] if isinstance(item, dict)]
+                if len(summary[group]) < len(items):
+                    summary[group + "_truncated"] = True
+    return bounded(result, ("tier_probe", "prior_views"))
 
 
 if __name__ == "__main__":

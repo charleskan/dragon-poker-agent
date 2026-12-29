@@ -628,7 +628,8 @@ def tools(*, test=False):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns."""
             close_old_connections()
             try:
-                history = _grant_jobs(_grant(request))
+                grant = _grant(request)
+                history = _grant_jobs(grant)
                 scoped = history.filter(pk=job_id)
                 job = scoped.select_related("tenant").first()
                 if not job:
@@ -636,13 +637,14 @@ def tools(*, test=False):
                 losses = _incidents(scoped).filter(pk=incident_id, phase__in=("results", "loss_return"))
                 if job.action == "run" and (phase := losses.values_list("phase", flat=True).first()):
                     return _loss_comparison(history, job, _retained_jpeg(losses, incident_id), phase)
-                raw = _retained_jpeg(_incidents(scoped).filter(phase="event_run"), incident_id)
+                raw = _retained_jpeg(_incidents(scoped).filter(phase__in=("event_run", "selection")), incident_id)
                 quest = catalogue_for(job.tenant).get(job.detail.get("id"))
                 if not quest:
                     raise HTTPException(404, "Stage no longer available")
                 from .replay_frame import replay_frame
                 previous = _incidents(scoped).filter(_has_image(), phase="event_run", pk__lt=incident_id).order_by("-pk")
-                return replay_frame(job, quest, raw, previous=previous.values_list("pk", "screenshot")[:MAX_IMAGES])
+                return replay_frame(job, quest, raw, history=history if grant.all_stages else None,
+                                    previous=previous.values_list("pk", "screenshot")[:MAX_IMAGES])
             finally:
                 close_old_connections()
 

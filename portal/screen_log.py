@@ -27,7 +27,8 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
               "nav_discard_marker_done", "nav_discard_marker_pending",
               "nav_discard_reconnect_done", "nav_discard_reconnect_pending")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
-               "same_event_replays", "same_event_success", "loss_menu_learned", "loss_menu_replayed", *DEFER_KEYS)
+               "same_event_replays", "same_event_success", "loss_menu_learned", "loss_menu_replayed",
+               "win_menu_learned", "win_menu_replayed", *DEFER_KEYS)
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",
@@ -90,6 +91,8 @@ def sanitize_decision(record):
     if record.get("memory_miss") in ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "no_progress",
                                      "similar_page", "unchanged", "loop", "repeat_pending"):
         entry["memory_miss"] = record["memory_miss"]
+    if entry.get("memory_miss") == "target_missing" and record.get("target_gate") in ("similarity", "weighted", "strokes", "mixed"):
+        entry["target_gate"] = record["target_gate"]
     if record.get("template_source") in ("none", "model", "inferred"):
         entry["template_source"] = record["template_source"]
     for name in ("target_box_supplied", "win_box_supplied", "review_motion"):
@@ -318,7 +321,7 @@ class ScreenLog:
 
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
                  frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
-                 http_status=None, provider_code=None, provider_message=None, memory_miss=None,
+                 http_status=None, provider_code=None, provider_message=None, memory_miss=None, target_gate=None,
                  target_box_supplied=None, win_box_supplied=None, template_source=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
@@ -327,7 +330,7 @@ class ScreenLog:
                                        http_status=http_status, provider_code=provider_code, provider_message=provider_message,
                                        target_box_supplied=target_box_supplied, win_box_supplied=win_box_supplied,
                                        template_source=template_source,
-                                       memory_miss=memory_miss, timestamp=timezone.now().isoformat()))
+                                       memory_miss=memory_miss, target_gate=target_gate, timestamp=timezone.now().isoformat()))
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             settlement = phase in ("results", "loss_return")
             kind = "wait" if action == "wait" else "outcome" if settlement else "navigation"

@@ -495,9 +495,11 @@ class Memory:
                 matches.append((alt, pos))
         return len(matches) == 1 or point in common_taps(matches)
 
-    def _match_targets(self, goal, screen, groups, now, *, context=()):
+    def _match_targets(self, goal, screen, groups, now, *, context=(), target_gates=None):
         gray = None
         locations = {}
+        probes = {} if target_gates is not None and context else None
+        rejected = set()
         miss = ""
         scopes = self._scopes(goal)
         for candidates in groups:
@@ -510,8 +512,11 @@ class Memory:
                     gray = cv.cvtColor(screen, cv.COLOR_BGR2GRAY)
                 label = (edge["template"], tuple(edge["offset"]), edge.get("variation"), edge.get("target"))
                 if label not in locations:
-                    locations[label] = match_target(gray, edge)
+                    probe = probes.setdefault(label, {}) if probes is not None else None
+                    locations[label] = match_target(gray, edge, probe=probe)
                 point, reason = locations[label]
+                if probes is not None and reason == "target_missing" and key in context and key not in self.borrowed:
+                    rejected.add(probes[label].get("failed", "similarity"))
                 if point:
                     matches[key] = point, reason
                 elif miss != "ambiguous":
@@ -532,9 +537,12 @@ class Memory:
                 return None, "ambiguous"
             self.last_adaptive = best if reason == "adaptive" else None
             return (best[2], best[3], None, point, best), ""
+        if target_gates is not None and miss == "target_missing":
+            target_gates.update(rejected)
         return None, miss
 
-    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True):
+    def recommend(self, goal, image, landmarks=(), *, screen=None, previous=None, prepared=None, opening=True,
+                  target_gates=None):
         self.last_miss = ""
         self.last_adaptive = None
         if not self.version or not (self.confirmed or self.entries) or not hints_enabled():
@@ -576,7 +584,7 @@ class Memory:
                 groups = (route, context - route)
             else:
                 groups = (route, preferred - route, (k for k in self.edges if k not in preferred and k not in route))
-            step, miss = self._match_targets(goal, screen, groups, now, context=context)
+            step, miss = self._match_targets(goal, screen, groups, now, context=context, target_gates=target_gates)
             if step:
                 return step
             if miss == "ambiguous" or route and context:
