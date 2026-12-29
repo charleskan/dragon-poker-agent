@@ -66,8 +66,8 @@ class VisionAgentTests(TestCase):
             schema = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
             self.assertNotIn("response_format", body)
             self.assertEqual(body["tool_choice"], "required")
-            completion = "victory" if phase == "results" else "finish"
-            self.assertEqual(set(schema), {"screenshot", "wait", "stop", completion, "tap", "swipe", "back"})
+            outcomes = {"victory", "defeat"} if phase == "results" else {"finish"}
+            self.assertEqual(set(schema), {"screenshot", "wait", "stop", "tap", "swipe", "back"} | outcomes)
             self.assertEqual(schema["tap"]["required"], ["x", "y"])
             self.assertEqual(schema["swipe"]["required"], ["x1", "y1", "x2", "y2"])
             self.assertEqual(schema["back"]["required"], [])
@@ -92,6 +92,22 @@ class VisionAgentTests(TestCase):
             with self.subTest(phase=phase), self.assertRaises(VisionError) as caught:
                 self.recover(tool(action), phase=phase)
             self.assertEqual(caught.exception.reason, "tool_forbidden")
+
+    def test_defeat_and_return_tools(self):
+        self.assertEqual(self.recover(tool("defeat"), phase="results").choice, "defeat")
+        for phase in ("event_run", "loss_return"):
+            with self.assertRaises(VisionError) as caught:
+                self.recover(tool("defeat"), phase=phase)
+            self.assertEqual(caught.exception.reason, "tool_forbidden")
+        box = [350, 900, 650, 970]
+        decision = self.recover(tool("tap", x=500, y=925, target="次へ", target_box=box), phase="loss_return")
+        self.assertEqual(decision.target_box, tuple(box))
+        body = json.loads(self.send.call_args.args[0].body)
+        self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"screenshot", "wait", "tap", "finish", "stop"})
+        for args in (dict(target="次へ"), dict(target_box=box), dict(target="次へ", target_box=[0, 0, 10, 10])):
+            with self.assertRaises(VisionError) as caught:
+                self.recover(tool("tap", x=500, y=925, **args), phase="loss_return")
+            self.assertEqual(caught.exception.reason, "tool_args")
 
     def test_only_event_run_gestures_can_opt_in_to_sharing(self):
         for name, coords in (("tap", dict(x=50, y=70)), ("swipe", dict(x1=0, y1=500, x2=950, y2=50)), ("back", {})):

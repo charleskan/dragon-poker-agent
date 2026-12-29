@@ -144,7 +144,7 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     )
     completion = completion_tool(phase)
     if phase == "results":
-        system += " Call defeat on explicit final GAME OVER. Call victory only after a confirmed win and return to the menu."
+        system += " On explicit final GAME OVER call defeat. Only after a confirmed win and return to the menu call victory."
     elif phase == "loss_return":
         system += (" Tap only ordinary post-defeat result navigation with target_box and target label. "
                    "Stop on revival, spending or conflicting login. "
