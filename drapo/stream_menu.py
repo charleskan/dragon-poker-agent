@@ -85,8 +85,6 @@ class ScreenObserver:
         self.expected = 0
         self.next_probe = 0
         self.transition_until = 0
-        self.first_review = previous is not None
-        self.defer_until = 0.
         self.hud_until = hud_until
 
     def end_hud(self, memory, reason, *, battle):
@@ -132,8 +130,6 @@ class ScreenObserver:
         self.next_probe = frame.at + self.PROBE_INTERVAL
         if not await asyncio.to_thread(session.predict, image):
             return False
-        self.first_review = False
-        self.defer_until = 0.
         self.end_hud(memory, "resumed", battle=battle)
         if self.motion:
             session.finish_wait("results")
@@ -197,24 +193,9 @@ class ScreenObserver:
         if not stable or waiting:
             if at < max(review, session.wait_until or 0):
                 return False
-            if (not battle and not stable and not waiting and (self.first_review or self.defer_until)
-                    and session.phase == "event_run" and session.pending and session.pending.action == "tap"
-                    and session.wait_until is None and not session.waiting and session.black_until is None
-                    and self.hud_until is None and not same_menu(self.reviewed, frame.pixels)
-                    and not self.strong_hud(hud, image)):
-                if self.first_review and (session.until is None or at + self.SETTLE < session.until):
-                    self.first_review = False
-                    self.defer_until = at + self.SETTLE
-                    memory.count("transition_deferred")
-                if at < self.defer_until:
-                    return False
             if not battle:
                 memory.nav_miss("wait_expired")
 
-        self.first_review = False
-        if self.defer_until:
-            memory.count("transition_settled" if stable and not waiting else "transition_expired")
-            self.defer_until = 0.
         self.end_hud(memory, "resumed", battle=battle)
         session.wait_until = None
         self.anchor = frame

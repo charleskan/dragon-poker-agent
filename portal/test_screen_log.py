@@ -32,6 +32,77 @@ class ScreenLogTests(TestCase):
         self.public = np.full((1200, 540, 3), 180, np.uint8)
         cv.putText(self.public, "BEFORE", (50, 610), cv.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
 
+    def test_selection_flush_keeps_last_copies_in_capture_order(self):
+        log = self.log
+        log.start_round(1)
+        log.trace_selection = True
+        first = timezone.now() - timedelta(seconds=2)
+        last = timezone.now()
+        receipt = dict(frame=3, source="model")
+        steps = [(("$difficulty",), dict(frame=1), self.public, first),
+                 (("row_context",), dict(frame=2), self.public, first),
+                 (("$difficulty",), receipt, self.public, last)]
+        with self.assertNumQueries(0), patch("portal.screen_log._game_preview") as preview:
+            log.record_selections(steps)
+            log.record_selections(steps[:1])
+            preview.assert_not_called()
+        self.public.fill(0)
+        receipt["frame"] = 4
+        log.known()
+        log.flush_selections()
+        with self.assertNumQueries(0):
+            log.flush_selections()
+        a, b = self.job.screen_incidents.order_by("pk")
+        self.assertEqual((a.created, b.created), (first, last))
+        self.assertEqual(a.decisions, [dict(frame=2, round=1, target="row_context", count=1)])
+        self.assertEqual(b.decisions, [dict(frame=3, source="model", round=1, target="$difficulty", count=2)])
+        for row in (a, b):
+            self.assertEqual(row.phase, "selection")
+            image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
+            self.assertGreater(image.mean(), 170)
+
+    def test_selection_flush_discards_revoked_execution_and_never_retries(self):
+        log = self.log
+        log.start_round(1)
+        log.trace_selection = True
+        log.record_selections([(("row_context",), {}, self.public, timezone.now())])
+        Job.objects.filter(pk=self.job.pk).update(execution="other")
+        log.flush_selections()
+        self.assertFalse(self.job.screen_incidents.exists())
+        with self.assertNumQueries(0):
+            log.flush_selections()
+
+    def test_selection_flush_obeys_redaction_and_existing_image_limit(self):
+        log = self.log
+        log.start_round(1)
+        log.trace_selection = True
+        steps = [(("$difficulty", "row_context"), {}, self.public, timezone.now())]
+        log.record_selections(steps)
+        with patch("portal.diagnostic_image.sensitive", return_value=True):
+            log.flush_selections()
+        log.unknown("menu", self.public)
+        log.record_selections(steps)
+        with patch("portal.screen_log.MAX_IMAGES", 1):
+            log.flush_selections()
+        a, original, b = self.job.screen_incidents.order_by("pk")
+        self.assertTrue(original.screenshot)
+        for row in (a, b):
+            self.assertIsNone(row.screenshot)
+            self.assertEqual([d["target"] for d in row.decisions], ["$difficulty", "row_context"])
+
+    def test_selection_flush_skips_disabled_empty_and_other_rounds(self):
+        log = self.log
+        steps = [(("$difficulty",), {}, self.public, timezone.now())]
+        with self.assertNumQueries(0):
+            log.start_round(1)
+            log.record_selections(steps)
+            log.trace_selection = True
+            log.record_selections([])
+            log.flush_selections()
+            log.start_round(2)
+            log.record_selections(steps)
+            log.flush_selections()
+
     def test_meter_all_calls_without_an_incident_and_split_counter_deltas_by_round(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", elapsed_ms=23, cost=0)
@@ -101,10 +172,11 @@ class ScreenLogTests(TestCase):
     def test_clear_probe_is_passive_and_isolates_confirmed_plays_and_gaps(self):
         log = self.log
         log.start_round(1)
-        with patch("portal.vmos_panels.seen", side_effect=[True, True, True, ValueError(), False]) as seen:
+        with patch("portal.vmos_panels.seen", side_effect=[True, True, True, True, False, ValueError(), False]) as seen:
             log.observe_clear(1, played=True)
             log.observe_clear(2, self.public)
             log.trace_selection = True
+            log.observe_clear(None)
             log.observe_clear(3, self.public)
             seen.assert_not_called()
             log.observe_clear(4, played=True)
@@ -115,16 +187,18 @@ class ScreenLogTests(TestCase):
             log.observe_clear(6, self.public)
             log.observe_clear(None)
             log.observe_clear(7, self.public)
+            log.observe_clear(7.1, self.public)
+            log.observe_clear(7.5, self.public)
             log.observe_clear(8, played=True)
             log.observe_clear(9, self.public)
             log.observe_clear(10, self.public)
             log.start_round(2)
             log.observe_clear(11, self.public)
-            self.assertEqual(seen.call_count, 5)
+            self.assertEqual(seen.call_count, 7)
         row = log.snapshot()["1"]
         self.assertEqual({k: v for k, v in row.items() if k.startswith("clear_")},
                          dict(clear_samples=4, clear_hits=3, clear_segments_hit=2, clear_before_play=1,
-                              clear_before_gap=1, clear_gaps=1, clear_errors=1))
+                              clear_before_gap=1, clear_gaps=1, clear_gap_samples=2, clear_gap_hits=1, clear_errors=1))
         self.assertFalse(ScreenIncident.objects.filter(job=self.job).exists())
 
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):

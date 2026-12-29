@@ -48,12 +48,14 @@ class SharedV08Controller(SimpleTestCase):
 
     def test_worker_connects_visual_route_and_shared_snapshot_for_single_round(self):
         self.tenant.device, self.tenant.label = "phone-a", "offline"
+        flush = self.enterContext(patch("portal.screen_log.ScreenLog.flush_selections"))
         with self.settings(TESTING=False, CLOUD=True, LOCAL=False), patch("portal.jobs.keep_awake"), \
                 patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"):
             runner = Runner(self.tenant, "run")
             runner.job_id, runner.execution = uuid4(), "worker"
             runner.update, runner.set_device = Mock(), Mock()
             self.assertEqual(runner.live("grass", 1, "off", uuid4().hex)[0], "success")
+        flush.assert_called_once_with()
         _, args, stop = self.stream.await_args.args
         self.assertIs(stop, runner.stop)
         self.assertIs(args.finish_round, runner.finish)
@@ -65,6 +67,19 @@ class SharedV08Controller(SimpleTestCase):
         self.assertIs(runner.screen_log.counts, runner.router.counts)
         self.assertIsInstance(args.snapshot, V08Snapshot)
         self.phone.observe.assert_not_called()
+
+    def test_worker_selection_flush_failure_preserves_provider_error(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        with self.settings(TESTING=False, CLOUD=True, LOCAL=False), patch("portal.jobs.keep_awake"), \
+                patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"), \
+                patch.object(VMOS, "run", side_effect=RuntimeError("provider failed")), \
+                patch("portal.screen_log.ScreenLog.flush_selections", side_effect=ValueError) as flush:
+            runner = Runner(self.tenant, "run")
+            runner.job_id, runner.execution = uuid4(), "worker"
+            runner.update, runner.set_device, runner._failure = Mock(), Mock(), Mock()
+            with self.assertRaisesRegex(RuntimeError, "provider failed"):
+                runner.live("grass", 1, "off", uuid4().hex)
+        flush.assert_called_once_with()
 
     def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)

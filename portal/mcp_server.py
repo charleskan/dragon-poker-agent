@@ -142,7 +142,8 @@ def _log(job):
                   "input_tokens", "images_sent", "images_repeated", *SCAN_KEYS,
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
                   "nav_replays", "battle_ms", "local_observe_ms", "clear_samples", "clear_hits", "clear_segments_hit",
-                  "clear_before_play", "clear_before_gap", "clear_gaps", "clear_errors", *REPLAY_KEYS, *NAV_MISS_KEYS)
+                  "clear_before_play", "clear_before_gap", "clear_gaps", "clear_errors", "clear_gap_samples",
+                  "clear_gap_hits", *REPLAY_KEYS, *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
@@ -358,7 +359,7 @@ def _loss_comparison(history, job, raw, phase="loss_return"):
     return {"defeat" if phase == "results" else "loss_return": counts}
 
 
-def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None, stamina=False):
+def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None, stamina=False, closed_run=False):
     incidents = _incidents(jobs)
     if not inspect_frames:
         incidents = incidents.exclude(phase="selection")
@@ -372,13 +373,21 @@ def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None, s
         from drapo.window import black_playfield, menu_pixels
 
         skills = SkillReader()
-        ids = [row["id"] for row in rows[:MAX_IMAGES] if row["has_image"]]
+        ids = {row["id"]: row["phase"] for row in rows[:MAX_IMAGES] if row["has_image"]}
         for pk, raw in _incidents(jobs).filter(_has_image(), pk__in=ids).values_list("pk", "screenshot").iterator(chunk_size=4):
             if not raw or len(raw) > MAX_IMAGE_BYTES or bytes(raw[:3]) != b"\xff\xd8\xff" or bytes(raw[-2:]) != b"\xff\xd9":
                 continue
             frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
             if frame is not None:
                 inspected[pk] = dict(black_playfield=black_playfield(menu_pixels(frame)), **skills.battle_indicators(frame))
+                if closed_run and ids[pk] in ("results", "loss_return") and frame.shape == (1200, 540, 3):
+                    try:
+                        from .vmos_panels import seen
+                        hit = seen(frame, "clear")
+                        if type(hit) is bool:
+                            inspected[pk]["clear_seen"] = hit
+                    except Exception:
+                        pass
                 if stamina and frame.shape == (1200, 540, 3):
                     from .vmos_hud import battle_hud, evidence_balance, read_stats
                     stats = read_stats(frame)
@@ -813,9 +822,10 @@ def tools(*, test=False):
                 if isinstance(trace, list):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
-            stamina = test and inspect_frames and job.action == "run" and not job.active and _grant(request).sync_role
+            closed_run = test and inspect_frames and job.action == "run" and not job.active
+            stamina = closed_run and _grant(request).sync_role
             return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
-                                         path=path, created=job.created, stamina=stamina)}
+                                         path=path, created=job.created, stamina=stamina, closed_run=closed_run)}
         finally:
             close_old_connections()
 

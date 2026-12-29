@@ -184,6 +184,7 @@ class ScreenLog:
         self.review_motion = None
         self._battle_at = None
         self._clear_next = None
+        self._clear_gap = False
         self._clear_hit = False
         self.round = "0"
         self.baseline = {}
@@ -191,6 +192,7 @@ class ScreenLog:
         self.phase = "unknown"
         self._latest = None
         self._recent = deque(maxlen=8)
+        self._pending_selections = ()
         self.reuse_trace = deque(maxlen=MAX_REUSE)
         self.reuse_truncated = False
         self.known()
@@ -251,9 +253,10 @@ class ScreenLog:
             if self._clear_hit:
                 key = "clear_before_play" if played else "clear_before_gap"
                 row[key] = row.get(key, 0) + 1
-            if at is None and self._clear_next is not None:
+            if at is None and self._clear_next is not None and not self._clear_gap:
                 row["clear_gaps"] = row.get("clear_gaps", 0) + 1
-            self._clear_next = at
+            self._clear_gap = at is None and self._clear_next is not None
+            self._clear_next = 0. if self._clear_gap else at
             self._clear_hit = False
             return
         if self._clear_next is None or at < self._clear_next:
@@ -266,6 +269,10 @@ class ScreenLog:
             hit = seen(image, "clear")
         except Exception:
             row["clear_errors"] = row.get("clear_errors", 0) + 1
+            return
+        if self._clear_gap:
+            row["clear_gap_samples"] = row.get("clear_gap_samples", 0) + 1
+            row["clear_gap_hits"] = row.get("clear_gap_hits", 0) + int(hit)
             return
         row["clear_samples"] = row.get("clear_samples", 0) + 1
         if hit:
@@ -296,28 +303,35 @@ class ScreenLog:
         return bool(tenant and not tenant.removing and jobs.select_for_update().filter(tenant=tenant).exists())
 
     def record_selections(self, steps):
-        try:
-            if not steps or self.round != "1" or not self.trace_selection:
-                return
-            last, counts = {}, {}
-            for i, (tags, _, _, _) in enumerate(steps):
-                for tag in tags:
+        if not steps or self.round != "1" or self.trace_selection is not True or self._pending_selections:
+            return
+        last, counts = {}, {}
+        for i, (tags, _, _, _) in enumerate(steps):
+            for tag in tags:
+                if tag in ("$difficulty", "row_context"):
                     last[tag] = i
                     counts[tag] = counts.get(tag, 0) + 1
-            for i in sorted(set(last.values())):
-                tags, receipt, image, captured = steps[i]
-                data = _jpeg(_game_preview(image)[0])
-                rows = [dict(receipt, round=1, target=k, count=counts[k]) for k in tags if last[k] == i]
-                with transaction.atomic():
-                    if not self._authorized():
-                        return
-                    images = ScreenIncident.objects.filter(job_id=self.job_id, screenshot__isnull=False)
-                    if data and images.count() >= MAX_IMAGES:
-                        data = None
-                    ScreenIncident.objects.create(job_id=self.job_id, phase="selection", created=captured,
-                                                  screenshot=data, decisions=rows)
-        except Exception:
+        pending = []
+        for i in sorted(set(last.values())):
+            tags, receipt, image, captured = steps[i]
+            rows = [dict(receipt, round=1, target=k, count=counts[k]) for k in tags if last.get(k) == i]
+            pending.append((rows, image.copy(), captured))
+        self._pending_selections = pending
+
+    def flush_selections(self):
+        pending, self._pending_selections = self._pending_selections, ()
+        if self.round != "1" or self.trace_selection is not True:
             return
+        for rows, image, captured in pending:
+            data = _jpeg(_game_preview(image)[0])
+            with transaction.atomic():
+                if not self._authorized():
+                    return
+                images = ScreenIncident.objects.filter(job_id=self.job_id, screenshot__isnull=False)
+                if data and images.count() >= MAX_IMAGES:
+                    data = None
+                ScreenIncident.objects.create(job_id=self.job_id, phase="selection", created=captured,
+                                              screenshot=data, decisions=rows)
 
     def unknown(self, phase, image=None, *, final=False):
         normalized = normalize_phase(phase)

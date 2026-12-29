@@ -220,11 +220,25 @@ class TestRunTransport(TransactionTestCase):
             ScreenIncident.objects.create(job=jobs[0], phase=phase, screenshot=raw)
         args = {"job_id": str(jobs[0].pk)}
         self.assertNotIn("black_playfield", self.call("get_job_log", **args)["incidents"][0])
-        rows = self.call("get_job_log", inspect_frames=True, **args)["incidents"]
+        with patch("portal.vmos_panels.seen", return_value=False) as seen:
+            rows = self.call("get_job_log", inspect_frames=True, **args)["incidents"]
+            seen.assert_called_once()
+        self.assertIs(rows[0]["clear_seen"], False)
+        self.assertNotIn("clear_seen", rows[1])
+        self.assertNotIn("clear_seen", self.call("get_job_log", **args)["incidents"][0])
+        with patch("portal.vmos_panels.seen", side_effect=ValueError):
+            self.assertNotIn("clear_seen", self.call("get_job_log", inspect_frames=True, **args)["incidents"][0])
         self.assertEqual([r["black_playfield"] for r in rows], [False, False, True])
         self.assertTrue(all(r["cpu_seats"] == 0 and r["sp_label"] < .9 for r in rows))
         self.assertNotIn("screenshot", str(rows))
+        jobs[0].active = True
+        jobs[0].save()
+        with patch("portal.vmos_panels.seen") as seen:
+            self.assertNotIn("clear_seen", self.call("get_job_log", inspect_frames=True, **args)["incidents"][0])
+            seen.assert_not_called()
+        jobs[0].active = False
         jobs[0].detail["usage"] = {"1": dict(clear_samples=7, clear_hits=2, clear_segments_hit=1, clear_gaps=1,
+                                             clear_gap_samples=3, clear_gap_hits=1,
                                              clear_before_gap=1, clear_before_play=0, clear_errors=0,
                                              transition_deferred=1, transition_settled=1, transition_expired=0)}
         jobs[0].save()

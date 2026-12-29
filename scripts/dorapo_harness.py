@@ -469,7 +469,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions "
                             + RESULT_KEYS + DEFER_KEYS))
         if totals.get("clear_samples") or totals.get("clear_errors") or totals.get("clear_gaps"):
-            usage.update(fields(totals, "clear_samples clear_hits clear_segments_hit clear_before_play clear_before_gap clear_gaps clear_errors"))
+            usage.update(fields(totals, "clear_samples clear_hits clear_segments_hit clear_before_play clear_before_gap clear_gaps clear_errors clear_gap_samples clear_gap_hits"))
     if data.get("action") == "events":
         usage.update(fields(totals, "public_hits new_tiers cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
         usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
@@ -537,6 +537,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                         for r in rows if isinstance(r.get("retained_stp"), dict) and r.get("created")]
             if observed:
                 result["retained_stp"] = observed[:6]
+            clear = {str(r["incident_id"]): r["clear_seen"] for r in rows if type(r.get("clear_seen")) is bool}
+            if clear:
+                result["retained_clear"] = clear
             trace = data.get("reuse_trace")
             if isinstance(trace, list):
                 result["reuse_trace"] = [fields(row, "round key kind action") for row in trace[-12:]
@@ -550,7 +553,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds",
-                            "retained_target_gates", "retained_stp"))
+                            "retained_target_gates", "retained_stp", "retained_clear"))
 
 
 @server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")

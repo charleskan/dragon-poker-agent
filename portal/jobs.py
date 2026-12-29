@@ -1,3 +1,4 @@
+from contextlib import suppress
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -518,6 +519,10 @@ class Runner(Panel):
                     try:
                         completed = provider.run(args, self.stop)
                     finally:
+                        flush = getattr(getattr(args, "screen_log", None), "flush_selections", None)
+                        if flush:
+                            with suppress(Exception):
+                                flush()
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
