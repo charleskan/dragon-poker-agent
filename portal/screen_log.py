@@ -28,7 +28,8 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
               "nav_discard_reconnect_done", "nav_discard_reconnect_pending")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
                "same_event_replays", "same_event_success", "loss_menu_learned", "loss_menu_replayed",
-               "win_menu_learned", "win_menu_replayed", *DEFER_KEYS)
+               "win_menu_learned", "win_menu_replayed", "tier_no_source", "tier_mismatch",
+               "tier_stale", "tier_sent", *DEFER_KEYS)
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",

@@ -1,7 +1,7 @@
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
@@ -52,6 +52,64 @@ class SemanticMemory(TestCase):
                 model.assert_called_once()
         route.menu_session.observed("battle")
         route.memory.flush()
+
+    def test_tier_rule_records_only_the_delivered_selection_at_battle(self):
+        route = self.route("A")
+        route.screen_log = Mock(trace_selection=True, round="1")
+        session = route.menu_session
+        rule = dict(key="a" * 32, ref=55, points=self.tap.points)
+        frame = SimpleNamespace(image=menu("TIER"), number=2, captured=5)
+        with (patch("portal.tier_rule.propose", return_value=rule),
+              patch("portal.tier_rule.recheck", return_value=True),
+              patch("drapo.vision_agent.recover", side_effect=AssertionError("model"))):
+            tap = session.live_tap(session.accept(read(route, menu("TIER"))), frame.image)
+            session.acknowledge(tap)
+            session.note_selection(tap, frame, dict(x=540, y=720), 3)
+        route.screen_log.record_selections.assert_not_called()
+        session.observed("battle")
+        (tags, receipt, image, _), = route.screen_log.record_selections.call_args.args[0]
+        self.assertEqual(tags, ("$difficulty",))
+        self.assertEqual(receipt, dict(source="rule", source_key=rule["key"], reference_id=55,
+                                       seq=3, frame=2, x=270, y=360))
+        self.assertIs(image, frame.image)
+        route.screen_log.record_reuse.assert_not_called()
+        self.assertFalse(route.memory.changes)
+        self.assertNotIn("replayed", route.memory.counts)
+        self.assertEqual(route.memory.counts["tier_sent"], 1)
+
+    def test_tier_rule_rejection_returns_to_model_without_a_second_attempt(self):
+        route = self.route("A")
+        route.screen_log = Mock(trace_selection=True, round="1")
+        session = route.menu_session
+        rule = dict(key="a" * 32, ref=55, points=self.tap.points)
+        with (patch("portal.tier_rule.propose", return_value=rule) as propose,
+              patch("portal.tier_rule.recheck", return_value=False) as recheck,
+              patch("drapo.vision_agent.recover", return_value=self.tap) as model):
+            tap = session.accept(read(route, menu("TIER")))
+            self.assertIsNone(session.live_tap(tap, menu("CHANGED")))
+            self.assertIsNone(session.live_tap(tap, menu("TIER")))
+            session.discard_frames()
+            for seq in (2, 3):
+                self.assertEqual(read(route, menu("TIER"), seq), self.tap)
+        propose.assert_called_once()
+        recheck.assert_called_once()
+        self.assertEqual(route.memory.counts["tier_stale"], 1)
+        self.assertEqual(model.call_count, 2)
+        self.assertFalse(route.memory.changes)
+
+    def test_tier_rule_skips_normal_jobs_ambiguity_and_direct_replay(self):
+        page = menu("TIER")
+        with patch("portal.tier_rule.propose", side_effect=AssertionError("tier rule")):
+            self.demonstrate("A", [(page, self.tap)])
+            route = self.route("A")
+            route.screen_log = Mock(trace_selection=True, round="1")
+            self.assertEqual(read(route, page).points, self.tap.points)
+            self.assertEqual(route.menu_session.review_source, "local")
+            with (patch.object(route.memory, "recommend", return_value=None),
+                  patch("drapo.vision_agent.recover", return_value=self.tap) as model):
+                route.memory.last_miss = "ambiguous"
+                read(route, menu("OTHER"), 2)
+                model.assert_called_once()
 
     def test_preview_retrieval_requires_unique_original_control(self):
         page = menu("OPEN")

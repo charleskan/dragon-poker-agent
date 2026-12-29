@@ -128,6 +128,7 @@ class MenuSession:
         self.clock = clock or (lambda: time.monotonic())
         self.frames = FrameWindow()
         self.log = None
+        self.tier_attempted = False
         self.progress()
 
     @property
@@ -151,6 +152,7 @@ class MenuSession:
         self.predictions = {}
         self.before = None
         self.selection_incomplete = False
+        self.tier_rejected = False
         self.completed = []
         self.last_input = None
         self.retry = False
@@ -165,6 +167,7 @@ class MenuSession:
 
     def discard_frames(self, *, preserve_wait=False):
         self.frames.clear()
+        self.tier_rule = None
         self.predicted = None
         self.replay_variation = None
         self.wait_until = self.battle_wait = None
@@ -343,10 +346,14 @@ class MenuSession:
                 self.goal += " The view is unchanged since the previous gesture. Check for unread data or move on."
         if memory is not None:
             self.scopes = tuple(k for k in (self.key, shared_key) if k)
+            if phase == "event_run" and self.tier_rejected:
+                self.tier_rejected = False
+                return self._handoff(image)
             self.landmarks = _landmarks(menu_rows(image) if rows is None else rows)
             replay_key = self.key
             view = safe if phase in ("events", "event_run", "results") else None
             step = None
+            conflict = False
             if predicted and not revisit:
                 replay_key, step = predicted
             elif not revisit or (revisit == "similar_page" and scroll_only):
@@ -365,6 +372,7 @@ class MenuSession:
                             and not self._tried(step[-1])
                             and self._persistent_target(step[-1], step[3], self.vector)):
                         misses.append("visual_mismatch")
+                        conflict = True
                         step = None
                         continue
                     if step:
@@ -420,6 +428,19 @@ class MenuSession:
                     self.wait_until = min(self.until, at + ms / 1000)
                     memory.wait_started()
                     return WAIT
+                if (phase == "event_run" and getattr(self.log, "trace_selection", False) is True
+                        and self.log.round == "1" and not self.tier_attempted and not self.selection_incomplete
+                        and not conflict and not self.retry and self.lookup_miss in ("no_memory", "visual_mismatch", "target_missing")
+                        and not (self.pending and (self.pending.selection or self.pending.detour))
+                        and not any(s.selection or s.detour for s, _ in self.completed)):
+                    from .tier_rule import propose
+                    rule = propose(self, image)
+                    if rule:
+                        self.tier_attempted = True
+                        self.tier_rule = rule
+                        self.replay = ("tier_rule", rule["key"], rule["ref"])
+                        self.learned = RecoveryDecision("tap", None, None, None, points=rule["points"], target="$difficulty")
+                        return Decision("unknown", 0, 0, None)
         if reader is None or self.review_source == "model" or self.misses and self.duplicates:
             return self._handoff(image)
         decision = reader(image, goal=goal, options=options, last_action=self.last_action,
@@ -529,7 +550,7 @@ class MenuSession:
             except Exception:
                 self.selection_incomplete = True
         for index, (prior, after) in enumerate(self.completed):
-            if prior.detour:
+            if prior.detour or prior.origin == "rule":
                 continue
             if prior.origin == "unresolved" or (prior.edge and prior.edge.get("bound") == "row_context" and cue != "battle"):
                 continue
@@ -711,6 +732,19 @@ class MenuSession:
         from .targets import locate, variation
         import cv2 as cv
 
+        if self.replay and self.replay[0] == "tier_rule":
+            from .tier_rule import recheck
+            rule, self.tier_rule = self.tier_rule, None
+            if (rule and self.phase == "event_run" and self.frames and decision is self.learned
+                    and getattr(self.log, "trace_selection", False) is True and self.log.round == "1"
+                    and 0 <= self.clock() - self.frames[-1].at <= MENU_MAX_AGE
+                    and recheck(rule, normalize(image), self.memory)):
+                return decision
+            self.tier_rejected = True
+            if rule:
+                self.memory.count("tier_stale")
+            self._nav_miss("stale_frame")
+            return None
         if self.phase == "results":
             if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
                 return None
@@ -762,11 +796,13 @@ class MenuSession:
             kind, pk = step.replay
             entry = self.memory.entries.get(("entry" if kind == "related" else kind, pk))
             edge = entry[1] if entry else {}
-        target = edge.get("target") if step.replay else getattr(decision, "target", None)
+        target = edge.get("target") if step.replay and step.origin != "rule" else getattr(decision, "target", None)
         tags = tuple(k for k, match in (("$difficulty", target), ("row_context", edge.get("bound"))) if k == match)
         if tags:
             receipt = dict(seq=seq, frame=frame.number, x=action["x"] // 2, y=action["y"] // 2,
                            source="replay" if step.replay else "model")
+            if step.origin == "rule":
+                receipt.update(source="rule", source_key=step.replay[1], reference_id=step.replay[2])
             captured = datetime.now(UTC) - timedelta(seconds=max(0, self.clock() - frame.captured))
             self.pending = replace(step, selection=(tags, receipt, frame.image, captured))
 
@@ -813,7 +849,7 @@ class MenuSession:
             origin = "unresolved"
         elif self.phase == "event_run" and isinstance(decision, RecoveryDecision):
             if self.review_source == "local" and self.replay is not None:
-                origin = "local"
+                origin = "rule" if self.replay[0] == "tier_rule" else "local"
             elif self.review_source == "model" and self.replay is None and source in (None, "model"):
                 origin = "model"
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
@@ -823,7 +859,9 @@ class MenuSession:
     def expect(self, action, gesture=None, *, edge=None, win_box=(), origin=None):
         if self.battle_wait and self.battle_wait.replay is not None:
             self.memory.wait_miss(self.battle_wait.replay)
-        if self.replay is not None:
+        if origin == "rule":
+            self.memory.count("tier_sent")
+        elif self.replay is not None:
             self.memory.replayed(navigation=self.phase != 'results')
             if self.replay[0] in ("entry", "related", "sibling"):
                 self.memory.count("transfer_replays" if self.replay[0] == "entry" else "same_event_replays")

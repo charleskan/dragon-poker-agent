@@ -1,0 +1,284 @@
+import json
+import re
+from subprocess import CalledProcessError, TimeoutExpired
+from time import monotonic
+
+import cv2 as cv
+import numpy as np
+from django.utils import timezone
+
+from .game_memory import game_version, hints_enabled
+from .models import Job, MCPTestGrant, ScreenIncident, VisualTransition
+from .scan_stars import badge_rows
+from .targets import binding, digest
+from .vmos_observer import same_menu
+
+
+def _tier_regions(before, after, old_y, new_y, x, dy):
+    from .targets import _detail, _same_strokes
+
+    result = {}
+    for name, left, right, top, bottom in (("main", 273, 419, -35, -13), ("subtitle", 419, 531, -35, -13),
+                                            ("badge", 273, 531, -12, 12), ("touch", x-8, x+8, dy-8, dy+8)):
+        a = before[old_y+top:old_y+bottom, left:right]
+        b = after[new_y+top:new_y+bottom, left:right]
+        result[name] = bool(a.shape == (bottom-top, right-left) and a.shape == b.shape and np.ptp(a)
+                            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
+                            and _same_strokes(b, _detail(a), "$difficulty"))
+    return result
+
+
+def _tier_page(raw, identity, tiers, ranks, deadline):
+    from drapo.linux_ocr import read
+
+    frame = raw if isinstance(raw, np.ndarray) else cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+    if frame is None or frame.shape != (1200, 540, 3) or not identity.owns(frame):
+        return "role"
+    rows = badge_rows(frame)
+    if not rows or [rank for _, rank in rows] != ranks or any(b[0] - a[0] < 47 for a, b in zip(rows, rows[1:])):
+        return "badge_page"
+    amounts = []
+    for right in (419, 540):
+        if monotonic() + 8 >= deadline:
+            return "ocr_timeout"
+        crop = frame[185:1098, 252:right]
+        for r in read(cv.imencode(".png", crop)[1].tobytes()):
+            match = re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", re.sub(r"[\W_]", "", r["text"]))
+            if match:
+                amounts.append((int(match[1]), 185 + r["y"] * len(crop) / 1200))
+    costs = {q.key: {n for n, top in amounts if 5 < top - y < 36} == {q.stp}
+             for q, (y, _) in zip(tiers, rows)}
+    return cv.cvtColor(frame, cv.COLOR_BGR2GRAY), {q.key: y for q, (y, _) in zip(tiers, rows)}, costs
+
+
+def _catalogue(tenant, quest):
+    from .cloud_vision import event_quests
+    from .scan_cache import tier_name
+
+    data = tenant.activities
+    if not data.get("build") or data["build"] != game_version(tenant):
+        return [], {}, []
+    tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
+                   key=lambda q: q.row)
+    names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
+    ranks = [names[q.key][2] for q in tiers]
+    if not ranks or len(set(ranks)) != len(tiers) or len({q.row for q in tiers}) != len(tiers):
+        return [], {}, []
+    return tiers, names, ranks
+
+
+def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, tap=None,
+                  rule=None, deadline=float("inf")):
+    from .vmos_route import V08Identity
+
+    began = monotonic()
+    stats = dict(candidates=0, historical_version_verified=False, historical_expiry_verified=False)
+    if reference is not None:
+        stats["posthoc"] = reference.created > created
+        stats["reference_complete_before"] = reference.job.updated < created
+
+    def finish(reason=None):
+        if reason:
+            stats["unknown"] = reason
+        stats["elapsed_ms"] = round(1000 * (monotonic() - began))
+        return dict(retrospective_only=True, comparison=stats)
+
+    tiers, names, ranks = _catalogue(tenant, quest)
+    if quest.key not in names:
+        return finish("catalogue")
+    if not tenant.signature:
+        return finish("role")
+    try:
+        identity = V08Identity(tenant.signature)
+        current = _tier_page(raw, identity, tiers, ranks, deadline)
+        if isinstance(current, str):
+            return finish(current)
+        after, now, costs = current
+        stats.update(stars=len(now), costs=sum(costs.values()))
+        if reference is None:
+            return finish("reference_required")
+        source = reference.job.detail.get("id")
+        if (source not in names or source == quest.key or not names[source][0]
+                or names[source][0] != names[quest.key][0]):
+            return finish("stage")
+        earlier = _tier_page(sample, identity, tiers, ranks, deadline)
+        if isinstance(earlier, str):
+            return finish("reference_" + earlier)
+        before, old, prices = earlier
+        x, dy = tap["x"], tap["y"] - old[source]
+        stats["source_inside"] = 273 <= x < 531 and -35 <= dy <= 11
+        if not stats["source_inside"]:
+            return finish("source_point")
+        translated = now[quest.key] + dy
+        stats["target_inside"] = sum(y-35 <= translated <= y+11 for y in now.values()) == 1 and (
+            now[quest.key]-35 <= translated <= now[quest.key]+11)
+        for name, key in (("source", source), ("target", quest.key)):
+            stats[name] = dict(_tier_regions(before, after, old[key], now[key], x, dy),
+                               reference_cost=prices[key], current_cost=costs[key])
+        if not stats["target_inside"]:
+            return finish("target_point")
+        if not all(all(stats[name].values()) for name in ("source", "target")):
+            return finish("row_mismatch")
+        if rule is not None:
+            points = round(x / .54), round(translated / 1.2)
+            if not -35 <= round(points[1] * 1.2) - now[quest.key] <= 11:
+                return finish("target_point")
+            rule.update(points=points, rows=list(zip(now.values(), ranks)), focus=(now[source], now[quest.key]),
+                        body=raw[142:1098].copy())
+        stats["candidates"] = 1
+        return finish()
+    except TimeoutExpired:
+        return finish("ocr_timeout")
+    except (OSError, ValueError, CalledProcessError, cv.error):
+        return finish("unavailable")
+
+
+def _authorized(log, memory):
+    from .vmos_access import authorized
+
+    job = Job.objects.select_related("actor", "tenant").get(
+        pk=log.job_id, execution=log.execution, active=True, result="running", stop="", action="run",
+        tenant=memory.tenant, tenant__enabled=True, options__testRun=True, detail__id=memory.quest.key,
+        detail__count=1)
+    tenant = job.tenant
+    grant = MCPTestGrant.objects.get(user=job.actor, tenant=tenant, all_stages=True, sync_role=True, scan_events=True)
+    if (not job.execution or not job.actor.is_superuser or not job.actor.has_usable_password()
+            or grant.expires and grant.expires <= timezone.now() or str(job.pk) not in grant.job_ids
+            or not authorized(job, tenant) or tenant.removing or game_version(tenant) != memory.version
+            or tenant.revision != memory.tenant.revision or tenant.signature != memory.signature
+            or tenant.activities != memory.tenant.activities
+            or memory.quest.until and memory.quest.until <= timezone.now()):
+        raise ValueError
+    return job, grant
+
+
+def _source(memory, grant, tiers, names, as_of):
+    from .screen_api import _has_image
+    from .selection import selections
+    from .vmos_route import V08Route
+
+    quest = memory.quest
+    if (quest not in tiers or not names[quest.key][0] or not quest.stp
+            or Job.objects.filter(tenant=grant.tenant, action="run", detail__id=quest.key,
+                                  created__lt=as_of).exists()):
+        return
+    siblings = {memory._scopes(V08Route.shared_key, quest=q)[0]: q for q in tiers
+                if q.key != quest.key and q.stp and names[q.key][0] == names[quest.key][0]}
+    edges = VisualTransition.active(grant.tenant, version=memory.version).filter(
+        scope__in=siblings, action="tap", knowledge__target="$difficulty", knowledge__example=digest(quest.jp),
+        expires_at=quest.until, verified__lt=as_of, consecutive_failures=0).values_list(
+            "scope", "cue", "action", "successor", "knowledge__bound")
+    keys = {}
+    for scope, cue, action, successor, bound in edges:
+        q = siblings[scope]
+        if bound != binding("$difficulty", q):
+            continue
+        payload = json.dumps([str(grant.tenant_id), memory.version, (scope, cue, action, successor)], separators=(",", ":"))
+        keys[digest(payload)[:32]] = q.key
+    if not keys:
+        return
+    history = Job.objects.filter(pk__in=grant.job_ids, tenant=grant.tenant, actor=grant.user, active=False, stop="",
+                                 action="run", result="success", updated__lt=as_of,
+                                 detail__id__in=set(keys.values()), detail__count=1, detail__done=1)
+    taught = {}
+    for prior in history.order_by("updated"):
+        if prior.detail.get("reuse_truncated"):
+            continue
+        for row in prior.detail.get("reuse_trace", []):
+            key = row.get("key")
+            if keys.get(key) == prior.detail["id"] and row == dict(round=1, action="tap", key=key, kind="model_verified"):
+                taught.setdefault(key, prior.updated)
+    if not taught:
+        return
+    found = None
+    seen = set()
+    refs = ScreenIncident.objects.filter(_has_image(), job__in=history, phase="selection").select_related(
+        "job").defer("screenshot").order_by("-created", "-pk")
+    for ref in refs:
+        prior = ref.job
+        taps = selections(ref.decisions)
+        if not any(t["source"] == "replay" and t["target"] == "$difficulty" for t in taps):
+            continue
+        matches = [r["key"] for r in prior.detail.get("reuse_trace", [])
+                   if keys.get(r.get("key")) == prior.detail["id"] and r == dict(
+                       round=1, action="tap", key=r["key"], kind="replay_verified")]
+        if not any(k in taught and taught[k] < prior.created for k in matches):
+            continue
+        if (len(matches) != 1 or len(taps) != 1 or len(ref.decisions) != 1
+                or taps[0]["count"] != 1 or prior.pk in seen or prior.detail.get("reuse_truncated")
+                or not prior.created <= ref.created <= prior.updated):
+            return
+        seen.add(prior.pk)
+        tap = taps[0]
+        if found:
+            _, point, token = found
+            if (tap["x"], tap["y"], matches[0]) != (point["x"], point["y"], token):
+                return
+        else:
+            found = ref, tap, matches[0]
+    return found
+
+
+def current_reference(grant, quest):
+    from .visual_memory import Memory
+
+    class ReferenceMemory(Memory):
+        def refresh(self):
+            pass
+
+    now = timezone.now()
+    tenant = grant.tenant
+    if (not grant.all_stages or not grant.sync_role or not grant.scan_events or grant.expires and grant.expires <= now
+            or not tenant.enabled or tenant.removing or not tenant.signature or not hints_enabled()
+            or not quest.vmos_event or "★" not in quest.difficulty or quest.until and quest.until <= now):
+        return
+    memory = ReferenceMemory(tenant, {}, quest)
+    if memory.game and memory.version:
+        tiers, names, _ = _catalogue(tenant, quest)
+        source = _source(memory, grant, tiers, names, now)
+        if source and source[0].pk > 0:
+            return source[0].pk
+
+
+def propose(session, image):
+    from .menu_session import MENU_MAX_AGE
+
+    memory = session.memory
+    miss = "tier_no_source"
+    try:
+        quest = memory.quest
+        if (session.tier_attempted or not quest or not quest.vmos_event or "★" not in quest.difficulty
+                or not hints_enabled() or not memory.game or not memory.version or not badge_rows(image)):
+            return
+        session.tier_attempted = True
+        deadline = min(session.until, session.frames[-1].at + MENU_MAX_AGE)
+        job, grant = _authorized(session.log, memory)
+        tiers, names, _ = _catalogue(job.tenant, quest)
+        source = _source(memory, grant, tiers, names, job.created)
+        if source:
+            ref, tap, token = source
+            miss = "tier_mismatch"
+            rule = dict(key=token, ref=ref.pk, log=session.log, deadline=deadline, grant=grant.digest)
+            compare_tiers(job.tenant, quest, image, job.created, reference=ref, sample=ref.screenshot, tap=tap,
+                          rule=rule, deadline=deadline)
+            if "points" in rule and monotonic() < deadline:
+                return rule
+    except Exception:
+        pass
+    memory.count(miss)
+
+
+def recheck(rule, image, memory):
+    from .vmos_route import V08Identity
+
+    try:
+        if (monotonic() >= rule["deadline"] or not V08Identity(memory.signature).owns(image)
+                or badge_rows(image) != rule["rows"] or not same_menu(rule["body"], image[142:1098])):
+            return False
+        for y in rule["focus"]:
+            if not same_menu(rule["body"][y-177:y-106, 252:], image[y-35:y+36, 252:]):
+                return False
+        _, grant = _authorized(rule["log"], memory)
+        return grant.digest == rule["grant"] and monotonic() < rule["deadline"]
+    except Exception:
+        return False

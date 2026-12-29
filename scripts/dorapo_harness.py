@@ -17,7 +17,8 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
-RESULT_KEYS = "result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
+RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
+               "tier_no_source tier_mismatch tier_stale tier_sent ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
@@ -91,10 +92,14 @@ def job(data):
     return summary
 
 
-def stp_tools():
+def project_path():
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
         sys.path.append(root)
+
+
+def stp_tools():
+    project_path()
     from scripts import dorapo_stp
     return dorapo_stp
 
@@ -504,10 +509,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if badges:
             result["retained_star_rows"] = badges
         if data.get("action") == "run":
-            selections = [dict(incident_id=r["incident_id"], has_image=r.get("has_image") is True,
-                               **fields(s, "round seq frame x y source target count"))
+            project_path()
+            from portal.selection import selections as safe_selections
+
+            selections = [dict(incident_id=r["incident_id"], has_image=r.get("has_image") is True, **s)
                           for r in data.get("incidents", []) if r.get("phase") == "selection"
-                          for s in r.get("selections", [])]
+                          for s in safe_selections(r.get("selections"))]
             if selections:
                 result["selections"] = selections[:2]
             trace = data.get("reuse_trace")
@@ -583,6 +590,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
         if not isinstance(row, dict):
             return {"error": "comparison_unavailable"}
         keys = ("elapsed_ms stars costs candidates historical_version_verified historical_expiry_verified "
+                "source_available current_reference "
                 "posthoc reference_complete_before "
                 "source_inside target_inside")
         summary = {k: v for k, v in fields(row, keys).items() if type(v) in (int, bool)}

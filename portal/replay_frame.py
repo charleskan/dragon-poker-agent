@@ -1,7 +1,4 @@
 from collections import Counter
-import re
-from subprocess import CalledProcessError, TimeoutExpired
-from time import monotonic
 
 import cv2 as cv
 import numpy as np
@@ -128,110 +125,6 @@ def _prior_views(previous, image, vector, edge, point):
         yield dict(incident_id=pk, exact=np.array_equal(prior, image), unchanged=bool(same_menu(prior, image)),
                    similar=similar(menu_vector(prior), vector), target_present=bool(match), same_point=match == point,
                    ambiguous=reason == "ambiguous")
-
-
-def _tier_regions(before, after, old_y, new_y, x, dy):
-    from .targets import _detail, _same_strokes
-
-    result = {}
-    for name, left, right, top, bottom in (("main", 273, 419, -35, -13), ("subtitle", 419, 531, -35, -13),
-                                            ("badge", 273, 531, -12, 12), ("touch", x-8, x+8, dy-8, dy+8)):
-        a = before[old_y+top:old_y+bottom, left:right]
-        b = after[new_y+top:new_y+bottom, left:right]
-        result[name] = bool(a.shape == (bottom-top, right-left) and a.shape == b.shape and np.ptp(a)
-                            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
-                            and _same_strokes(b, _detail(a), "$difficulty"))
-    return result
-
-
-def _tier_page(raw, identity, tiers, ranks):
-    from drapo.linux_ocr import read
-    from .scan_stars import badge_rows
-
-    frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
-    if frame is None or frame.shape != (1200, 540, 3) or not identity.owns(frame):
-        return "role"
-    rows = badge_rows(frame)
-    if not rows or [rank for _, rank in rows] != ranks or any(b[0] - a[0] < 47 for a, b in zip(rows, rows[1:])):
-        return "badge_page"
-    amounts = []
-    for right in (419, 540):
-        crop = frame[185:1098, 252:right]
-        for r in read(cv.imencode(".png", crop)[1].tobytes()):
-            match = re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", re.sub(r"[\W_]", "", r["text"]))
-            if match:
-                amounts.append((int(match[1]), 185 + r["y"] * len(crop) / 1200))
-    costs = {q.key: {n for n, top in amounts if 5 < top - y < 36} == {q.stp}
-             for q, (y, _) in zip(tiers, rows)}
-    return cv.cvtColor(frame, cv.COLOR_BGR2GRAY), {q.key: y for q, (y, _) in zip(tiers, rows)}, costs
-
-
-def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, tap=None):
-    from .cloud_vision import event_quests
-    from .game_memory import game_version
-    from .scan_cache import tier_name
-    from .vmos_route import V08Identity
-
-    began = monotonic()
-    stats = dict(candidates=0, historical_version_verified=False, historical_expiry_verified=False)
-    if reference is not None:
-        stats["posthoc"] = reference.created > created
-        stats["reference_complete_before"] = reference.job.updated < created
-
-    def finish(reason=None):
-        if reason:
-            stats["unknown"] = reason
-        stats["elapsed_ms"] = round(1000 * (monotonic() - began))
-        return dict(retrospective_only=True, comparison=stats)
-
-    data = tenant.activities
-    if not data.get("build") or data["build"] != game_version(tenant):
-        return finish("catalogue")
-    tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
-                   key=lambda q: q.row)
-    names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
-    ranks = [names[q.key][2] for q in tiers]
-    if not ranks or len(set(ranks)) != len(tiers) or len({q.row for q in tiers}) != len(tiers):
-        return finish("catalogue")
-    if not tenant.signature:
-        return finish("role")
-    try:
-        identity = V08Identity(tenant.signature)
-        current = _tier_page(raw, identity, tiers, ranks)
-        if isinstance(current, str):
-            return finish(current)
-        after, now, costs = current
-        stats.update(stars=len(now), costs=sum(costs.values()))
-        if reference is None:
-            return finish("reference_required")
-        source = reference.job.detail.get("id")
-        if (source not in names or source == quest.key or not names[source][0]
-                or names[source][0] != names[quest.key][0]):
-            return finish("stage")
-        earlier = _tier_page(sample, identity, tiers, ranks)
-        if isinstance(earlier, str):
-            return finish("reference_" + earlier)
-        before, old, prices = earlier
-        x, dy = tap["x"], tap["y"] - old[source]
-        stats["source_inside"] = 273 <= x < 531 and -35 <= dy <= 11
-        if not stats["source_inside"]:
-            return finish("source_point")
-        translated = now[quest.key] + dy
-        stats["target_inside"] = sum(y-35 <= translated <= y+11 for y in now.values()) == 1 and (
-            now[quest.key]-35 <= translated <= now[quest.key]+11)
-        for name, key in (("source", source), ("target", quest.key)):
-            stats[name] = dict(_tier_regions(before, after, old[key], now[key], x, dy),
-                               reference_cost=prices[key], current_cost=costs[key])
-        if not stats["target_inside"]:
-            return finish("target_point")
-        if not all(all(stats[name].values()) for name in ("source", "target")):
-            return finish("row_mismatch")
-        stats["candidates"] = 1
-        return finish()
-    except TimeoutExpired:
-        return finish("ocr_timeout")
-    except (OSError, ValueError, CalledProcessError, cv.error):
-        return finish("unavailable")
 
 
 def replay_frame(job, quest, raw, *, previous=()):

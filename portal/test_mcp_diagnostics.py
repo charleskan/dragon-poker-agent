@@ -4,19 +4,32 @@ import json
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from fastapi.testclient import TestClient
 
 from . import api
 from .models import Job, ScreenIncident
 from .screen_log import IMAGE_TTL, MAX_IMAGES, MAX_IMAGE_BYTES
+from .selection import selections
 from .tests import FAST, STRONG, fixtures, send
 
 
 ORIGIN = "https://testserver"
 JPEG = b"\xff\xd8\xffgame-frame\xff\xd9"
 IMAGE_DATA = b64encode(JPEG).decode("ascii")
+
+
+class SelectionEvidence(SimpleTestCase):
+    def test_rule_requires_an_unambiguous_source(self):
+        tap = dict(round=1, count=1, frame=30, seq=4, x=320, y=515, target="$difficulty")
+        rule = dict(tap, source="rule", source_key="cb" * 16, reference_id=42)
+        self.assertEqual(selections([dict(rule, text="PRIVATE")]), [rule])
+        for changes in (dict(reference_id=True), dict(reference_id=0), dict(source_key=None),
+                        dict(source_key="f"*33), dict(target="row_context"), dict(seq=False), dict(y=1200)):
+            self.assertEqual(selections([{**rule, **changes}]), [])
+        for source in ("model", "replay"):
+            self.assertEqual(selections([dict(rule, source=source)]), [dict(tap, source=source)])
 
 
 @override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)

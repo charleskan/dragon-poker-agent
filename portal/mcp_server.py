@@ -28,6 +28,7 @@ from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
+from .selection import selections as _selections
 from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
@@ -326,17 +327,6 @@ def _loss_comparison(history, job, raw, phase="loss_return"):
     if not earlier:
         counts["evidence"] = "insufficient"
     return {"defeat" if phase == "results" else "loss_return": counts}
-
-
-def _selections(records):
-    if not isinstance(records, list):
-        return []
-    limits = dict(round=2, x=540, y=1200, frame=2**53, seq=2**53, count=2**31)
-    return [dict(target=r["target"], source=r["source"], **{k: r[k] for k in limits})
-            for r in records[:2] if isinstance(r, dict) and r.get("target") in ("$difficulty", "row_context")
-            and r.get("source") in ("model", "replay")
-            and all(type(r.get(k)) is int and 0 <= r[k] < n for k, n in limits.items())
-            and r["round"] == 1 and r["count"] > 0 and r["seq"] > 0]
 
 
 def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None):
@@ -641,7 +631,7 @@ def tools(*, test=False):
                 if compare_stage_id is not None:
                     from django.utils import timezone
                     from .cloud_vision import event_quests
-                    from .replay_frame import compare_tiers
+                    from .tier_rule import compare_tiers, current_reference
 
                     if not (grant.all_stages and grant.scan_events and grant.sync_role
                             and job.action in ("events", "run") and not job.active and job.tenant.provider == "vmos"):
@@ -655,14 +645,21 @@ def tools(*, test=False):
                     raw = _retained_jpeg(frames, incident_id)
                     created = frames.values_list("created", flat=True).get(pk=incident_id)
                     if reference_incident_id is None:
-                        return compare_tiers(job.tenant, quest, raw, created)
+                        result = compare_tiers(job.tenant, quest, raw, created)
+                        stats = result["comparison"]
+                        if job.action == "run" and stats.get("unknown") == "reference_required":
+                            selected = current_reference(grant, quest)
+                            stats["source_available"] = selected is not None
+                            if selected is not None:
+                                stats["current_reference"] = selected
+                        return result
                     runs = history.exclude(pk=job.pk).filter(action="run", active=False, result="success",
                                                              detail__count=1, detail__done=1)
                     refs = _incidents(runs).filter(phase="selection")
                     sample = _retained_jpeg(refs, reference_incident_id)
                     ref = refs.select_related("job").get(pk=reference_incident_id)
                     taps = [r for r in _selections(ref.decisions) if r["target"] == "$difficulty"]
-                    if (len(taps) != 1 or taps[0]["count"] != 1 or len(ref.decisions) > 2
+                    if (len(taps) != 1 or taps[0]["source"] == "rule" or taps[0]["count"] != 1 or len(ref.decisions) > 2
                             or not ref.job.created <= ref.created <= ref.job.updated
                             or refs.filter(job_id=ref.job_id).exclude(pk=ref.pk).exists()):
                         raise HTTPException(404, "No unique difficulty selection")
