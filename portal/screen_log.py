@@ -18,7 +18,8 @@ SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "ti
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
-              "nav_discard_board_done", "nav_discard_board_pending",
+              "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_wait_identity", "nav_menu_wait_header",
+              "nav_menu_reject", "nav_menu_reject_changed", "nav_discard_board_done", "nav_discard_board_pending",
               "nav_discard_marker_done", "nav_discard_marker_pending",
               "nav_discard_reconnect_done", "nav_discard_reconnect_pending")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",

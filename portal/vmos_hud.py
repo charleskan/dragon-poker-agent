@@ -69,8 +69,12 @@ def parse_balance(rows, *, minimum):
 
 
 def menu_header(stats, indicators):
-    return (0 <= stats.get("stp", -1) <= stats.get("capacity", -1) and stats.get("capacity", 0) > 0
-            and indicators.get("sp_label", 1) < .90 and indicators.get("cpu_seats") == 0)
+    balance = 0 <= stats.get("stp", -1) <= stats.get("capacity", -1) and stats.get("capacity", 0) > 0
+    return (balance or {"level", "bag", "stones"} <= stats.keys()) and not battle_hud(indicators)
+
+
+def battle_hud(indicators):
+    return indicators.get("sp_label", 1) >= .90 or indicators.get("cpu_seats") != 0
 
 
 def read_stats(image):

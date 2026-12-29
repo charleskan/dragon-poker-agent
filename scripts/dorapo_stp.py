@@ -282,6 +282,7 @@ def marker_evidence(frame):
     stats = read_stats(frame)
     indicators = SkillReader().battle_indicators(frame)
     return dict(marker=detector.detail.get("marker"), hand_detected=hand is not None,
+                header_fields=[key for key in ("level", "bag", "stones", "stp") if key in stats],
                 menu_header=menu_header(stats, indicators), **indicators)
 
 

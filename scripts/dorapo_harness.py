@@ -19,6 +19,7 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
+              "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
               "nav_discard_reconnect_done nav_discard_reconnect_pending nav_live_tap_rejected nav_menu_confirmed")
 

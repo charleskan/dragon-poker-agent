@@ -485,12 +485,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
             if check_menu and not board and marker < .66 and not runs.in_battle and entry_session is None:
                 frames = learning.menu_session.frames
-                menu_blocked = (menu_step is not None and not frames) or not observer.confirmed_menu(
+                if menu_step:
+                    menu_step.check_menu = True
+                check = "reject" if menu_step and not frames else observer.menu_check(
                     window, frame.image, identity, battle_indicators, frames[-1] if menu_step else None)
-                if not menu_blocked:
-                    nav_count("nav_menu_confirmed")
-                    if menu_step:
-                        menu_step.check_menu = True
+                nav_count("nav_menu_" + check)
+                if check.startswith("wait"):
+                    continue
+                menu_blocked = check != "confirmed"
             if navigating and menu_blocked:
                 if menu_step:
                     nav_count("nav_discard_board" if board else "nav_discard_marker", menu_step)

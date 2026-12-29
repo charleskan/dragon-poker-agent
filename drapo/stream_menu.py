@@ -27,21 +27,31 @@ class ScreenObserver:
     PROBE_INTERVAL = .25
 
     @classmethod
-    def confirmed_menu(cls, window, image, identity, hud, prior):
+    def menu_check(cls, window, image, identity, hud, prior):
         from portal.jev_menu import menu_image
-        from portal.vmos_hud import menu_header, read_stats
+        from portal.menu_session import MENU_MAX_AGE
+        from portal.vmos_hud import battle_hud, menu_header, read_stats
 
-        if not window.items or identity is None or image.shape != (1200, 540, 3):
-            return False
+        if identity is None or image.shape != (1200, 540, 3):
+            return "reject"
+        if not window.items:
+            return "wait_window"
         last = window.items[-1]
-        if last.at - window.items[0].at < cls.SETTLE or black_playfield(last.pixels):
-            return False
+        if prior is not None and (last.at - prior.at > MENU_MAX_AGE or not same_menu(prior.image, menu_image(image))):
+            return "reject_changed"
+        indicators = hud(image)
+        if black_playfield(last.pixels) or battle_hud(indicators):
+            return "reject"
+        if last.at - window.items[0].at < cls.SETTLE:
+            return "wait_window"
         if not all(f.sequence == last.sequence and f.cue == "unknown" and same_menu(f.pixels, last.pixels)
                    for f in window.items):
-            return False
-        if prior is not None and not same_menu(prior.image, menu_image(image)):
-            return False
-        return identity.owns(image) and menu_header(read_stats(image), hud(image))
+            return "wait_motion"
+        if not identity.owns(image):
+            return "wait_identity"
+        if not menu_header(read_stats(image), indicators):
+            return "wait_header"
+        return "confirmed"
 
     def __init__(self, previous=None, *, hud_until=None):
         self.anchor = None
