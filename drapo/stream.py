@@ -373,6 +373,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     restarts=past_frames=past_drops=0
     navigation_actions = 0
     rejected_menu = None
+    recheck_return = False
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
     strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
@@ -488,6 +489,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
             menu_blocked = board is not None or marker >= .58
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
+            if (navigating and runs.returning and menu_step and menu_step.task.done()
+                    and menu_step.task.result().choice == 'finish' and not board and marker < .66):
+                check_menu = menu_blocked = False
             if check_menu and not board and marker < .66 and not runs.in_battle and entry_session is None:
                 if menu_step and menu_step.task.done() and menu_step.task.result().choice == "stop":
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
@@ -739,15 +743,25 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
+                if recheck_return and proposal.choice != 'finish':
+                    raise NavigationIncomplete("覆核仍未確認返回選單，沒有操作。")
                 if runs.returning and proposal.choice == 'finish':
                     if (not session.frames or not session.before
                             or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
                         raise NavigationIncomplete("沒有確認戰敗結算已離開。")
-                    check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
+                    check = observer.menu_check(window, frame.image, identity, battle_indicators,
+                                                session.frames[-1], returning=True)
+                    nav_count("nav_menu_" + check)
                     if check.startswith("wait"):
                         continue
                     if check != "confirmed":
-                        raise NavigationIncomplete("未核實戰敗後返回的選單。")
+                        if recheck_return:
+                            raise NavigationIncomplete("未核實戰敗後返回的選單。")
+                        recheck_return = True
+                        session.discard_frames()
+                        observer = ScreenObserver()
+                        menu_step = None
+                        continue
                 decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")

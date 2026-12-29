@@ -45,7 +45,7 @@ class ScreenObserver:
     PROBE_INTERVAL = .25
 
     @classmethod
-    def menu_check(cls, window, image, identity, hud, prior):
+    def menu_check(cls, window, image, identity, hud, prior, *, returning=False):
         from portal.menu_session import MENU_MAX_AGE
         from portal.vmos_hud import battle_hud, menu_header, read_stats
 
@@ -58,7 +58,12 @@ class ScreenObserver:
             if last.at - prior.at > MENU_MAX_AGE:
                 return "reject_expired"
             if not same_menu(menu_pixels(prior.image), last.pixels):
-                return "reject_changed"
+                if not returning:
+                    return "reject_changed"
+                from portal.jev_menu import menu_image
+                from portal.visual_memory import menu_vector, similar
+                if not similar(menu_vector(prior.image), menu_vector(menu_image(image)), whole=True):
+                    return "reject_changed"
         indicators = hud(image)
         if black_playfield(last.pixels) or battle_hud(indicators):
             return "reject"

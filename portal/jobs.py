@@ -308,6 +308,9 @@ class Runner(Panel):
             summary.update(getattr(self, "loadout", {}))
             if log := getattr(self, "screen_log", None):
                 summary["usage"] = log.snapshot()
+                if getattr(self, "play_trace", None) and hasattr(log, "reuse_trace"):
+                    summary["reuse_trace"] = list(log.reuse_trace)
+                    summary["reuse_truncated"] = log.reuse_truncated
             if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
                 if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
                     log.failure(summary.get("phase"), "worker_error" if summary["result"] == "error" else "unknown")
@@ -638,6 +641,12 @@ def persist_pool(job, runner, kind, detail, device, profile):
         data["plays"] = plays[-MAX_PLAYS:]
         if before.get("plays_truncated") or len(plays) > MAX_PLAYS:
             data["plays_truncated"] = True
+        if "reuse_trace" in before or "reuse_trace" in detail:
+            from .screen_log import MAX_REUSE
+            trace = before.get("reuse_trace", []) + detail.get("reuse_trace", [])
+            data["reuse_trace"] = trace[-MAX_REUSE:]
+            data["reuse_truncated"] = bool(before.get("reuse_truncated") or detail.get("reuse_truncated")
+                                           or len(trace) > MAX_REUSE)
     with transaction.atomic():
         if final:
             dispatch.lock()

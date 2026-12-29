@@ -287,16 +287,25 @@ def marker_evidence(frame):
 
 
 def live_view(call, directory, scope, latest):
+    context = {}
     try:
         require(scope.get("sync_role") and scope.get("original_device_available"), "original_device_unavailable")
         require(latest and latest.get("active") is False and latest.get("job_id"), "no_idle_job")
         job = call("get_job_log", job_id=latest["job_id"])
         require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
-        ref = next((r for r in reversed(job["incidents"]) if r.get("has_image") and
-                    r["phase"] in ("event_run", "menu", "events", "results", "loss_return")), None)
-        require(ref, "no_menu_reference")
-        base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref["incident_id"])["jpeg"])
-        initial = balance(base)
+        refs = [r["incident_id"] for r in job["incidents"] if r.get("has_image") and
+                r["phase"] in ("event_run", "menu", "events", "results", "loss_return")][:3]
+        require(refs, "no_menu_reference")
+        for ref_id in refs:
+            context.update(ref_id=ref_id, error_stage="reference")
+            base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref_id)["jpeg"])
+            try:
+                initial = balance(base)
+                break
+            except Halt as exc:
+                if str(exc) not in ("stp_unclear", "stones_unclear") or ref_id == refs[-1]:
+                    raise
+        context["error_stage"] = "live"
         phone = Phone(directory, job, base)
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
@@ -317,10 +326,10 @@ def live_view(call, directory, scope, latest):
         require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
                 "job_changed")
         require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
-        return dict(observed_at=observed.isoformat(timespec="seconds"), view=view, **current, tiers=tiers,
+        return dict(observed_at=observed.isoformat(timespec="seconds"), ref_id=ref_id, view=view, **current, tiers=tiers,
                     live_jpeg=marker_evidence(frame))
     except Halt as exc:
-        return {"error": str(exc)}
+        return {"error": str(exc), **context}
 
 
 def check(call, job_id, stage_id):

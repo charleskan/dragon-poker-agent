@@ -28,7 +28,7 @@ from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import DEFER_KEYS, MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -88,6 +88,15 @@ def _counts(data, fields):
     if type(data) is not dict:
         return {}
     return {k: data[k] for k in fields if type(data.get(k)) is int and 0 <= data[k] <= 2**31 - 1}
+
+
+def _reuse_trace(rows, count):
+    return [dict(round=row["round"], key=row["key"], kind=row["kind"], action=row["action"])
+            for row in rows[-MAX_REUSE:] if isinstance(row, dict)
+            and type(row.get("round")) is int and 1 <= row["round"] <= count
+            and isinstance(row.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", row["key"])
+            and row.get("kind") in ("model_verified", "replay_verified")
+            and row.get("action") in ("tap", "swipe", "back")]
 
 
 def _summary(job):
@@ -634,6 +643,10 @@ def tools(*, test=False):
                 if isinstance(rows, list):
                     result["plays"] = safe_plays(rows)
                     result["plays_truncated"] = job.detail.get("plays_truncated") is True or len(rows) > MAX_PLAYS
+                trace = job.detail.get("reuse_trace")
+                if isinstance(trace, list):
+                    result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
+                    result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
                                             path=path, created=job.created)}
         finally:

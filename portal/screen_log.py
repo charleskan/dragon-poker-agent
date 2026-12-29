@@ -1,5 +1,7 @@
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import json
 from uuid import UUID
 
 from django.conf import settings
@@ -13,6 +15,7 @@ IMAGE_TTL = timedelta(days=7)
 MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
+MAX_REUSE = 128
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
@@ -177,7 +180,34 @@ class ScreenLog:
         self.phase = "unknown"
         self._latest = None
         self._recent = deque(maxlen=8)
+        self.reuse_trace = deque(maxlen=MAX_REUSE)
+        self.reuse_truncated = False
         self.known()
+
+    def record_reuse(self, memory, key, kind, action):
+        if (self.round == "0" or action not in ("tap", "swipe", "back")
+                or kind not in ("model_verified", "replay_verified") or type(key) is not tuple):
+            return
+        tenant = memory.tenant.pk
+        if not isinstance(tenant, UUID) or not memory.version:
+            return
+        if len(key) == 2 and key[0] in ("entry", "related", "sibling"):
+            original = memory.entries.get(("entry" if key[0] == "related" else key[0], key[1]))
+            if kind != "replay_verified" or not original:
+                return
+            row = original[2]
+            if row.tenant_id != tenant or row.game_version != memory.version:
+                return
+            key = (row.scope, row.cue, row.action, row.successor)
+        elif key not in memory.confirmed or key in memory.borrowed:
+            return
+        if len(key) != 4 or key[2] != action or not all(type(v) is str and v for v in key):
+            return
+        payload = json.dumps([str(tenant), memory.version, key], separators=(",", ":"), ensure_ascii=True)
+        token = sha256(payload.encode("ascii")).hexdigest()[:32]
+        if len(self.reuse_trace) == self.reuse_trace.maxlen:
+            self.reuse_truncated = True
+        self.reuse_trace.append(dict(round=int(self.round), key=token, kind=kind, action=action))
 
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})

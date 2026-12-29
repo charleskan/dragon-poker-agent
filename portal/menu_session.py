@@ -65,6 +65,7 @@ class Step:
     catalogue_screen: str | None = None
     win_box: tuple = ()
     detour: bool = False
+    origin: str | None = None
 
 
 def _same_tap(step, image):
@@ -515,8 +516,11 @@ class MenuSession:
                 if prior.wait:
                     wait = prior.wait
                     self.memory.wait_result(wait.goal, wait.vector, wait.elapsed_ms, cue, prior.vector, wait.replay)
+                trace = getattr(self.log, "record_reuse", None) if self.phase == "event_run" else None
                 if prior.replay is not None:
                     self.memory.replayed(verified=True)
+                    if trace and prior.origin == "local" and not prior.win_box:
+                        trace(self.memory, prior.replay, "replay_verified", prior.action)
                 edge = None
                 if prior.edge:
                     following = self.completed[index + 1][0] if index + 1 < len(self.completed) else None
@@ -529,10 +533,14 @@ class MenuSession:
                         dest = following.edge["subject"]
                     end = following.seen_at if following else self.clock()
                     edge = dict(prior.edge, object=dest, duration_ms=max(0, round(1000*(end-prior.sent_at))))
+                verified = self.memory.counts.get("verified", 0) if trace and prior.origin == "model" else None
                 learned = self.memory.learn(prior.source, prior.vector, prior.action, cue,
                                             expires_at=prior.expires_at, landmark=prior.landmark, points=prior.points,
                                             after=after, edge=edge,
                                             replay=None if prior.win_box else prior.replay)
+                if (verified is not None and learned and not prior.win_box
+                        and self.memory.counts.get("verified", 0) > verified):
+                    trace(self.memory, learned, "model_verified", prior.action)
                 if after is None and prior.win_box and cue == "menu" and learned:
                     from .settlement import remember_return
                     remember_return(self, learned, prior)
@@ -709,10 +717,17 @@ class MenuSession:
                                            or self.replay and self.replay[0] == "sibling"):
             self.opening = False
         self._local(decision.choice, "acknowledged", template_source=source)
+        origin = None
+        if self.phase == "event_run" and isinstance(decision, RecoveryDecision):
+            if self.review_source == "local" and self.replay is not None:
+                origin = "local"
+            elif self.review_source == "model" and self.replay is None and source in (None, "model"):
+                origin = "model"
         self.expect(decision.choice, decision.gesture() if isinstance(decision, RecoveryDecision) else None,
-                    edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else ())
+                    edge=edge, win_box=getattr(decision, "win_box", ()) if self.phase == "results" else (),
+                    origin=origin)
 
-    def expect(self, action, gesture=None, *, edge=None, win_box=()):
+    def expect(self, action, gesture=None, *, edge=None, win_box=(), origin=None):
         if self.battle_wait and self.battle_wait.replay is not None:
             self.memory.wait_miss(self.battle_wait.replay)
         if self.replay is not None:
@@ -749,7 +764,8 @@ class MenuSession:
         self.black_faded = False
         self.pending = Step(self.key, action, self.vector, self.expires_at, self.landmark, points, self.replay,
                             sha256(self.before.image).digest(), edge=edge, seen_at=self.before.at,
-                            sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box)
+                            sent_at=self.clock(), wait=wait, catalogue_screen=self.catalogue_screen, win_box=win_box,
+                            origin=origin)
         self.discard_frames()
         self.predictions.clear()
         if edge and self.memory is not None and self.phase in ("event_run", "results"):

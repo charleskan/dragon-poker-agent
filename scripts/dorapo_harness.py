@@ -447,6 +447,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if badges:
             result["retained_star_rows"] = badges
         if data.get("action") == "run":
+            trace = data.get("reuse_trace")
+            if isinstance(trace, list):
+                result["reuse_trace"] = [fields(row, "round key kind action") for row in trace[-12:]
+                                         if isinstance(row, dict) and type(row.get("round")) is int
+                                         and 1 <= row["round"] <= 2**31 - 1
+                                         and isinstance(row.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", row["key"])
+                                         and row.get("kind") in ("model_verified", "replay_verified")
+                                         and row.get("action") in ("tap", "swipe", "back")]
+                result["reuse_truncated"] = data.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"]]
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
