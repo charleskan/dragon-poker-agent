@@ -7,6 +7,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from drapo.quests import CATALOGUE
+from .cloud_vision import event_key
 from .replay_frame import replay_frame
 from . import test_semantic_memory as fixture
 from .models import VisualTransition
@@ -48,7 +49,30 @@ class TestFrameReplay(TestCase):
             templates=2, events=2, matched_events=2, page_events=2, labels=2,
             descriptions=2, agrees=True, updated_since_start=1, prefix_events=0, prior_transfer=False,
             prior_same_event=False, sibling_links=0, sibling_match=False,
+            sibling_points=0, depart_panel=False, depart_hits=0,
             linked_matches=0, linked_anchors=0, linked_agree=False))
         self.assertNotIn("open-B", str(result))
         normal = replay_frame(job, CATALOGUE["grass"], cv.imencode(".jpg", image)[1].tobytes())
         self.assertEqual(normal["shared"]["transfer"]["page_events"], 0)
+
+    def test_sibling_departure_counts_only_the_detected_panel(self):
+        image = fixture.menu("OPEN", 540)
+        tap = replace(self.tap, target="advance", points=(700, 540), target_box=(200, 490, 800, 590))
+        self.demonstrate("A", [(image, tap)])
+        source = dict(jp="A", level=self.quest.difficulty, row=1, cost=12, until=self.quest.until.isoformat())
+        key = event_key(source, vmos=True)
+        self.a.activities = dict(build="42", keys=[key], events={key: source})
+        quest = replace(self.quest, difficulty="神級", vmos_event=True)
+        job = SimpleNamespace(tenant=self.a, created=timezone.now(), detail={})
+        raw = cv.imencode(".jpg", image)[1].tobytes()
+
+        def inspect(panel):
+            with patch("portal.vmos_panels.seen", side_effect=lambda im, name: name == panel):
+                data = replay_frame(job, quest, raw)["shared"]["transfer"]
+            return data["sibling_points"], data["depart_panel"], data["depart_hits"]
+
+        self.assertEqual(inspect("depart_414"), (1, True, 1))
+        self.assertEqual(inspect("depart"), (1, True, 0))
+        self.assertEqual(inspect(None), (1, False, 0))
+        VisualTransition.objects.update(consecutive_failures=1)
+        self.assertEqual(inspect("depart_414"), (0, False, 0))

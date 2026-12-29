@@ -34,6 +34,17 @@ def _valid(row):
             and (strategy == "policy" and reason == "rank" or strategy == "tactics" and reason in TACTICS))
 
 
+def _confirmation(row, reason):
+    elapsed = row.get("after_ack_ms")
+    attempts = row.get("confirmation_attempts")
+    gap = row.get("max_observation_gap_ms")
+    if (reason in ("timer_elapsed", "no_confirmation") and type(elapsed) is int and 0 <= elapsed <= 600_000
+            and type(attempts) is int and 0 <= attempts <= 1024 and type(gap) is int and 0 <= gap <= elapsed):
+        return dict(confirmation_reason=reason, after_ack_ms=elapsed, confirmation_attempts=attempts,
+                    max_observation_gap_ms=gap)
+    return {}
+
+
 def safe_plays(rows):
     if type(rows) is not list:
         return []
@@ -43,6 +54,8 @@ def safe_plays(rows):
             continue
         item = {k: row[k] for k in ("round", "seq", "hand", "field", "enabled", "slot", "rank",
                                     "strategy", "reason", "outcome")}
+        if row["outcome"] == "unverified":
+            item.update(_confirmation(row, row.get("confirmation_reason")))
         if row.get("team") in ("cpu", "mixed", "human"):
             item["team"] = row["team"]
         skills = row.get("skills")
@@ -79,6 +92,8 @@ class PlayTrace:
             slot = data.get("slot")
             if self.pending and type(slot) is int and self.pending["slot"] == slot:
                 self.pending["outcome"] = data["play"]
+                if data["play"] == "unverified" and data.get("hand") == self.pending["hand"]:
+                    self.pending.update(_confirmation(data, data.get("reason")))
             self.pending = None
             self.slots.clear()
         if not data.get("sent") or "pick" not in data:

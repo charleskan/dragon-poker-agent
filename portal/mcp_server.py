@@ -141,10 +141,15 @@ def _log(job):
                   "navigation_micro_usd", "wait_micro_usd", "outcome_micro_usd",
                   "input_tokens", "images_sent", "images_repeated", *SCAN_KEYS,
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
-                  "nav_replays", "battle_ms", "local_observe_ms", *REPLAY_KEYS, *NAV_MISS_KEYS)
+                  "nav_replays", "battle_ms", "local_observe_ms", "clear_samples", "clear_hits", "clear_segments_hit",
+                  "clear_before_play", "clear_before_gap", "clear_gaps", "clear_errors", *REPLAY_KEYS, *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
+        first = _counts(data["usage"].get("1"), ("first_board_samples", "first_observed_ms", "first_board_elapsed_ms",
+                                                 "first_next_ms", "first_ready", "first_sent"))
+        if first.get("first_board_samples") == 1:
+            result["usage"]["1"].update(first)
         def percent(part, total):
             return round(part * 100 / total, 1) if total else None
 

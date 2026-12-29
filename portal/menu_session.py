@@ -221,10 +221,11 @@ class MenuSession:
             ms = wait.elapsed_ms or round(1000 * (self.clock() - wait.at))
             self.memory.wait_result(wait.goal, wait.vector, ms, cue, None, wait.replay)
 
-    def _local(self, action, outcome, reason="", *, template_source=None):
+    def _local(self, action, outcome, reason="", *, template_source=None, writer=None):
         if self.log is not None:
-            self.log.decision(model="local", action=action, outcome=outcome, reason=reason,
-                              called=False, template_source=template_source, **frame_evidence(tuple(self.frames)[-1:]))
+            record = writer or self.log.decision
+            record(model="local", action=action, outcome=outcome, reason=reason,
+                   called=False, template_source=template_source, **frame_evidence(tuple(self.frames)[-1:]))
 
     def _nav_miss(self, reason):
         if self.phase == "event_run":
@@ -549,6 +550,9 @@ class MenuSession:
                 self.log.record_selections([s.selection for s, _ in self.completed if s.selection and not s.detour])
             except Exception:
                 self.selection_incomplete = True
+        writer = flush = None
+        if cue == "battle" and self.phase == "event_run" and hasattr(type(self.log), "verified_batch"):
+            writer, flush = self.log.verified_batch()
         for index, (prior, after) in enumerate(self.completed):
             if prior.detour or prior.origin == "rule":
                 continue
@@ -586,7 +590,9 @@ class MenuSession:
                 if after is None and prior.win_box and cue == "menu" and learned:
                     from .settlement import remember_return
                     remember_return(self, learned, prior)
-            self._local(prior.action, "verified")
+            self._local(prior.action, "verified", writer=writer)
+        if flush:
+            flush()
         self.completed.clear()
         self.before = None
         self.last_input = None

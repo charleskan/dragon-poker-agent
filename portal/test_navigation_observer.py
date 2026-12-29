@@ -61,6 +61,60 @@ class NavigationObservation(SimpleTestCase):
         self.assertIsNone(self.session.wait_until)
         self.memory.nav_miss.assert_called_once_with("wait_expired")
 
+    def start_tap(self):
+        self.memory.edges = {}
+        self.session.phase = "event_run"
+        self.session.pending = Step("goal", "tap")
+        self.observer = ScreenObserver(previous=np.full((193, 108, 3), 10, np.uint8))
+        self.assertFalse(self.ready(0, 10))
+
+    def test_moving_entry_releases_as_soon_as_the_new_page_settles(self):
+        self.start_tap()
+        self.assertFalse(self.ready(2.5, 100))
+        self.assertFalse(self.ready(3, 100))
+        self.assertTrue(self.ready(3.25, 100))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
+                         ["transition_deferred", "transition_settled"])
+        self.memory.nav_miss.assert_not_called()
+
+    def test_moving_entry_defers_only_once_even_after_reconnect(self):
+        self.start_tap()
+        self.assertFalse(self.ready(3, 100))
+        self.assertFalse(self.ready(3.5, 150))
+        self.assertTrue(self.ready(3.75, 200))
+        self.assertTrue(self.ready(6.75, 150))
+        self.observer = ScreenObserver()
+        self.assertFalse(self.ready(7, 100))
+        self.assertTrue(self.ready(10, 150))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list],
+                         ["transition_deferred", "transition_expired"])
+
+    async def test_entry_motion_preserves_hud_and_prediction(self):
+        self.start_tap()
+        pixels = np.full((193, 108, 3), 100, np.uint8)
+        frame = SimpleNamespace(at=3, pixels=pixels)
+        self.session.predictions = {"next": ("goal", (), 0)}
+        self.session.predict = Mock(return_value=True)
+        hud = Mock(return_value={"sp_label": .95, "cpu_seats": 2})
+        self.assertFalse(await self.observer.review(frame, pixels, self.session, self.memory, battle=False, hud=hud))
+        self.memory.count.assert_called_once_with("entry_waits")
+        self.session.predict.assert_not_called()
+        self.start_tap()
+        self.assertTrue(await self.observer.review(frame, pixels, self.session, self.memory, battle=False))
+        self.session.predict.assert_called_once()
+
+    def test_prior_page_existing_wait_and_near_deadline_do_not_extend(self):
+        self.start_tap()
+        self.assertFalse(self.ready(2.5, 100))
+        self.assertTrue(self.ready(3, 10))
+        self.start_tap()
+        self.session.wait_until = 3
+        self.assertTrue(self.ready(3, 100))
+        self.start_tap()
+        self.session.until = 3.5
+        self.assertTrue(self.ready(3, 100))
+        self.memory.count.assert_not_called()
+
 
 class NavigationStream(OfflineStream, SimpleTestCase):
     async def test_wait_ignores_animation_until_a_new_control_settles(self):

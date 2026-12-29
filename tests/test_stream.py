@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock,Mock,patch
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
-from drapo.stream import Latest,process,as_frame,VideoLost,SessionGuard,refresh_hand,within_turn
+from drapo.stream import Latest,process,as_frame,VideoLost,SessionGuard,refresh_hand,within_turn,_FirstBoard
 from drapo.vision import Board
 
 BLACK=np.zeros((1136,640,3),np.uint8)
@@ -81,6 +81,25 @@ class FakeSource:
 
 
 class StreamGuard(unittest.IsolatedAsyncioTestCase):
+    def test_first_board_measures_only_continuous_hand(self):
+        row = {}
+        first = _FirstBoard(row, BOARD, 2, 10., 10.05, 10.25)
+        first.checked(False)
+        self.assertEqual(row, dict(first_board_samples=1, first_observed_ms=200, first_board_elapsed_ms=250))
+        self.assertIs(first.advance(BOARD, 2, 10.3), first)
+        first.checked(True)
+        first.acknowledged(OTHER)
+        self.assertEqual((row["first_next_ms"], row["first_ready"], row["first_sent"]), (300, 1, 0))
+        first.acknowledged(BOARD)
+        self.assertEqual(row["first_sent"], 1)
+        for board, epoch in ((BOARD, 3), (OTHER, 2), (None, 2)):
+            row = {}
+            first = _FirstBoard(row, BOARD, 2, 10., 10.05, 13.)
+            self.assertIsNone(first.advance(board, epoch, 13.1))
+            self.assertEqual(row["first_next_ms"], 3100)
+            self.assertNotIn("first_ready", row)
+            self.assertNotIn("first_sent", row)
+
     async def test_finish_before_first_or_during_final_check(self):
         for before in (True,False):
             finish=Event()
@@ -202,6 +221,44 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
     async def test_confirm_latest_and_use_sequence(self):
         self.assertEqual(await self.exercise([BOARD]*3),3)
         self.phone.act.assert_called_once_with(BOARD.swipe(2,1080,2400),frame=FIRST)
+
+    async def test_unverified_trace_includes_first_and_last_observation_gaps(self):
+        for middle, gap in ((18.5, 7500), (12., 9100)):
+            source = FakeSource()
+            source.now = 10.
+            times = iter((10.1, 10.2, 10.3, 10.5, middle, 21.1))
+            stop, events = Event(), []
+            async def get(last, timeout):
+                at = next(times)
+                source.now = max(source.now, at)
+                source.number += 1
+                return source.number, object(), at
+            source.get = get
+            def acknowledge(*args, **kwargs):
+                source.now = 11.
+                return {"seq": 82}
+            def report(**data):
+                events.append(data)
+                if data.get("play") == "unverified":
+                    stop.set()
+            phone = Mock(path="/devices/mock")
+            phone.call.return_value = {"data": {"foreground": True}}
+            phone.act.side_effect = acknowledge
+            reader = Mock(detail={"marker": .92})
+            reader.read.side_effect = [BOARD]*3 + [None]*3
+            reader.played.return_value = False
+            args = SimpleNamespace(route=Path("tests/no_route"), seconds=30, limit=2, idle=30,
+                                   team="mixed", execute=True, report=report)
+            with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
+                  patch("drapo.stream.as_frame", return_value=FIRST), patch("drapo.vision.Reader", return_value=reader)):
+                await process(phone, source, FIRST, args, stop)
+            sent, = [e for e in events if "pick" in e]
+            missed, = [e for e in events if e.get("play") == "unverified"]
+            self.assertEqual((missed["hand"], missed["slot"]), (sent["hand"], sent["pick"]["slot"]))
+            self.assertEqual((missed["reason"], missed["after_ack_ms"], missed["confirmation_attempts"],
+                              missed["max_observation_gap_ms"]), ("no_confirmation", 10100, 1, gap))
+            reader.played.assert_called_once()
+            phone.act.assert_called_once()
 
     async def test_changed_after_foreground_check(self):
         await self.exercise([BOARD,BOARD,OTHER])

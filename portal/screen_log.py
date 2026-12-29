@@ -1,5 +1,6 @@
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 import json
 from uuid import UUID
@@ -19,6 +20,7 @@ MAX_REUSE = 128
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
+              "transition_deferred", "transition_settled", "transition_expired",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
               "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_wait_identity", "nav_menu_wait_header",
@@ -181,6 +183,8 @@ class ScreenLog:
         self._sent_frames = set()
         self.review_motion = None
         self._battle_at = None
+        self._clear_next = None
+        self._clear_hit = False
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -238,6 +242,37 @@ class ScreenLog:
         row = self.usage.setdefault(self.round, {})
         row["battle_ms"] = row.get("battle_ms", 0) + ms
         row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
+
+    def observe_clear(self, at, image=None, *, played=False):
+        if self.trace_selection is not True or self.round != "1":
+            return
+        row = self.usage.setdefault(self.round, {})
+        if played or at is None:
+            if self._clear_hit:
+                key = "clear_before_play" if played else "clear_before_gap"
+                row[key] = row.get(key, 0) + 1
+            if at is None and self._clear_next is not None:
+                row["clear_gaps"] = row.get("clear_gaps", 0) + 1
+            self._clear_next = at
+            self._clear_hit = False
+            return
+        if self._clear_next is None or at < self._clear_next:
+            return
+        self._clear_next = at + .5
+        try:
+            from .vmos_panels import seen
+            if image.shape != (1200, 540, 3):
+                raise ValueError
+            hit = seen(image, "clear")
+        except Exception:
+            row["clear_errors"] = row.get("clear_errors", 0) + 1
+            return
+        row["clear_samples"] = row.get("clear_samples", 0) + 1
+        if hit:
+            row["clear_hits"] = row.get("clear_hits", 0) + 1
+            if not self._clear_hit:
+                row["clear_segments_hit"] = row.get("clear_segments_hit", 0) + 1
+                self._clear_hit = True
 
     def remember(self, image, phase=None):
         self._latest = image
@@ -322,10 +357,17 @@ class ScreenLog:
         except Exception:
             self.known()
 
+    def verified_batch(self):
+        incident = self._incident
+        if not incident:
+            return None, None
+        entries = []
+        return partial(self.decision, _verified=entries), lambda: self._append(incident, entries)
+
     def decision(self, *, model, action, outcome, reason="", confidence=None, elapsed_ms=0, called=True,
                  frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
                  http_status=None, provider_code=None, provider_message=None, memory_miss=None, target_gate=None,
-                 target_box_supplied=None, win_box_supplied=None, template_source=None):
+                 target_box_supplied=None, win_box_supplied=None, template_source=None, _verified=None):
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,
@@ -353,16 +395,24 @@ class ScreenLog:
                                 ("unpriced", int("cost" not in entry)),
                                 ("micro_usd", round(entry.get("cost", 0) * 1_000_000))):
                 row[key] = row.get(key, 0) + amount
+        if _verified is not None and not entry["called"] and entry["model"] == "local" and entry["outcome"] == "verified":
+            _verified.append(entry)
+            return
         if not self._incident:
             if "frame_ids" in entry or not entry["called"] and entry["reason"]:
                 self._recent.append(entry)
+            return
+        self._append(self._incident, [entry])
+
+    def _append(self, incident, entries):
+        if not entries or self._incident != incident:
             return
         with transaction.atomic():
             if not self._authorized():
                 self.known()
                 return
             row = ScreenIncident.objects.select_for_update().defer("screenshot").get(
-                pk=self._incident, job_id=self.job_id)
-            row.decisions = (row.decisions + [entry])[-MAX_DECISIONS:]
-            row.attempts += int(entry["called"])
+                pk=incident, job_id=self.job_id)
+            row.decisions = (row.decisions + entries)[-MAX_DECISIONS:]
+            row.attempts += sum(entry["called"] for entry in entries)
             row.save(update_fields=["decisions", "attempts", "updated"])

@@ -66,13 +66,21 @@ def scan_match(path, frame, created):
     return match
 
 
-def _transfer(job, memory, gray, vector):
+def _transfer(job, memory, gray, vector, image):
+    from .cloud_vision import event_quests
+    from .vmos_panels import BOXES, seen
+
     rows = VisualTransition.active(job.tenant, version=memory.version).filter(
         scope__startswith="g:", action="tap", knowledge__bound="common", knowledge__example__gt="",
     ).exclude(scope__in=memory._scopes(V08Route.shared_key))
     totals = Counter()
     events, matches, pages = set(), set(), []
     linked = []
+    quest, data = memory.quest, job.tenant.activities
+    siblings, points = set(), set()
+    if quest.vmos_event and memory.version and data.get("build") == memory.version:
+        siblings = {memory._scopes(V08Route.shared_key, quest=q)[0] for q in event_quests(data, vmos=True)
+                    if q.jp == quest.jp and q.until == quest.until and q.difficulty != quest.difficulty}
     ordinary = {memory._scopes(V08Route.shared_key, quest=q)[0]: digest(q.jp)
                 for q in CATALOGUE.values() if not q.event}
     for row in rows.select_related("knowledge"):
@@ -102,8 +110,14 @@ def _transfer(job, memory, gray, vector):
             linked.append((info, point, edge.example, aligned_page))
         if aligned_page:
             pages.append((info, point, edge))
+            if (row.scope in siblings and edge.example == digest(quest.jp)
+                    and row.expires_at == quest.until and not row.consecutive_failures):
+                points.add((round(point[0] * .54), round(point[1] * 1.2)))
+    boxes = [BOXES[name][1] for name in ("depart", "depart_414") if points and seen(image, name)]
+    hits = sum(any(x <= px < x+w and y <= py < y+h for x, y, w, h in boxes) for px, py in points)
     aligned = common_taps([(info, point) for info, point, _ in pages]) if pages else set()
     return dict(totals, events=len(events), matched_events=len(matches),
+                sibling_points=len(points), depart_panel=bool(boxes), depart_hits=hits,
                 linked_matches=len({e for _, _, e, _ in linked}),
                 linked_anchors=len({e for _, _, e, a in linked if a}),
                 linked_agree=bool(linked and common_taps([(i, p) for i, p, _, _ in linked])),
@@ -177,7 +191,7 @@ def replay_frame(job, quest, raw, *, previous=()):
         result[name]["prior_action"] = step[0] if step else None
         result[name]["prior_miss"] = memory.last_miss
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
-    transfer = _transfer(job, memory, gray, vector)
+    transfer = _transfer(job, memory, gray, vector, image)
     transfer["prefix_events"] = len({edge["example"] for k, (_, edge, _) in memory.entries.items() if k[0] == "entry"})
     transfer["prior_transfer"] = bool(step and step[-1][0] == "entry")
     transfer["prior_same_event"] = bool(step and step[-1][0] in ("related", "sibling"))

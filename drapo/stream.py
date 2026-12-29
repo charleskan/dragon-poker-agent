@@ -20,6 +20,25 @@ class VideoLost(RuntimeError):
     pass
 
 
+class _PendingPlay:
+    def __init__(self, board, slot, hand, at):
+        self.board = board
+        self.slot = slot
+        self.hand = hand
+        self.sent_at = self.last = at
+        self.attempts = 0
+        self.max_gap = 0.
+
+    def observe(self, at):
+        if at >= self.last:
+            self.max_gap = max(self.max_gap, at - self.last)
+            self.last = at
+
+    def played(self, reader, image):
+        self.attempts += 1
+        return reader.played(image, self.board, self.slot)
+
+
 class SessionGuard:
     def __init__(self, stop, seconds):
         self.stop=stop
@@ -199,6 +218,27 @@ def confirm_same(board, page, other, new_page):
     return bool(page and page==new_page)
 
 
+class _FirstBoard:
+    def __init__(self, row, board, epoch, at, start, end):
+        self.row, self.board, self.epoch, self.at = row, board, epoch, at
+        row.update(first_board_samples=1, first_observed_ms=max(0, round(1000*(end-start))),
+                   first_board_elapsed_ms=max(0, round(1000*(end-at))))
+
+    def advance(self, board, epoch, at):
+        self.row.setdefault("first_next_ms", max(0, round(1000*(at-self.at))))
+        if self.epoch == epoch and confirm_same(self.board, None, board, None):
+            return self
+
+    def checked(self, ready):
+        if "first_next_ms" in self.row:
+            self.row["first_ready"] = int(ready or self.row.get("first_ready", 0))
+            self.row.setdefault("first_sent", 0)
+
+    def acknowledged(self, board):
+        if self.row.get("first_ready") and confirm_same(self.board, None, board, None):
+            self.row["first_sent"] = 1
+
+
 def within_turn(age,cue_age,remaining):
     if age>3.6 or cue_age>4.1:
         return False
@@ -328,6 +368,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
     battle_tick = getattr(screen_log, 'battle_tick', None)
+    clear_probe = (getattr(screen_log, 'observe_clear', None) if navigating
+                   and getattr(screen_log, 'trace_selection', False) is True else None)
+
+    def observe_clear(at, image=None, *, played=False):
+        try:
+            clear_probe(at, image, played=played)
+        except Exception:
+            pass
+
     first_miss = outcome_sample = previous_menu = None
     consulted = False
     event=getattr(args,'report',default_event)
@@ -335,6 +384,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
     entry_session = None
+    first_board = None
     victory=False
     unreadable=0
     def finished():
@@ -399,7 +449,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         assist=TurnFallback(router.agent,stop,clock=time.monotonic)
 
     def read(video,at,n):
-        nonlocal cue
+        nonlocal cue, first_board
         cue = None
         frame = _game_frame(video, initial, seq, screen_log)
         try:
@@ -423,6 +473,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if navigating and not board and marker >= .58 and not runs.in_battle and entry_session is None:
                 nav_count("nav_weak_marker_no_hand" if marker < .66 else "nav_strong_marker_no_hand")
             board,page=router.playing(board,page,can_play)
+            if first_board:
+                first_board = first_board.advance(board, window.epoch, at)
         return frame,board if can_play else None,marker,page
 
     try:
@@ -442,6 +494,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             try:
                 number,video,at=await latest.get(number,timeout)
             except (asyncio.TimeoutError,VideoLost):
+                first_board = None
+                if clear_probe:
+                    observe_clear(None)
                 if time.monotonic()>=deadline or stop.is_set():break
                 budget=2+int((time.monotonic()-began)//180)
                 if not reopen or restarts>=budget or deadline-time.monotonic()<6:
@@ -500,6 +555,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 raise NavigationIncomplete("結算返回期間出現手牌，沒有操作。")
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
+            if clear_probe and runs.in_battle and not win_return and not board and not pending and window.items:
+                observe_clear(at, frame.image)
             menu_blocked = board is not None or marker >= .58
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
             if (navigating and (runs.returning or win_return) and menu_step and menu_step.task.done()
@@ -540,7 +597,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
                     rejected_menu = None
+                    measure = (not runs.started and runs.limit == 1 and getattr(screen_log, "trace_selection", False) is True
+                               and getattr(screen_log, "round", None) == "1" and type(getattr(screen_log, "usage", None)) is dict
+                               and "first_board_samples" not in screen_log.usage.get("1", {}))
+                    if measure:
+                        start = time.monotonic()
                     await asyncio.to_thread((entry_session or session).observed, 'battle')
+                    if measure:
+                        first_board = _FirstBoard(screen_log.usage.setdefault("1", {}), board, window.epoch,
+                                                  at, start, time.monotonic())
                     entry_session = None
                     gate = Gate()
                     sp_lock_until = 0.
@@ -715,18 +780,23 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 page=None
             played_slot=None
             if pending:
-                prior,slot,sent_at=pending
+                prior,slot,sent_at=pending.board,pending.slot,pending.sent_at
+                pending.observe(at)
                 expired=bool(board and skills and at>sent_at and
                              confirm_same(prior,None,board,None) and skills.ticks(frame.image,board)==0)
                 if at-sent_at>10 or expired:
-                    event(device=phone.name,play='unverified',slot=slot,
+                    event(device=phone.name,play='unverified',slot=slot,hand=pending.hand,
+                          after_ack_ms=round(1000*(at-sent_at)),confirmation_attempts=pending.attempts,
+                          max_observation_gap_ms=round(1000*pending.max_gap),
                           reason='timer_elapsed' if expired else 'no_confirmation')
                     pending=None
                     if assist:
                         assist.result(False)
-                elif at>=sent_at and not board and reader.played(frame.image,prior,slot):
+                elif at>=sent_at and not board and pending.played(reader,frame.image):
                     confirmed+=1
                     played_slot=slot
+                    if clear_probe and runs.in_battle:
+                        observe_clear(at, played=True)
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)))
                     pending=None
@@ -743,6 +813,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
             ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            if first_board:
+                first_board.checked(ready)
             if navigating and not menu_blocked:
                 if not window.items:
                     continue
@@ -891,10 +963,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,
                     foreground=lambda device: require_foreground(device,screen_log),reconnects=restarts)
                 if swipe:
+                    first_board = None
                     seq,partial,slot,details=swipe
                     count+=1
                     last_progress=time.monotonic()
-                    pending=partial,slot,last_progress
+                    pending=_PendingPlay(partial,slot,details.get('hand'),last_progress)
                     window.reset(last_progress)
                     event(device=phone.name,sent=True,**details)
                     if count>=args.limit:
@@ -1082,7 +1155,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             continue
                 if page and getattr(args,'snapshot',None):
                     args.snapshot(page[0],frame.image)
+                if first_board:
+                    first_board.row.pop("first_sent", None)
                 seq=await guarded_input(phone,info['action'],frame)
+                if first_board:
+                    first_board.acknowledged(board)
+                    first_board = None
                 if learning and page:
                     learning.acknowledge(page)
                 window.reset(time.monotonic())
@@ -1091,7 +1169,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if args.execute and board and len(board.enabled)==4:
                 if assist:
                     assist.result(False)
-                pending=board,info['pick']['slot'],last_progress
+                pending=_PendingPlay(board,info['pick']['slot'],info.get('hand'),last_progress)
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)

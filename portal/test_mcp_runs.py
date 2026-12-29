@@ -5,15 +5,38 @@ import json
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from fastapi.testclient import TestClient
 
 from . import api, jobs
 from .models import Audit, Job, MCPTestGrant, PoolSlot, ScreenIncident
+from .plays import PlayTrace, safe_plays
 from .tests import FAST, STRONG, fixtures, send
 
 ORIGIN = "https://testserver"
+
+
+class ConfirmationTrace(SimpleTestCase):
+    def test_evidence_requires_the_pending_card_and_preserves_strategy(self):
+        trace, detail = PlayTrace(0, 0), {}
+        hand = ["A", "2", "3", "4"]
+        sent = dict(sent=True, hand=hand, field=[], enabled=[1, 2, 3, 4], pick=dict(slot=2, rank="2"), reason="rank")
+        missed = dict(play="unverified", hand=hand, slot=2, reason="timer_elapsed",
+                      after_ack_ms=1200, confirmation_attempts=0, max_observation_gap_ms=1200)
+        for change in (dict(hand=hand[::-1]), dict(slot=3), dict(play="seen_on_field"), {}):
+            trace.record(detail, sent)
+            trace.record(detail, dict(missed, **change))
+        trace.record(detail, dict(sent, reason="recovery_agent", enabled=[]))
+        trace.record(detail, dict(missed, reason="no_confirmation", after_ack_ms=10010))
+        rows = safe_plays(detail["plays"])
+        self.assertEqual([r.get("confirmation_reason") for r in rows],
+                         [None, None, None, "timer_elapsed", "no_confirmation"])
+        self.assertEqual((rows[3]["reason"], rows[3]["confirmation_attempts"]), ("rank", 0))
+        self.assertEqual(rows[4]["reason"], "recovery_agent")
+        for bad in (dict(confirmation_reason="other"), dict(after_ack_ms=True),
+                    dict(confirmation_attempts=-1), dict(max_observation_gap_ms=1201)):
+            self.assertNotIn("confirmation_reason", safe_plays([dict(rows[3], **bad)])[0])
 
 
 @override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)
@@ -201,6 +224,23 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual([r["black_playfield"] for r in rows], [False, False, True])
         self.assertTrue(all(r["cpu_seats"] == 0 and r["sp_label"] < .9 for r in rows))
         self.assertNotIn("screenshot", str(rows))
+        jobs[0].detail["usage"] = {"1": dict(clear_samples=7, clear_hits=2, clear_segments_hit=1, clear_gaps=1,
+                                             clear_before_gap=1, clear_before_play=0, clear_errors=0,
+                                             transition_deferred=1, transition_settled=1, transition_expired=0)}
+        jobs[0].save()
+        totals = self.call("get_job_log", **args)["usage_total"]
+        for key, value in jobs[0].detail["usage"]["1"].items():
+            self.assertEqual(totals[key], value)
+        self.assertEqual(totals["micro_usd"], 0)
+        sample = dict(first_board_samples=1, first_observed_ms=59, first_board_elapsed_ms=72,
+                      first_next_ms=122, first_ready=1, first_sent=0)
+        jobs[0].detail["usage"]["1"].update(sample)
+        jobs[0].save()
+        row = self.call("get_job_log", **args)["usage"]["1"]
+        self.assertEqual({key: row[key] for key in sample}, sample)
+        jobs[0].detail["usage"]["1"]["first_board_samples"] = 2
+        jobs[0].save()
+        self.assertTrue(sample.keys().isdisjoint(self.call("get_job_log", **args)["usage"]["1"]))
         with patch("portal.vmos_hud.read_stats", return_value=dict(stp=54, capacity=244, stones=1)):
             self.grant.sync_role = False
             self.grant.save()

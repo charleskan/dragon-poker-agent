@@ -22,6 +22,7 @@ RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_lea
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
+              "transition_deferred transition_settled transition_expired "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_menu_reject_expired nav_menu_reject_target nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
@@ -459,6 +460,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if data.get("action") == "run":
         usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions "
                             + RESULT_KEYS + DEFER_KEYS))
+        if totals.get("clear_samples") or totals.get("clear_errors") or totals.get("clear_gaps"):
+            usage.update(fields(totals, "clear_samples clear_hits clear_segments_hit clear_before_play clear_before_gap clear_gaps clear_errors"))
     if data.get("action") == "events":
         usage.update(fields(totals, "public_hits new_tiers cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
         usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
@@ -476,6 +479,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
             counts.update({k: v for k, v in fields(row, RESULT_KEYS + DEFER_KEYS).items() if v})
+            counts.update(fields(row, "first_board_samples first_observed_ms first_board_elapsed_ms first_next_ms first_ready first_sent"))
             missed = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
             if missed:
                 counts["nav_misses"] = missed
@@ -653,7 +657,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 summary[target] = dict(point=hit["point"], **fields(hit, "source route"))
     result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
                                 "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match "
-                                "linked_matches linked_anchors linked_agree ambiguous_prefix")
+                                "linked_matches linked_anchors linked_agree ambiguous_prefix sibling_points depart_panel depart_hits")
     views = data.get("shared", {}).get("transfer", {}).get("prior_views", [])
     if views:
         result["prior_views"] = [fields(row, "incident_id exact unchanged similar target_present same_point ambiguous")

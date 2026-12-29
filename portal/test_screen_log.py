@@ -98,6 +98,35 @@ class ScreenLogTests(TestCase):
         self.assertEqual((first["battle_ms"], first["local_observe_ms"], first["nav_replays"]), (3000, 2250, 2))
         self.assertEqual((second["battle_ms"], second["local_observe_ms"], second["nav_replays"]), (1000, 0, 0))
 
+    def test_clear_probe_is_passive_and_isolates_confirmed_plays_and_gaps(self):
+        log = self.log
+        log.start_round(1)
+        with patch("portal.vmos_panels.seen", side_effect=[True, True, True, ValueError(), False]) as seen:
+            log.observe_clear(1, played=True)
+            log.observe_clear(2, self.public)
+            log.trace_selection = True
+            log.observe_clear(3, self.public)
+            seen.assert_not_called()
+            log.observe_clear(4, played=True)
+            log.observe_clear(4.1, self.public)
+            log.observe_clear(4.2, self.public)
+            log.observe_clear(4.7, self.public)
+            log.observe_clear(5, played=True)
+            log.observe_clear(6, self.public)
+            log.observe_clear(None)
+            log.observe_clear(7, self.public)
+            log.observe_clear(8, played=True)
+            log.observe_clear(9, self.public)
+            log.observe_clear(10, self.public)
+            log.start_round(2)
+            log.observe_clear(11, self.public)
+            self.assertEqual(seen.call_count, 5)
+        row = log.snapshot()["1"]
+        self.assertEqual({k: v for k, v in row.items() if k.startswith("clear_")},
+                         dict(clear_samples=4, clear_hits=3, clear_segments_hit=2, clear_before_play=1,
+                              clear_before_gap=1, clear_gaps=1, clear_errors=1))
+        self.assertFalse(ScreenIncident.objects.filter(job=self.job).exists())
+
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,
@@ -373,6 +402,64 @@ class ScreenLogTests(TestCase):
         row = self.job.screen_incidents.get()
         self.assertEqual(row.attempts, 3)
         self.assertEqual([d["frame_ids"] for d in row.decisions], [[1], [2]])
+
+    def _battle_session(self):
+        from .menu_session import MenuSession, Step
+
+        session = MenuSession()
+        session.log, session.phase, session.memory = self.log, "event_run", Mock()
+        session.frames.observe(self.public, 11, 1)
+        session.frames.observe(self.public, 12, 1.25)
+        session.completed = [(Step("event_run", action, b"view"), None) for action in ("tap", "swipe", "back")]
+        return session
+
+    @patch("portal.screen_log.MAX_DECISIONS", 2)
+    def test_verified_battle_steps_share_one_authorized_write(self):
+        self.log.unknown("event_run")
+        self.log.decision(model=MODEL, action="tap", outcome="proposed")
+        session = self._battle_session()
+        start = timezone.now()
+        times = [start + timedelta(seconds=i) for i in range(4)]
+        with (patch.object(self.log, "_authorized", wraps=self.log._authorized) as authorized,
+              patch("portal.screen_log.timezone.now", side_effect=times)):
+            session.observed("battle")
+        authorized.assert_called_once_with()
+        row = self.job.screen_incidents.get()
+        self.assertEqual(row.attempts, 1)
+        self.assertEqual([d["action"] for d in row.decisions], ["swipe", "back"])
+        self.assertEqual([d["timestamp"] for d in row.decisions], [t.isoformat() for t in times[1:3]])
+        for d in row.decisions:
+            self.assertEqual((d["model"], d["outcome"], d["called"]), ("local", "verified", False))
+            self.assertEqual((d["frame_ids"], d["frame_ages_ms"], d["duplicates"], d["span_ms"]), ([12], [0], 1, 250))
+
+    def test_verified_steps_check_execution_after_learning(self):
+        self.log.unknown("event_run")
+        session = self._battle_session()
+
+        def revoke(*args, **kwargs):
+            if session.memory.learn.call_count == 2:
+                Job.objects.filter(pk=self.job.pk).update(execution="next")
+
+        session.memory.learn.side_effect = revoke
+        session.observed("battle")
+        self.assertEqual(session.memory.learn.call_count, 3)
+        self.assertEqual(self.job.screen_incidents.get().decisions, [])
+
+    def test_verified_steps_without_incident_keep_frame_history(self):
+        with self.assertNumQueries(0):
+            self._battle_session().observed("battle")
+        self.log.unknown("battle")
+        row = self.job.screen_incidents.get()
+        self.assertEqual([d["action"] for d in row.decisions], ["tap", "swipe", "back"])
+        self.assertEqual(row.attempts, 0)
+
+    def test_verified_batch_cannot_follow_an_incident_change(self):
+        self.log.unknown("event_run")
+        write, flush = self.log.verified_batch()
+        write(model="local", action="tap", outcome="verified", called=False)
+        self.log.unknown("battle")
+        flush()
+        self.assertEqual(list(self.job.screen_incidents.values_list("decisions", flat=True)), [[], []])
 
     def test_scan_handoffs_track_page_changes_during_model_navigation(self):
         from .menu_session import MenuSession
