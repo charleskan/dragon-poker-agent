@@ -30,11 +30,11 @@ NAV_MISS_KEYS = (
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",
     "nav_miss_similar_page", "nav_miss_unchanged", "nav_miss_loop", "nav_miss_repeat_pending",
 )
-PHASES = frozenset(("event_run", "loadout", "home", "everyone", "areas", "stage", "confirm", "battle", "results", "return",
+PHASES = frozenset(("event_run", "loadout", "home", "everyone", "areas", "stage", "confirm", "battle", "results", "loss_return", "return",
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
                     "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
 MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
-ACTIONS = frozenset(("record_event", "tap", "swipe", "screenshot", "finish", "victory", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
+ACTIONS = frozenset(("record_event", "tap", "swipe", "screenshot", "finish", "victory", "defeat", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
                      "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
                      "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
                      "stage", "depart", "confirm", "results", "teammates", "returned", "observe",
@@ -274,9 +274,10 @@ class ScreenLog:
                                        template_source=template_source,
                                        memory_miss=memory_miss, timestamp=timezone.now().isoformat()))
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
-            kind = "wait" if action == "wait" else "outcome" if phase == "results" else "navigation"
+            settlement = phase in ("results", "loss_return")
+            kind = "wait" if action == "wait" else "outcome" if settlement else "navigation"
             row = self.usage.setdefault(self.round, {})
-            if phase == "results" and self.review_motion is not None:
+            if settlement and self.review_motion is not None:
                 entry["review_motion"] = self.review_motion
             cost_key = kind + "_micro_usd"
             if "cost" in entry:

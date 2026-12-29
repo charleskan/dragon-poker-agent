@@ -20,7 +20,7 @@ API = "https://openrouter.ai/api/v1/chat/completions"
 _TIMEOUT = (2, 6)
 _PHASES = {
     "transfer", "login", "download", "home", "everyone", "areas", "stage", "confirm",
-    "battle", "results", "return", "menu", "sync", "events", "unknown",
+    "battle", "results", "loss_return", "return", "menu", "sync", "events", "unknown",
 }
 _SINGLE = {
     "transfer": "Open the blank form via 機種変更はこちら. Never enter or submit anything.",
@@ -35,6 +35,7 @@ _TOOLS = {
     "wait": "Wait for ms milliseconds before observing again.",
     "finish": "Return control when the requested destination is visible for the task to verify.",
     "victory": "Report a confirmed win for this battle, including auto-play, after returning to the lobby or dungeon menu.",
+    "defeat": "Report final defeat without input only when GAME OVER is explicit. Never for a revive prompt or uncertain result.",
     "stop": "Yield without input if completing the goal requires permission or is impossible.",
 }
 _COMMON = (
@@ -81,7 +82,7 @@ def _tool(name, *, single=False, phase=None):
         props["shared"] = dict(type="boolean", description=(
             "True only if all players targeting this stage would use this same gesture regardless of deck or SP. "
             "Never mark setting or confirming a loadout as shared. Defaults to false."))
-    if phase in ("events", "event_run", "results") and name == "tap":
+    if phase in ("events", "event_run", "results", "loss_return") and name == "tap":
         props.update(
             target_box=dict(type="array", items=coordinate, minItems=4, maxItems=4,
                             description="Tight [left,top,right,bottom] enclosing the tap and distinguishing "
@@ -90,6 +91,10 @@ def _tool(name, *, single=False, phase=None):
             intent=dict(type="string", maxLength=80, description="Reusable purpose of this tap, without specific names or numbers."),
             target=dict(type="string", maxLength=80, description="Use $event, $difficulty, $deck or $sp for a task "
                                                                "parameter, otherwise the stable public control label."))
+        if phase == "loss_return":
+            required.extend(("target_box", "target"))
+            props["target_box"]["description"] = "Tight [left,top,right,bottom] around the result button including the tap."
+            props["target"]["description"] = "Visible result button label."
     if phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
             description="Optional tight [left,top,right,bottom] around explicit victory text or earned "
@@ -138,7 +143,14 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
         "Frames are oldest to newest. Use hints as context only."
     )
     completion = completion_tool(phase)
-    system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
+    if phase == "results":
+        system += " Call defeat on explicit final GAME OVER. Call victory only after a confirmed win and return to the menu."
+    elif phase == "loss_return":
+        system += (" Tap only ordinary post-defeat result navigation with target_box and target label. "
+                   "Stop on revival, spending or conflicting login. "
+                   "Call finish only at the lobby or dungeon menu.")
+    else:
+        system += f" You control navigation until {completion} or stop. When you reach the goal call {completion}."
     if not 1 <= len(history) <= 2:
         raise ValueError
     if phase in ("events", "event_run", "results"):
@@ -157,7 +169,10 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     context = dict(phase=phase, goal=goal, last_action=last_action, verified_hint=hint,
                    frame_ages_ms=[round(1000 * (now - f.at)) for f in history],
                    span_ms=round(1000 * (now - history[0].first_at)), duplicates=sum(f.duplicates for f in history))
-    tools = [_tool(name, phase=phase) for name in ("screenshot", *GESTURES, "wait", completion, "stop")]
+    gestures = ("tap",) if phase == "loss_return" else GESTURES
+    tools = [_tool(name, phase=phase) for name in ("screenshot", *gestures, "wait", completion, "stop")]
+    if phase == "results":
+        tools.append(_tool("defeat", phase=phase))
     if phase == "events":
         tools.append(_event_tool())
     return _body(system, json.dumps(context, ensure_ascii=False), urls, tools=tools)
@@ -274,6 +289,10 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                         and all(type(v) is int and 0 <= v <= 1000 for v in crop)
                         and crop[0] < crop[2] and crop[1] < crop[3]):
                     annotations[name] = tuple(crop)
+            if "target_box" in tools[action]["required"]:
+                left, top, right, bottom = annotations["target_box"]
+                if not (left <= args["x"] <= right and top <= args["y"] <= bottom):
+                    raise ValueError
         box = None
         if action == "record_event":
             if not isinstance(args["title"], str) or not args["title"].strip() or not isinstance(args["levels"], list):

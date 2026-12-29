@@ -315,7 +315,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .stream_menu import ScreenObserver, MenuStep
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
-        from portal.menu_session import MenuSession, NavigationIncomplete
+        from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -482,6 +482,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            if navigating and runs.returning and board:
+                raise NavigationIncomplete("戰敗返回期間出現手牌，沒有操作。")
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
             menu_blocked = board is not None or marker >= .58
@@ -736,10 +738,47 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     continue
                 if not menu_step.task.done():
                     continue
-                decision = session.accept(menu_step.task.result())
+                proposal = menu_step.task.result()
+                if runs.returning and proposal.choice == 'finish':
+                    if (not session.frames or not session.before
+                            or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
+                        raise NavigationIncomplete("沒有確認戰敗結算已離開。")
+                    check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
+                    if check.startswith("wait"):
+                        continue
+                    if check != "confirmed":
+                        raise NavigationIncomplete("未核實戰敗後返回的選單。")
+                decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
-                if decision.choice == 'finish' and not in_round:
+                if runs.returning:
+                    if decision.choice == 'finish':
+                        verify_menu_input()
+                        runs.returning = False
+                        learning.loss_return = False
+                        runs.finished += 1
+                        event(device=phone.name, returned='menu', loss_returned=True, results=runs.finished)
+                        break
+                    if decision.choice == 'tap':
+                        if (decision.target not in ('次へ', 'つぎへ', '戻る', 'ホームへ', 'メニューへ', 'NEXT')
+                                or not decision.target_box or not session.frames
+                                or at - session.frames[-1].at > MENU_MAX_AGE
+                                or not menu_step.matches(session.frames[-1], frame.image)):
+                            raise NavigationIncomplete("未能核對戰敗結算的返回按鈕，沒有操作。")
+                    elif decision.choice != 'wait':
+                        raise NavigationIncomplete("戰敗後僅可返回選單，沒有操作。")
+                if decision.choice == 'defeat':
+                    if not runs.in_battle or entry_session is not None or runs.started != runs.finished + 1:
+                        raise NavigationIncomplete("未能核對本輪已入戰，沒有記錄戰敗。")
+                    runs.in_battle = False
+                    runs.returning = True
+                    learning.battle_seen = False
+                    learning.loss_return = True
+                    learning.menu_session = MenuSession(clock=session.clock)
+                    observer = ScreenObserver()
+                    pending = watching = None
+                    event(device=phone.name, defeat=runs.started)
+                elif decision.choice == 'finish' and not in_round:
                     rejected_menu = None
                     entry_session = session
                     observer = ScreenObserver()

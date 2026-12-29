@@ -64,6 +64,7 @@ class V08Route(CloudRoute):
         super().reset()
         self.menu_session = MenuSession()
         self.battle_seen = False
+        self.loss_return = False
 
     agent_navigation = True
 
@@ -90,10 +91,18 @@ class V08Route(CloudRoute):
     def request(self, frame, in_battle, deadline):
         quest = self.quest
         groups = self.loadout or {}
-        if in_battle:
+        if self.loss_return:
+            goal = ("Final defeat was confirmed. Wait through GAME OVER and all transitions. "
+                    "Only on ordinary results, tap the visible free next or return button. "
+                    "Give its exact label as target and its tight target_box. "
+                    "Never revive, spend, retry, start a battle, change accounts or resolve a login conflict. "
+                    "Stop on any such prompt or ambiguity. Finish only at a usable lobby or dungeon menu.")
+            phase, key = "loss_return", "loss_return"
+        elif in_battle:
             goal = ("Determine whether this battle is still playing, won or lost from the screenshots. "
                     "Wait during combat, animations, loading or uncertainty. The combat engine plays cards. "
-                    "On defeat or a conflicting login, stop. Never revive, spend, replay or start another battle. "
+                    "Call defeat without input on explicit final GAME OVER. Stop on revival or a conflicting login. "
+                    "Never revive, spend, replay or start another battle. "
                     "On victory, including earned rewards even without a CLEAR banner, advance through results. "
                     "Call victory only after this battle is won and you are back at the lobby or dungeon menu.")
             phase, key = "results", self.results_key
@@ -107,18 +116,21 @@ class V08Route(CloudRoute):
                     "Mark gestures shared when they apply to all players regardless of deck and SP. "
                     "Wait during loading. Stop if locked, closed, over budget or short of STP. "
                     "Never refill STP, spend stones or substitute another stage. "
+                    "If old results are already open, advance only free results to the menu first. "
+                    "Old results never count as entering this battle. Stop on revival or conflicting login. "
                     "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
             key = self.loadout_key(groups)
         session = self.menu_session
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
-                            shared_key=None if in_battle else self.shared_key,
+                            shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
-                            memory=self.memory, screen_log=self.screen_log, deadline=deadline)
+                            memory=None if self.loss_return else self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
-            if in_battle and self.battle_seen and verified_return(session):
-                from drapo.vision_agent import RecoveryDecision
-                session.learned = RecoveryDecision("victory", None, None, None)
-            elif in_battle and self.battle_seen:
-                terminal_tap(session)
+            if phase == "results" and self.battle_seen:
+                if verified_return(session):
+                    from drapo.vision_agent import RecoveryDecision
+                    session.learned = RecoveryDecision("victory", None, None, None)
+                else:
+                    terminal_tap(session)
             return session.recovery()

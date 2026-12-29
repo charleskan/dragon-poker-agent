@@ -60,13 +60,14 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
             raise vision_agent.VisionError("invalid", called=True)
         if result.choice == "stop":
             outcome, reason = "stopped", "no_action"
-        elif result.choice == vision_agent.completion_tool(phase):
+        elif result.choice == vision_agent.completion_tool(phase) or (phase == "results" and result.choice == "defeat"):
             outcome, reason = "proposed", ""
         elif result.choice in ("screenshot", "wait"):
             outcome, reason = "waiting", "not_ready" if result.choice == "wait" else ""
         elif phase == "events" and result.choice == "record_event":
             outcome, reason = "proposed", ""
-        elif result.choice not in GESTURES or not isinstance(result, RecoveryDecision):
+        elif (result.choice not in GESTURES or not isinstance(result, RecoveryDecision)
+              or phase == "loss_return" and result.choice != "tap"):
             outcome, reason = "rejected", "invalid"
         elif monotonic() - began >= timeout:
             outcome, reason = "rejected", "late"
@@ -77,7 +78,7 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
         called, outcome = exc.called, "failed"
         diagnostics = exc.diagnostics
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
-    if phase in ("event_run", "results") and isinstance(result, RecoveryDecision) and result.choice == "tap":
+    if phase in ("event_run", "results", "loss_return") and isinstance(result, RecoveryDecision) and result.choice == "tap":
         diagnostics = dict(diagnostics or {}, target_box_supplied=bool(result.target_box))
         if phase == "results":
             diagnostics["win_box_supplied"] = bool(result.win_box)

@@ -333,8 +333,16 @@ class Panel:
             d['victories']=data['victory']
             if not getattr(self,'round_label',None):
                 self.update('已確認通關，等待結算',phase='results',tone='good')
+        elif 'defeat' in data:
+            self.update('已確認戰敗，等待返回選單',phase='results',tone='warn')
         elif 'returned' in data:
             d['done']=data['results']
+            if data.get('loss_returned'):
+                self.loss_returned=True
+                self.reason='戰敗後已回到選單，沒有再進場'
+                label=getattr(self,'round_label',None) or f"第 {d['done']} 輪"
+                self.update(label+' · '+self.reason,phase='returned',tone='warn')
+                return
             line=self.round_label+' · 已通關並完成結算' if getattr(self,'round_label',None) else '已回到選單，完成第 '+str(d['done'])+' 輪'
             self.update(line,phase='returned',tone='good')
         elif 'pick' in data and data.get('sent'):

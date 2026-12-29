@@ -293,7 +293,7 @@ def live_view(call, directory, scope, latest):
         job = call("get_job_log", job_id=latest["job_id"])
         require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
         ref = next((r for r in reversed(job["incidents"]) if r.get("has_image") and
-                    r["phase"] in ("event_run", "menu", "events", "results")), None)
+                    r["phase"] in ("event_run", "menu", "events", "results", "loss_return")), None)
         require(ref, "no_menu_reference")
         base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref["incident_id"])["jpeg"])
         initial = balance(base)

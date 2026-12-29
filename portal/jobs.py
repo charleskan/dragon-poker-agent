@@ -439,6 +439,7 @@ class Runner(Panel):
             identity = V08Identity(t.signature) if t.signature else None
         creating = bool(t.pool) or self.action == "link" and (t.cloud_setup or t.vmos_setup) in ("new", "locate")
         self.leg_count = count
+        self.loss_returned = False
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -593,6 +594,8 @@ class Runner(Panel):
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
                     return "stopped", "已依要求停止"
+                if self.loss_returned:
+                    return ("success" if completed == count else "incomplete"), self.reason
                 if getattr(self, "pool_drain", False) and completed == args.runs:
                     return "success", "已完成本機最後一輪，正在安排續跑。"
                 if completed != count and not self.reason:
