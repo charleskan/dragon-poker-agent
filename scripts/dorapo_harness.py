@@ -32,7 +32,7 @@ def exclusive():
 
 
 def request(name, **params):
-    if name in ("start_test_run", "scan_test_events", "retry_test_scan", "sync_test_role"):
+    if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role"):
         try:
             with exclusive():
                 return _request(name, **params)
@@ -368,6 +368,11 @@ def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False)
 @server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_scan(nonce: UUID) -> dict:
     return dict(job(request("scan_test_events", nonce=str(nonce))), nonce=str(nonce))
+
+
+@server.tool(description="Resume automatic management for the granted role and retry its last navigation timeout on the same idle phone and stage. One paid round. Reuse the same nonce on transport errors.")
+def dorapo_retry_run(job_id: UUID, stage_id: str, nonce: UUID) -> dict:
+    return dict(job(request("retry_test_run", job_id=str(job_id), stage_id=stage_id, nonce=str(nonce))), nonce=str(nonce))
 
 
 @server.tool(description="Retry a confirmed transfer on the original paused scan device. No rental, restore or transfer.")

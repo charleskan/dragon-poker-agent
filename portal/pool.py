@@ -357,6 +357,36 @@ def _prepare_restore(t, slot, version, *, resume=False):
     update(t)
 
 
+def navigation_retry_slot(t, grant, previous, stage):
+    denied = Problem("未能核實原機的導航逾時，沒有恢復或另租。", 409)
+    if (not t.pool.get("paused") or not grant.pool_grant or t.pool.get("grant") != grant.pool_grant
+            or t.pk != grant.tenant_id or str(previous) not in grant.job_ids or not operator(t, grant.user)):
+        raise denied
+    job = t.jobs.first()
+    if (not job or job.pk != previous or job.actor_id != grant.user_id or job.action != "run"
+            or job.active or job.stop or not job.execution or job.result != "incomplete"):
+        raise denied
+    data = job.detail
+    if (data.get("phase") != "paused" or data.get("id") != stage or data.get("count") != 1
+            or any(data.get(k) != 0 for k in ("done", "sent", "verified", "victories"))
+            or not data.get("usage") or any(r.get("battle_ms") or r.get("outcome") for r in data["usage"].values())
+            or job.screen_incidents.filter(phase__in=("battle", "results")).exists()
+            or Audit.objects.filter(tenant=t, at__gte=job.created, event__in=("暫停自動管理", "恢復自動管理")).exists()):
+        raise denied
+    last = job.screen_incidents.first()
+    if not last or last.phase != "menu" or not last.decisions:
+        raise denied
+    decision = last.decisions[-1]
+    if [decision.get(k) for k in ("model", "action", "outcome", "reason")] != ["local", "stop", "failed", "timeout"]:
+        raise denied
+    slots = list(PoolSlot.objects.select_for_update().filter(
+        tenant=t, device=t.device, state="idle", job=None, updated__range=(job.created, job.updated),
+        expires__gt=timezone.now() + timedelta(seconds=DRAIN))[:2])
+    if len(slots) != 1 or not _closed_assignment(slots[0], t):
+        raise denied
+    return slots[0]
+
+
 def scan_retry_slot(t, user, previous, current=None):
     from .models import MCPTestGrant
     denied = RecoveryRequired("未能核對上次掃描的原機，沒有另租或重送引繼。")

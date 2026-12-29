@@ -31,7 +31,7 @@ from .screen_api import _has_image
 from .screen_log import DEFER_KEYS, MAX_IMAGES, MAX_IMAGE_BYTES, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
-TEST_TOOLS = ("retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
+TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
               "replay_test_frame", "get_test_diagnostics")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
@@ -314,10 +314,15 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     history = _grant_jobs(grant)
+    if action == "run" and previous:
+        source = history.filter(pk=previous, action="run", active=False).first()
+        if not source or source.detail.get("id") != stage_id or count != 1:
+            raise HTTPException(409, "Unknown prior run")
     prior = history.filter(request_key=nonce).first()
     if prior:
         if prior.action != action or (action == "run" and (
-                prior.detail.get("id") != stage_id or prior.detail.get("count") != count)):
+                prior.detail.get("id") != stage_id or prior.detail.get("count") != count
+                or prior.detail.get("retryOf") != (str(previous) if previous else None))):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -332,7 +337,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
         if spent >= grant.budget_micro_usd:
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
-        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant)
+        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous)
     else:
         job = jobs.start_test_operation(grant, action, nonce, previous)
     grant.job_ids.append(str(job.pk))
@@ -550,6 +555,11 @@ def tools(*, test=False):
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
             return _mutate(request, _start, stage_id, nonce, "run", None, rounds)
+
+        @service.post("/runs/{job_id}/retry/{nonce}", operation_id="retry_test_run")
+        def retry_run(request: Request, job_id: UUID, nonce: UUID, stage_id: str):
+            """Resume automatic management for the granted role and retry one navigation timeout on the same verified idle phone and stage."""
+            return _mutate(request, _start, stage_id, nonce, "run", job_id, 1)
 
         @service.post("/runs/{job_id}/stop", operation_id="stop_test_run")
         def stop(request: Request, job_id: UUID):

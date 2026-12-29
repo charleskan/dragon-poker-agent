@@ -615,6 +615,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
     before = job.detail
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
+    if "retryOf" in before:
+        data["retryOf"] = before["retryOf"]
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
     if "usage" in before:
@@ -873,13 +875,13 @@ def test_slots(t):
                                    expires__gt=timezone.now() + timedelta(seconds=DRAIN))
 
 
-def start_test_run(user, tid, stage_id, count, nonce, grant):
+def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
             or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
-    return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant)
+    return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous)
 
 
 def start_test_operation(grant, action, nonce, previous=None):
@@ -889,7 +891,7 @@ def start_test_operation(grant, action, nonce, previous=None):
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous)
 
 
-def _launch(request, tid, *, grant=None, recheck=None):
+def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
     data = request.data
     action = data.get("action")
     if action not in ("refresh", "sync", "run", "preview", "link", "events"):
@@ -985,6 +987,15 @@ def _launch(request, tid, *, grant=None, recheck=None):
             if Job.objects.filter(tenant=t, active=True).exists():
                 raise Problem("這個帳號已有工作正在執行。", 409)
             automatic_pool = grant and grant.pool_grant
+            recovery = None
+            if retry_run:
+                from .pool import navigation_retry_slot, update
+                if not automatic_pool or action != "run" or data["count"] != 1:
+                    raise Problem("沒有接續導航的授權。", 403)
+                recovery = navigation_retry_slot(t, grant, retry_run, data["id"])
+                t.pool["paused"] = False
+                update(t)
+                audit(request.user, "恢復自動管理", t, str(retry_run))
             if grant:
                 if automatic_pool:
                     if automatic_pool != test_pool_grant(t, request.user):
@@ -997,7 +1008,6 @@ def _launch(request, tid, *, grant=None, recheck=None):
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
-            recovery = None
             if recheck:
                 from .pool import scan_retry_slot
                 if not automatic_pool or action != "events" or not pooled:
@@ -1087,6 +1097,8 @@ def _launch(request, tid, *, grant=None, recheck=None):
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
+            if retry_run:
+                first["retryOf"] = str(retry_run)
             if pooled:
                 first.update(phase="queued", message="已加入工作佇列。", requestedAction=action)
             job = Job.objects.create(

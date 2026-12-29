@@ -10,7 +10,7 @@ from django.utils import timezone
 from fastapi.testclient import TestClient
 
 from . import api, jobs
-from .models import Job, MCPTestGrant, ScreenIncident
+from .models import Audit, Job, MCPTestGrant, PoolSlot, ScreenIncident
 from .tests import FAST, STRONG, fixtures, send
 
 ORIGIN = "https://testserver"
@@ -49,10 +49,11 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc(token=read).status_code, 401)
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
-        self.assertEqual(names, {"retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
+        self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
+        self.assertNotIn("retry_test_run", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
@@ -292,6 +293,78 @@ class TestRunTransport(TransactionTestCase):
         self.t.save()
         self.assertFalse(self.call("get_test_scope")["automatic_pool"])
 
+    def paused_navigation(self):
+        from .pool_api import new_pool
+
+        slot_id, expires = uuid4(), timezone.now() + timedelta(hours=2)
+        lease = dict(assigned="v08", order="dp" + slot_id.hex, template="base", batch="test",
+                     expires=expires.isoformat(), days=1, price=100, sku=13, submitted=True,
+                     clone_sent=True, restored=True, transfer_sent=True, transfer_confirmed=True, verified=True)
+        self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
+        self.t.handover = dict(pool=dict(new_pool(self.owner), saved=True, bound=True, paused=True), vmos=lease)
+        self.t.save()
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                    execution="worker", result="incomplete",
+                                    detail=dict(id="grass", phase="paused", count=1, done=0, sent=0,
+                                                verified=0, victories=0, usage={"1": {"navigation": 1}}))
+        ScreenIncident.objects.create(job=source, phase="menu", decisions=[
+            dict(model="local", action="stop", outcome="failed", reason="timeout")])
+        slot = PoolSlot.objects.create(pk=slot_id, tenant=self.t, sponsor=self.owner, device=self.t.device,
+                                       state="idle", expires=expires, receipt=lease, days=1, price=100,
+                                       sku=13, template="base")
+        source.save(update_fields=["updated"])
+        self.grant.pool_grant = self.t.pool["grant"]
+        self.grant.job_ids = [str(source.pk)]
+        self.grant.save()
+        self.enterContext(patch("portal.dispatch.check_heartbeat"))
+        self.wake = self.enterContext(patch("portal.dispatch.wake"))
+        return slot, dict(job_id=str(source.pk), stage_id="grass", nonce=str(uuid4()))
+
+    def test_navigation_retry_pins_original_slot_and_binds_nonce(self):
+        slot, args = self.paused_navigation()
+        summary = self.call("retry_test_run", **args)
+        self.assertEqual(self.call("retry_test_run", **args), summary)
+        self.call("start_test_run", error=True, nonce=args["nonce"], stage_id="grass", rounds=1)
+        self.call("retry_test_run", error=True, **dict(args, nonce=str(uuid4())))
+        self.wake.assert_called_once()
+        self.t.refresh_from_db()
+        self.assertFalse(self.t.pool["paused"])
+        retry = self.t.jobs.get(active=True)
+        self.assertEqual(str(retry.pk), summary["job_id"])
+        self.assertEqual(retry.options["sameSlot"], str(slot.pk))
+        self.assertEqual(retry.detail["retryOf"], args["job_id"])
+        self.assertEqual((retry.detail["id"], retry.detail["count"]), ("grass", 1))
+
+    def test_navigation_retry_rejects_battle_or_manual_pause(self):
+        _, args = self.paused_navigation()
+        source = self.t.jobs.get()
+        source.detail["usage"]["1"]["battle_ms"] = 100
+        source.save()
+        self.call("retry_test_run", error=True, **args)
+        source.detail["usage"]["1"]["battle_ms"] = 0
+        source.save()
+        Audit.objects.create(tenant=self.t, who=self.owner.username, event="暫停自動管理")
+        self.call("retry_test_run", error=True, **args)
+        self.t.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        self.assertEqual(self.t.jobs.count(), 1)
+        self.wake.assert_not_called()
+
+    def test_navigation_retry_rolls_back_resume_on_invalid_choice(self):
+        _, args = self.paused_navigation()
+        revision = self.t.revision
+        with patch.object(jobs, "validate_choice", side_effect=jobs.Problem("關卡已截止。")) as validate:
+            self.call("retry_test_run", error=True, **args)
+        validate.assert_called_once()
+        self.t.refresh_from_db()
+        self.grant.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        self.assertEqual(self.t.revision, revision)
+        self.assertFalse(Audit.objects.filter(tenant=self.t, event="恢復自動管理").exists())
+        self.assertEqual(self.grant.job_ids, [args["job_id"]])
+        self.assertEqual(self.t.jobs.count(), 1)
+        self.wake.assert_not_called()
+
     def test_explicit_operation_scope(self):
         nonce = str(uuid4())
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"
@@ -329,6 +402,8 @@ class TestRunTransport(TransactionTestCase):
             self.call("start_test_run", error=True, stage_id="other", nonce=str(uuid4()))
             summary = self.call("start_test_run", **args)
             self.assertEqual(self.call("start_test_run", **args), summary)
+            self.call("retry_test_run", error=True, job_id=summary["job_id"], **args)
+            self.call("retry_test_run", error=True, job_id=str(uuid4()), stage_id="grass", nonce=str(uuid4()))
             self.call("start_test_run", error=True, stage_id="stage2", nonce=args["nonce"])
             self.call("start_test_run", error=True, stage_id="grass", nonce=str(uuid4()))
         wake.assert_called_once()
