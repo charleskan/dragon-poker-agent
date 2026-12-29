@@ -316,6 +316,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
+        from portal.settlement import confirm_loss_menu
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -373,7 +374,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     restarts=past_frames=past_drops=0
     navigation_actions = 0
     rejected_menu = None
-    recheck_return = False
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
     strategy=STRATEGIES.get(sp_mode,STRATEGIES['off'])
@@ -743,10 +743,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
-                if recheck_return and proposal.choice != 'finish':
+                if runs.returning and learning.recheck_return and proposal.choice != 'finish':
                     raise NavigationIncomplete("覆核仍未確認返回選單，沒有操作。")
                 if runs.returning and proposal.choice == 'finish':
-                    if (not session.frames or not session.before
+                    if (not learning.loss_return or not session.pending or session.pending.action != 'tap'
+                            or not session.frames or not session.before
                             or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
                         raise NavigationIncomplete("沒有確認戰敗結算已離開。")
                     check = observer.menu_check(window, frame.image, identity, battle_indicators,
@@ -755,19 +756,20 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if check.startswith("wait"):
                         continue
                     if check != "confirmed":
-                        if recheck_return:
+                        if learning.recheck_return:
                             raise NavigationIncomplete("未核實戰敗後返回的選單。")
-                        recheck_return = True
+                        learning.recheck_return = True
                         session.discard_frames()
                         observer = ScreenObserver()
                         menu_step = None
                         continue
+                    verify_menu_input()
+                    confirm_loss_menu(learning.memory, session)
                 decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
                 if runs.returning:
                     if decision.choice == 'finish':
-                        verify_menu_input()
                         runs.returning = False
                         learning.loss_return = False
                         runs.finished += 1

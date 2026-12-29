@@ -1,13 +1,14 @@
 import cv2 as cv
 
 from drapo.registration import Unrecognized
+from drapo.vision_agent import RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import RETURN_GOAL, terminal_tap, verified_return
+from .settlement import LOSS_MENU, RETURN_GOAL, loss_menu_match, terminal_tap, verified_return
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -65,6 +66,7 @@ class V08Route(CloudRoute):
         self.menu_session = MenuSession()
         self.battle_seen = False
         self.loss_return = False
+        self.recheck_return = False
 
     agent_navigation = True
 
@@ -77,7 +79,7 @@ class V08Route(CloudRoute):
 
     @classmethod
     def goals(cls, groups):
-        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL)
+        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL, LOSS_MENU)
 
     def checkpoint(self, stop):
         if self.screen_log is None:
@@ -122,14 +124,19 @@ class V08Route(CloudRoute):
             phase = "event_run"
             key = self.loadout_key(groups)
         session = self.menu_session
+        if self.loss_return and session.pending and self.screen_log is not None:
+            self.screen_log.known()
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
                             memory=None if self.loss_return else self.memory, screen_log=self.screen_log, deadline=deadline)
         if step.choice != "wait":
-            if phase == "results" and self.battle_seen:
+            if self.loss_return and not self.recheck_return:
+                session.replay = loss_menu_match(self.memory, session)
+                if session.replay:
+                    session.learned = RecoveryDecision("finish", None, None, None)
+            elif phase == "results" and self.battle_seen:
                 if verified_return(session):
-                    from drapo.vision_agent import RecoveryDecision
                     session.learned = RecoveryDecision("victory", None, None, None)
                 else:
                     terminal_tap(session)

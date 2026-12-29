@@ -96,7 +96,7 @@ def _reuse_trace(rows, count):
             and type(row.get("round")) is int and 1 <= row["round"] <= count
             and isinstance(row.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", row["key"])
             and row.get("kind") in ("model_verified", "replay_verified")
-            and row.get("action") in ("tap", "swipe", "back")]
+            and row.get("action") in ("tap", "swipe", "back", "finish")]
 
 
 def _summary(job):

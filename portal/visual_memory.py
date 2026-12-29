@@ -21,7 +21,7 @@ from .vmos_observer import _ACTIONS
 
 _SCREEN = 4 * 256
 _CATALOGUE = ("events:catalogue:", "events:public:")
-_STAGE_INDEPENDENT = {"events", "login", "results", "home"}
+_STAGE_INDEPENDENT = {"events", "login", "results", "loss_return", "home"}
 _SHARED_PHASES = {"results", "event_run", "home", "menu", "return_home", "event_list", "collab", "difficulty"}
 MAX_REQUESTS = 24
 PAGES = {
@@ -441,8 +441,41 @@ class Memory:
             frontier = frontier - seen - {"", None}
         return set()
 
+    def _navigation_targets(self, gray, *, rows_only=False, locations=None):
+        now = timezone.now()
+        goals = [g for g in self.goals if g.startswith(("loadout:", "event_run:"))]
+        for key, edge in self.edges.items():
+            if key[2] != "tap" or not edge.get("template"):
+                continue
+            if rows_only and edge.get("bound") != "row_context":
+                continue
+            if not any(self._active_edge(g, key, now) for g in goals):
+                continue
+            label = (edge["template"], tuple(edge["offset"]), edge.get("variation"), edge.get("target"))
+            hit = locations.get(label) if locations is not None else None
+            point, reason = hit or match_target(gray, edge)
+            yield key, point, reason
+
+    def row_candidates(self, goal, shared, vector, screen):
+        if not (goal.startswith("loadout:") and shared.startswith("event_run:")
+                and goal in self.goals and shared in self.goals and self.quest):
+            return ()
+        current = set(self._context(shared, vector, page=True)[2])
+        ambiguous = []
+        for key, point, reason in self._navigation_targets(cv.cvtColor(screen, cv.COLOR_BGR2GRAY)):
+            if point:
+                return ()
+            if key in current and reason == "ambiguous":
+                ambiguous.append(self.edges[key])
+        return ambiguous
+
     def consistent_target(self, goal, key, gray, point, *, locations=None):
         edge = self.edges[key]
+        if goal.startswith(("loadout:", "event_run:")):
+            row = edge.get("bound") == "row_context"
+            for other, pos, _ in self._navigation_targets(gray, rows_only=not row, locations=locations):
+                if other != key and pos and pos != point:
+                    return False
         if not edge.get("bound") or not goal.startswith("event_run:"):
             return True
         now = timezone.now()
@@ -652,6 +685,8 @@ class Memory:
         if step.replay is not None:
             if step.replay in self.confirmed:
                 self._contradict(step.replay)
+            return
+        if step.origin == "unresolved" or (step.edge and step.edge.get("bound") == "row_context"):
             return
         if not self.version or not any(step.vector):
             return

@@ -27,7 +27,7 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
               "nav_discard_marker_done", "nav_discard_marker_pending",
               "nav_discard_reconnect_done", "nav_discard_reconnect_pending")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
-               "same_event_replays", "same_event_success", *DEFER_KEYS)
+               "same_event_replays", "same_event_success", "loss_menu_learned", "loss_menu_replayed", *DEFER_KEYS)
 NAV_MISS_KEYS = (
     "nav_miss_no_memory", "nav_miss_visual_mismatch", "nav_miss_target_missing", "nav_miss_ambiguous",
     "nav_miss_stale_frame", "nav_miss_no_progress", "nav_miss_wait_expired",
@@ -185,7 +185,7 @@ class ScreenLog:
         self.known()
 
     def record_reuse(self, memory, key, kind, action):
-        if (self.round == "0" or action not in ("tap", "swipe", "back")
+        if (self.round == "0" or action not in ("tap", "swipe", "back", "finish")
                 or kind not in ("model_verified", "replay_verified") or type(key) is not tuple):
             return
         tenant = memory.tenant.pk

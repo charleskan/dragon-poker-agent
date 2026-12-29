@@ -154,6 +154,7 @@ class MenuSession:
         self.landmarks = {}
         self.replay = None
         self.lookup_miss = None
+        self.teach_row = ()
 
     reset = progress
 
@@ -318,6 +319,7 @@ class MenuSession:
         self.landmark = None
         self.landmarks = {}
         self.lookup_miss = (revisit or None) if phase == "event_run" else None
+        self.teach_row = ()
         self.learned = None
         self.replay = None
         self.hint = ""
@@ -448,7 +450,9 @@ class MenuSession:
         edge = self.memory.edges.get(step[-1], {})
         if not edge.get("template") or not edge.get("target") or edge["target"].startswith("$"):
             return None
-        if locate(cv.cvtColor(safe, cv.COLOR_BGR2GRAY), edge) == step[3]:
+        gray = cv.cvtColor(safe, cv.COLOR_BGR2GRAY)
+        if (locate(gray, edge) == step[3]
+                and self.memory.consistent_target(scope, step[-1], gray, step[3])):
             return step
 
     def _tried(self, key):
@@ -511,6 +515,8 @@ class MenuSession:
             return False
         for index, (prior, after) in enumerate(self.completed):
             if prior.detour:
+                continue
+            if prior.origin == "unresolved" or (prior.edge and prior.edge.get("bound") == "row_context" and cue != "battle"):
                 continue
             if self.memory is not None:
                 if prior.wait:
@@ -615,6 +621,12 @@ class MenuSession:
         if self._needs_proof():
             frames = (self.before, frames[-1])
         goal = self.goal
+        if self.phase == "event_run" and miss == "ambiguous" and self.shared_key:
+            self.teach_row = self.memory.row_candidates(self.key, self.shared_key, self.vector, frames[-1].image)
+        if self.teach_row:
+            goal += (" The previous control matched multiple rows. For a repeated control, give target and one tight "
+                     "target_box covering both the selected button and the distinguishing public label in its row. "
+                     "Exclude adjacent rows and player data. If unclear, omit the box. Do not mark it shared.")
         if self.phase == "events" and self.catalogue_screen:
             moves = sorted((action, points) for action, points in self.catalogue_moves.get(self.catalogue_screen, ())
                            if action in ("tap", "swipe") and points)
@@ -704,12 +716,20 @@ class MenuSession:
                 image = self.frames[-1].image
                 edge = describe(decision, image)
                 source = "model" if edge.get("template") else "none"
-                if self.phase == "event_run" and not edge.get("template"):
+                if self.teach_row:
+                    import cv2 as cv
+                    from .targets import row_example
+                    if row_example(cv.cvtColor(image, cv.COLOR_BGR2GRAY), edge, decision.points, self.teach_row):
+                        edge["bound"] = "row_context"
+                    else:
+                        edge = None
+                        source = "none"
+                elif self.phase == "event_run" and not edge.get("template"):
                     decision = infer_button(decision, image)
                     edge = describe(decision, image)
                     if edge.get("template"):
                         source = "inferred"
-        if (self.replay is None and self.shared_key and getattr(decision, "shared", False)
+        if (self.replay is None and not self.teach_row and self.shared_key and getattr(decision, "shared", False)
                 and decision.target not in ("$deck", "$sp")
                 and (self.phase != "events" or not decision.target.startswith("$"))):
             self.key = self.shared_key
@@ -718,7 +738,9 @@ class MenuSession:
             self.opening = False
         self._local(decision.choice, "acknowledged", template_source=source)
         origin = None
-        if self.phase == "event_run" and isinstance(decision, RecoveryDecision):
+        if self.teach_row and decision.choice == "tap" and (not edge or edge.get("bound") != "row_context"):
+            origin = "unresolved"
+        elif self.phase == "event_run" and isinstance(decision, RecoveryDecision):
             if self.review_source == "local" and self.replay is not None:
                 origin = "local"
             elif self.review_source == "model" and self.replay is None and source in (None, "model"):

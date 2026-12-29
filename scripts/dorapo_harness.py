@@ -399,7 +399,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
               "wait_expired", "similar_page", "unchanged", "loop", "repeat_pending")
     usage.update({k: v for k, v in fields(totals, " ".join("nav_miss_" + s for s in misses)).items() if v})
     if data.get("action") == "run":
-        usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions " + DEFER_KEYS))
+        usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions "
+                           "result_replays loss_menu_learned loss_menu_replayed " + DEFER_KEYS))
     if data.get("action") == "events":
         usage.update(fields(totals, "public_hits new_tiers cache_moves empty_cache_moves title_reports tier_reports reported_rows tier_conflicts"))
         usage.update(fields(data.get("usage", {}).get("0", {}), "checked_titles checked_tiers listed_pending"))
@@ -416,7 +417,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
                 cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
-            counts.update({k: v for k, v in fields(row, DEFER_KEYS).items() if v})
+            counts.update({k: v for k, v in fields(row, "result_replays loss_menu_learned loss_menu_replayed " + DEFER_KEYS).items() if v})
             missed = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
             if missed:
                 counts["nav_misses"] = missed
@@ -432,7 +433,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 if not decision.get("called") or decision.get("model") != "google/gemini-4-neon":
                     continue
                 action, miss = decision.get("action"), decision.get("memory_miss")
-                if action in ("tap", "swipe", "back", "wait", "stop", "finish", "record_event", "screenshot", "victory"):
+                if action in ("tap", "swipe", "back", "wait", "stop", "finish", "record_event", "screenshot", "victory", "defeat"):
                     calls.setdefault(action, []).append(index)
                 if miss in misses:
                     reasons.setdefault(miss, []).append(index)
@@ -454,7 +455,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                                          and 1 <= row["round"] <= 2**31 - 1
                                          and isinstance(row.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", row["key"])
                                          and row.get("kind") in ("model_verified", "replay_verified")
-                                         and row.get("action") in ("tap", "swipe", "back")]
+                                         and row.get("action") in ("tap", "swipe", "back", "finish")]
                 result["reuse_truncated"] = data.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             result["black_frames"] = [r["incident_id"] for r in rows if r["black_playfield"]]
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows

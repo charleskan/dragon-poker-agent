@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 import cv2 as cv
 from django.utils import timezone
 
@@ -6,10 +8,38 @@ from .targets import bounds, contains, describe, locate
 from .visual_memory import similar
 
 RETURN_GOAL = "results:return-v1"
+LOSS_MENU = "loss_return:menu-v1"
 
 
 def _same_view(left, right):
     return similar(left, right, whole=True)
+
+
+def loss_menu_match(memory, session):
+    prior = session.pending
+    if (not prior or prior.action != "tap" or not session.before or not memory.version or not memory.signature
+            or not any(session.vector) or _same_view(prior.vector, session.vector)):
+        return
+    _, _, keys = memory._context(LOSS_MENU, session.vector, page=True)
+    return next((key for key in keys if key[2:] == ("finish", "menu") and key not in memory.borrowed), None)
+
+
+def confirm_loss_menu(memory, session):
+    if not memory.version or not memory.signature or not any(session.vector):
+        return
+    if session.review_source == "local" and session.replay:
+        key = session.replay
+        kind = "replay_verified"
+        memory.count("loss_menu_replayed")
+    elif session.review_source == "model":
+        key = (memory._scopes(LOSS_MENU)[0], sha256(session.vector).hexdigest()[:24], "finish", "menu")
+        memory._record(key, session.vector, None)
+        kind = "model_verified"
+        memory.count("loss_menu_learned")
+    else:
+        return
+    if session.log is not None:
+        session.log.record_reuse(memory, key, kind, "finish")
 
 
 def terminal_tap(session):

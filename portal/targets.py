@@ -151,6 +151,34 @@ def locate(gray, info):
 
 
 def match_target(gray, info):
+    matches = _matches(gray, info)
+    first = next(matches, None)
+    if first is None:
+        return None, "target_missing"
+    if next(matches, None) is not None:
+        return None, "ambiguous"
+    return first[:2]
+
+
+def row_example(gray, info, point, candidates):
+    target = info.get("target")
+    if not target or target in ("$deck", "$sp") or not info.get("template") or locate(gray, info) != point:
+        return False
+    left, top, right, bottom = bounds(info, point)
+    l, t, r, b = round(left*.54), round(top*1.2), round(right*.54), round(bottom*1.2)
+    tap = point[0]*.54, point[1]*1.2
+    for prior in candidates:
+        for _, _, box in _matches(gray, prior):
+            if not contains(box, tap):
+                continue
+            x, y, end_x, end_y = box
+            for patch in (gray[t:y, l:r], gray[end_y:b, l:r], gray[t:b, l:x], gray[t:b, end_x:r]):
+                if patch.size and not _same_strokes(patch, np.zeros(patch.shape, np.int16), target):
+                    return True
+    return False
+
+
+def _matches(gray, info):
     crop = _decode(info["template"])
     h, w = crop.shape
     base = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
@@ -160,12 +188,10 @@ def match_target(gray, info):
         strokes = cv.matchTemplate(_detail(gray[96:1176])[4:-4, 4:-4].astype(np.float32),
                                    detail[4:-4, 4:-4].astype(np.float32), cv.TM_CCORR_NORMED)
         scores = cv.max(base, strokes)
-    source = ""
-    match = None
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
         if score < .94:
-            return (match, source) if match else (None, "target_missing")
+            return
         adaptive = base[y, x] < .94
         scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = -1
         y += 96
@@ -177,8 +203,7 @@ def match_target(gray, info):
                 continue
         if not _same_strokes(patch, detail, info.get("target")):
             continue
-        if match is not None:
-            return None, "ambiguous"
         source = "adaptive" if adaptive else ""
         dx, dy = info["offset"]
         match = (round((x+w*dx)/.54), round((y+h*dy)/1.2))
+        yield match, source, (x, y, x+w, y+h)
