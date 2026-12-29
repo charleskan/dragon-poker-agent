@@ -125,6 +125,8 @@ def observed_stamina(data, prior):
 
 
 def recent_refills(scope, recent):
+    from datetime import datetime
+
     if not scope.get("sync_role"):
         return []
     stages = {r["id"]: r for r in scope.get("stages", [])}
@@ -152,6 +154,12 @@ def recent_refills(scope, recent):
                 item = dict(origin="operator" if operator else "worker_handoff", method=state["sent"][-1],
                             stage_id=stage["id"], stp_before=before["stp"], stp_after=after["stp"],
                             stone_delta=after["stones"] - before["stones"])
+                if item["stone_delta"] != -int(item["method"] == "stone"):
+                    continue
+                if not operator and state.get("after_source") in ("retained_menu", "live_original"):
+                    observed = datetime.fromisoformat(state["observed_at"])
+                    if observed.tzinfo:
+                        item.update(after_source=state["after_source"], observed_at=observed.isoformat())
                 records.append(dict(item, **fields(state, "tickets_before tickets_after")))
                 if len(records) == 3:
                     return records

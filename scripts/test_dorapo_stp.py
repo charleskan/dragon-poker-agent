@@ -1,0 +1,113 @@
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import call, patch
+from uuid import uuid4
+
+import numpy as np
+
+from scripts import dorapo_stp as stp
+
+
+class TestClosedRefill(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.source, self.resume = str(uuid4()), str(uuid4())
+        self.path = self.root / f"stp-{self.source}.json"
+        self.state = dict(stage="level", cost=30, job_id=self.resume, nonce="retry", sent=["shortage", "free"],
+                          device="original", before=dict(stp=5, maximum=100, stones=20))
+        self.path.write_text(json.dumps(self.state))
+        self.after = dict(stp=72, maximum=100, stones=20)
+        now = datetime.now(timezone.utc)
+
+        def stamp(minutes):
+            return (now - timedelta(minutes=minutes)).isoformat()
+
+        job = dict(action="run", active=False, phase="off", count=1, id="level")
+        self.original = dict(job, job_id=self.source, result="incomplete", created=stamp(9), updated=stamp(8))
+        self.run = dict(job, job_id=self.resume, result="success", done=1, victories=1, created=stamp(7),
+                        updated=stamp(1), incidents=[dict(created=stamp(2))])
+        self.scope = dict(sync_role=True, original_device_available=True, all_stages=True,
+                          stages=[dict(id="level", stp=30)])
+        self.status = dict(blockers=[], recent=[self.run, self.original])
+        self.frame = np.random.default_rng(3).integers(0, 250, (1200, 540, 3), dtype=np.uint8)
+        self.enterContext(patch.object(stp, "menu_frame", return_value=self.frame))
+        self.enterContext(patch.object(stp, "read_stats", return_value={"stones": 20}))
+        self.enterContext(patch.object(stp.time, "sleep"))
+        self.balance = self.enterContext(patch.object(stp, "balance", side_effect=stp.Halt("stp_unclear")))
+        self.phone = self.enterContext(patch.object(stp, "Phone"))
+        self.phone.return_value.device = "original"
+        self.phone.return_value.frame.return_value = self.frame
+
+    def request(self, method, **params):
+        if method == "get_job_log":
+            return {self.source: self.original, self.resume: self.run}[params["job_id"]]
+        return {"get_test_scope": self.scope, "get_test_diagnostics": self.status}[method]
+
+    def recover(self):
+        return stp.recover(self.request, self.root, self.source, "retry", False)
+
+    def test_live_read_only_then_idempotent(self):
+        from scripts import dorapo_harness as harness
+
+        self.balance.side_effect = [stp.Halt("stp_unclear"), self.after, self.after]
+        receipt = self.recover()
+        self.assertEqual(receipt["status"], "recovered")
+        self.assertEqual(receipt["after_source"], "live_original")
+        self.assertEqual(receipt["after"], self.after)
+        self.assertEqual(self.recover()["observed_at"], receipt["observed_at"])
+        self.assertEqual(self.phone.return_value.method_calls, [call.frame(inspect=True)] * 2)
+        with patch.object(harness, "token_path", self.root / "token"):
+            recent, = harness.recent_refills(self.scope, self.status["recent"])
+        self.assertEqual(recent["observed_at"], receipt["observed_at"])
+        self.assertEqual(recent["after_source"], "live_original")
+
+    def test_valid_history_and_conflicts_do_not_consult_phone(self):
+        self.balance.side_effect = None
+        for after in (dict(self.after, stones=19), dict(self.after, stp=12), dict(self.after, stp=10000),
+                      dict(self.after, maximum=101)):
+            self.balance.return_value = after
+            self.assertEqual(self.recover()["status"], "check_balance")
+            self.assertNotIn("after", json.loads(self.path.read_text()))
+        self.balance.side_effect = stp.Halt("stones_unclear")
+        self.assertEqual(self.recover()["status"], "stones_unclear")
+        self.balance.side_effect = None
+        self.balance.return_value = dict(self.after, stp=101)
+        self.assertEqual(self.recover()["after_source"], "retained_menu")
+        self.phone.assert_not_called()
+
+    def test_live_overflow_and_frame_spacing(self):
+        self.state["before"]["maximum"] = 832
+        self.path.write_text(json.dumps(self.state))
+        with patch.object(stp.time, "monotonic", side_effect=[20, 32]):
+            self.assertEqual(self.recover()["status"], "stale_frame")
+        self.assertNotIn("after", json.loads(self.path.read_text()))
+        overflow = dict(self.after, maximum=832, stp=845)
+        self.balance.side_effect = [stp.Halt("stp_unclear"), overflow, overflow]
+        self.assertEqual(self.recover()["after"], overflow)
+        self.assertEqual(self.recover()["status"], "recovered")
+
+    def test_timeout_requires_agreeing_readings_and_unchanged_latest_job(self):
+        timeout = subprocess.TimeoutExpired("ocr", 10)
+        self.balance.side_effect = [timeout, self.after, dict(self.after, stp=73)]
+        self.assertEqual(self.recover()["status"], "check_balance")
+        self.balance.side_effect = [timeout, self.after, self.after]
+        self.phone.return_value.frame.side_effect = lambda **kw: self.status.update(recent=[]) or self.frame
+        self.assertEqual(self.recover()["status"], "job_changed")
+        self.assertNotIn("after", json.loads(self.path.read_text()))
+
+    def test_unavailable_original_and_natural_growth_are_not_receipts(self):
+        self.scope["sync_role"] = False
+        self.assertEqual(self.recover()["status"], "original_device_unavailable")
+        self.phone.assert_not_called()
+        self.scope["sync_role"] = True
+        self.phone.return_value.device = "other"
+        self.assertEqual(self.recover()["status"], "device_changed")
+        self.phone.return_value.device = "original"
+        self.original["created"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        self.balance.side_effect = [stp.Halt("stp_unclear"), self.after, self.after]
+        self.assertEqual(self.recover()["status"], "natural_recovery_possible")
+        self.assertNotIn("after", json.loads(self.path.read_text()))

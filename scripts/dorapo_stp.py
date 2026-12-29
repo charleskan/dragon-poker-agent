@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 from datetime import datetime, timezone
+from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -471,6 +472,43 @@ def menu_frame(call, job):
     return decode(ref["jpeg"])
 
 
+def _live_after(call, directory, state, original, run, before, menu):
+    def verify():
+        scope = call("get_test_scope")
+        require(scope.get("all_stages") and scope.get("sync_role") and scope.get("original_device_available"),
+                "original_device_unavailable")
+        status = call("get_test_diagnostics")
+        recent = status.get("recent", [])
+        require(status.get("blockers") == [] and recent and recent[0].get("job_id") == state["job_id"]
+                and recent[0].get("active") is False and recent[0].get("phase") == "off", "job_changed")
+
+    require(run["result"] == "success" and run["done"] == 1 and run["phase"] == "off"
+            and not state.get("uncertain") and not state.get("task") and state.get("device"), "resume_unconfirmed")
+    start, end, resumed, captured, closed = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t in
+        (original["created"], original["updated"], run["created"], run["incidents"][0]["created"], run["updated"])]
+    require(start <= end <= resumed <= captured <= closed <= datetime.now(timezone.utc), "invalid_reference_time")
+    stones = read_stats(menu).get("stones")
+    require(stones == state["before"]["stones"] - int(state["sent"][-1] == "stone"), "check_balance")
+    verify()
+    phone = Phone(directory, original, before)
+    require(phone.device == state["device"], "device_changed")
+    first = phone.frame(inspect=True)
+    captured_at = time.monotonic()
+    time.sleep(.65)
+    second = phone.frame(inspect=True)
+    require(0 <= time.monotonic() - captured_at < 12, "stale_frame")
+    observed = datetime.now(timezone.utc)
+    for frame in (first, second):
+        require(matches(frame[43:80, 15:126], menu[43:80, 15:126], .96), "role_changed")
+        require(matches(frame[300:1070], menu[300:1070], .96), "screen_changed")
+    after = balance(second)
+    require(balance(first) == after and after["stones"] == stones, "check_balance")
+    verify()
+    require(after["stp"] - state["before"]["stp"] > ceil((observed - start).total_seconds() / 60),
+            "natural_recovery_possible")
+    return after, observed.isoformat()
+
+
 def outcome(call, result, state, path):
     run = call("get_job_log", job_id=state["job_id"])
     require(run.get("job_id") == state["job_id"], "resume_unconfirmed")
@@ -482,18 +520,33 @@ def outcome(call, result, state, path):
         require(len(costs) == 1, "stage_unavailable")
         state.update(cost=costs[0], stage=run["id"])
         save(path, state)
-    if "after" not in state:
+    after = state.get("after")
+    if after is None:
         original = call("get_job_log", job_id=result["source_job"])
-        require(original["id"] == run["id"] and run["count"] == 1, "stage_changed")
-        before, after = menu_frame(call, original), menu_frame(call, run)
-        require(matches(before[43:80, 15:126], after[43:80, 15:126], .96), "role_changed")
-        state["after"] = result["after"] = balance(after)
-        save(path, state)
-    before, after = state["before"], state["after"]
-    result["refill_observed"] = refilled(state, after)
+        require(original["job_id"] == result["source_job"] != run["job_id"] and original["active"] is False
+                and original["id"] == run["id"] == state["stage"] and original["count"] == run["count"] == 1,
+                "stage_changed")
+        before, menu = menu_frame(call, original), menu_frame(call, run)
+        require(matches(before[43:80, 15:126], menu[43:80, 15:126], .96), "role_changed")
+        try:
+            after = balance(menu)
+            source, observed = "retained_menu", run["incidents"][0]["created"]
+        except (Halt, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, Halt) and str(exc) != "stp_unclear":
+                raise
+            after, observed = _live_after(call, path.parent, state, original, run, before, menu)
+            source = "live_original"
+    before = state["before"]
     result["stone_delta"] = after["stones"] - before["stones"]
     expected = {"free": 0, "ticket": 0, "stone": -1}.get(state["sent"][-1])
-    require(result["refill_observed"] and result["stone_delta"] == expected, "check_balance")
+    require(refilled(state, after) and result["stone_delta"] == expected
+            and 0 <= before["stp"] < state["cost"] <= after["maximum"]
+            and 10 <= after["maximum"] <= 9999 and 0 <= after["stp"] <= 9999, "check_balance")
+    result["refill_observed"] = True
+    if state.get("after") is None:
+        state.update(after=after, after_source=source, observed_at=observed)
+        save(path, state)
+    result.update({k: state[k] for k in ("after", "after_source", "observed_at") if k in state})
     return dict(result, status="recovered")
 
 
