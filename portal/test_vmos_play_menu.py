@@ -88,6 +88,18 @@ class OfflineStream:
 
 
 class PlayMenus(OfflineStream, SimpleTestCase):
+    async def test_duplicate_video_frame_cannot_confirm_a_play(self):
+        stop = Event()
+        hand = Board((2, 3, 4), (11, 10, 6, 3), 737, .97)
+        reader = Mock(detail={"marker": .92})
+        reader.read.side_effect = lambda _: None if self.phone.act.called else hand
+        reader.played.side_effect = lambda *_: stop.set() or True
+        with patch("drapo.stream.presentation", side_effect=[1., 2., 3., 3., 4.]):
+            await self.run_stream(reader=reader, limit=2, stop=stop)
+        self.assertEqual(self.number, 5)
+        reader.played.assert_called_once()
+        self.assertEqual(self.events[-1]["confirmed_cards"], 1)
+
     async def test_unknown_stp_and_deadline_defer_to_game(self):
         self.select(Quest("scan-test", "魔法祭", "魔法祭", 0, None, "初級", vmos_event=True))
         with patch("drapo.vision_agent.recover", return_value=tool("stop")) as model, self.assertRaises(NavigationIncomplete):

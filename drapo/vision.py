@@ -8,6 +8,7 @@ cv.setNumThreads(1)
 MODEL = Path(__file__).resolve().parents[1] / "model" / "pve.npz"
 HAND_X = (128, 280, 432, 584)
 FIELD_X = tuple(range(160, 545, 64))
+CONFIRMATION_STAGES = ("slot_not_empty", "other_hand_unverified", "field_incomplete", "selected_rank_shortfall")
 
 
 def normalize(image):
@@ -130,6 +131,7 @@ class Reader:
         x=HAND_X[slot-1]
         area=screen[y+50:y+155,x-90:x+15]
         if (area.max(axis=2)>110).mean()>.07:
+            self.detail["confirmation_stage"] = 1
             return False
         pixels=ink(screen[y-207:y+225])
         def verified(hit):
@@ -139,13 +141,19 @@ class Reader:
                 continue
             hit=self.rank(pixels,hx,392,(22,16),18)
             if not verified(hit) or hit[0]!=previous.hand[i-1]:
+                self.detail["confirmation_stage"] = 2
                 return False
-        need=Counter(previous.field+(previous.hand[slot-1],))
+        selected = previous.hand[slot-1]
+        need=Counter(previous.field+(selected,))
+        self.detail["confirmation_stage"] = 3
         for start in (96,160):
             values=[self.rank(pixels,fx,38,(20,14),18) for fx in range(start,609,128)]
             ranks=Counter(hit[0] for hit in values if verified(hit))
-            if not need-ranks:
+            missing = need-ranks
+            if not missing:
                 return True
+            if len(missing) == 1 and missing[selected] == 1:
+                self.detail["confirmation_stage"] = 4
         return False
 
     def read(self, frame):

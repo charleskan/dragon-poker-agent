@@ -40,8 +40,13 @@ def _confirmation(row, reason):
     gap = row.get("max_observation_gap_ms")
     if (reason in ("timer_elapsed", "no_confirmation") and type(elapsed) is int and 0 <= elapsed <= 600_000
             and type(attempts) is int and 0 <= attempts <= 1024 and type(gap) is int and 0 <= gap <= elapsed):
-        return dict(confirmation_reason=reason, after_ack_ms=elapsed, confirmation_attempts=attempts,
-                    max_observation_gap_ms=gap)
+        result = dict(confirmation_reason=reason, after_ack_ms=elapsed, confirmation_attempts=attempts,
+                      max_observation_gap_ms=gap)
+        if attempts and "confirmation_stage" in row:
+            from drapo.vision import CONFIRMATION_STAGES
+            if row["confirmation_stage"] in CONFIRMATION_STAGES:
+                result["confirmation_stage"] = row["confirmation_stage"]
+        return result
     return {}
 
 

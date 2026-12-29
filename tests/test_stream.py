@@ -81,6 +81,20 @@ class FakeSource:
 
 
 class StreamGuard(unittest.IsolatedAsyncioTestCase):
+    def test_field_confirmation_needs_an_additional_matching_rank(self):
+        from drapo.stream import _PendingPlay
+        from drapo.vision import Reader, CONFIRMATION_STAGES
+        reader = Reader.__new__(Reader)
+        reader.detail = {}
+        board = Board((2, 3, 4), (11, 10, 6, 3), 737, .97)
+        play = _PendingPlay(board, 4, None, 0.)
+        for fourth, expected in ((8, False), (3, True)):
+            reader.rank = Mock(side_effect=[(r, .9, .1) for r in (11, 10, 6, 2, 4, 5, 6, 7, 2, 3, 4, fourth)])
+            self.assertIs(play.played(reader, BLACK), expected)
+            if not expected:
+                self.assertFalse(play.played(reader, np.full_like(BLACK, 255)))
+                self.assertEqual(CONFIRMATION_STAGES[play.stage-1], "selected_rank_shortfall")
+
     def test_first_board_measures_only_continuous_hand(self):
         row = {}
         first = _FirstBoard(row, BOARD, 2, 10., 10.05, 10.25)
@@ -223,6 +237,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         self.phone.act.assert_called_once_with(BOARD.swipe(2,1080,2400),frame=FIRST)
 
     async def test_unverified_trace_includes_first_and_last_observation_gaps(self):
+        from portal.plays import PlayTrace, safe_plays
+
         for middle, gap in ((18.5, 7500), (12., 9100)):
             source = FakeSource()
             source.now = 10.
@@ -244,7 +260,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             phone = Mock(path="/devices/mock")
             phone.call.return_value = {"data": {"foreground": True}}
             phone.act.side_effect = acknowledge
-            reader = Mock(detail={"marker": .92})
+            reader = Mock(detail={"marker": .92, "confirmation_stage": 2})
             reader.read.side_effect = [BOARD]*3 + [None]*3
             reader.played.return_value = False
             args = SimpleNamespace(route=Path("tests/no_route"), seconds=30, limit=2, idle=30,
@@ -254,6 +270,14 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 await process(phone, source, FIRST, args, stop)
             sent, = [e for e in events if "pick" in e]
             missed, = [e for e in events if e.get("play") == "unverified"]
+            self.assertEqual(missed["confirmation_stage"], "other_hand_unverified")
+            trace, detail = PlayTrace(0, 0), {}
+            trace.record(detail, sent)
+            trace.record(detail, missed)
+            retained, = safe_plays(detail["plays"])
+            self.assertEqual(retained["confirmation_stage"], "other_hand_unverified")
+            for change in (dict(confirmation_stage="unknown"), dict(confirmation_attempts=0)):
+                self.assertNotIn("confirmation_stage", safe_plays([dict(retained, **change)])[0])
             self.assertEqual((missed["hand"], missed["slot"]), (sent["hand"], sent["pick"]["slot"]))
             self.assertEqual((missed["reason"], missed["after_ack_ms"], missed["confirmation_attempts"],
                               missed["max_observation_gap_ms"]), ("no_confirmation", 10100, 1, gap))

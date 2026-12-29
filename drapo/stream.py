@@ -27,6 +27,7 @@ class _PendingPlay:
         self.hand = hand
         self.sent_at = self.last = at
         self.attempts = 0
+        self.stage = 0
         self.max_gap = 0.
 
     def observe(self, at):
@@ -36,7 +37,10 @@ class _PendingPlay:
 
     def played(self, reader, image):
         self.attempts += 1
-        return reader.played(image, self.board, self.slot)
+        confirmed = reader.played(image, self.board, self.slot)
+        if not confirmed:
+            self.stage = max(self.stage, reader.detail.pop("confirmation_stage", 0))
+        return confirmed
 
 
 class SessionGuard:
@@ -330,7 +334,7 @@ def _failure_phase(runs, reason, cue, victory):
 
 
 async def process(phone, latest, initial, args, stop, *, reopen=None):
-    from .vision import Reader
+    from .vision import CONFIRMATION_STAGES, Reader
     from .skills import SkillReader
     from .runtime import event as default_event, analyze, Gate, Runs
     from .route import Route
@@ -781,18 +785,21 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             played_slot=None
             if pending:
                 prior,slot,sent_at=pending.board,pending.slot,pending.sent_at
-                pending.observe(at)
+                usable = not router or bool(window.items)
+                if usable or at-sent_at>10:
+                    pending.observe(at)
                 expired=bool(board and skills and at>sent_at and
                              confirm_same(prior,None,board,None) and skills.ticks(frame.image,board)==0)
                 if at-sent_at>10 or expired:
                     event(device=phone.name,play='unverified',slot=slot,hand=pending.hand,
                           after_ack_ms=round(1000*(at-sent_at)),confirmation_attempts=pending.attempts,
                           max_observation_gap_ms=round(1000*pending.max_gap),
+                          confirmation_stage=CONFIRMATION_STAGES[pending.stage-1] if pending.stage else None,
                           reason='timer_elapsed' if expired else 'no_confirmation')
                     pending=None
                     if assist:
                         assist.result(False)
-                elif at>=sent_at and not board and pending.played(reader,frame.image):
+                elif usable and at>=sent_at and not board and pending.played(reader,frame.image):
                     confirmed+=1
                     played_slot=slot
                     if clear_probe and runs.in_battle:
