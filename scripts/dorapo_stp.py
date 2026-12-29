@@ -328,16 +328,46 @@ def live_view(call, directory, scope, latest):
         refs = [r for r in job["incidents"] if r.get("has_image") and
                 r["phase"] in ("event_run", "menu", "events", "results", "loss_return")][:3]
         require(refs, "no_menu_reference")
-        for ref in refs:
+
+        def references():
+            yield from refs
+            inspected = call("get_job_log", job_id=job["job_id"], inspect_frames=True)
+            require(inspected.get("active") is False and inspected.get("job_id") == job["job_id"], "job_changed")
+            for row in inspected["incidents"]:
+                if row.get("has_image") and row["phase"] == "selection":
+                    yield row
+                    break
+
+        candidates = []
+        for ref in references():
             ref_id = ref["incident_id"]
             context.update(ref_id=ref_id, error_stage="reference")
             base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref_id)["jpeg"])
-            try:
-                initial = balance(base)
+            stats = read_stats(base)
+            if type(stats.get("stones")) is not int:
+                continue
+            if "stp" in stats and "capacity" in stats:
+                maximum = stats["capacity"]
                 break
-            except Halt as exc:
-                if str(exc) not in ("stp_unclear", "stones_unclear") or ref is refs[-1]:
-                    raise
+            candidates.append((ref, base))
+        else:
+            require(candidates, "stones_unclear")
+            timeout_ref = None
+            for ref, base in candidates:
+                ref_id = context["ref_id"] = ref["incident_id"]
+                try:
+                    maximum = balance(base)["maximum"]
+                    break
+                except subprocess.TimeoutExpired:
+                    timeout_ref = ref_id
+                except Halt as exc:
+                    if str(exc) not in ("stp_unclear", "stones_unclear"):
+                        raise
+            else:
+                if timeout_ref is not None:
+                    context["ref_id"] = timeout_ref
+                    raise Halt("reference_ocr_timeout")
+                raise Halt("stp_unclear")
         try:
             times = [datetime.fromisoformat(value.replace("Z", "+00:00"))
                      for value in (job["created"], ref["created"], job["updated"])]
@@ -349,7 +379,7 @@ def live_view(call, directory, scope, latest):
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
         current = balance(frame)
-        require(current["maximum"] == initial["maximum"], "role_changed")
+        require(current["maximum"] == maximum, "role_changed")
         lines = read(frame)
         labels = {norm(r["text"]) for r in lines}
         home = all(any(900 < r["y"] < 992 and r["x"] // 180 == column and name in norm(r["text"])

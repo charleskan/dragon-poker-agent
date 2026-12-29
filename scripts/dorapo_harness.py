@@ -568,8 +568,13 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
 
 
 @server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Filtering out newer examples cannot reconstruct overwritten memory.")
-def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None = None) -> dict:
+def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None = None,
+                  reference_incident_id: StrictInt | None = None) -> dict:
     options = {} if compare_stage_id is None else dict(compare_stage_id=compare_stage_id)
+    if reference_incident_id is not None:
+        if compare_stage_id is None:
+            return {"error": "missing_comparison_stage"}
+        options["reference_incident_id"] = reference_incident_id
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id, **options)
     if "error" in data:
         return fields(data, "error status")
@@ -577,10 +582,17 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
         row = data.get("comparison")
         if not isinstance(row, dict):
             return {"error": "comparison_unavailable"}
-        keys = ("elapsed_ms stars costs templates exact target_missing ambiguous adaptive aligned covered "
-                "visual reject_coverage reject_main reject_subtitle reject_stars reject_cost candidates")
-        summary = {k: v for k, v in fields(row, keys).items() if type(v) is int and v >= 0}
-        if row.get("unknown") in ("role", "catalogue", "badge_page", "no_pair", "no_teacher", "ocr_timeout", "unavailable"):
+        keys = ("elapsed_ms stars costs candidates historical_version_verified historical_expiry_verified "
+                "posthoc reference_complete_before "
+                "source_inside target_inside")
+        summary = {k: v for k, v in fields(row, keys).items() if type(v) in (int, bool)}
+        for name in ("source", "target"):
+            if isinstance(row.get(name), dict):
+                checks = fields(row[name], "main subtitle badge touch reference_cost current_cost")
+                summary[name] = {k: v for k, v in checks.items() if type(v) is bool}
+        if row.get("unknown") in ("role", "catalogue", "badge_page", "ocr_timeout", "unavailable", "stage",
+                                  "reference_required", "reference_role", "reference_badge_page", "source_point",
+                                  "target_point", "row_mismatch"):
             summary["unknown"] = row["unknown"]
         return bounded(dict(retrospective_only=True, comparison=summary))
     for name in ("loss_return", "defeat"):
@@ -627,31 +639,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
     if views:
         result["prior_views"] = [fields(row, "incident_id exact unchanged similar target_present same_point ambiguous")
                                  for row in views[:8]]
-    probe = data.get("tier_probe")
-    if isinstance(probe, dict):
-        summary = result["tier_probe"] = fields(probe, "elapsed_ms unknown badges tiers")
-        for group, limit, keys in (("rows", 6, "stage badge title cost"),
-                                   ("sources", 3, "stage key taught verified prior located aligned match coverage receipt visual decline"),
-                                   ("pairs", 6, "key stage posthoc decline")):
-            items = probe.get(group)
-            if isinstance(items, list):
-                summary[group] = []
-                for item in items[:limit]:
-                    if not isinstance(item, dict):
-                        continue
-                    entry = fields(item, keys)
-                    point = item.get("point")
-                    if (group == "pairs" and not entry.get("decline") and isinstance(point, list) and len(point) == 2
-                            and all(type(n) is int and 0 <= n < size for n, size in zip(point, (540, 1200)))):
-                        entry["point"] = point
-                    summary[group].append(entry)
-                if len(summary[group]) < len(items):
-                    summary[group + "_truncated"] = True
-        for group in ("pairs", "sources", "rows"):
-            while summary.get(group) and len(json.dumps(result, ensure_ascii=False).encode()) > 4096:
-                summary[group].pop()
-                summary[group + "_truncated"] = True
-    return bounded(result, ("tier_probe", "prior_views"))
+    return bounded(result, ("prior_views",))
 
 
 if __name__ == "__main__":

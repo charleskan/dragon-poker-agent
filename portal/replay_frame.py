@@ -1,5 +1,4 @@
 from collections import Counter
-import json
 import re
 from subprocess import CalledProcessError, TimeoutExpired
 from time import monotonic
@@ -131,210 +130,117 @@ def _prior_views(previous, image, vector, edge, point):
                    ambiguous=reason == "ambiguous")
 
 
-def _tier_reference(job_ids, q, token, info, memory, tiers):
-    from .models import ScreenIncident
-    from .scan_cache import tier_name
-    from .scan_stars import badge_rows
-    from .screen_api import _has_image
-    from .vmos_route import V08Identity
-
-    refs = ScreenIncident.objects.filter(_has_image(), job_id__in=job_ids, phase="selection").order_by("pk")
-    ranks = [tier_name(t.difficulty).rpartition(" ")[2] for t in tiers]
-    identity = V08Identity(memory.signature)
-    for ref in refs.select_related("job")[:4]:
-        if (len(ref.screenshot) > MAX_IMAGE_BYTES or ref.job.detail.get("reuse_truncated")
-                or not ref.job.created <= ref.created <= ref.job.updated):
-            continue
-        taps = [d for d in ref.decisions if d.get("target") == "$difficulty"]
-        if len(taps) != 1 or taps[0].get("count") != 1 or taps[0].get("round") != 1:
-            continue
-        tap = taps[0]
-        kind = {"model": "model_verified", "replay": "replay_verified"}.get(tap.get("source"))
-        trace = ref.job.detail.get("reuse_trace", [])
-        if not kind or sum(d.get("key") == token and d.get("kind") == kind and d.get("action") == "tap"
-                           and d.get("round") == 1 for d in trace) != 1:
-            continue
-        image = cv.imdecode(np.frombuffer(ref.screenshot, np.uint8), cv.IMREAD_COLOR)
-        if image is None or image.shape != (1200, 540, 3) or not identity.owns(image):
-            continue
-        rows = badge_rows(image)
-        if [rank for _, rank in rows] != ranks:
-            continue
-        gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
-        point, reason = match_target(gray, info)
-        y = rows[tiers.index(q)][0]
-        if (point and not reason and (round(point[0]*.54), round(point[1]*1.2)) == (tap.get("x"), tap.get("y"))
-                and 273 <= tap["x"] < 531 and y - 35 <= tap["y"] <= y + 11):
-            return gray[y-35:y+12, 273:531], ref.pk, ref.job.updated
-
-
-def _tier_visual(first, second, *, stars=False):
+def _tier_regions(before, after, old_y, new_y, x, dy):
     from .targets import _detail, _same_strokes
 
-    for top, end, left, right, part in ((0, 22, 0, 146, "main"), (0, 22, 146, 258, "subtitle"),
-                                        (23, 47, 0, 258, "stars")):
-        if not stars and part == "stars":
-            break
-        a, b = first[top:end, left:right], second[top:end, left:right]
-        if (a.shape != (end-top, right-left) or a.shape != b.shape or not np.ptp(a)
-                or cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] < .94
-                or not _same_strokes(b, _detail(a), "$difficulty")):
-            return part
-
-
-def _tier_sources(job, memory, history, tiers, gray, badges, costs, pairs):
-    from .scan_cache import tier_name
-    from .targets import _decode, binding
-
-    scopes = {memory._scopes(V08Route.shared_key, quest=q)[0]: q for q in tiers}
-    rows = VisualTransition.active(job.tenant, version=memory.version).filter(
-        scope__in=scopes, action="tap", consecutive_failures=0, expires_at=memory.quest.until,
-        knowledge__target="$difficulty", knowledge__example=digest(memory.quest.jp))
-    teachers, source_jobs = {}, {}
-    jobs = history.filter(action="run", active=False, result="success", detail__count=1,
-                          detail__done=1, detail__id__in=[q.key for q in tiers]).order_by("created")
-    for pk, stage, trace, end in jobs.values_list("pk", "detail__id", "detail__reuse_trace", "updated"):
-        for item in trace or ():
-            if not isinstance(item, dict) or item.get("round") != 1 or item.get("action") != "tap":
-                continue
-            key = stage, item.get("key")
-            source_jobs.setdefault(key, []).append(pk)
-            if item.get("kind") == "model_verified":
-                teachers.setdefault(key, end)
-    for row in rows.select_related("knowledge").order_by("-verified")[:32]:
-        q = scopes[row.scope]
-        edge = row.knowledge
-        if edge.bound != binding("$difficulty", q) or not edge.template:
-            continue
-        key = (row.scope, row.cue, row.action, row.successor)
-        token = digest(json.dumps([str(job.tenant_id), memory.version, key], separators=(",", ":")))[:32]
-        taught = teachers.get((q.key, token))
-        if not taught:
-            continue
-        info = dict(template=bytes(edge.template), offset=edge.offset,
-                    variation=bytes(edge.variation or b""), target=edge.target)
-        point, reason = match_target(gray, info)
-        y = badges[q.key]
-        tap = (round(point[0]*.54), round(point[1]*1.2)) if point else None
-        aligned = bool(tap and 273 <= tap[0] < 531 and y - 35 <= tap[1] <= y + 11)
-        source = dict(stage=q.key, key=token, taught=taught, verified=row.verified,
-                      prior=taught < job.created and row.verified < job.created,
-                      located=bool(point), aligned=aligned, match=reason or "exact")
-        if not aligned or reason:
-            yield source
-            continue
-        l, t, r, b = bounds(info, point)
-        left, top = round(l*.54), round(t*1.2)
-        current = gray[y-35:y+12, 273:531]
-        source["coverage"] = left <= 273 and top <= y-35 and round(r*.54) >= 531 and round(b*1.2) >= y+12
-        if source["coverage"]:
-            sample = _decode(info["template"])[y-35-top:y+12-top, 273-left:531-left]
-        elif job.action == "events":
-            yield dict(source, decline="coverage")
-            continue
-        else:
-            ref = _tier_reference(source_jobs[q.key, token], q, token, info, memory, tiers)
-            if not ref:
-                yield dict(source, decline="coverage")
-                continue
-            sample, source["receipt"], end = ref
-            source["prior"] &= end < job.created
-        decline = _tier_visual(sample, current, stars=True)
-        if decline or not costs[q.key]:
-            yield dict(source, decline=decline or "cost")
-            continue
-        source["visual"] = True
-        base = tier_name(q.difficulty).rpartition(" ")[0]
-        for other in tiers:
-            if other == q or not base or tier_name(other.difficulty).rpartition(" ")[0] != base:
-                continue
-            dest = badges[other.key]
-            mismatch = _tier_visual(current, gray[dest-35:dest+12, 273:531])
-            pair = dict(key=token, stage=other.key, posthoc=not source["prior"])
-            if mismatch or not costs[other.key]:
-                pair["decline"] = mismatch or "cost"
-            else:
-                pair["point"] = [tap[0], tap[1] + dest - y]
-            pairs.append(pair)
-        yield source
-
-
-def _tier_probe(job, memory, history, frame, gray):
-    from drapo.linux_ocr import read
-    from .cloud_vision import event_quests
-    from .scan_cache import tier_name
-    from .scan_stars import badge_rows
-    from .vmos_route import V08Identity
-
-    quest = memory.quest
-    data = job.tenant.activities
-    if not quest.vmos_event or not memory.version or not isinstance(data, dict) or data.get("build") != memory.version:
-        return dict(unknown="catalogue")
-    if not memory.signature or not V08Identity(memory.signature).owns(frame):
-        return dict(unknown="role")
-    tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
-                   key=lambda q: q.row)
-    names = [tier_name(q.difficulty).rpartition(" ") for q in tiers]
-    ranks = [rank for _, _, rank in names]
-    rows = badge_rows(frame)
-    if (quest.key not in {q.key for q in tiers} or not rows or len(set(ranks)) != len(tiers)
-            or any(b[0] - a[0] < 47 for a, b in zip(rows, rows[1:]))
-            or [rank for _, rank in rows] != ranks):
-        return dict(unknown="badge_page", badges=len(rows), tiers=len(tiers))
-    badges = {q.key: y for q, (y, _) in zip(tiers, rows)}
-    result = dict(rows=[], pairs=[])
-
-    def labels(right):
-        crop = frame[185:1098, 252:right]
-        lines = read(cv.imencode(".png", crop)[1].tobytes())
-        return [(re.sub(r"[\W_]", "", r["text"]), 185 + r["y"] * len(crop) / 1200) for r in lines]
-
-    amounts = labels(419) + labels(540)
-    costs = {}
-    for q, (_, _, badge) in zip(tiers, names):
-        y = badges[q.key]
-        prices = {int(m[1]) for text, top in amounts if 5 < top - y < 36
-                  and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text))}
-        costs[q.key] = prices == {q.stp}
-        result["rows"].append(dict(stage=q.key, badge=badge, cost=costs[q.key]))
-    result["sources"] = list(_tier_sources(job, memory, history, tiers, gray, badges, costs, result["pairs"]))
-    result["sources"].sort(key=lambda s: (not s.get("visual"), not s["aligned"], not s["prior"]))
-    result["pairs"].sort(key=lambda p: ("point" not in p, p["posthoc"]))
-    if not any("point" in pair for pair in result["pairs"]):
-        result["unknown"] = "no_pair" if result["sources"] else "no_teacher"
+    result = {}
+    for name, left, right, top, bottom in (("main", 273, 419, -35, -13), ("subtitle", 419, 531, -35, -13),
+                                            ("badge", 273, 531, -12, 12), ("touch", x-8, x+8, dy-8, dy+8)):
+        a = before[old_y+top:old_y+bottom, left:right]
+        b = after[new_y+top:new_y+bottom, left:right]
+        result[name] = bool(a.shape == (bottom-top, right-left) and a.shape == b.shape and np.ptp(a)
+                            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
+                            and _same_strokes(b, _detail(a), "$difficulty"))
     return result
 
 
-def replay_frame(job, quest, raw, *, previous=(), history=None, compare=False):
-    frame = normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR))
-    image = menu_image(frame)
+def _tier_page(raw, identity, tiers, ranks):
+    from drapo.linux_ocr import read
+    from .scan_stars import badge_rows
+
+    frame = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+    if frame is None or frame.shape != (1200, 540, 3) or not identity.owns(frame):
+        return "role"
+    rows = badge_rows(frame)
+    if not rows or [rank for _, rank in rows] != ranks or any(b[0] - a[0] < 47 for a, b in zip(rows, rows[1:])):
+        return "badge_page"
+    amounts = []
+    for right in (419, 540):
+        crop = frame[185:1098, 252:right]
+        for r in read(cv.imencode(".png", crop)[1].tobytes()):
+            match = re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", re.sub(r"[\W_]", "", r["text"]))
+            if match:
+                amounts.append((int(match[1]), 185 + r["y"] * len(crop) / 1200))
+    costs = {q.key: {n for n, top in amounts if 5 < top - y < 36} == {q.stp}
+             for q, (y, _) in zip(tiers, rows)}
+    return cv.cvtColor(frame, cv.COLOR_BGR2GRAY), {q.key: y for q, (y, _) in zip(tiers, rows)}, costs
+
+
+def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, tap=None):
+    from .cloud_vision import event_quests
+    from .game_memory import game_version
+    from .scan_cache import tier_name
+    from .vmos_route import V08Identity
+
+    began = monotonic()
+    stats = dict(candidates=0, historical_version_verified=False, historical_expiry_verified=False)
+    if reference is not None:
+        stats["posthoc"] = reference.created > created
+        stats["reference_complete_before"] = reference.job.updated < created
+
+    def finish(reason=None):
+        if reason:
+            stats["unknown"] = reason
+        stats["elapsed_ms"] = round(1000 * (monotonic() - began))
+        return dict(retrospective_only=True, comparison=stats)
+
+    data = tenant.activities
+    if not data.get("build") or data["build"] != game_version(tenant):
+        return finish("catalogue")
+    tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
+                   key=lambda q: q.row)
+    names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
+    ranks = [names[q.key][2] for q in tiers]
+    if not ranks or len(set(ranks)) != len(tiers) or len({q.row for q in tiers}) != len(tiers):
+        return finish("catalogue")
+    if not tenant.signature:
+        return finish("role")
+    try:
+        identity = V08Identity(tenant.signature)
+        current = _tier_page(raw, identity, tiers, ranks)
+        if isinstance(current, str):
+            return finish(current)
+        after, now, costs = current
+        stats.update(stars=len(now), costs=sum(costs.values()))
+        if reference is None:
+            return finish("reference_required")
+        source = reference.job.detail.get("id")
+        if (source not in names or source == quest.key or not names[source][0]
+                or names[source][0] != names[quest.key][0]):
+            return finish("stage")
+        earlier = _tier_page(sample, identity, tiers, ranks)
+        if isinstance(earlier, str):
+            return finish("reference_" + earlier)
+        before, old, prices = earlier
+        x, dy = tap["x"], tap["y"] - old[source]
+        stats["source_inside"] = 273 <= x < 531 and -35 <= dy <= 11
+        if not stats["source_inside"]:
+            return finish("source_point")
+        translated = now[quest.key] + dy
+        stats["target_inside"] = sum(y-35 <= translated <= y+11 for y in now.values()) == 1 and (
+            now[quest.key]-35 <= translated <= now[quest.key]+11)
+        for name, key in (("source", source), ("target", quest.key)):
+            stats[name] = dict(_tier_regions(before, after, old[key], now[key], x, dy),
+                               reference_cost=prices[key], current_cost=costs[key])
+        if not stats["target_inside"]:
+            return finish("target_point")
+        if not all(all(stats[name].values()) for name in ("source", "target")):
+            return finish("row_mismatch")
+        stats["candidates"] = 1
+        return finish()
+    except TimeoutExpired:
+        return finish("ocr_timeout")
+    except (OSError, ValueError, CalledProcessError, cv.error):
+        return finish("unavailable")
+
+
+def replay_frame(job, quest, raw, *, previous=()):
+    image = menu_image(normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)))
     vector = menu_vector(image)
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
     goals = V08Route.goals(job.detail)
     memory = Memory(job.tenant, {}, quest, goals=goals)
     result = {}
-    if history is not None and (job.action == "run" or compare):
-        began = monotonic()
-        try:
-            probe = _tier_probe(job, memory, history, frame, gray)
-        except TimeoutExpired:
-            probe = dict(unknown="ocr_timeout")
-        except (OSError, ValueError, CalledProcessError, cv.error):
-            probe = dict(unknown="unavailable")
-        elapsed = round(1000 * (monotonic() - began))
-        if compare:
-            sources, pairs, levels = probe.get("sources", []), probe.get("pairs", []), probe.get("rows", [])
-            counts = Counter(s["match"] for s in sources if s["match"] in ("exact", "target_missing", "ambiguous", "adaptive"))
-            counts.update("reject_" + s["decline"] for s in sources + pairs
-                          if s.get("decline") in ("coverage", "main", "subtitle", "stars", "cost"))
-            return dict(retrospective_only=True, comparison=dict(
-                counts, elapsed_ms=elapsed, unknown=probe.get("unknown"), stars=len(levels),
-                costs=sum(r["cost"] for r in levels), templates=len(sources),
-                aligned=sum(s["aligned"] for s in sources),
-                covered=sum(bool(s.get("coverage")) for s in sources),
-                visual=sum(bool(s.get("visual")) for s in sources),
-                candidates=sum("point" in p for p in pairs)))
-        result["tier_probe"] = dict(probe, elapsed_ms=elapsed)
     scopes = ((V08Route.loadout_key(job.detail), "private"), (V08Route.shared_key, "shared"))
     for goal, name in scopes:
         step = memory.recommend(goal, vector, screen=image)
