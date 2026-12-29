@@ -358,6 +358,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if stop.is_set() or finished() or time.monotonic() >= deadline or seq != menu_step.seq:
             raise NavigationIncomplete("任務已停止或手機操作序號已變更。")
 
+    def nav_count(key, step=None):
+        counts = getattr(screen_log, "counts", None)
+        if isinstance(counts, dict):
+            if step is not None:
+                key += "_done" if step.task.done() else "_pending"
+            counts[key] = counts.get(key, 0) + 1
+
     pending=None
     watching=None
     confirmed=cards_at_departure=0
@@ -392,8 +399,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 (page[1]['x'],page[1]['y']) if page else ())
             if not window.push(frame.image,at=at,received=time.monotonic(),number=n,
                                sequence=seq,cue=cue,key=key,pts=presentation(video)):
+                if navigating:
+                    nav_count("nav_window_rejected")
                 window.reset()
                 return frame,None,marker,None
+            if navigating and not board and marker >= .58 and not runs.in_battle and entry_session is None:
+                nav_count("nav_weak_marker_no_hand" if marker < .66 else "nav_strong_marker_no_hand")
             board,page=router.playing(board,page,can_play)
         return frame,board if can_play else None,marker,page
 
@@ -431,6 +442,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic(),reconnect=True)
                 if learning:
                     if menu_step:
+                        nav_count("nav_discard_reconnect", menu_step)
                         discarded_request = menu_step.discard()
                         menu_step = None
                     if navigating:
@@ -469,8 +481,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             observed+=1
             if navigating and battle_tick and (board or runs.in_battle or entry_session is not None):
                 battle_tick(at, local=not menu_step or learning.menu_session.review_source == "local")
-            if navigating and (board or marker >= .58):
+            menu_blocked = board is not None or marker >= .58
+            check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
+            if check_menu and not board and marker < .66 and not runs.in_battle and entry_session is None:
+                frames = learning.menu_session.frames
+                menu_blocked = (menu_step is not None and not frames) or not observer.confirmed_menu(
+                    window, frame.image, identity, battle_indicators, frames[-1] if menu_step else None)
+                if not menu_blocked:
+                    nav_count("nav_menu_confirmed")
+                    if menu_step:
+                        menu_step.check_menu = True
+            if navigating and menu_blocked:
                 if menu_step:
+                    nav_count("nav_discard_board" if board else "nav_discard_marker", menu_step)
                     discarded_request = menu_step.discard()
                     menu_step = None
                 session = learning.menu_session
@@ -672,7 +695,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
             ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
-            if navigating and not board and marker < .58:
+            if navigating and not menu_blocked:
                 if not window.items:
                     continue
                 session = learning.menu_session
@@ -691,6 +714,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
                         menu_step = MenuStep(seq, request)
+                        menu_step.check_menu = bool(check_menu)
                     continue
                 if not menu_step.task.done():
                     continue
@@ -732,6 +756,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if decision.choice == "tap" and session.replay is not None:
                         decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
                         if decision is None:
+                            nav_count("nav_live_tap_rejected")
                             menu_step = None
                             continue
                     verify_menu_input()

@@ -16,7 +16,11 @@ MAX_DECISIONS = 50
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
-              "hud_waits", "hud_hands", "hud_resumed", "hud_expiries")
+              "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
+              "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
+              "nav_discard_board_done", "nav_discard_board_pending",
+              "nav_discard_marker_done", "nav_discard_marker_pending",
+              "nav_discard_reconnect_done", "nav_discard_reconnect_pending")
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
                "same_event_replays", "same_event_success", *DEFER_KEYS)
 NAV_MISS_KEYS = (

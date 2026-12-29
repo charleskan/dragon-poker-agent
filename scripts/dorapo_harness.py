@@ -18,7 +18,9 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
-              "hud_waits hud_hands hud_resumed hud_expiries")
+              "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
+              "nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
+              "nav_discard_reconnect_done nav_discard_reconnect_pending nav_live_tap_rejected nav_menu_confirmed")
 
 
 @contextmanager
@@ -459,8 +461,8 @@ def dorapo_plays(job_id: UUID, page: StrictInt = 1) -> dict:
                         plays=rows[start:start + 6]))
 
 
-@server.tool(description="Read a retained test frame as structured evidence. Returns only exact, unique granted tiers, visible STP costs and clear counts. Missing values are unknown.")
-def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt) -> dict:
+@server.tool(description="Read unique granted tiers, visible STP and clears. Optional marker and hand detection describe the retained JPEG, not subsequent live frames.")
+def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: StrictBool = False) -> dict:
     scope = request("get_test_scope")
     if not scope.get("sync_role"):
         return {"error": "scope_unavailable"}
@@ -471,8 +473,11 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt) -> dict:
     ref = request("get_job_screenshot", job_id=str(job_id), incident_id=incident_id)
     try:
         reader = stp_tools()
-        tiers = reader.visible_tiers(reader.decode(ref["jpeg"]), scope["stages"])
-        return bounded(dict(incident_id=incident_id, observed_at=row["created"], tiers=tiers))
+        frame = reader.decode(ref["jpeg"])
+        result = dict(incident_id=incident_id, observed_at=row["created"], tiers=reader.visible_tiers(frame, scope["stages"]))
+        if inspect_marker:
+            result["retained_jpeg"] = reader.marker_evidence(frame)
+        return bounded(result)
     except Exception:
         return {"error": "unreadable_frame"}
 
@@ -483,13 +488,36 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
-@server.tool(description="Replay a retained real navigation frame in the cloud. No image, source code or raw log is returned.")
+@server.tool(description="Retrospective cloud replay only. Recommendations and template matches are not executed actions. Filtering out newer examples cannot reconstruct overwritten memory.")
 def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id)
     if "error" in data:
         return fields(data, "error status")
     result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count")
               for name in ("private", "shared")}
+    result["retrospective_only"] = True
+    for name in ("private", "shared"):
+        row, summary = data.get(name, {}), result[name]
+        for key in ("point", "without_new_examples"):
+            point = row.get(key)
+            if isinstance(point, list) and len(point) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in point):
+                summary[key] = point
+        if row.get("without_new_examples") == summary.get("prior_miss"):
+            summary.update(fields(row, "without_new_examples"))
+        candidates = row.get("candidates", [])
+        if len(candidates) >= 32:
+            summary["candidates_truncated"] = True
+            continue
+        for target in ("$difficulty", "$event"):
+            hits = [c for c in candidates if c.get("target") == target]
+            if not hits:
+                continue
+            hit = hits[0]
+            if len(hits) != 1 or hit.get("reason") or hit.get("count") != 1:
+                summary[target] = "uncertain"
+            elif (isinstance(hit.get("point"), list) and len(hit["point"]) == 2
+                  and all(type(n) is int and 0 <= n <= 1000 for n in hit["point"])):
+                summary[target] = dict(point=hit["point"], **fields(hit, "source route"))
     result["transfer"] = fields(data.get("shared", {}).get("transfer", {}),
                                 "events templates matched_events page_events labels descriptions agrees updated_since_start prefix_events prior_transfer prior_same_event sibling_links sibling_match "
                                 "linked_matches linked_anchors linked_agree ambiguous_prefix")

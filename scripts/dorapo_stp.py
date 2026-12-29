@@ -17,7 +17,7 @@ from drapo.stamina import text_lines
 from drapo.vision import Reader
 from portal.scan_stars import badge_rows
 from portal.vmos import Inventory, device_key
-from portal.vmos_hud import read_stats
+from portal.vmos_hud import menu_header, read_stats
 from scripts.vmos_preflight import load_keys
 
 READER = Path(__file__).resolve().parents[1] / "Drapo.app/Contents/MacOS/ReadText"
@@ -276,6 +276,15 @@ class Phone:
         return False
 
 
+def marker_evidence(frame):
+    detector = Reader()
+    hand = detector.read(frame)
+    stats = read_stats(frame)
+    indicators = SkillReader().battle_indicators(frame)
+    return dict(marker=detector.detail.get("marker"), hand_detected=hand is not None,
+                menu_header=menu_header(stats, indicators), **indicators)
+
+
 def live_view(call, directory, scope, latest):
     try:
         require(scope.get("sync_role") and scope.get("original_device_available"), "original_device_unavailable")
@@ -307,7 +316,8 @@ def live_view(call, directory, scope, latest):
         require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
                 "job_changed")
         require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
-        return dict(observed_at=observed.isoformat(timespec="seconds"), view=view, **current, tiers=tiers)
+        return dict(observed_at=observed.isoformat(timespec="seconds"), view=view, **current, tiers=tiers,
+                    live_jpeg=marker_evidence(frame))
     except Halt as exc:
         return {"error": str(exc)}
 

@@ -68,6 +68,11 @@ def parse_balance(rows, *, minimum):
         return tuple(map(int, rows[0].split("/")))
 
 
+def menu_header(stats, indicators):
+    return (0 <= stats.get("stp", -1) <= stats.get("capacity", -1) and stats.get("capacity", 0) > 0
+            and indicators.get("sp_label", 1) < .90 and indicators.get("cpu_seats") == 0)
+
+
 def read_stats(image):
     im = normalize(image)
     out = {}

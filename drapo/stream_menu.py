@@ -8,6 +8,7 @@ from .window import black_playfield
 class MenuStep:
     def __init__(self, seq, request):
         self.seq = seq
+        self.check_menu = False
         self.task = asyncio.create_task(asyncio.to_thread(request))
 
     def discard(self):
@@ -24,6 +25,23 @@ class ScreenObserver:
     REVIEW = 30.
     NAV_REVIEW = 3.
     PROBE_INTERVAL = .25
+
+    @classmethod
+    def confirmed_menu(cls, window, image, identity, hud, prior):
+        from portal.jev_menu import menu_image
+        from portal.vmos_hud import menu_header, read_stats
+
+        if not window.items or identity is None or image.shape != (1200, 540, 3):
+            return False
+        last = window.items[-1]
+        if last.at - window.items[0].at < cls.SETTLE or black_playfield(last.pixels):
+            return False
+        if not all(f.sequence == last.sequence and f.cue == "unknown" and same_menu(f.pixels, last.pixels)
+                   for f in window.items):
+            return False
+        if prior is not None and not same_menu(prior.image, menu_image(image)):
+            return False
+        return identity.owns(image) and menu_header(read_stats(image), hud(image))
 
     def __init__(self, previous=None, *, hud_until=None):
         self.anchor = None
