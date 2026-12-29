@@ -294,20 +294,27 @@ def live_view(call, directory, scope, latest):
         require(latest and latest.get("active") is False and latest.get("job_id"), "no_idle_job")
         job = call("get_job_log", job_id=latest["job_id"])
         require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
-        refs = [r["incident_id"] for r in job["incidents"] if r.get("has_image") and
+        refs = [r for r in job["incidents"] if r.get("has_image") and
                 r["phase"] in ("event_run", "menu", "events", "results", "loss_return")][:3]
         require(refs, "no_menu_reference")
-        for ref_id in refs:
+        for ref in refs:
+            ref_id = ref["incident_id"]
             context.update(ref_id=ref_id, error_stage="reference")
             base = decode(call("get_job_screenshot", job_id=job["job_id"], incident_id=ref_id)["jpeg"])
             try:
                 initial = balance(base)
                 break
             except Halt as exc:
-                if str(exc) not in ("stp_unclear", "stones_unclear") or ref_id == refs[-1]:
+                if str(exc) not in ("stp_unclear", "stones_unclear") or ref is refs[-1]:
                     raise
+        try:
+            times = [datetime.fromisoformat(value.replace("Z", "+00:00"))
+                     for value in (job["created"], ref["created"], job["updated"])]
+        except (KeyError, AttributeError, TypeError, ValueError):
+            raise Halt("invalid_reference_time") from None
+        require(all(t.tzinfo for t in times) and times[0] <= times[1] <= times[2], "invalid_reference_time")
         context["error_stage"] = "live"
-        phone = Phone(directory, job, base)
+        phone = Phone(directory, ref, base)
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
         current = balance(frame)

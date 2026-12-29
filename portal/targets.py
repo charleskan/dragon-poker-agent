@@ -150,8 +150,8 @@ def locate(gray, info):
     return match_target(gray, info)[0]
 
 
-def match_target(gray, info):
-    matches = _matches(gray, info)
+def match_target(gray, info, *, probe=None):
+    matches = _matches(gray, info, probe=probe)
     first = next(matches, None)
     if first is None:
         return None, "target_missing"
@@ -178,7 +178,7 @@ def row_example(gray, info, point, candidates):
     return False
 
 
-def _matches(gray, info):
+def _matches(gray, info, *, probe=None):
     crop = _decode(info["template"])
     h, w = crop.shape
     base = cv.matchTemplate(gray[96:1176], crop, cv.TM_CCOEFF_NORMED)
@@ -188,20 +188,27 @@ def _matches(gray, info):
         strokes = cv.matchTemplate(_detail(gray[96:1176])[4:-4, 4:-4].astype(np.float32),
                                    detail[4:-4, 4:-4].astype(np.float32), cv.TM_CCORR_NORMED)
         scores = cv.max(base, strokes)
+    threshold = .94
     while True:
         _, score, _, (x, y) = cv.minMaxLoc(scores)
-        if score < .94:
+        if probe is not None and not probe:
+            probe.update(peak=score, margin=score - threshold)
+        if score < threshold:
             return
-        adaptive = base[y, x] < .94
+        adaptive = base[y, x] < threshold
         scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = -1
         y += 96
         patch = gray[y:y+h, x:x+w]
         if adaptive:
             weights = 1 / (1 + _decode(info["variation"]).astype(np.float32) / 10)
             weighted = cv.matchTemplate(patch, crop, cv.TM_CCOEFF_NORMED, mask=weights)[0, 0]
-            if not np.isfinite(weighted) or weighted < .94:
+            if not np.isfinite(weighted) or weighted < threshold:
+                if probe is not None:
+                    probe.setdefault("failed", "weighted")
                 continue
         if not _same_strokes(patch, detail, info.get("target")):
+            if probe is not None:
+                probe.setdefault("failed", "strokes")
             continue
         source = "adaptive" if adaptive else ""
         dx, dy = info["offset"]

@@ -127,6 +127,34 @@ def _prior_views(previous, image, vector, edge, point):
                    ambiguous=reason == "ambiguous")
 
 
+def _prior_targets(memory, goal, vector, gray):
+    now = timezone.now()
+    context = set(memory._context(goal, vector, page=True)[2])
+    groups, best = {}, {}
+    for key in memory._route(goal, context, now):
+        edge = memory.edges[key]
+        if key in memory.borrowed or not memory._active_edge(goal, key, now):
+            continue
+        target = edge.get("target")
+        group = "$difficulty" if target == "$difficulty" else "named" if target and not target.startswith("$") else "other"
+        counts = groups.setdefault(group, Counter())
+        probe = {}
+        point, reason = match_target(gray, edge, probe=probe)
+        if point:
+            counts["located"] += 1
+        elif reason == "ambiguous":
+            counts["ambiguous"] += 1
+        else:
+            counts[probe.get("failed", "similarity")] += 1
+        if group not in best or probe["peak"] > best[group]["peak"]:
+            best[group] = probe
+    result = dict(restorable=bool(groups))
+    for group, counts in groups.items():
+        result[group] = dict(counts, candidates=sum(counts.values()), best_score=round(best[group]["peak"], 6),
+                             score_margin=round(best[group]["margin"], 6))
+    return result
+
+
 def replay_frame(job, quest, raw, *, previous=()):
     image = menu_image(normalize(cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)))
     vector = menu_vector(image)
@@ -176,6 +204,7 @@ def replay_frame(job, quest, raw, *, previous=()):
         step = memory.recommend(goal, vector, screen=image)
         result[name]["prior_action"] = step[0] if step else None
         result[name]["prior_miss"] = memory.last_miss
+        result[name]["prior_targets"] = _prior_targets(memory, goal, vector, gray)
         result[name]["without_new_examples"] = step[3] if step else memory.last_miss
     transfer = _transfer(job, memory, gray, vector)
     transfer["prefix_events"] = len({edge["example"] for k, (_, edge, _) in memory.entries.items() if k[0] == "entry"})

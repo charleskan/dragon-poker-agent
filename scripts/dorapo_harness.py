@@ -212,6 +212,49 @@ def dorapo_evidence(latest_worker: bool = False) -> dict:
     return bounded(summary)
 
 
+def _outcome_review(data):
+    if data.get("action") != "run" or not all(data.get(k) == 1 for k in ("count", "done", "victories")):
+        return
+    defeats, wins = [], []
+    partial = data.get("moreIncidents") is True
+    for row in data.get("incidents", []):
+        if row.get("phase") == "loss_return":
+            return
+        if row.get("phase") != "results":
+            continue
+        decisions = row.get("decisions", [])
+        partial |= len(decisions) >= 50 or (row.get("attempts") or 0) > sum(d.get("called") is True for d in decisions)
+        for index, d in enumerate(decisions):
+            if d.get("outcome") != "proposed":
+                continue
+            if d.get("action") == "defeat" and d.get("called") is True and d.get("model") not in (None, "", "local"):
+                bucket = defeats
+            elif (d.get("action") == "victory" and d.get("model") == "local"
+                  and d.get("called") is False and d.get("reason") == "memory_hit"):
+                bucket = wins
+            else:
+                continue
+            ids = [n for n in d.get("frame_ids", [])[:5] if type(n) is int and 0 <= n < 2**53]
+            ref = dict(incident_id=row.get("incident_id"), frame_ids=ids)
+            bucket.append((d.get("timestamp"), index, ref))
+    uncertain = None
+    for start, i, defeat in defeats:
+        for end, j, victory in wins:
+            if defeat["incident_id"] is not None and defeat["incident_id"] == victory["incident_id"]:
+                before = i < j
+            elif start and end and start != end:
+                before = start < end
+            else:
+                uncertain = dict(reason="unknown_order", defeat=defeat, victory=victory)
+                continue
+            if before:
+                return dict(reason="truncated" if partial else "conflicting_proposals", defeat=defeat, victory=victory)
+    if uncertain:
+        return uncertain
+    if partial and defeats:
+        return dict(reason="truncated", defeat=defeats[0][2])
+
+
 @server.tool(description="Cost ceiling only, never acceptance. Supply three chronological single-round same-stage job groups, including retries and handoffs, and all setup scan IDs including failures. Charges full setup to these three trials.")
 def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
     if len(trials) != 3 or not all(trials):
@@ -221,6 +264,7 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
         return {"error": "duplicate_job"}
     version = stage = end = None
     groups = []
+    reviews = {}
     complete = True
     for index, group in enumerate([scans, *trials]):
         costs = dict(micro_usd=0, navigation_micro_usd=0, wait_micro_usd=0, outcome_micro_usd=0)
@@ -243,6 +287,8 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
                     return {"error": "expected_same_stage_single_round"}
                 if key == group[-1]:
                     complete &= data.get("result") == "success" and data.get("done") == 1
+                    if review := _outcome_review(data):
+                        reviews[str(key)] = review
                 elif data.get("done") != 0:
                     return {"error": "extra_round"}
             rows = data.get("usage") or {}
@@ -263,6 +309,8 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
     setup, first, second, third = (g["micro_usd"] for g in groups)
     result = dict(worker_version=version, stage_id=stage, scope="supplied_jobs_only", scans=groups[0],
                   trials=groups[1:], total_micro_usd=setup + first + second + third, setup_split=3)
+    if reviews:
+        return dict(result, outcome_review=reviews, unavailable="outcome_review")
     baseline = first * 3 + setup
     if not complete or not baseline:
         return dict(result, unavailable="incomplete_trial" if not complete else "zero_baseline")
@@ -390,7 +438,7 @@ def dorapo_stop(job_id: UUID) -> dict:
     return job(request("stop_test_run", job_id=str(job_id)))
 
 
-@server.tool(description="Inspect a real job. Totals cover the job. Optional Gemini action and miss IDs, badge groups and battle signals cover retained frames only.")
+@server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")
 def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
     totals = data.get("usage_total", {})
@@ -423,6 +471,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 counts["nav_misses"] = missed
             rounds["setup" if number == "0" else number] = dict(micro_usd=cost, **counts)
     result = dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4])
+    if review := _outcome_review(data):
+        result["outcome_review"] = review
     if inspect_frames:
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
         result["inspected_frames"] = len(rows)
@@ -448,6 +498,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if badges:
             result["retained_star_rows"] = badges
         if data.get("action") == "run":
+            selections = [dict(incident_id=r["incident_id"], has_image=r.get("has_image") is True,
+                               **fields(s, "round seq frame x y source target count"))
+                          for r in data.get("incidents", []) if r.get("phase") == "selection"
+                          for s in r.get("selections", [])]
+            if selections:
+                result["selections"] = selections[:2]
             trace = data.get("reuse_trace")
             if isinstance(trace, list):
                 result["reuse_trace"] = [fields(row, "round key kind action") for row in trace[-12:]
@@ -482,9 +538,9 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: S
     scope = request("get_test_scope")
     if not scope.get("sync_role"):
         return {"error": "scope_unavailable"}
-    data = request("get_job_log", job_id=str(job_id))
+    data = request("get_job_log", job_id=str(job_id), inspect_frames=True)
     row = next((r for r in data.get("incidents", []) if r.get("incident_id") == incident_id and r.get("has_image")), None)
-    if not row or row["phase"] not in ("menu", "events", "event_run", "results", "loss_return"):
+    if not row or row["phase"] not in ("menu", "events", "event_run", "results", "loss_return", "selection"):
         return {"error": "no_frame"}
     ref = request("get_job_screenshot", job_id=str(job_id), incident_id=incident_id)
     try:
@@ -504,17 +560,21 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
-@server.tool(description="Retrospective cloud comparison of event_run targets or earlier verified loss_return menus. Matches are not executed actions. Filtering out newer examples cannot reconstruct overwritten memory.")
+@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Filtering out newer examples cannot reconstruct overwritten memory.")
 def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id)
     if "error" in data:
         return fields(data, "error status")
-    if isinstance(data.get("loss_return"), dict):
-        row = data["loss_return"]
+    for name in ("loss_return", "defeat"):
+        row = data.get(name)
+        if not isinstance(row, dict):
+            continue
         counts = fields(row, "samples whole_matches partition_matches")
+        if counts.get("samples") == 0:
+            counts["evidence"] = "insufficient"
         for key in ("earlier_ids", "whole_ids", "partition_ids"):
             counts[key] = [i for i in row.get(key, [])[:8] if type(i) is int and i > 0]
-        return bounded(dict(retrospective_only=True, loss_return=counts))
+        return bounded({"retrospective_only": True, name: counts})
     result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count "
                            "eligible_templates ambiguous_templates context_ambiguous located_templates "
                            "context_located distinct_points tap_agreement")
@@ -522,6 +582,14 @@ def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     result["retrospective_only"] = True
     for name in ("private", "shared"):
         row, summary = data.get(name, {}), result[name]
+        prior = row.get("prior_targets")
+        if isinstance(prior, dict) and type(prior.get("restorable")) is bool:
+            summary["prior_targets"] = dict(restorable=prior["restorable"])
+            keys = "candidates similarity weighted strokes ambiguous located best_score score_margin"
+            for group in ("$difficulty", "named", "other"):
+                if isinstance(prior.get(group), dict):
+                    summary["prior_targets"][group] = {k: v for k, v in fields(prior[group], keys).items()
+                                                       if type(v) in (int, float)}
         for key in ("point", "without_new_examples"):
             point = row.get(key)
             if isinstance(point, list) and len(point) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in point):

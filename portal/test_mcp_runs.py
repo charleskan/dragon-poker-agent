@@ -218,7 +218,10 @@ class TestRunTransport(TransactionTestCase):
         image[top:top+h, left:left+w] = reader.sp[:, :, None]
         self.assertGreaterEqual(reader.battle_indicators(image)["sp_label"], .90)
 
-    def test_frame_replay_only_accepts_retained_navigation_for_granted_job(self):
+    def test_granted_frame_replay_scopes_navigation_and_defeat_comparison(self):
+        import cv2 as cv
+        import numpy as np
+
         def create():
             return Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                       detail={"id": "grass"})
@@ -229,20 +232,29 @@ class TestRunTransport(TransactionTestCase):
         frame = ScreenIncident.objects.create(job=job, phase="event_run", screenshot=jpeg)
         unrelated = ScreenIncident.objects.create(job=other, phase="event_run", screenshot=jpeg)
         result = ScreenIncident.objects.create(job=job, phase="results", screenshot=jpeg)
+        image = np.zeros((1200, 540, 3), np.uint8)
+        image[480:640, 80:460] = 200
+        valid = cv.imencode(".jpg", image)[1].tobytes()
+        query = ScreenIncident.objects.create(job=job, phase="results", screenshot=valid)
+        wrong_phase = ScreenIncident.objects.create(job=job, phase="login", screenshot=valid)
         with patch("portal.replay_frame.replay_frame", return_value={"match": True}) as replay:
             data = self.call("replay_test_frame", job_id=str(job.pk), incident_id=frame.pk)
             self.assertEqual(data, {"match": True})
             actual, quest, raw = replay.call_args.args
             self.assertEqual((actual, quest.key, raw), (job, "grass", jpeg))
-            for item, incident in ((other, unrelated), (job, unrelated), (job, result)):
+            comparison = self.call("replay_test_frame", job_id=str(job.pk), incident_id=query.pk)
+            self.assertEqual(comparison, {"defeat": dict(samples=0, whole_matches=0, partition_matches=0,
+                                                        earlier_ids=[], whole_ids=[], partition_ids=[], evidence="insufficient")})
+            for item, incident in ((other, unrelated), (job, unrelated), (other, query), (job, result), (job, wrong_phase)):
                 self.call("replay_test_frame", error=True, job_id=str(item.pk), incident_id=incident.pk)
             job.detail = {"id": "retired"}
             job.save()
             self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=frame.pk)
             job.detail = {"id": "grass"}
             job.save()
-            ScreenIncident.objects.filter(pk=frame.pk).update(created=timezone.now()-timedelta(days=8))
-            self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=frame.pk)
+            for expired in (frame, query):
+                ScreenIncident.objects.filter(pk=expired.pk).update(created=timezone.now()-timedelta(days=8))
+                self.call("replay_test_frame", error=True, job_id=str(job.pk), incident_id=expired.pk)
             replay.assert_called_once()
 
     def test_scope_exposes_only_authorized_stages_without_starting(self):
