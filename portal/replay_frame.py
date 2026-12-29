@@ -141,10 +141,19 @@ def replay_frame(job, quest, raw, *, previous=()):
         context = set(memory._context(goal, vector, page=True)[2])
         route = memory._route(goal, context, now)
         candidates = Counter()
+        eligible = ambiguous = context_ambiguous = context_located = 0
+        located = []
         for key, edge in memory.edges.items():
             if not edge.get("template") or not memory._active_edge(goal, key, now):
                 continue
+            eligible += 1
             point, reason = match_target(gray, edge)
+            if reason == "ambiguous":
+                ambiguous += 1
+                context_ambiguous += int(key in context)
+            elif point:
+                located.append((edge, point))
+                context_located += int(key in context)
             if not point and key not in route:
                 continue
             label = edge.get("target")
@@ -152,8 +161,14 @@ def replay_frame(job, quest, raw, *, previous=()):
                 label = "named" if label else "unnamed"
             box = tuple(map(round, bounds(edge, point))) if point else None
             candidates[(label, point, box, reason, key in context, key in route)] += 1
+        agreement = "single" if located else "none"
+        if len(located) > 1:
+            agreement = "common" if common_taps(located) else "conflict"
         result[name] = dict(action=step[0] if step else None, point=step[3] if step else None,
                             miss=memory.last_miss, source_count=len(context), route_count=len(route),
+                            eligible_templates=eligible, ambiguous_templates=ambiguous, context_ambiguous=context_ambiguous,
+                            located_templates=len(located), context_located=context_located,
+                            distinct_points=len({p for _, p in located}), tap_agreement=agreement,
                             candidates=[dict(target=t, point=p, box=b, reason=r, source=s, route=g, count=n)
                                         for (t, p, b, r, s, g), n in candidates.most_common(32)])
     memory.refresh(verified_before=job.created)

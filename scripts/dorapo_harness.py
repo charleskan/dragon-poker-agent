@@ -483,7 +483,7 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: S
         return {"error": "scope_unavailable"}
     data = request("get_job_log", job_id=str(job_id))
     row = next((r for r in data.get("incidents", []) if r.get("incident_id") == incident_id and r.get("has_image")), None)
-    if not row or row["phase"] not in ("menu", "events", "event_run", "results"):
+    if not row or row["phase"] not in ("menu", "events", "event_run", "results", "loss_return"):
         return {"error": "no_frame"}
     ref = request("get_job_screenshot", job_id=str(job_id), incident_id=incident_id)
     try:
@@ -503,12 +503,20 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
-@server.tool(description="Retrospective cloud replay only. Recommendations and template matches are not executed actions. Filtering out newer examples cannot reconstruct overwritten memory.")
+@server.tool(description="Retrospective cloud comparison of event_run targets or earlier verified loss_return menus. Matches are not executed actions. Filtering out newer examples cannot reconstruct overwritten memory.")
 def dorapo_replay(job_id: UUID, incident_id: int) -> dict:
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id)
     if "error" in data:
         return fields(data, "error status")
-    result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count")
+    if isinstance(data.get("loss_return"), dict):
+        row = data["loss_return"]
+        counts = fields(row, "samples whole_matches partition_matches")
+        for key in ("earlier_ids", "whole_ids", "partition_ids"):
+            counts[key] = [i for i in row.get(key, [])[:8] if type(i) is int and i > 0]
+        return bounded(dict(retrospective_only=True, loss_return=counts))
+    result = {name: fields(data.get(name, {}), "action miss prior_action prior_miss source_count route_count "
+                           "eligible_templates ambiguous_templates context_ambiguous located_templates "
+                           "context_located distinct_points tap_agreement")
               for name in ("private", "shared")}
     result["retrospective_only"] = True
     for name in ("private", "shared"):

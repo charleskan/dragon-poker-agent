@@ -28,7 +28,7 @@ from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
-from .screen_log import DEFER_KEYS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -249,6 +249,73 @@ def _retained_jpeg(rows, incident_id):
     if not raw or len(raw) > MAX_IMAGE_BYTES or raw[:3] != b"\xff\xd8\xff" or raw[-2:] != b"\xff\xd9":
         raise HTTPException(404, "No retained image")
     return bytes(raw)
+
+
+def _loss_finish(job):
+    detail = job.detail
+    if (not isinstance(detail, dict) or detail.get("plays_truncated") or detail.get("reuse_truncated")
+            or any(type(detail.get(k)) is not int or detail[k] != n
+                   for k, n in (("count", 1), ("done", 1), ("victories", 0)))):
+        return
+    rows = list(job.screen_incidents.order_by("pk").only("phase", "attempts", "decisions")[:MAX_IMAGES + 1])
+    if not rows or len(rows) > MAX_IMAGES or rows[-1].phase != "loss_return":
+        return
+    steps = []
+    for row in rows:
+        if not isinstance(row.decisions, list) or len(row.decisions) >= MAX_DECISIONS:
+            return
+        decisions = recent_decisions(row.decisions)
+        if len(decisions) != len(row.decisions) or row.attempts != sum(d["called"] for d in decisions):
+            return
+        if row is rows[-1] and (len(decisions) != 1 or decisions[0]["action"] != "finish"):
+            return
+        if row.phase in ("results", "loss_return"):
+            steps.extend((row.phase, d["action"], d["outcome"], d["called"]) for d in decisions
+                         if (d["action"], d["outcome"]) != ("wait", "waiting"))
+    if steps == [("results", "defeat", "proposed", True),
+                 ("loss_return", "tap", "proposed", True),
+                 ("loss_return", "tap", "acknowledged", False),
+                 ("loss_return", "finish", "proposed", True)]:
+        return rows[-1].pk
+
+
+def _loss_comparison(history, job, raw):
+    import cv2 as cv
+    import numpy as np
+    from .jev_menu import menu_image
+    from .visual_memory import menu_vector, similar
+
+    def vector(data):
+        try:
+            image = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
+            if image is not None and image.shape == (1200, 540, 3):
+                return menu_vector(menu_image(image))
+        except cv.error:
+            return
+
+    query = vector(raw)
+    earlier, whole, partitions = [], [], []
+    sources = history.filter(action="run", active=False, stop="", result="success", updated__lt=job.created,
+                             detail__count=1, detail__done=1, detail__victories=0).order_by("-updated", "-pk")
+    if query and any(query):
+        for source in sources.only("detail")[:MAX_IMAGES]:
+            pk = _loss_finish(source)
+            if not pk:
+                continue
+            try:
+                frames = source.screen_incidents.filter(phase="loss_return", created__lt=job.created)
+                previous = vector(_retained_jpeg(frames, pk))
+            except HTTPException:
+                continue
+            if not previous or not any(previous):
+                continue
+            earlier.append(pk)
+            if similar(query, previous, whole=True):
+                whole.append(pk)
+            if similar(query, previous):
+                partitions.append(pk)
+    return dict(loss_return=dict(samples=len(earlier), whole_matches=len(whole), partition_matches=len(partitions),
+                                 earlier_ids=earlier[:8], whole_ids=whole[:8], partition_ids=partitions[:8]))
 
 
 def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None):
@@ -531,13 +598,17 @@ def tools(*, test=False):
 
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
         def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1)):
-            """Evaluate current memory on a retained event_run frame without operating the phone."""
+            """Compare a retained event_run frame to current memory or a loss_return frame to earlier confirmed returns."""
             close_old_connections()
             try:
-                scoped = _jobs(request, job_id)
+                history = _grant_jobs(_grant(request))
+                scoped = history.filter(pk=job_id)
                 job = scoped.select_related("tenant").first()
                 if not job:
                     raise HTTPException(404, "Unknown test job")
+                losses = _incidents(scoped).filter(phase="loss_return")
+                if job.action == "run" and losses.filter(pk=incident_id).exists():
+                    return _loss_comparison(history, job, _retained_jpeg(losses, incident_id))
                 raw = _retained_jpeg(_incidents(scoped).filter(phase="event_run"), incident_id)
                 quest = catalogue_for(job.tenant).get(job.detail.get("id"))
                 if not quest:
