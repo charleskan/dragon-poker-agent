@@ -369,10 +369,13 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                                seconds=30, idle=30, limit=8, team="mixed", execute=True, report=report,
                                grassland=ticks is not None)
         reopen = AsyncMock(return_value=source)
-        if setup:
-            setup(args, phone, reopen)
+        images = setup(args, phone, reopen, skills) if setup else None
+
+        def frame(_, w, h, seq):
+            return Frame(next(images) if images is not None else BLACK, PACKAGE, w, h, seq)
+
         with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
-              patch("drapo.stream.as_frame", side_effect=lambda _, w, h, seq: Frame(BLACK, PACKAGE, w, h, seq)),
+              patch("drapo.stream.as_frame", side_effect=frame),
               patch("drapo.skills.SkillReader", return_value=skills),
               patch("drapo.vision.Reader", return_value=reader)):
             await process(phone, source, FIRST, args, stop, reopen=reopen)
@@ -389,7 +392,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             log = Mock(trace_selection=True, review_outcome=True, round="1", counts={})
             log.gap_ticket.return_value = 82. if case == "ticket" else 82
 
-            def setup(args, phone, reopen):
+            def setup(args, phone, reopen, skills):
                 self.phone = phone
                 args.pool_guard = True
                 args.screen_log = phone.screen_log = log
@@ -434,6 +437,65 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                         log.discard_gap.assert_not_called()
                 else:
                     log.resume_gap.assert_not_called()
+
+    async def test_marker_probe_requires_two_independent_frames_and_an_ack(self):
+        from drapo.tactics import Situation
+        from portal.menu_session import MenuSession
+
+        cue = Board(BOARD.field, BOARD.hand, 1013, .97)
+        commit = Board(cue.field, cue.hand, 1014, .97)
+        first = np.zeros((1200, 540, 3), np.uint8)
+        last = first.copy()
+        labels = ("unknown", "attack", "fusion", "unknown")
+        for case in ("ok", "duplicate", "shift", "untraced", "missing", "error", "unconfirmed"):
+            calls = []
+
+            def setup(args, phone, reopen, skills):
+                args.pool_guard = True
+                phone.screen_log = args.screen_log
+                args.screen_log.trace_selection = case != "untraced"
+                args.screen_log.round = "1"
+                args.visual_route.agent_navigation = True
+                args.visual_route.menu_session = MenuSession()
+                skills.stable.return_value = Situation()
+                skills.read.return_value = Situation(sp_ready=case == "shift")
+                phone.sequence = FIRST.seq
+
+                def act(action, frame):
+                    if case != "unconfirmed":
+                        phone.sequence += 1
+                    return {"seq": phone.sequence}
+
+                def probe(image, board):
+                    calls.append((phone.sequence, image is first, board.y))
+                    if image is first:
+                        return 6, True, labels
+                    if case == "error":
+                        raise ValueError
+                    return None if case == "missing" else (None, False, labels)
+
+                phone.act.side_effect = act
+                skills.marker_probe.side_effect = probe
+                return iter((BLACK, first, first if case == "duplicate" else last, last))
+
+            with self.subTest(case=case), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                extra = (Board(cue.field, cue.hand, 1022, .97),) if case == "shift" else ()
+                play = self.play_sequence(cue, cue, commit, *extra, ticks=(None, None, 4, None), setup=setup)
+                if case == "unconfirmed":
+                    with self.assertRaisesRegex(RuntimeError, "sequence"):
+                        await play
+                    self.assertFalse(calls)
+                    continue
+                rows, _ = await play
+                row, = rows
+                skipped = case in ("duplicate", "shift", "untraced")
+                self.assertEqual(calls, [] if skipped else [(82, True, 1013), (82, False, 1014)])
+                self.assertEqual(row["skills"], ["unknown"] * 4)
+                if case == "ok":
+                    self.assertEqual(row["marker_probe"], [dict(ticks=6, cpu_only=True, skills=list(labels)),
+                                                           dict(ticks=None, cpu_only=False, skills=list(labels))])
+                else:
+                    self.assertNotIn("marker_probe", row)
 
     async def test_countdown_on_same_board_uses_commit_or_first_valid_sample(self):
         final = Board(BOARD.field, BOARD.hand, BOARD.y + 8, .97)

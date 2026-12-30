@@ -1,4 +1,6 @@
+from dataclasses import replace
 from unittest import TestCase
+from unittest.mock import patch
 from drapo.vision import Board
 from drapo.tactics import Situation, choose, shuffle_targets, redraw_estimate, sp_plan
 from drapo.policy import decide
@@ -128,6 +130,29 @@ class SkillVision(TestCase):
         self.assertIsNone(self.reader.ticks(self.image,self.b))
         self.image[41:55,398:410]=20
         self.assertFalse(self.reader.read(self.image,self.b).sp_ready)
+
+    def test_marker_probe_follows_the_board_without_changing_live_reads(self):
+        with patch.object(self.reader,'trigger') as trigger:
+            for anchor,shift in ((1013,21),(965,-20)):
+                board=replace(self.b,y=anchor)
+                image=np.zeros_like(self.image)
+                image[700+shift:900+shift]=self.image[700:900]
+                self.assertEqual(self.reader.marker_probe(image,board),
+                                 (5,True,('unknown','attack','unknown','unknown')))
+                self.assertIsNone(self.reader.ticks(image,board))
+                self.assertEqual(self.reader.read(image,board),Situation())
+                image[748+shift:783+shift,55:104]=0
+                image[722+shift:736+shift,257:308]=0
+                self.assertEqual(self.reader.marker_probe(image,board)[:2],(0,False))
+            trigger.assert_not_called()
+
+    def test_marker_probe_rejects_in_band_guided_and_incomplete_samples(self):
+        for y in (981,989,996,206,1198):
+            self.assertIsNone(self.reader.marker_probe(self.image,replace(self.b,y=y)))
+        board=replace(self.b,y=1100)
+        self.assertIsNone(self.reader.marker_probe(self.image,replace(board,enabled=(2,))))
+        self.assertIsNone(self.reader.marker_probe(self.image[:-1],board))
+        self.assertEqual(self.reader.marker_probe(self.image,board),(None,False,('unknown',)*4))
 
     def test_selection_and_banner_are_different(self):
         r=self.reader

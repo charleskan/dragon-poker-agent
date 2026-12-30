@@ -65,6 +65,13 @@ def _confirmation(row, reason):
     return {}
 
 
+def _probe_frame(frame):
+    return (type(frame) is dict and frame.keys() == {"ticks", "cpu_only", "skills"}
+            and (frame["ticks"] is None or type(frame["ticks"]) is int and 0 <= frame["ticks"] <= 7)
+            and type(frame["cpu_only"]) is bool and type(frame["skills"]) is list and len(frame["skills"]) == 4
+            and all(type(s) is str and s in SKILLS for s in frame["skills"]))
+
+
 def _input_timing(row):
     result = {k: row[k] for k in ("cue_ticks", "commit_ticks") if type(row.get(k)) is int and 0 <= row[k] <= 7}
     start, ack = row.get("input_start_ms"), row.get("input_ack_ms")
@@ -72,6 +79,9 @@ def _input_timing(row):
         result.update(input_start_ms=start, input_ack_ms=ack)
         if type(y := row.get("marker_y")) is int and 0 <= y < 1200:
             result["marker_y"] = y
+            probe = row.get("marker_probe")
+            if not 828 <= y <= 840 and type(probe) is list and len(probe) == 2 and all(map(_probe_frame, probe)):
+                result["marker_probe"] = [dict(f, skills=f["skills"].copy()) for f in probe]
     return result
 
 

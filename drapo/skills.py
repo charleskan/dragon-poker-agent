@@ -156,13 +156,31 @@ class SkillReader:
         if image.shape!=(1200,540,3) or len(board.enabled)!=4:return None
         y=round(board.y*540/640)
         if abs(y-834)>6:return None
-        gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
+        return self._ticks(image,cv.cvtColor(image,cv.COLOR_BGR2GRAY),y)
+
+    def _ticks(self,image,gray,y):
         if similarity(gray,self.timer,237,y-107)<.83:return None
         t=image[y-112:y-98,257:308].astype('int16')
         green=(t[:,:,1]-t[:,:,0]>70)&(t[:,:,1]>123)
         cols=green.sum(axis=0)>=6
         if cols.any() and np.flatnonzero(cols)[-1]+1>cols.sum()+6:return None
         return min(7,round(int(green.sum())/85))
+
+    def _seats_and_slots(self,gray,y):
+        slots=tuple(self.slot_skill(gray,x,y+24) for x in SLOTS)
+        cpu=all(similarity(gray,self.cpu,x,y-70)>=.88 for x in SEATS)
+        return cpu,slots
+
+    def marker_probe(self,image,board):
+        if (not isinstance(image,np.ndarray) or image.shape!=(1200,540,3) or image.dtype!=np.uint8
+                or board is None or board.enabled!=(1,2,3,4) or type(board.y) is not int
+                or board.y<207 or board.y+225>round(len(image)*640/540)):
+            return None
+        y=round(board.y*540/640)
+        if abs(y-834)<=6:return None
+        gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
+        cpu,slots=self._seats_and_slots(gray,y)
+        return self._ticks(image,gray,y),cpu,slots
 
     def read(self,image,board):
         if image.shape!=(1200,540,3) or len(board.enabled)!=4:
@@ -171,8 +189,7 @@ class SkillReader:
         if abs(y-834)>6:
             return Situation()
         gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
-        slots=tuple(self.slot_skill(gray,x,y+24) for x in SLOTS)
-        cpu=all(similarity(gray,self.cpu,x,y-70)>=.88 for x in SEATS)
+        cpu,slots=self._seats_and_slots(gray,y)
         ready=self.trigger(image,1080,2400) is not None
         targets=self.targets(gray,board,y)
         points=100 if self.fusion and similarity(gray,self.fusion['meter'],511,63)>=.95 else None

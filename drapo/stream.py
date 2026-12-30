@@ -504,6 +504,27 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
         return session.pending and session.pending.action == "tap" and seq == expected.get(session.pending.source)
 
+    def add_marker_probe(first, prior, n, connection):
+        if (getattr(args, "pool_guard", False) is not True or hasattr(args, "live_source") or live_guarded(phone)
+                or phone.screen_log is not screen_log or screen_log.round != "1" or runs.started != 1 or runs.limit != 1
+                or not runs.in_battle or type(phone.sequence) is not int or phone.sequence != seq
+                or not first.seq == frame.seq == seq - 1 or connection != restarts or not (n < number and at < last_frame)
+                or first is frame or first.image is frame.image or board.enabled != (1, 2, 3, 4)
+                or not confirm_same(prior, None, board, None)):
+            return
+        samples = []
+        for image, layout in ((first.image, prior), (frame.image, board)):
+            result = skills.marker_probe(image, layout)
+            if result is None:
+                return
+            bars, cpu, slots = result
+            if (bars is not None and not _valid_ticks(bars) or type(cpu) is not bool
+                    or type(slots) is not tuple or len(slots) != 4
+                    or any(type(s) is not str or s not in ("unknown", "attack", "fusion") for s in slots)):
+                return
+            samples.append(dict(ticks=bars, cpu_only=cpu, skills=list(slots)))
+        info["marker_probe"] = samples
+
     def gap_ticket(session):
         if (not trace_selection or restarts or not reopen or hasattr(args, "live_source")
                 or getattr(args, "pool_guard", False) is not True or phone.screen_log is not screen_log
@@ -1320,6 +1341,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 last_progress=at
             situation=None
             if args.execute:
+                marker_cue = (frame, board, number, restarts) if navigating and trace_selection and skills and board else None
                 check_stp=bool(runs.steps and page and page[0]==runs.steps[-2])
                 funds=None
                 if check_stp:
@@ -1528,6 +1550,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 record_play(board, info['pick']['slot'], info.get('hand'))
                 if input_start is not None:
                     pending.measure_input(info, at, input_start, ticks, remaining)
+                    if marker_cue is not None:
+                        with suppress(Exception):
+                            add_marker_probe(*marker_cue)
+                        marker_cue = None
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)

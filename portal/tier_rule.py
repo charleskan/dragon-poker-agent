@@ -205,7 +205,7 @@ def _stability(prior, image, identity, *, diagnostic=False):
     return checks
 
 
-def _catalogue(tenant, quest):
+def _catalogue(tenant, quest, *, mixed=False):
     from drapo.registration import clean
     from .cloud_vision import event_quests
     from .scan_cache import tier_name
@@ -219,18 +219,23 @@ def _catalogue(tenant, quest):
         names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
     else:
         labels = {q.key: clean(q.difficulty) for q in tiers}
-        if (len(tiers) < 2 or len({name.partition("【")[0] for name in labels.values()}) != 1
-                or not all(re.fullmatch(r"[^【】]+【[^【】]+】", name) for name in labels.values())
-                or not all(q.stp for q in tiers) or len({q.stp for q in tiers}) != len(tiers)):
+        if (len(tiers) < 2 or not all(q.stp for q in tiers)
+                or not all(re.fullmatch(r"[^【】]+【[^【】]+】", name) for name in labels.values())):
             return [], {}, []
         names = {key: name.partition("【") for key, name in labels.items()}
-    ranks = [names[q.key][2] for q in tiers]
+        prefixes = {parts[0] for parts in names.values()}
+        if mixed:
+            if len(prefixes) < 2 or any("★" in name for name in labels.values()):
+                return [], {}, []
+        elif len(prefixes) != 1 or len({q.stp for q in tiers}) != len(tiers):
+            return [], {}, []
+    ranks = ["".join(names[q.key]) if mixed else names[q.key][2] for q in tiers]
     if not ranks or len(set(ranks)) != len(tiers) or len({q.row for q in tiers}) != len(tiers):
         return [], {}, []
     return tiers, names, ranks
 
 
-def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats, *, rule=None):
+def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats, *, rule=None, mixed=False):
     from drapo.linux_ocr import read
     from drapo.registration import clean
     from drapo.vision_agent import RecoveryDecision
@@ -238,10 +243,12 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
     from .visual_memory import menu_vector, similar
 
     stats["geometry_only"] = True
-    names = {key: "".join(parts) for key, parts in names.items()}
     source = reference.job.detail.get("id") if reference else None
-    if reference and (source not in names or source == quest.key or tap["source"] != "model"):
+    if reference and (source not in names or source == quest.key or tap["source"] != "model"
+                      or mixed and names[source][0] != names[quest.key][0]):
         return "stage"
+    names = {key: "".join(parts) for key, parts in names.items()}
+    strict = mixed or rule is not None
 
     def decode(data):
         if rule is not None:
@@ -252,20 +259,30 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
 
     def page(frame, prefix):
         crop = frame[185:1098, 252:]
-        labels, costs, locks = [], [], []
+        labels, costs, locks, other = [], [], [], []
         if rule is not None and monotonic() + 8 >= rule["deadline"]:
             raise ValueError
-        for row in read(cv.imencode(".png", crop)[1].tobytes()):
+        raw_crop = cv.imencode(".png", crop)[1].tobytes()
+        lines = read(raw_crop, preserve_number_boundaries=True) if mixed else read(raw_crop)
+        for row in lines:
+            if mixed and not _ocr_line(row):
+                return {}, [], {}
+            split_number = mixed and re.search(r"\d\s+\d", row["text"])
             text = clean(row["text"])
             y = 185 + row["y"] * len(crop) / 1200
             bottom = y + row["h"] * len(crop) / 1200
-            if rule is not None and text not in names.values() and re.search(r"未[解開]放|ロック|LOCK|挑戦不可", text, re.I):
+            if strict and text not in names.values() and re.search(r"未[解開]放|ロック|LOCK|挑戦不可", text, re.I):
                 locks.append((y, bottom))
-            if text in names.values() or rule is not None and ("【" in text or "】" in text):
+            if text in names.values() or strict and ("【" in text or "】" in text):
                 x = 252 + row["x"] * crop.shape[1] / 540
                 labels.append((text, (x, y, x + row["w"] * crop.shape[1] / 540, bottom)))
-            elif match := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text):
+            elif not split_number and (match := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text)):
                 costs.append((int(match[1]), y, bottom))
+            elif mixed:
+                other.append((text, y, bottom))
+                continue
+            if mixed and not (0 < row["x"] < row["x"] + row["w"] < 540 and 185 < y < bottom < 1098):
+                locks.append((y, bottom))
         found, spans = {}, {}
         for q in tiers:
             boxes = [box for text, box in labels if text == names[q.key]]
@@ -273,11 +290,19 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
                 continue
             top = boxes[0][1]
             prices = [c for c in costs if 35 < c[1] - top < 66]
-            if len(prices) != 1 or prices[0][0] != q.stp or sum(n == q.stp for n, *_ in costs) != 1:
+            if (len(prices) != 1 or prices[0][0] != q.stp
+                    or not mixed and sum(n == q.stp for n, *_ in costs) != 1):
                 continue
             _, price_y, bottom = prices[0]
-            if rule is not None and (sum(35 < price_y - box[1] < 66 for _, box in labels) != 1
-                                     or any(y < bottom and end > top for y, end in locks)):
+            if strict and (sum(35 < price_y - box[1] < 66 for _, box in labels) != 1
+                           or any(y < bottom and end > top for y, end in locks)):
+                continue
+            if mixed and (boxes[0][3] >= price_y
+                          or sum(box[1] < bottom and box[3] > top for _, box in labels) != 1
+                          or sum(y < bottom and end > top for _, y, end in costs) != 1
+                          or any(y < bottom and end > top and not (
+                              boxes[0][3] <= y < end <= price_y and re.fullmatch(r"難易度|[★☆]+", text))
+                              for text, y, end in other)):
                 continue
             found[q.key] = boxes[0]
             spans[q.key] = (int(top), int(np.ceil(bottom)))
@@ -328,12 +353,13 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
     stats["target_inside"] = hits(point) == [quest.key]
     if not stats["target_inside"]:
         return "target_point"
-    if rule is not None:
+    if strict:
         if not stats["old_point_on_source"] or not stats["gesture_on_target"]:
             return "target_point"
         for boxes, pos in ((old_labels, (x, y)), (labels, (x, y)), (labels, point), (labels, (action["x"], action["y"]))):
             if sum(contains(box, pos) for _, box in boxes) != 1:
                 return "row_mismatch"
+    if rule is not None:
         start = min(spans[source][0], spans[quest.key][0])
         end = max(spans[source][1], spans[quest.key][1])
         rule.update(points=points, preview=menu_pixels(frame), named=(start, end, frame[start:end, 252:].copy()))
@@ -357,14 +383,26 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
         return dict(retrospective_only=True, comparison=stats)
 
     tiers, names, ranks = _catalogue(tenant, quest)
+    mixed = rule is None and "★" not in quest.difficulty and quest.key not in names
+    if mixed:
+        tiers, names, ranks = _catalogue(tenant, quest, mixed=True)
     if quest.key not in names:
         return finish("catalogue")
+    if mixed:
+        from drapo.registration import clean
+
+        selected = {quest.key, reference.job.detail.get("id") if reference else None}
+        labels = {"".join(names[key]) for key in selected if key in names}
+        if any(row.get("access") == "locked" and clean(row["name"]) in labels
+               for report in tenant.activities.get("observations", []) if report["title"] == quest.jp
+               for row in report["levels"]):
+            return finish("row_mismatch")
     if not tenant.signature:
         return finish("role")
     try:
         identity = V08Identity(tenant.signature)
         if rule is None and "★" not in quest.difficulty:
-            return finish(_named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats))
+            return finish(_named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats, mixed=mixed))
         current = _tier_page(raw, identity, tiers, ranks, deadline)
         if isinstance(current, str):
             return finish(current)

@@ -438,6 +438,75 @@ class TierRule(TestCase):
         self.assertIsNone(current_reference(self.grant, target, job_id=sample.job_id))
         self.ocr.assert_not_called()
 
+    @override_settings(SECRET_KEY="worker-secret")
+    def test_mixed_names_pair_each_price_by_row_only_in_retrospective_comparisons(self):
+        self.named_session()
+        tenant, target, ref = self.grant.tenant, self.memory.quest, self.refs[0]
+        extra = dict(jp=target.jp, level="B【鬼級】", cost=target.stp, row=2, until=None)
+        key = event_key(extra, vmos=True)
+        tenant.activities["events"][key] = extra
+        tenant.activities["keys"].append(key)
+        tenant.save(update_fields=["activities"])
+        rows = self.named_rows()
+        first, price, other, cost = rows
+        rows.extend((dict(other, text=extra["level"], y=440), dict(cost, y=500)))
+        self.ocr.return_value = rows
+
+        def compare(**options):
+            return compare_tiers(tenant, target, ref.screenshot, ref.created, reference=ref,
+                                 sample=ref.screenshot, tap=ref.decisions[0], **options)["comparison"]
+
+        self.assertEqual(compare(rule={})["unknown"], "catalogue")
+        self.assertIsNone(current_reference(self.grant, target, job_id=self.session.log.job_id))
+        self.assertIsNone(propose(self.session, self.image))
+        self.ocr.assert_not_called()
+        result = compare()
+        self.assertEqual((result["candidates"], result["paired"], result["reference_paired"]), (1, 3, 3))
+        self.assertTrue(result["geometry_only"] and result["old_point_on_source"] and result["gesture_on_target"])
+        self.assertEqual([c.kwargs for c in self.ocr.call_args_list], [{"preserve_number_boundaries": True}]*2)
+        self.ocr.return_value = rows + [dict(first, text="難易度", y=168, h=24),
+                                        dict(other, text="★★★", y=318, h=24),
+                                        dict(other, text="B【初", y=1180, h=20)]
+        self.assertEqual(compare()["candidates"], 1)
+        self.ocr.return_value = rows
+        source = ref.job.detail["id"]
+        ref.job.detail["id"] = key
+        self.assertEqual(compare()["unknown"], "stage")
+        ref.job.detail["id"] = source
+        ref.decisions[0]["source"] = "replay"
+        self.assertEqual(compare()["unknown"], "stage")
+        ref.decisions[0]["source"] = "model"
+        for text in ("進入不可", "別の項目", "STP読取不可", "難易度★", "★使用不可"):
+            for y in (168, 318):
+                blocked = rows + [dict(other, text=text, y=y, h=24)]
+                for pair in ((blocked, rows), (rows, blocked)):
+                    self.ocr.side_effect = pair
+                    self.assertEqual(compare()["candidates"], 0)
+        for bad in (rows[2:], rows[:2] + rows[4:], rows[:3] + rows[4:], rows + [other], rows + [cost],
+                    rows + [dict(first, y=660)], rows + [dict(other, y=660)],
+                    rows + [dict(first, text="難易度", y=160)], rows + [dict(other, text="★", y=330)],
+                    rows + [dict(first, text="ロック")], rows + [dict(other, text="別の項目")],
+                    rows + [dict(price, text="読取不可")], rows + [dict(other, text="未解放", y=318)],
+                    rows + [dict(other, text="B【上級】")], [dict(first, x=0), *rows[1:]],
+                    [first, dict(price, text=cost["text"]), *rows[2:]],
+                    [first, dict(price, text="STP0 8消費"), *rows[2:]],
+                    [*rows[:3], dict(cost, text="STP０ ９消費"), *rows[4:]],
+                    [*rows[:4], dict(other, text=extra["level"], y=295), dict(cost, y=355)]):
+            for pair in ((bad, rows), (rows, bad)):
+                self.ocr.side_effect = pair
+                self.assertEqual(compare()["candidates"], 0)
+        for index, box in ((0, dict(first, w=160)), (2, dict(other, y=294, h=12))):
+            shifted = rows.copy()
+            shifted[index] = box
+            self.ocr.side_effect = (shifted, rows)
+            self.assertEqual(compare()["unknown"], "target_point")
+        self.ocr.side_effect = None
+        for name in (first["text"], other["text"]):
+            tenant.activities["observations"] = [dict(title=target.jp, levels=[dict(name=name, access="locked")])]
+            self.assertEqual(compare()["unknown"], "row_mismatch")
+        extra["row"] = 1
+        self.assertEqual(compare()["unknown"], "catalogue")
+
     def test_named_teacher_waits_for_page_then_reads_once_and_rechecks_live(self):
         key = self.named_session()
         other = np.full_like(self.image, 255)

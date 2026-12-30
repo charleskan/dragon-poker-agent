@@ -41,6 +41,25 @@ class ConfirmationTrace(SimpleTestCase):
             self.assertTrue(ticks.keys().isdisjoint(row))
         self.assertTrue(timing.keys().isdisjoint(rows[-1]))
 
+    def test_probe_requires_two_complete_frames_and_an_off_band_marker(self):
+        trace, detail = PlayTrace(0, 0), {}
+        frame = dict(ticks=None, cpu_only=False, skills=["none", "attack", "heal", "fusion"])
+        probe = [frame, dict(frame, ticks=7, cpu_only=True)]
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=0, input_ack_ms=120,
+                    marker_y=827, marker_probe=probe, commit_ticks=0)
+        trace.record(detail, sent)
+        row = safe_plays(detail["plays"])[0]
+        self.assertEqual((row["marker_probe"], row["commit_ticks"]), (probe, 0))
+        self.assertTrue({"cpu_only", "skills"}.isdisjoint(row))
+        self.assertEqual(safe_plays([dict(row, marker_y=841)])[0]["marker_probe"], probe)
+        for change in (dict(marker_y=828), dict(marker_y=840), dict(marker_y=None), dict(input_ack_ms=-1),
+                       dict(marker_probe=[frame]), dict(marker_probe=probe + [frame])):
+            self.assertNotIn("marker_probe", safe_plays([row | change])[0])
+        for bad in (dict(ticks=True), dict(ticks=8), dict(cpu_only=0), dict(raw="private"),
+                    dict(skills=["heal"] * 3), dict(skills=["private"] * 4)):
+            self.assertNotIn("marker_probe", safe_plays([dict(row, marker_probe=[frame, frame | bad])])[0])
+
     def test_invalid_tick_values_do_not_change_the_original_receipt(self):
         old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[],
                    enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
