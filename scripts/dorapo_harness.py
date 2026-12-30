@@ -501,8 +501,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if data.get("neutral_caption") in ("clear", "defeat", "unknown", "no_play", "no_candidate",
                                            "gap_before_review", "gap_after_review"):
             result["neutral_caption"] = data["neutral_caption"]
-            if type(data.get("neutral_review_gap")) is bool:
-                result["neutral_review_gap"] = data["neutral_review_gap"]
+            for key in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
+                if type(data.get(key)) is bool:
+                    result[key] = data[key]
         if type(data.get("caption_id")) is int and type(data.get("caption_gap")) is bool:
             result.update(caption_id=data["caption_id"], caption_gap=data["caption_gap"])
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
@@ -628,9 +629,12 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 or any(row.get(key) not in ("clear", "defeat", "unknown") for key in keys.split())):
             return {"error": "outcome_unavailable"}
         summary = fields(row, keys + " elapsed_ms")
-        for name in ("results_seen", "alternate_next_current_only"):
+        for name in ("results_seen", "alternate_next_current_only", "central_next_current_only",
+                     "next_after_results_current_only"):
             if type(row.get(name)) is bool:
                 summary[name] = row[name]
+        if row.get("next_after_results_position") in ("central", "shifted", "unavailable"):
+            summary["next_after_results_position"] = row["next_after_results_position"]
         if row.get("caption_direction") == "none":
             summary["caption_direction"] = "none"
         elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)

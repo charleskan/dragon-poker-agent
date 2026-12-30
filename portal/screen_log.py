@@ -190,6 +190,7 @@ class ScreenLog:
         self._clear_hit = False
         self._caption = None
         self._caption_epoch = None
+        self._play_epoch = None
         self._caption_open = False
         self._neutral_caption = None
         self.round = "0"
@@ -255,16 +256,18 @@ class ScreenLog:
         if self.trace_selection is not True or self.round != "1":
             return
         if not self._caption_open:
-            return "no_play"
+            return "no_play", None
+        play_gap = self._play_epoch != epoch if self._play_epoch is not None and epoch is not None else None
         if self._caption_epoch is None:
-            return "no_candidate"
+            return "no_candidate", play_gap
         if self._caption is None or self._caption_epoch != epoch:
-            return "gap_before_review"
-        return self._caption[2]
+            return "gap_before_review", play_gap
+        return self._caption, play_gap
 
-    def seal_caption(self, band, gap):
-        if self.trace_selection is True and self.round == "1" and self._neutral_caption is None and band is not None:
-            self._neutral_caption = band, gap
+    def seal_caption(self, snapshot, gap):
+        if self.trace_selection is True and self.round == "1" and self._neutral_caption is None and snapshot is not None:
+            self._neutral_caption = (*snapshot, gap)
+            self._caption = None
 
     def observe_clear(self, at, image=None, *, played=False, epoch=None):
         if self.trace_selection is not True or self.round != "1":
@@ -278,6 +281,7 @@ class ScreenLog:
         if played or at is None:
             self._caption = None
             if played:
+                self._play_epoch = epoch
                 self._caption_epoch = None
                 self._caption_open = True
             if self._clear_hit:
@@ -300,7 +304,7 @@ class ScreenLog:
         except Exception:
             row["clear_errors"] = row.get("clear_errors", 0) + 1
             return
-        if self._caption_open:
+        if self._caption_open and self._neutral_caption is None:
             from .vmos_panels import caption_candidate
             for score, band in caption_candidate(image):
                 if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
@@ -356,26 +360,31 @@ class ScreenLog:
         self._pending_selections = pending
 
     def flush_selections(self):
+        sealed, self._neutral_caption = self._neutral_caption, None
+        caption, self._caption = self._caption, None
+        if sealed is not None:
+            candidate, play_gap, gap = sealed
+            caption = None if isinstance(candidate, str) else candidate
         try:
-            self._flush_selections()
+            self._flush_selections(caption, sealed is not None)
         finally:
-            sealed, self._neutral_caption = self._neutral_caption, None
             if sealed is not None and self.trace_selection is True and self.round == "1":
-                band, gap = sealed
-                if isinstance(band, str):
-                    status = band
+                if caption is None:
+                    status = candidate
                 else:
                     try:
                         from .vmos_panels import caption_views
-                        a, b = caption_views(band)
+                        a, b = caption_views(caption[2])
                         status = a if a == b and a in ("clear", "defeat") else "unknown"
                     except Exception:
                         status = "unknown"
-                self.usage.setdefault("1", {}).update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
+                row = self.usage.setdefault("1", {})
+                row.update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
+                if play_gap is not None:
+                    row["neutral_play_gap"] = int(play_gap)
 
-    def _flush_selections(self):
+    def _flush_selections(self, caption, neutral):
         pending, self._pending_selections = self._pending_selections, ()
-        caption, self._caption = self._caption, None
         if self.round != "1" or self.trace_selection is not True:
             return
         for rows, image, captured in pending:
@@ -392,6 +401,8 @@ class ScreenLog:
             from .diagnostic_image import sensitive
             _, image, band, captured, gap = caption
             if sensitive(image, caption=True):
+                if neutral:
+                    self.usage.setdefault("1", {})["neutral_caption_sensitive"] = 1
                 return
             data = _jpeg(band)
             with transaction.atomic():

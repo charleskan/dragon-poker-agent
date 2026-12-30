@@ -391,9 +391,13 @@ class TestRunTransport(TransactionTestCase):
         data = self.call("get_job_log", inspect_frames=True, **args)
         self.assertEqual(data["neutral_caption"], "clear")
         self.assertIs(data["neutral_review_gap"], False)
-        usage["1"]["neutral_review_gap"] = 1
+        self.assertNotIn("neutral_play_gap", data)
+        usage["1"].update(neutral_review_gap=1, neutral_play_gap=0, neutral_caption_sensitive=1)
         job.save()
-        self.assertIs(self.call("get_job_log", inspect_frames=True, **args)["neutral_review_gap"], True)
+        flags = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertIs(flags["neutral_review_gap"], True)
+        self.assertIs(flags["neutral_play_gap"], False)
+        self.assertIs(flags["neutral_caption_sensitive"], True)
         usage["1"]["neutral_caption_defeat"] = 1
         job.save()
         self.assertNotIn("neutral_caption", self.call("get_job_log", inspect_frames=True, **args))
@@ -441,6 +445,9 @@ class TestRunTransport(TransactionTestCase):
                 self.assertEqual(data["outcome"].pop("button_current_only"), "unavailable")
                 self.assertIs(data["outcome"].pop("results_seen"), False)
                 self.assertIs(data["outcome"].pop("alternate_next_current_only"), False)
+                self.assertIs(data["outcome"].pop("central_next_current_only"), False)
+                self.assertIs(data["outcome"].pop("next_after_results_current_only"), False)
+                self.assertEqual(data["outcome"].pop("next_after_results_position"), "unavailable")
                 self.assertEqual(data["outcome"].pop("caption_direction"), "none")
                 self.assertEqual(data, dict(outcome=dict(gray=gray, contrast=contrast, angled_gray=angled_gray,
                                                         angled_contrast=angled_contrast, verdict=verdict)))
@@ -471,34 +478,43 @@ class TestRunTransport(TransactionTestCase):
                 "portal.visual_memory.Memory._scopes", return_value=("g:test", "private")), patch(
                 "portal.settlement.match_target", return_value=((250, 900), "")) as match:
             identity.return_value.owns.return_value = False
-            self.assertEqual(_current_button(self.t, image), ("unavailable", False, None))
+            self.assertEqual(_current_button(self.t, image), ("unavailable", None, None))
             identity.return_value.owns.return_value = True
             add(self.other, "4", "a", "次へ", "menu")
             add(self.t, "3", "b", "次へ", "menu")
-            self.assertEqual(_current_button(self.t, image), ("missing", False, None))
+            self.assertEqual(_current_button(self.t, image), ("missing", None, None))
             match.assert_not_called()
             add(self.t, "4", "c", "次へ", "#other")
             add(self.t, "4", "d", "other", "menu")
-            self.assertEqual(_current_button(self.t, image), ("next", False, None))
+            self.assertEqual(_current_button(self.t, image), ("next", None, None))
             add(self.t, "4", "e", "次へ", "menu")
-            self.assertEqual(_current_button(self.t, image), ("next_menu", False, "other_label"))
+            self.assertEqual(_current_button(self.t, image), ("next_menu", None, "other_label"))
             self.t.transitions.exclude(cue="e").delete()
             match.return_value = (735, 940), ""
             with patch("portal.settlement.bounds", return_value=(610, 919, 860, 960)):
-                self.assertEqual(_current_button(self.t, image), ("next_menu", True, None))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", "shifted", None))
                 add(self.t, "4", "f", "次へ", "#" + "a"*23)
-                self.assertEqual(_current_button(self.t, image), ("next_menu", True, None))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", "shifted", None))
                 match.return_value = (735, 800), ""
-                self.assertEqual(_current_button(self.t, image), ("next_menu", False, "geometry"))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", None, "geometry"))
                 match.return_value = (735, 940), ""
                 add(self.t, "4", "g", "次へ", "#other")
-                self.assertEqual(_current_button(self.t, image), ("next_menu", False, "other_destination"))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", None, "other_destination"))
                 add(self.t, "4", "h", "", "menu")
-                self.assertEqual(_current_button(self.t, image), ("next_menu", False, "blank_label"))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", None, "blank_label"))
                 with patch("portal.game_memory.hints_enabled", return_value=False):
-                    self.assertEqual(_current_button(self.t, image), ("next_menu", False, "disabled"))
+                    self.assertEqual(_current_button(self.t, image), ("next_menu", None, "disabled"))
+            self.t.transitions.exclude(cue__in=("e", "f")).delete()
+            with patch("portal.settlement.bounds", return_value=(380, 910, 620, 960)):
+                match.return_value = (500, 935), ""
+                self.assertEqual(_current_button(self.t, image), ("next_menu", "central", None))
+                match.return_value = (500, 900), ""
+                self.assertEqual(_current_button(self.t, image), ("next_menu", None, "geometry"))
+                self.t.transitions.filter(cue="e").delete()
+                match.return_value = (500, 935), ""
+                self.assertEqual(_current_button(self.t, image), ("next", None, None))
             match.return_value = None, "ambiguous"
-            self.assertEqual(_current_button(self.t, image), ("ambiguous", False, None))
+            self.assertEqual(_current_button(self.t, image), ("ambiguous", None, None))
 
     def test_replay_scores_one_caption_and_checks_the_full_result_panel(self):
         import cv2 as cv
@@ -508,24 +524,50 @@ class TestRunTransport(TransactionTestCase):
         raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
         flat, angled = np.zeros((50, 444), np.uint8), np.zeros((88, 472), np.uint8)
         with (patch("portal.vmos_panels.caption_candidate") as candidates,
-              patch("portal.vmos_panels.same", side_effect=[True, True, True, False] * 2 + [True] * 5),
+              patch("portal.vmos_panels.same", side_effect=[True, True, True, False] * 2 + [True] * 15),
               patch("portal.vmos_panels._reward_deltas", return_value=None),
               patch("portal.replay_frame._current_button") as button,
               patch("drapo.linux_ocr.single_line") as read):
-            read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 3
-            for score, direction, verdict, seen, consensus in ((.8, "angled", "defeat", False, True),
-                                                               (.8, "angled", "defeat", False, False),
-                                                               (.7, "flat", "unknown", True, False)):
-                button.return_value = ("next_menu", consensus, None if consensus else "geometry")
+            read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 5
+            for score, direction, verdict, seen, position in ((.8, "angled", "defeat", False, "shifted"),
+                                                              (.8, "angled", "defeat", False, None),
+                                                              (.8, "angled", "defeat", True, "central"),
+                                                              (.8, "angled", "defeat", True, "shifted"),
+                                                              (.7, "flat", "unknown", True, None)):
+                button.return_value = ("next_menu", position, None if position else "geometry")
                 candidates.return_value = [(.7, flat), (score, angled)]
                 row = replay_outcome(raw, self.t)
                 self.assertTrue(row["rewards"]["panel"])
                 self.assertIs(row["results_seen"], seen)
-                self.assertIs(row["alternate_next_current_only"], consensus and not seen)
-                self.assertEqual(row.get("alternate_next_rejection"), None if seen or consensus else "geometry")
+                self.assertIs(row["alternate_next_current_only"], bool(position) and not seen)
+                self.assertIs(row["central_next_current_only"], position == "central" and seen)
+                self.assertIs(row["next_after_results_current_only"], False)
+                self.assertEqual(row["next_after_results_position"], "unavailable")
+                self.assertEqual(row.get("alternate_next_rejection"), None if seen or position else "geometry")
                 self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
                                  (direction, score, verdict))
-            self.assertEqual(read.call_count, 12)
+            self.assertEqual(read.call_count, 20)
+            self.assertEqual(button.call_count, 5)
+
+    def test_non_reward_button_is_only_a_current_location(self):
+        import cv2 as cv
+        import numpy as np
+        from .replay_frame import replay_outcome
+
+        raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        with (patch("portal.replay_frame._current_button") as button,
+              patch("drapo.linux_ocr.single_line", return_value=None)):
+            for position in ("central", "shifted", None):
+                button.return_value = ("next_menu", position, None if position else "geometry")
+                row = replay_outcome(raw, self.t)
+                self.assertFalse(row["rewards"]["panel"])
+                self.assertEqual(row["button_current_only"], "unavailable")
+                self.assertNotIn("alternate_next_rejection", row)
+                self.assertIs(row["central_next_current_only"], False)
+                self.assertIs(row["alternate_next_current_only"], False)
+                self.assertIs(row["next_after_results_current_only"], bool(position))
+                self.assertEqual(row["next_after_results_position"], position or "unavailable")
+            self.assertEqual(button.call_count, 3)
 
     def test_reward_replay_requires_all_fields_and_never_reports_totals(self):
         import numpy as np

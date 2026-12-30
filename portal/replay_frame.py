@@ -20,13 +20,13 @@ from .vmos_route import V08Route
 def _current_button(tenant, image):
     from types import SimpleNamespace
     from .game_memory import game_version, hints_enabled
-    from .settlement import next_consensus, result_buttons
+    from .settlement import central_next_point, next_consensus, result_buttons
     from .vmos_route import V08Identity
 
     version = game_version(tenant)
     if (tenant.provider != "vmos" or not tenant.enabled or tenant.removing or not version
             or not tenant.signature or not V08Identity(tenant.signature).owns(image)):
-        return "unavailable", False, None
+        return "unavailable", None, None
     context = SimpleNamespace(version=version, signature=tenant.signature, quest=None, game=True)
     scopes = Memory._scopes(context, V08Route.results_key)
     rows = VisualTransition.active(tenant, version=version).filter(
@@ -41,17 +41,19 @@ def _current_button(tenant, image):
         candidates.append((info, row.successor))
     matches, shared = result_buttons(menu_image(image), candidates)
     if matches == []:
-        return "missing", False, None
+        return "missing", None, None
     if not shared:
-        return "ambiguous", False, None
+        return "ambiguous", None, None
     destinations = {dest for info, point, dest in matches if point in shared and info["target"] == "次へ"}
     status = "next_menu" if "menu" in destinations else "next" if destinations else "other"
     if status != "next_menu":
-        return status, False, None
+        return status, None, None
     if not hints_enabled():
-        return status, False, "disabled"
+        return status, None, "disabled"
     match, reason = next_consensus(matches, shared)
-    return status, bool(match), reason
+    if not match:
+        return status, None, reason
+    return status, "central" if central_next_point(match[1]) else "shifted", None
 
 
 def replay_outcome(raw, tenant):
@@ -83,14 +85,18 @@ def replay_outcome(raw, tenant):
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))
     single = seen(color, "results")
     try:
-        button, consensus, reason = _current_button(tenant, color) if rewards["panel"] else ("unavailable", False, None)
+        button, position, reason = _current_button(tenant, color)
     except Exception:
-        button, consensus, reason = "unavailable", False, None
-    if reason and not single:
+        button, position, reason = "unavailable", None, None
+    panel = rewards["panel"]
+    if panel and reason and not single:
         extra["alternate_next_rejection"] = reason
     return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],
-                verdict=verdict, rewards=rewards, results_seen=single, button_current_only=button,
-                alternate_next_current_only=consensus and not single, **extra,
+                verdict=verdict, rewards=rewards, results_seen=single, button_current_only=button if panel else "unavailable",
+                alternate_next_current_only=panel and not single and position is not None,
+                central_next_current_only=panel and single and position == "central",
+                next_after_results_current_only=not panel and position is not None,
+                next_after_results_position=position if not panel and position else "unavailable", **extra,
                 elapsed_ms=round(1000*(monotonic()-start)))
 
 

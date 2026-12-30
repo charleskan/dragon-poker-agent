@@ -141,12 +141,18 @@ def alternate_tap_matches(session, before, current, decision):
     return bool(match and match[0] is edge and match[1] == point and model_button_matches(before, current, decision))
 
 
-def neutral_tap_matches(before, current, decision):
-    from .vmos_panels import BOXES, seen
+def central_next_point(point):
+    from .vmos_panels import BOXES
 
-    x, y = decision.points
+    x, y = point
     left, top, width, height = BOXES["results"][1]
-    if not (left <= x*.54 < left+width and top <= y*1.2 < top+height):
+    return left <= x*.54 < left+width and top <= y*1.2 < top+height
+
+
+def neutral_tap_matches(before, current, decision):
+    from .vmos_panels import seen
+
+    if not central_next_point(decision.points):
         return False
     if not seen(before, "results") or not seen(current, "results"):
         return False

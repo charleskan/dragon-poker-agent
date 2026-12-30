@@ -251,7 +251,7 @@ class ScreenLogTests(TestCase):
                 log.observe_clear(None)
                 log.remember(None)
                 log.failed = True
-                log.seal_caption("no_candidate", False)
+                log.seal_caption(log.caption_at_review(ack), False)
                 read.assert_not_called()
                 log.flush_selections()
                 log.flush_selections()
@@ -259,7 +259,58 @@ class ScreenLogTests(TestCase):
                 if views is not None:
                     self.assertIs(read.call_args.args[0], band)
                 self.assertEqual(log.snapshot()["1"]["neutral_review_gap"], int(ack != review))
+                self.assertEqual(log.snapshot()["1"]["neutral_play_gap"], int(review != 1))
                 self.assertEqual(log.snapshot()["1"]["neutral_caption_" + status], 1)
+
+    def test_neutral_caption_retains_only_the_band_reviewed_before_ack(self):
+        self.job.options = {"testRun": True}
+        self.job.save()
+        log = self.log
+        log.trace_selection = True
+        log.start_round(1)
+        band = np.full((50, 444), 72, np.uint8)
+        later = np.full_like(band, 198)
+        with (patch("portal.vmos_panels.caption_candidate", side_effect=[[(1., band)], [(2., later)]]),
+              patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat")) as read,
+              patch("portal.diagnostic_image.sensitive", return_value=False) as sensitive):
+            log.observe_clear(1, played=True, epoch=1)
+            log.observe_clear(2, self.public, epoch=1)
+            snapshot = log.caption_at_review(1)
+            captured = log._caption[3]
+            log.observe_clear(3, np.zeros_like(self.public), epoch=2)
+            log.seal_caption(snapshot, True)
+            log.remember(None)
+            log.flush_selections()
+            log.flush_selections()
+        read.assert_called_once_with(band)
+        np.testing.assert_array_equal(sensitive.call_args.args[0], self.public)
+        row = self.job.screen_incidents.get()
+        self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
+        np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
+
+    def test_neutral_caption_absent_or_sensitive_never_uses_another_frame(self):
+        band = np.zeros((50, 444), np.uint8)
+        for missing in (True, False):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = True
+            log.start_round(1)
+            with (self.subTest(missing=missing), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=("clear", "clear")) as read,
+                  patch("portal.diagnostic_image.sensitive", return_value=True) as sensitive):
+                log.observe_clear(1, played=True)
+                if not missing:
+                    log.observe_clear(2, self.public, epoch=1)
+                snapshot = log.caption_at_review(1)
+                log.observe_clear(3, self.public, epoch=2)
+                log.seal_caption(snapshot, True)
+                log.flush_selections()
+                usage = log.snapshot()["1"]
+                self.assertNotIn("neutral_play_gap", usage)
+                self.assertEqual(sensitive.call_count, int(not missing))
+                self.assertEqual(read.call_count, int(not missing))
+                self.assertEqual(usage["neutral_caption_no_candidate" if missing else "neutral_caption_sensitive"], 1)
+        self.assertFalse(self.job.screen_incidents.exists())
 
     def test_neutral_caption_tracks_the_latest_window_after_a_gap(self):
         old, new = np.zeros((50, 444), np.uint8), np.ones((50, 444), np.uint8)
