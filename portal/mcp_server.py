@@ -28,7 +28,7 @@ from .http import Problem
 from .jobs import RECOVERY_STATUS, catalogue_for
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
-from .pool import pending_removals
+from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
 from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_REJECTIONS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
@@ -106,10 +106,13 @@ def _summary(job):
     data = job.detail if type(job.detail) is dict else {}
     key = data.get("id")
     stage = key if type(key) is str and (key in CATALOGUE or re.fullmatch(r"(scan|evt)-[a-f0-9]{24}", key)) else None
-    return dict(job_id=str(job.pk), active=job.active, updated=job.updated, id=stage,
-                action=_choice(job.action, {"refresh", "run", "preview", "link", "sync", "events"}),
-                result=_choice(job.result, {"pending", "running", "success", "stopped", "incomplete", "error"}),
-                phase=_choice(data.get("phase", "check"), JOB_PHASES), **_counts(data, ("count", "done")))
+    result = dict(job_id=str(job.pk), active=job.active, updated=job.updated, id=stage,
+                  action=_choice(job.action, {"refresh", "run", "preview", "link", "sync", "events"}),
+                  result=_choice(job.result, {"pending", "running", "success", "stopped", "incomplete", "error"}),
+                  phase=_choice(data.get("phase", "check"), JOB_PHASES), **_counts(data, ("count", "done")))
+    if not job.active and job.result == "error" and data.get("phase") == "paused" and data.get("message") == LOST:
+        result["evidence_incomplete"] = True
+    return result
 
 
 def _log(job):
@@ -176,7 +179,8 @@ def _log(job):
         attempts = local + totals["calls"]
         totals["system1_percent"] = percent(local, attempts)
         totals["micro_usd_per_new_tier"] = (totals["micro_usd"] / totals["new_tiers"]
-                                           if totals["new_tiers"] and not totals["unpriced"] else None)
+                                           if totals["new_tiers"] and not totals["unpriced"]
+                                           and not result.get("evidence_incomplete") else None)
     result["routes"] = _counts(data.get("routes"), (
         "local", "recovery", "memory", "replayed", "replay_success", "vision", "jev", "verified",
         "local_waits", "wait_success", "public_hits", "new_tiers", *REPLAY_KEYS))
@@ -218,9 +222,10 @@ def _evidence(campaign, scope):
             "ordinary" if stage in CATALOGUE and not CATALOGUE[stage].event else "special" if stage else "unclassified")
         group = groups.setdefault(category, Counter())
         rows, total = log.get("usage", {}), log.get("usage_total", {})
-        unknown = job.action == "run" and log.get("outcome_unknown") is True
+        incomplete = log.get("evidence_incomplete") is True
+        unknown = job.action == "run" and (incomplete or log.get("outcome_unknown") is True)
         group.update(jobs=1, successful_jobs=int(job.result == "success" and not unknown), missing_worker=int(not version),
-                     incomplete_cost_jobs=int(not _priced(rows)), known_micro_usd=total.get("micro_usd", 0),
+                     incomplete_cost_jobs=int(incomplete or not _priced(rows)), known_micro_usd=total.get("micro_usd", 0),
                      unpriced=total.get("unpriced", 0), calls=total.get("calls", 0))
         if job.action == "events":
             group.update(partial=int(bool(log.get("scanPartial"))), timeouts=int(bool(log.get("scanTimeout"))),
@@ -236,7 +241,7 @@ def _evidence(campaign, scope):
                 continue
             bucket = "first" if first and number == "1" else "later"
             stats = rounds.setdefault(category, {}).setdefault(bucket, Counter())
-            stats.update(rows=1, incomplete_cost_rows=int(not _priced({number: row})),
+            stats.update(rows=1, incomplete_cost_rows=int(incomplete or not _priced({number: row})),
                          known_micro_usd=row.get("micro_usd", 0))
             stats.update(_counts(row, ("navigation", "nav_replays", "replayed", "replay_success",
                                        "transfer_replays", "transfer_success", "same_event_replays", "same_event_success")))
@@ -634,7 +639,7 @@ def tools(*, test=False):
                 for job in campaign.order_by("-created")[:10]:
                     log = _log(job)
                     usage = log.get("usage_total", {})
-                    priced = _priced(log.get("usage", {}))
+                    priced = not log.get("evidence_incomplete") and _priced(log.get("usage", {}))
                     wins = log.get("victories") if job.action == "run" else None
                     frames = _incidents(campaign.filter(pk=job.pk)).filter(
                         _has_image(), phase="event_run").order_by("-pk").values_list("pk", flat=True)[:8]
@@ -643,7 +648,7 @@ def tools(*, test=False):
                     if job.action == "run" and (first := log.get("usage", {}).get("1")):
                         snapshot = _counts(first, ("navigation", "nav_replays", "transfer_replays", "transfer_success",
                                                    "same_event_replays", "same_event_success", *DEFER_KEYS, "unpriced"))
-                        if first.get("unpriced") == 0:
+                        if first.get("unpriced") == 0 and not log.get("evidence_incomplete"):
                             snapshot.update(_counts(first, ("micro_usd", "navigation_micro_usd")))
                         metrics["first_round"] = snapshot
                     recent.append(dict(_summary(job), **metrics, worker_version=log.get("worker_version"),

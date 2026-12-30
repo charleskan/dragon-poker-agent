@@ -93,10 +93,21 @@ def bounded(data, optional=()):
     return data
 
 
+def _partial_cost(row):
+    known = row.pop("micro_usd", None)
+    for key in ("usd_per_win", "navigation_micro_usd", "wait_micro_usd", "outcome_micro_usd"):
+        row.pop(key, None)
+    if type(known) is int and known >= 0:
+        row["known_micro_usd"] = known
+
+
 def job(data):
     summary = fields(data, "error status job_id action active result phase count done victories outcome_unknown sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
     if data.get("action") == "run":
         summary.update(fields(data, "id"))
+    if data.get("evidence_incomplete") is True:
+        summary["evidence_incomplete"] = True
+        _partial_cost(summary)
     return summary
 
 
@@ -297,6 +308,8 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
             data = request("get_job_log", job_id=str(key))
             if data.get("job_id") != str(key) or data.get("active") is not False:
                 return {"error": "job_unavailable_or_active", "job_id": str(key)}
+            if data.get("evidence_incomplete") is True:
+                return {"error": "unknown_cost", "job_id": str(key)}
             if not data.get("created") or not data.get("updated") or end and data["created"] < end:
                 return {"error": "unknown_or_overlapping_times"}
             end = data["updated"]
@@ -390,6 +403,8 @@ def dorapo_progress(page: int = 0) -> dict:
             row["first_round"] = fields(item.get("first_round", {}),
                                         "navigation nav_replays transfer_replays transfer_success same_event_replays "
                                         "same_event_success micro_usd navigation_micro_usd unpriced " + DEFER_KEYS)
+            if row.get("evidence_incomplete"):
+                _partial_cost(row["first_round"])
         else:
             row.pop("id", None)
             row.pop("count", None)
@@ -521,16 +536,22 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         for number, row in sorted(data.get("usage", {}).items(), key=lambda item: int(item[0]))[:11]:
             if not row:
                 continue
-            cost = row.get("micro_usd") if row.get("unpriced") == 0 else None
-            if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
-                cost = 0
             counts = {k: v for k, v in fields(row, "calls navigation navigation_micro_usd wait_micro_usd outcome_micro_usd nav_replays replayed replay_success transfer_replays transfer_success same_event_replays same_event_success graph_hits").items() if v}
             counts.update({k: v for k, v in fields(row, RESULT_KEYS + DEFER_KEYS).items() if v})
             counts.update(fields(row, "first_board_samples first_observed_ms first_board_elapsed_ms first_next_ms first_ready first_sent"))
             missed = sum(v for k, v in row.items() if k.startswith("nav_miss_") and type(v) is int)
             if missed:
                 counts["nav_misses"] = missed
-            rounds["setup" if number == "0" else number] = dict(micro_usd=cost, **counts)
+            if data.get("evidence_incomplete") is True:
+                counts["micro_usd"] = row.get("micro_usd")
+                _partial_cost(counts)
+            else:
+                counts["micro_usd"] = row.get("micro_usd") if row.get("unpriced") == 0 else None
+                if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
+                    counts["micro_usd"] = 0
+            rounds["setup" if number == "0" else number] = counts
+    if data.get("evidence_incomplete") is True:
+        _partial_cost(usage)
     result = dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4])
     if review := _outcome_review(data):
         result["outcome_review"] = review

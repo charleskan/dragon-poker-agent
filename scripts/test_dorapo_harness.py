@@ -61,6 +61,35 @@ class TestCostBound(TestCase):
                 trials = [[self.job(30)], [self.job(cost)], [self.job(0)]]
                 self.assertEqual(harness.dorapo_cost_bound(trials, [])["error"], "unknown_cost")
 
+    def test_interrupted_scan_or_handoff_has_no_cost_bound_even_without_version(self):
+        for action in ("events", "run"):
+            with self.subTest(action=action):
+                lost = self.job(0, action=action, evidence_incomplete=True, worker_version=None,
+                                done=0, result="error", victories=0)
+                trials = [[self.job(10)], [self.job(0)], [self.job(0)]]
+                if action == "run":
+                    trials[0].insert(0, lost)
+                self.assertEqual(harness.dorapo_cost_bound(trials, [lost] if action == "events" else []),
+                                 dict(error="unknown_cost", job_id=str(lost)))
+
+    def test_interrupted_prices_are_only_lower_bounds(self):
+        paid = dict(micro_usd=20, navigation_micro_usd=15, wait_micro_usd=3, outcome_micro_usd=2, calls=3, unpriced=0)
+        key = self.job(20, result="error", evidence_incomplete=True, micro_usd=20, usd_per_win=.02,
+                       first_round=paid, usage_total=paid, usage={"0": {"calls": 0}, "1": paid})
+        log = self.logs[str(key)]
+        data = harness.dorapo_job(key)
+        with patch.object(harness, "request", side_effect=[dict(recent=[log]), {}]):
+            recent = harness.dorapo_progress()["jobs"][0]
+        self.assertTrue(data["evidence_incomplete"] and recent["evidence_incomplete"])
+        for row in (data, recent, recent["first_round"], data["usage"], data["rounds"]["1"]):
+            self.assertEqual(row["known_micro_usd"], 20)
+            self.assertTrue({"micro_usd", "usd_per_win", "navigation_micro_usd", "wait_micro_usd",
+                             "outcome_micro_usd"}.isdisjoint(row))
+        self.assertNotIn("micro_usd", data["rounds"]["setup"])
+        self.assertNotIn("known_micro_usd", data["rounds"]["setup"])
+        self.assertEqual(harness.dorapo_job(self.job(0))["rounds"]["1"]["micro_usd"], 0)
+        self.assertEqual(paid["micro_usd"], 20)
+
     def test_shared_setup_is_counted_once_and_negative_savings_are_not_clamped(self):
         scan = self.job(30, action="events")
         data = harness.dorapo_cost_bound([[self.job(30)], [self.job(0)], [self.job(90)]], [scan])

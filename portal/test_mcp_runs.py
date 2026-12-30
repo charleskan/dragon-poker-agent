@@ -422,6 +422,41 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual((group["victories"], group["missing_wins"], group["known_micro_usd"]), (1, 1, 10000))
         self.assertIsNone(group["usd_per_win"])
 
+    def test_interrupted_checkpoint_preserves_known_amounts_without_complete_prices(self):
+        from .pool import LOST
+
+        first = dict(calls=1, unpriced=0, micro_usd=93, navigation_micro_usd=93, new_tiers=1)
+        detail = dict(id="grass", phase="paused", message=LOST, count=2, done=1, victories=1,
+                      usage={"1": first, "2": dict(calls=0, unpriced=0, micro_usd=0)})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="error", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        log = self.call("get_job_log", job_id=str(job.pk))
+        recent, = self.call("get_test_diagnostics")["recent"]
+        group = self.call("get_test_diagnostics", evidence="grant")["evidence"]["ordinary"]
+        self.assertIs(log["evidence_incomplete"], True)
+        self.assertIs(recent["evidence_incomplete"], True)
+        self.assertEqual((log["usage_total"]["micro_usd"], log["usage_total"]["unpriced"]), (93, 0))
+        self.assertIsNone(log["usage_total"]["micro_usd_per_new_tier"])
+        self.assertIsNone(recent["micro_usd"])
+        self.assertIsNone(recent["usd_per_win"])
+        self.assertFalse({"micro_usd", "navigation_micro_usd"}.intersection(recent["first_round"]))
+        self.assertEqual((group["known_micro_usd"], group["unpriced"], group["victories"]), (93, 0, 1))
+        self.assertEqual((group["unknown_jobs"], group["missing_wins"], group["incomplete_cost_jobs"]), (1, 1, 1))
+        self.assertEqual((group["first"]["incomplete_cost_rows"], group["later"]["incomplete_cost_rows"]), (1, 1))
+        self.assertIsNone(group["usd_per_win"])
+        job.refresh_from_db()
+        self.assertEqual(job.detail, detail)
+        for active, result, phase, message in ((False, "error", "paused", "paused"), (True, "error", "paused", LOST),
+                                               (False, "error", "battle", LOST), (False, "stopped", "paused", LOST)):
+            job.active, job.result = active, result
+            job.detail = dict(detail, phase=phase, message=message, usage={"1": detail["usage"]["2"]})
+            job.save()
+            self.assertNotIn("evidence_incomplete", self.call("get_job_log", job_id=str(job.pk)))
+            recent, = self.call("get_test_diagnostics")["recent"]
+            self.assertNotIn("evidence_incomplete", recent)
+            self.assertEqual((recent["micro_usd"], recent["first_round"]["micro_usd"]), (0, 0))
+
     def test_neutral_next_receipt_requires_one_closed_inspected_run_with_a_single_ack(self):
         step = dict(neutral_from_x=270, neutral_from_y=1129, neutral_to_x=396, neutral_to_y=1129,
                     neutral_next_seq=8, neutral_next_sent=1, neutral_next_returned=0,
@@ -814,6 +849,7 @@ class TestRunTransport(TransactionTestCase):
         tool, key = "resolve_interrupted_test_run", str(job.pk)
         self.call(tool, job_id=key, step="resume", error=True)
         result = self.call(tool, job_id=key, step="close")
+        self.assertIs(result["evidence_incomplete"], True)
         self.assertEqual((result["job_id"], result["active"], result["result"], result["phase"]),
                          (key, False, "error", "paused"))
         row.refresh_from_db()
