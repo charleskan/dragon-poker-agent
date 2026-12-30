@@ -821,6 +821,45 @@ class TestRunTransport(TransactionTestCase):
             data = self.call("get_job_log", inspect_frames=True, **args)
             self.assertFalse({key, strict} & data.keys())
 
+    def test_video_stats_only_expose_the_complete_summary_on_closed_opt_in_tests(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        stats = dict(code=0, fresh=920, late=3, span_ms=180100, pts_span_ms=180060, gap_ms=400, lag_ms=65, first_ms=80)
+        detail = dict(id="grass", count=1, videoProbe=True, videoStats=stats)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertNotIn("video_stats", self.call("get_job_log", **args))
+        job.active = False
+        job.save()
+        self.assertNotIn("video_stats", self.call("get_job_log", job_id=str(job.pk)))
+        self.assertNotIn("video_stats", self.call("get_job_log", **args, metadata_only=True))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        plain = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertNotIn("video_stats", plain["content"][0]["text"])
+        job.detail = dict(id="grass", count=1)
+        job.save()
+        legacy = self.call("get_job_log", **args)
+        self.assertEqual(legacy["job_id"], str(job.pk))
+        self.assertNotIn("video_stats", legacy)
+        for outcome, code in (("success", 0), ("stopped", 1), ("incomplete", 2), ("error", 8), ("error", 9)):
+            expected = dict(stats, code=code)
+            job.result, job.detail = outcome, dict(detail, videoStats=expected)
+            job.save()
+            result = self.call("get_job_log", **args)
+            self.assertEqual((result["video_stats"], result["result"]), (expected, outcome))
+            self.assertTrue({"videoStats", "videoProbe"}.isdisjoint(result))
+        for change in (dict(videoProbe=False), dict(videoProbe=1), dict(count=True), dict(count=2), dict(retryOf=str(uuid4())),
+                       dict(videoStats={}), dict(videoStats=dict(stats, code=10)), dict(videoStats=dict(stats, fresh=True)),
+                       dict(videoStats=dict(stats, gap_ms=-1)), dict(videoStats=dict(stats, span_ms=180000)),
+                       dict(videoStats=dict(stats, extra="PRIVATE"))):
+            job.detail = dict(detail, **change)
+            job.save()
+            result = self.call("get_job_log", **args)
+            self.assertNotIn("video_stats", result)
+            self.assertNotIn("PRIVATE", str(result))
+
     def test_neutral_pair_only_exposes_one_class_on_a_verified_unknown_test_run(self):
         row = dict(neutral_pair_clear=1)
         detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
@@ -1511,6 +1550,41 @@ class TestRunTransport(TransactionTestCase):
         self.t.save()
         self.assertNotIn("device_proof", self.call("get_test_scope"))
         self.wake.assert_not_called()
+
+    def test_video_probe_requires_a_new_explicit_single_round_and_binds_the_nonce(self):
+        slot, retry = self.paused_navigation()
+        self.t.pool["paused"] = False
+        self.t.device = slot.device = "vmos-" + "d" * 64
+        self.t.handover["vmos"]["assigned"] = slot.receipt["assigned"] = slot.device
+        self.t.save()
+        slot.save()
+        args = dict(stage_id="grass", nonce=str(uuid4()), rounds=1)
+        for invalid in (1, "true", 0, None):
+            response = self.rpc(name="start_test_run", **args, video_probe=invalid)
+            self.assertTrue(response.json()["result"]["isError"])
+        self.assertTrue(self.rpc(name="retry_test_run", **retry, video_probe=True).json()["result"]["isError"])
+        self.call("start_test_run", stage_id="grass", nonce=args["nonce"], video_probe=True, error=True)
+        self.call("start_test_run", **dict(args, rounds=2), video_probe=True, error=True)
+        old = dict(args, nonce=str(self.t.jobs.get().request_key))
+        self.assertEqual(self.call("start_test_run", **old), self.call("start_test_run", **old, video_probe=False))
+        self.call("start_test_run", **old, video_probe=True, error=True)
+        self.grant.pool_grant = "changed"
+        self.grant.save()
+        self.call("start_test_run", **args, video_probe=True, error=True)
+        self.grant.pool_grant = self.t.pool["grant"]
+        self.grant.save()
+        self.wake.assert_not_called()
+        summary = self.call("start_test_run", **args, video_probe=True)
+        self.assertEqual(self.call("start_test_run", **args, video_probe=True), summary)
+        self.call("start_test_run", **args, error=True)
+        self.call("start_test_run", **args, video_probe=False, error=True)
+        self.wake.assert_called_once()
+        job = Job.objects.get(pk=summary["job_id"])
+        self.assertIs(job.detail["videoProbe"], True)
+        self.assertIs(job.options["videoProbe"], True)
+        job.options.update(videoProbe=False)
+        job.save()
+        self.call("start_test_run", **args, video_probe=True, error=True)
 
     def test_navigation_retry_pins_original_slot_and_binds_nonce(self):
         slot, args = self.paused_navigation()

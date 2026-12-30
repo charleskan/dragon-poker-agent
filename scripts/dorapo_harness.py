@@ -453,8 +453,10 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
-def launch(stage_id, nonce, rounds, auto_recover):
+def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False):
     options = {} if rounds is None else {"rounds": rounds}
+    if video_probe:
+        options["video_probe"] = True
     intent = dict(stage_id=stage_id, nonce=str(nonce), **options)
     path = token_path.parent / f"start-{nonce}.json"
     try:
@@ -473,11 +475,16 @@ def launch(stage_id, nonce, rounds, auto_recover):
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. Repeat identical options and nonce on timeout.")
-async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False) -> dict:
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. With rounds=1 and auto_recover=false, video_probe=true measures the post-run stream without game input. Repeat identical options and nonce on timeout.")
+async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False,
+                       video_probe: StrictBool = False) -> dict:
+    if type(video_probe) is not bool or (video_probe and (
+            type(rounds) is not int or rounds != 1 or auto_recover is not False)):
+        return {"error": "invalid_video_probe"}
     if auto_recover and rounds != 1:
         return {"error": "recovery_requires_one_round"}
-    run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover)
+    options = {"video_probe": True} if video_probe else {}
+    run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover, **options)
     result = dict(run, nonce=str(nonce))
     if not auto_recover or "job_id" not in run:
         return bounded(result)
@@ -633,6 +640,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
+            stats = data.get("video_stats")
+            if (inspect_frames is True and type(stats) is dict
+                    and stats.keys() == {"code", "fresh", "late", "span_ms", "pts_span_ms", "gap_ms", "lag_ms", "first_ms"}
+                    and all(type(v) is int and v >= 0 for v in stats.values()) and stats["code"] <= 9
+                    and (stats["code"] != 0 or stats["fresh"] >= 2 and min(stats["span_ms"], stats["pts_span_ms"]) > 180000)):
+                result["video_stats"] = stats
             if data.get("neutral_return_reconnect") is True:
                 result["neutral_return_reconnect"] = True
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)

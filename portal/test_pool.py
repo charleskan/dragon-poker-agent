@@ -674,6 +674,104 @@ class PoolTest(TestCase):
         self.assertEqual(launch().pk, task.pk)
         self.assertEqual([s for s, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"] * 2)
 
+    def video_grant(self):
+        from .models import MCPTestGrant
+
+        self.link(self.t)
+        self.u.is_superuser = True
+        self.u.set_password("Example-test-4513")
+        self.u.save()
+        return MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
+                                          pool_grant=self.t.pool["grant"], stage_ids=["grass"], rounds=2)
+
+    def test_video_probe_pins_one_round_and_checks_the_live_grant_until_close(self):
+        grant, nonce = self.video_grant(), uuid4()
+        orders = list(self.cloud.submissions)
+
+        def start(probe):
+            return jobs.start_test_run(self.u, self.t.pk, "grass", 1, nonce, grant, video_probe=probe)
+
+        task = start(True)
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        self.assertEqual(start(True).pk, task.pk)
+        with self.assertRaises(Problem):
+            start(False)
+        job, rental = self.claim()
+        self.assertEqual(job.pk, task.pk)
+        self.assertEqual(job.options["sameSlot"], job.options["slot"])
+        with patch("portal.dispatch.Thread"), patch("portal.jobs.Runner", return_value=rental.runner):
+            runner, _ = dispatch._launch(job, worker_until=time.monotonic() + 600)
+        rental.prepare()
+        runner.updates = Mock()
+        runner.updates.get.return_value = ("end", {}, {}, {})
+        with (patch("portal.jobs.Thread"), patch("portal.jobs.persist"), patch("portal.jobs.close_old_connections"),
+              patch("django.db.connections.close_all")):
+            jobs.execute(job, runner, job.detail)
+        self.assertIs(runner.video_probe, True)
+        allowed = runner.video_probe_allowed
+        self.assertIs(allowed(288), True)
+        self.assertIs(allowed(610), False)
+        slot = PoolSlot.objects.get(job=job)
+        for row, fields in (
+                (job, dict(stop="finish")), (job, dict(execution="other")),
+                (job, dict(options=dict(job.options, sameSlot=str(uuid4())))),
+                (job, dict(detail=dict(job.detail, videoProbe=False))),
+                (slot, dict(receipt=dict(slot.receipt, verified=False))),
+                (grant, dict(expires=timezone.now()+timedelta(seconds=200))),
+                (grant, dict(job_ids=[])), (grant, dict(auth_hash="changed")), (grant, dict(stage_ids=["other"]))):
+            with self.subTest(fields=tuple(fields)), transaction.atomic():
+                type(row).objects.filter(pk=row.pk).update(**fields)
+                self.assertIs(allowed(288), False)
+                transaction.set_rollback(True)
+        stats = dict(code=9, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0)
+        data = dict(job.detail, videoProbe=False, videoStats=dict(stats, frame="invalid"))
+        jobs.persist(job, runner, "progress", data, {}, self.t.profile)
+        progress = Job.objects.get(pk=job.pk)
+        self.assertIs(progress.detail["videoProbe"], True)
+        self.assertNotIn("videoStats", progress.detail)
+        self.assertIs(allowed(288), True)
+        with transaction.atomic():
+            type(grant).objects.filter(pk=grant.pk).delete()
+            self.assertIs(allowed(288), False)
+            transaction.set_rollback(True)
+        self.complete(job, rental, videoStats=stats)
+        self.assertEqual(job.options, {})
+        self.assertIs(allowed(288), False)
+        self.assertEqual(start(True).detail["videoStats"], stats)
+        with self.assertRaises(Problem):
+            start(False)
+        self.assertEqual(self.cloud.submissions, orders)
+
+    def test_video_probe_rejects_retries_and_unverified_or_expired_slots(self):
+        grant = self.video_grant()
+
+        def start(count=1, probe=True, previous=None):
+            return jobs.start_test_run(self.u, self.t.pk, "grass", count, uuid4(), grant,
+                                       video_probe=probe, previous=previous)
+
+        for args in (dict(probe=1), dict(count=2), dict(previous=uuid4())):
+            with self.assertRaises(Problem):
+                start(**args)
+        slot = PoolSlot.objects.get(tenant=self.t)
+        for changes in (dict(expires=timezone.now()), dict(receipt=dict(slot.receipt, verified=False))):
+            with transaction.atomic():
+                PoolSlot.objects.filter(pk=slot.pk).update(**changes)
+                with self.assertRaises(Problem):
+                    start()
+                transaction.set_rollback(True)
+        self.assertFalse(Job.objects.filter(active=True).exists())
+        task = start(probe=False)
+        self.assertNotIn("videoProbe", task.detail)
+        self.assertNotIn("videoProbe", task.options)
+        self.assertNotIn("sameSlot", task.options)
+        job, rental = self.claim()
+        rental.prepare()
+        self.complete(job, rental, videoProbe=True, videoStats=dict(
+            code=9, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0))
+        self.assertNotIn("videoProbe", job.detail)
+        self.assertNotIn("videoStats", job.detail)
+
     def test_scan_recheck_only_uses_confirmed_original_device(self):
         from .models import MCPTestGrant
         self.link(self.t)

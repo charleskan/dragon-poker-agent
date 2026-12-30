@@ -697,7 +697,12 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("operatorReceipt", None)
     data.pop("recheckHome", None)
-    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome"):
+    data.pop("videoProbe", None)
+    if "videoStats" in data:
+        from .vmos_runtime import valid_video_stats
+        if not matches_video_request(job, True) or not valid_video_stats(data["videoStats"]):
+            data.pop("videoStats")
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "videoProbe"):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -877,12 +882,47 @@ def persist(job, runner, kind, detail, device, profile):
                 finish_memory(runner, changes["result"])
 
 
+def _video_probe_allowed(job, seconds, worker_until):
+    from time import monotonic
+    from django.utils.crypto import constant_time_compare
+
+    if (type(seconds) is not int or seconds < 0 or not job.execution or not job.active or not matches_video_request(job, True)
+            or type(worker_until) not in (float, int) or not monotonic() + seconds < worker_until):
+        return False
+    current = (Job.objects.select_related("actor__mcptestgrant", "tenant__poolslot")
+               .defer("detail", "tenant__profile", "tenant__activities", "actor__mcptestgrant__digest")
+               .filter(pk=job.pk, actor_id=job.actor_id, tenant_id=job.tenant_id, active=True, action="run",
+                       execution=job.execution, result="running", stop="", command="", options=job.options,
+                       detail__videoProbe=True, detail__count=1, detail__id=job.detail["id"]).first())
+    if not current:
+        return False
+    t, user, opts = current.tenant, current.actor, current.options
+    grant = getattr(user, "mcptestgrant", None)
+    slot = getattr(t, "poolslot", None)
+    until = timezone.now() + timedelta(seconds=seconds)
+    return bool(grant and grant.tenant_id == t.pk and grant.pool_grant == opts["pool"] == test_pool_grant(t, user)
+                and user.is_superuser and user.has_usable_password()
+                and constant_time_compare(grant.auth_hash, user.get_session_auth_hash())
+                and (not grant.expires or grant.expires > until) and grant.job_ids and grant.job_ids[-1] == str(job.pk)
+                and (grant.all_stages or job.detail["id"] in grant.stage_ids)
+                and t.revision == opts.get("revision") and t.device == job.tenant.device and t.signature == job.tenant.signature
+                and slot and slot.job_id == job.pk and slot.state == "busy"
+                and str(slot.pk) == opts.get("slot") == opts["sameSlot"]
+                and _video_slot(slot, t) and slot.expires > until)
+
+
 def execute(job, runner, choice):
     close_old_connections()
     runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
     if job.action == "run" and _trace_plays(job):
         runner.play_trace = PlayTrace(runner.round_offset, job.detail.get("sent", 0))
         runner.trace_selection = job.options.get("testRun") is True and choice["count"] == 1
+        if (settings.CLOUD and runner.trace_selection and not runner.round_offset
+                and matches_video_request(job, True) and job.options.get("slot") == job.options["sameSlot"]
+                and job.options.get("rentVmos") is False and job.options.get("vmosTransfer") is False):
+            worker_until = getattr(runner, "worker_until", None)
+            runner.video_probe = True
+            runner.video_probe_allowed = lambda seconds: _video_probe_allowed(job, seconds, worker_until)
     runner.loadout = {k: job.detail[k] for k in ("deckGroup", "spGroup") if k in job.detail}
 
     def play():
@@ -983,13 +1023,35 @@ def test_slots(t):
                                    expires__gt=timezone.now() + timedelta(seconds=DRAIN))
 
 
-def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None):
+def _video_slot(slot, t):
+    from re import fullmatch
+    from .pool import _closed_assignment
+    from .vmos_runtime import SKU
+
+    return slot.sku == SKU and fullmatch(r"vmos-[0-9a-f]{64}", slot.device or "") and _closed_assignment(slot, t)
+
+
+def matches_video_request(job, video_probe):
+    if type(video_probe) is not bool or type(job.detail) is not dict or type(job.options) is not dict:
+        return False
+    if not video_probe:
+        return all(data.get("videoProbe", False) is False for data in (job.detail, job.options))
+    if (job.action != "run" or job.detail.get("videoProbe") is not True or "retryOf" in job.detail
+            or type(job.detail.get("count")) is not int or job.detail["count"] != 1):
+        return False
+    if not job.active and not job.options:
+        return True
+    return bool(job.options.get("videoProbe") is True and job.options.get("testRun") is True
+                and job.options.get("sameSlot") and job.options.get("pool"))
+
+
+def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, video_probe=False):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
             or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
-    return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous)
+    return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous, video_probe=video_probe)
 
 
 def operator_receipt_valid(t, previous, receipt, current=None):
@@ -1042,10 +1104,16 @@ def matches_home_request(job, home_only, origin):
                and "operatorReceipt" not in data for data in fields)
 
 
-def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False):
+def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
+            video_probe=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
+    if type(video_probe) is not bool or video_probe and (
+            not settings.CLOUD or not grant or not grant.pool_grant or grant.user_id != request.user.pk
+            or grant.tenant_id != tid or action != "run" or type(data.get("count")) is not int or data["count"] != 1
+            or retry_run is not None or recheck is not None or operator_receipt is not None or "recover" in data):
+        raise Problem("只可在已授權的原機單局測試結束後檢查影片。", 403)
     if type(home_only) is not bool or home_only and (
             not settings.CLOUD or not grant or not grant.pool_grant or grant.user_id != request.user.pk
             or grant.tenant_id != tid or action != "sync" or action not in grant.actions
@@ -1136,6 +1204,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer) or
+                        not matches_video_request(previous, video_probe) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("requestedAction", previous.action) != action):
@@ -1204,9 +1273,9 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                     raise Problem("請先恢復管理。", 403)
                 if not t.pool.get("automatic") or not t.pool.get("saved"):
                     raise Problem("請先保存引繼資料。", 409)
-                if grant and not automatic_pool:
+                if grant and (not automatic_pool or video_probe):
                     recovery = test_slots(t).select_for_update().first()
-                    if not recovery:
+                    if not recovery or video_probe and not _video_slot(recovery, t):
                         raise Problem("原機不可用，沒有另行租機。", 409)
                 initial = not t.pool["bound"]
                 if initial and (action not in ("sync", "run") or not can_link(request.user, t)):
@@ -1269,6 +1338,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
+            if video_probe:
+                first["videoProbe"] = True
             if retry_run:
                 first["retryOf"] = str(retry_run)
             if transfer is not None:
@@ -1289,6 +1360,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
+                             **({"videoProbe": True} if video_probe else {}),
                              **({"recheckHome": True, "vmosDownload": False, "vmosTransfer": False,
                                  "rentVmos": False} if home_only else {}),
                              **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),

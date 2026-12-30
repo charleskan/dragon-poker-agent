@@ -26,7 +26,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for, matches_home_request
+from .jobs import RECOVERY_STATUS, catalogue_for, matches_home_request, matches_video_request
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -629,10 +629,14 @@ def _jobs(request, job_id):
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
-           home_only=False):
+           home_only=False, video_probe=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
+    if type(video_probe) is not bool or video_probe and (
+            action != "run" or previous is not None or type(rounds) is not int or rounds != 1
+            or grant.tenant.provider != "vmos" or not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
+        raise HTTPException(403, "Video probe requires one new test round on the granted phone")
     if ((checked_job is None) != (observed_at is None)
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
@@ -655,7 +659,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
                 or action == "sync" and (prior.detail.get("recheckTransfer") != origin
                                          or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
-                                        or prior.detail.get("retryOf") != origin)):
+                                        or prior.detail.get("retryOf") != origin
+                                        or not matches_video_request(prior, video_probe))):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -670,7 +675,10 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         if spent >= grant.budget_micro_usd:
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
-        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous)
+        job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous,
+                                  video_probe=video_probe)
+        if not matches_video_request(job, video_probe):
+            raise HTTPException(409, "Video probe request mismatch")
     elif home_only:
         job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True)
         if not matches_home_request(job, True, str(previous)):
@@ -984,9 +992,9 @@ def tools(*, test=False):
             return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True), home_only=True)
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
-        def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):
+        def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None, video_probe: bool = False):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
-            return _mutate(request, _start, stage_id, nonce, "run", None, rounds)
+            return _mutate(request, _start, stage_id, nonce, "run", None, rounds, video_probe=video_probe)
 
         @service.post("/runs/{job_id}/retry/{nonce}", operation_id="retry_test_run")
         def retry_run(request: Request, job_id: UUID, nonce: UUID, stage_id: str):
@@ -1103,6 +1111,12 @@ def tools(*, test=False):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
+            if (closed_run and not metadata_only and result.get("count") == 1
+                    and matches_video_request(job, True) and job.tenant.provider == "vmos"):
+                from .vmos_runtime import valid_video_stats
+                stats = job.detail.get("videoStats")
+                if valid_video_stats(stats):
+                    result["video_stats"] = stats
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
                 if result.get("count") == 1:
                     result.update(_counts(usage.get("1"), ("neutral_request_ms", "neutral_frame_ms")))
@@ -1208,7 +1222,7 @@ class _DrapoMCP(FastApiMCP):
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers",
-                                    "inspect_template", "evidence",
+                                    "inspect_template", "video_probe", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
@@ -1223,7 +1237,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template"):
+            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template", "video_probe"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

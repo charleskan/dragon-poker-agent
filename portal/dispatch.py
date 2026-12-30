@@ -355,7 +355,7 @@ def _claim(execution, capacity, exclude=(), *, offer=None):
     return claimed
 
 
-def _launch(job):
+def _launch(job, *, worker_until=None):
     from .jobs import Runner, execute, validate_choice
     from .cloud_vision import prepare
 
@@ -369,6 +369,8 @@ def _launch(job):
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
         runner.execution = job.execution
+        if opts.get("videoProbe") is True:
+            runner.worker_until = worker_until
         runner.same_slot = opts.get("sameSlot")
         runner.recheck_transfer = opts.get("recheckTransfer")
         runner.recheck_home = opts.get("recheckHome") is True
@@ -513,7 +515,7 @@ def serve(execution, shutdown, *, pause=1):
             for job in pending:
                 if shutdown.is_set():
                     break
-                entry = _launch(job)
+                entry = _launch(job, worker_until=until) if job.options.get("videoProbe") is True else _launch(job)
                 if entry:
                     active[job.pk] = entry
             if active:

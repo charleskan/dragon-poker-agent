@@ -1,8 +1,55 @@
-from unittest import TestCase
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
 from scripts import dorapo_harness as harness
+
+
+class TestVideoProbe(IsolatedAsyncioTestCase):
+    async def test_video_probe_requires_one_explicit_round_and_is_bound_to_the_nonce(self):
+        plain, probe = uuid4(), uuid4()
+        with (TemporaryDirectory() as folder, patch.object(harness, "token_path", Path(folder) / "test.token"),
+              patch.object(harness, "_request", return_value={"action": "run"}) as send):
+            for change in (dict(rounds=None), dict(rounds=2), dict(rounds=True), dict(auto_recover=True),
+                           dict(video_probe=1), dict(video_probe="true")):
+                options = dict(rounds=1, video_probe=True) | change
+                self.assertIn("error", await harness.dorapo_start("grass", probe, **options))
+            send.assert_not_called()
+            await harness.dorapo_start("grass", plain, rounds=1)
+            send.assert_called_once_with("start_test_run", stage_id="grass", nonce=str(plain), rounds=1)
+            for _ in range(2):
+                await harness.dorapo_start("grass", probe, rounds=1, video_probe=True)
+                send.assert_called_with("start_test_run", stage_id="grass", nonce=str(probe), rounds=1, video_probe=True)
+            for nonce, enabled in ((plain, True), (probe, False)):
+                result = await harness.dorapo_start("grass", nonce, rounds=1, video_probe=enabled)
+                self.assertEqual(result["error"], "nonce_options_changed")
+            self.assertEqual(send.call_count, 3)
+            with self.assertRaises(TypeError):
+                harness.dorapo_retry_run(uuid4(), "grass", uuid4(), video_probe=True)
+
+    def test_video_stats_only_for_inspected_closed_single_runs_and_complete_integer_summaries(self):
+        stats = dict(code=0, fresh=2, late=0, span_ms=180001, pts_span_ms=180001, gap_ms=0, lag_ms=0, first_ms=0)
+        row = dict(action="run", active=False, count=1, video_stats=stats)
+        key = uuid4()
+        with patch.object(harness, "request", return_value=row) as request:
+            self.assertNotIn("video_stats", harness.dorapo_job(key))
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["video_stats"], stats)
+            for code in range(1, 10):
+                stopped = dict.fromkeys(stats, 0) | dict(code=code)
+                request.return_value = dict(row, result="stopped", video_stats=stopped)
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["video_stats"], stopped)
+            for change in (dict(active=True), dict(active=0), dict(action="events"), dict(count=2), dict(count=True)):
+                request.return_value = row | change
+                self.assertNotIn("video_stats", harness.dorapo_job(key, inspect_frames=True))
+            for change in (dict(code=10), dict(code=False), dict(fresh=1), dict(fresh=True), dict(late=-1),
+                           dict(span_ms=180000), dict(pts_span_ms=180000), dict(gap_ms=1.5), dict(raw="PRIVATE")):
+                request.return_value = dict(row, video_stats=stats | change)
+                self.assertNotIn("video_stats", harness.dorapo_job(key, inspect_frames=True))
+            for missing in stats:
+                request.return_value = dict(row, video_stats={k: v for k, v in stats.items() if k != missing})
+                self.assertNotIn("video_stats", harness.dorapo_job(key, inspect_frames=True))
 
 
 class TestTransfer(TestCase):

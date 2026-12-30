@@ -3,6 +3,7 @@ from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -14,7 +15,7 @@ from django.db import transaction
 from drapo.device import PACKAGE
 from drapo.policy import warm_policy
 from drapo.registration import Unrecognized
-from drapo.stream import run_live
+from drapo.stream import SessionGuard, run_live
 from .accounts import audit
 from .models import Job, Tenant
 from .provision import ACCESS, SetupError
@@ -25,6 +26,37 @@ SKU = 13
 UNSURE = "未能核對 VMOS 原訂單。請稍後重試，只會查詢同一筆訂單。"
 RESTORE = "VMOS 還原結果未明，請在 VMOSCloud 核對原批次。系統不會再次覆寫手機。"
 FAILED = "未能核對 VMOS 租期、裝置或連線，已停止。請在 VMOSCloud 核對原機及 ADB 狀態。"
+VIDEO_SECONDS = 288
+
+
+def valid_video_stats(data):
+    limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=210000, pts_span_ms=215000,
+                  gap_ms=5000, lag_ms=210000, first_ms=8000)
+    return (type(data) is dict and data.keys() == limits.keys()
+            and all(type(v) is int and 0 <= v <= limits[k] for k, v in data.items())
+            and (data["code"] != 0 or data["fresh"] >= 2 and min(data["span_ms"], data["pts_span_ms"]) > 180000))
+
+
+class _VideoGuard:
+    def __init__(self, runner, phone):
+        self.runner, self.phone = runner, phone
+        self.timer = SessionGuard(runner.stop, VIDEO_SECONDS-25)
+        self.deadline = self.timer.begin + VIDEO_SECONDS
+        self.next_check = 0.
+        self.revoked = False
+
+    def is_set(self):
+        if self.revoked or self.timer.is_set() or self.runner.finish.is_set():
+            return True
+        now = time.monotonic()
+        if now >= self.next_check:
+            try:
+                self.revoked = (self.runner.video_probe_allowed(math.ceil(self.deadline-now)) is not True
+                                or self.phone.foreground() != PACKAGE)
+            except Exception:
+                self.revoked = True
+            self.next_check = time.monotonic() + 3
+        return self.revoked or self.timer.is_set() or self.runner.finish.is_set()
 
 
 def fingerprint(value):
@@ -503,6 +535,58 @@ class VMOS:
         self.runner.set_device("leased" if item.get("status") == 1 else "unknown")
         return "success", "已核對 VMOS 日租機和租期，未開啟 ADB。"
 
+    def _video_probe(self, phone, rental, args):
+        runner = self.runner
+        data = runner.current
+        log = getattr(args, "screen_log", None)
+        confirmed = runner.router.counts.get("nav_menu_confirmed")
+        if (type(data) is not dict or log is None or runner.action != "run" or not self.t.pool or rental.just_restored
+                or rental.lease.get("verified") is not True or rental.lease.get("assigned") != self.t.device
+                or runner.round_offset or runner.leg_count != 1 or args.runs != 1
+                or getattr(runner, "pool_conflict", False) or getattr(runner, "operator_receipt", None) is not None
+                or type(confirmed) is not int or confirmed < 1
+                or runner.router.counts.get("agentInputs") or log is not runner.screen_log or log.failed is not False
+                or log.trace_selection is not True or log.round != "1" or log.job_id != runner.job_id
+                or log.execution != runner.execution or getattr(getattr(args, "visual_route", None), "identity", None) is not args.identity
+                or data.get("phase") != "returned" or data.get("id") != args.quest or "videoStats" in data
+                or any(type(data.get(k)) is not int for k in ("count", "done", "sent", "verified"))
+                or data["count"] != 1 or data["done"] != 1 or not data["sent"] == data["verified"] > 0
+                or type(data.get("victories", 0)) is not int):
+            return
+        outcome = runner.neutral_returned, runner.loss_returned, data.get("victories", 0)
+        if (type(runner.neutral_returned) is not bool or type(runner.loss_returned) is not bool
+                or outcome not in ((True, False, 0), (False, True, 0), (False, False, 1))
+                or data.get("outcome_unknown", False) is not runner.neutral_returned
+                or runner.neutral_returned and runner.neutral_conflict):
+            return
+        try:
+            from scripts.vmos_video import observe_video
+            guard = _VideoGuard(runner, phone)
+            if (log._latest is None or args.identity.owns(log._latest) is not True
+                    or min(args.vmos_until, phone.deadline) < guard.deadline):
+                return
+        except Exception:
+            return
+        deadline, screen_log = phone.deadline, phone.screen_log
+        phone.screen_log = None
+        try:
+            if guard.is_set():
+                return
+            phone.deadline = guard.deadline
+            try:
+                stats = observe_video(phone, guard)
+            except Exception:
+                stats = None
+            if valid_video_stats(stats):
+                data["videoStats"] = stats.copy()
+                if stats["code"] != 8:
+                    return
+            runner.pool_conflict = True
+            runner.pool_closed = False
+            raise SetupError(FAILED)
+        finally:
+            phone.deadline, phone.screen_log = deadline, screen_log
+
     def prepare_image(self, rental):
         from . import master, pool
         from .vmos_update import installed_version
@@ -637,7 +721,6 @@ class VMOS:
                 return 0
         if self.t.pool and runner.action != "link":
             from .vmos_visit import VmosVisit
-            from drapo.stream import SessionGuard
             if not rental.lease.get("verified"):
                 recheck = (runner.action == "events" and getattr(runner, "same_slot", None)
                            and not runner.vmos_transfer and not runner.vmos_download
@@ -676,4 +759,7 @@ class VMOS:
             return asyncio.run(inspect(phone, args, stop))
 
         args.launch = False
-        return asyncio.run(run_live(phone, args, stop))
+        completed = asyncio.run(run_live(phone, args, stop))
+        if getattr(runner, "video_probe", False) is True and type(completed) is int and completed == 1:
+            self._video_probe(phone, rental, args)
+        return completed
