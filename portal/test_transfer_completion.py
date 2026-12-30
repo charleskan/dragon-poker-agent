@@ -2,6 +2,7 @@ import subprocess
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 
 from drapo.registration import Unrecognized
@@ -102,15 +103,16 @@ class TransferCompletion(TestCase):
         transfer.enter = Mock()
         return transfer
 
-    def refused(self, image, reason, captures=1):
+    def refused(self, image, reason, captures=1, *, following=None):
         transfer = self.resume()
         visit = transfer.visit
-        visit.capture.side_effect = [Mock(image=image) for _ in range(captures)]
+        images = [image, following] if following is not None else [image] * captures
+        visit.capture.side_effect = [Mock(image=im) for im in images]
         with self.assertRaises(Unrecognized):
             transfer.resume_complete()
         self.assertIn(reason, TRANSFER_PROBES)
         self.assertEqual(visit.runner.current, {"transfer_probe": reason})
-        self.assertEqual(visit.capture.call_count, captures)
+        self.assertEqual(visit.capture.call_count, len(images))
         self.assertEqual(visit.rental.lease, dict(transfer_sent=True, restored=True))
         visit.tap.assert_not_called()
         visit.rental.receive.assert_not_called()
@@ -151,15 +153,15 @@ class TransferCompletion(TestCase):
                 rows.pop()
         for change in (dict(x=230), dict(y=601), dict(w=60), dict(h=30), dict(confidence=.5)):
             rows.append(dict(dict(text="O", x=260, y=614, w=9, h=12, confidence=.3), **change))
-            self.refused(image, "row_strong" if "confidence" in change else "row_external")
+            self.refused(image, "row_strong" if "confidence" in change else "panel_missing")
             rows.pop()
         with patch("portal.vmos_transfer.recognize", return_value=rows + [
             dict(text=s, x=x, y=614, w=9, h=12, confidence=.3) for s, x in (("O", 250), ("K", 270))
         ]):
-            self.refused(image, "row_multiple")
+            self.refused(image, "panel_missing")
         for y in (590, 627):
             rows.append(dict(text="NO", x=252, y=y, w=26, h=24, confidence=.3))
-            self.refused(image, "row_external")
+            self.refused(image, "panel_missing")
             rows.pop()
         rows.append(dict(rows[0]))
         self.refused(image, "duplicate_completion")
@@ -167,6 +169,71 @@ class TransferCompletion(TestCase):
         image[512:542, 95:441] = 255
         self.refused(image, "fields")
         line.assert_not_called()
+
+    def panel(self):
+        image, rows, line = self.completed_screen()
+        cv.rectangle(image, (81, 456), (458, 670), (255, 255, 255), 3)
+        image[614:631, 250:269] = image[614:631, 272:289] = 255
+        rows[:] = [dict(rows[0], text="ユーザー情報の"), dict(rows[0], text="変更が完了致しました。", y=540),
+                   dict(text="abc", x=10, y=610, w=45, h=14, confidence=.25)]
+        return image, rows, line
+
+    def test_recheck_confines_weak_background_to_outside_a_stable_dialog(self):
+        image, rows, line = self.panel()
+        self.assertEqual(read_page(image, submitted=True).kind, "blocked")
+        for dy, arc in ((0, False), (32, False), (0, True)):
+            with self.subTest(dy=dy, arc=arc):
+                frame = Mock(image=np.roll(image, dy, axis=0))
+                if arc:
+                    cv.ellipse(frame.image, (265, 604), (53, 9), 0, 180, 360, (255, 255, 255), 2)
+                    frame.image[603:616, 212:214] = frame.image[613:622, 316:318] = 255
+                transfer = self.resume()
+                visit = transfer.visit
+                visit.capture.side_effect = [Mock(image=frame.image.copy()), frame]
+                shifted = [dict(r, y=r["y"] + dy) for r in rows]
+                line.reset_mock()
+                with patch("portal.vmos_transfer.recognize", return_value=shifted):
+                    transfer.resume_complete()
+                self.assertEqual(line.call_count, 4)
+                visit.check_frame.assert_called_once_with(frame)
+                visit.tap.assert_called_once_with(frame, (267, 620 + dy))
+                visit.rental.receive.assert_not_called()
+
+    def test_panel_cannot_override_danger_or_ambiguous_text(self):
+        image, rows, line = self.panel()
+        weak = rows[-1]
+        for change, reason in ((dict(x=60, w=50), "panel_crossing"), (dict(x=120), "panel_text"),
+                               (dict(text="4"), "background_conflict"), (dict(confidence=.95), "background_conflict"),
+                               (dict(text="NO"), "panel_control"), (dict(text="購入"), "danger")):
+            with self.subTest(change=change):
+                rows[-1] = dict(weak, **change)
+                self.refused(image, reason)
+        rows[-1] = weak
+        for text in ("0K", "次", "XY", "NO!"):
+            with self.subTest(text=text):
+                rows.append(dict(weak, text=text, x=250, y=614, w=39, h=17))
+                self.refused(image, "button_text")
+                rows.pop()
+        rows[0]["y"] = 403
+        self.refused(image, "panel_missing")
+        line.assert_not_called()
+
+    def test_panel_requires_one_native_ok_and_a_closed_unchanged_outline(self):
+        image, _, line = self.panel()
+        for x, y, w, h, color, reason in ((130, 614, 24, 17, 255, "panel_wing"),
+                                           (130, 613, 2, 9, 255, "panel_wing"),
+                                           (74, 537, 16, 40, 0, "panel_missing"),
+                                           (100, 603, 73, 35, (0, 0, 180), "button_count"),
+                                           (235, 614, 10, 17, 255, "button_conflict")):
+            with self.subTest(reason=reason):
+                changed = image.copy()
+                changed[y:y+h, x:x+w] = color
+                self.refused(changed, reason)
+        line.assert_not_called()
+        changed = image.copy()
+        changed[450:470] = 0
+        cv.rectangle(changed, (81, 470), (458, 670), (255, 255, 255), 3)
+        self.refused(image, "panel_mismatch", following=changed)
 
     def test_probe_distinguishes_button_and_ocr_failures(self):
         image, _, line = self.completed_screen()

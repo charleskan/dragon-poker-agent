@@ -23,7 +23,8 @@ TRANSFER_PROBES = frozenset((
     "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",
     "other_ok", "row_conflict", "inside_weak", "inside_weak_non_ok", "inside_weak_pair", "inside_weak_mismatch",
     "crop_non_ok", "pair_mismatch", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
-    "row_text", "crop_disagree",
+    "row_text", "crop_disagree", "panel_missing", "panel_crossing", "panel_control", "panel_text", "panel_wing",
+    "button_conflict", "button_text", "background_conflict", "panel_mismatch",
 ))
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
                "neutral_next_sent neutral_next_returned neutral_tap_learned neutral_tap_replayed "

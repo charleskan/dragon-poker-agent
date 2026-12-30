@@ -16,7 +16,8 @@ class TestTransfer(TestCase):
             self.assertEqual((result["transfer_check_reason"], result["transfer_ack"]), ("ocr_unavailable", "not_attempted"))
             self.assertEqual(result["transfer_probe"], "ocr_error")
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
-                          "row_text", "crop_disagree"):
+                          "row_text", "crop_disagree", "panel_missing", "panel_crossing", "panel_control", "panel_text",
+                          "panel_wing", "button_conflict", "button_text", "background_conflict", "panel_mismatch"):
                 row["transfer_probe"] = probe
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_probe"], probe)
             for probe in ("private", ["ocr_error"]):

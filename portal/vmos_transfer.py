@@ -126,7 +126,8 @@ class Transfer:
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
             if probe is not None and last and not page.matches(last):
-                probe["reason"] = "pair_mismatch"
+                probe["reason"] = ("panel_mismatch" if page.kind == "complete"
+                                   and page.completion_panel != last.completion_panel else "pair_mismatch")
                 raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
             if page.kind not in ("title", "unknown"):
                 public_title = False
