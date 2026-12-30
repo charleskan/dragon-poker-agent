@@ -18,6 +18,7 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
+               "neutral_next_sent neutral_next_returned "
                "tier_no_source tier_mismatch tier_stale tier_sent tier_reject_precondition tier_reject_deadline "
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")

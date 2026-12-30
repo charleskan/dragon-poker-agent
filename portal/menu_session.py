@@ -142,6 +142,7 @@ class MenuSession:
         self.phase = None
         self.win_confirmed = False
         self.neutral_return = False
+        self.neutral_waits = 0
         self.result_tap = False
         self.stale_result = False
         self.catalogue_moves = {}
@@ -168,6 +169,7 @@ class MenuSession:
 
     def discard_frames(self, *, preserve_wait=False):
         self.frames.clear()
+        self.neutral_epoch = None
         self.tier_rule = None
         self.predicted = None
         self.replay_variation = None
@@ -836,6 +838,7 @@ class MenuSession:
     def acknowledge(self, decision):
         from .targets import describe, infer_button
 
+        self.neutral_waits = 0
         if self.phase == "results" and decision.choice == "tap" and self.result_tap:
             self.neutral_return = self.result_tap == "neutral"
             self.win_confirmed = self.result_tap == "win"

@@ -398,6 +398,9 @@ class Runner(Panel):
                 ),
                 tone="warn",
             )
+        if data.get("outcome_unknown") and self.current is not None:
+            self.current["outcome_unknown"] = True
+            self.neutral_returned = data.get("returned") == "menu"
         if data.get("navigation") and data.get("sent") and getattr(self, "screen_log", None):
             self.update()
         if "stamina" in data:
@@ -445,6 +448,7 @@ class Runner(Panel):
         creating = bool(t.pool) or self.action == "link" and (t.cloud_setup or t.vmos_setup) in ("new", "locate")
         self.leg_count = count
         self.loss_returned = False
+        self.neutral_returned = False
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -601,7 +605,7 @@ class Runner(Panel):
                 note += warning
                 return "success", note
             self.profile = snapshot.merge(self.profile)
-            if self.current is not None and self.current.get("outcome_unknown"):
+            if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():

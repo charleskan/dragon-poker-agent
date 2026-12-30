@@ -362,7 +362,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
-        from portal.settlement import confirm_return_menu
+        from portal.settlement import confirm_return_menu, same_next_page
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -565,6 +565,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 elif window.items:
                     observe_clear(at, frame.image)
             menu_blocked = board is not None or marker >= .58
+            if navigating and runs.returning:
+                session = learning.menu_session
+                if session.neutral_epoch == -1 and at - window.fence <= window.gap:
+                    session.neutral_epoch = window.epoch
+                if not window.items or menu_blocked or session.neutral_epoch != window.epoch:
+                    session.neutral_epoch = None
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
             if (navigating and (runs.returning or win_return) and menu_step and menu_step.task.done()
                     and menu_step.task.result().choice == ('finish' if runs.returning else 'victory')
@@ -849,8 +855,24 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
-                if session.neutral_return and proposal.choice not in ('finish', 'wait'):
-                    raise NavigationIncomplete("勝負未定，返回期間不再操作。")
+                if session.neutral_return:
+                    if proposal.choice == 'tap':
+                        if (not runs.returning or session.neutral_epoch != window.epoch or menu_step.check_menu
+                                or session.review_source != "local" or proposal is not session.learned
+                                or not session.frames or not session.pending or proposal.points != session.pending.points):
+                            raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
+                        check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
+                        if check.startswith("wait"):
+                            continue
+                        session.neutral_epoch = None
+                        if check != "confirmed" or not same_next_page(session, frame.image):
+                            raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
+                    elif proposal.choice == 'wait':
+                        session.neutral_waits += 1
+                        if session.neutral_waits >= 3 or session.neutral_waits >= 2 and session.duplicates:
+                            raise NavigationIncomplete("勝負未定，結算沒有進展。")
+                    elif proposal.choice != 'finish':
+                        raise NavigationIncomplete("勝負未定，返回期間不再操作。")
                 if win_return and menu_step.check_menu and proposal.choice == 'tap':
                     raise NavigationIncomplete("結算返回期間出現戰鬥標記，沒有操作。")
                 returned = (runs.returning and proposal.choice == 'finish' or in_round and proposal.choice == 'victory')
@@ -890,16 +912,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         runs.returning = False
                         learning.loss_return = False
                         runs.finished += 1
+                        if session.neutral_return and session.pending.source == "loss_return":
+                            learning.memory.count("neutral_next_returned")
                         outcome = dict(outcome_unknown=True) if session.neutral_return else dict(loss_returned=True)
                         event(device=phone.name, returned='menu', results=runs.finished, **outcome)
                         break
-                    if decision.choice == 'tap':
+                    if decision.choice == 'tap' and not session.neutral_return:
                         if (decision.target not in ('次へ', 'つぎへ', '戻る', 'ホームへ', 'メニューへ', 'NEXT')
                                 or not decision.target_box or not session.frames
                                 or at - session.frames[-1].at > MENU_MAX_AGE
                                 or not menu_step.matches(session.frames[-1], frame.image)):
                             raise NavigationIncomplete("未能核對戰敗結算的返回按鈕，沒有操作。")
-                    elif decision.choice != 'wait':
+                    elif decision.choice not in ('wait', 'tap'):
                         raise NavigationIncomplete("戰敗後僅可返回選單，沒有操作。")
                 if decision.choice == 'defeat':
                     verify_menu_input()
@@ -961,18 +985,24 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                               before_input=verify_menu_input)
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
+                        if session.phase == "loss_return":
+                            learning.memory.count("neutral_next_sent")
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
                         pending = watching = None
-                    if (decision.choice == "tap" and not in_round and getattr(screen_log, "trace_selection", False) is True
+                    if (decision.choice == "tap" and not in_round and not runs.returning
+                            and getattr(screen_log, "trace_selection", False) is True
                             and callable(getattr(session, "note_selection", None))):
                         session.note_selection(decision, frame, action, seq)
                     rejected_menu = None
                     observer = ScreenObserver(previous=observer.reviewed if not in_round else None)
                     navigation_actions += 1
-                    event(device=phone.name, navigation=decision.choice, sent=True)
+                    unknown = dict(outcome_unknown=True) if session.neutral_return else {}
+                    event(device=phone.name, navigation=decision.choice, sent=True, **unknown)
                 menu_step = None
                 window.reset(time.monotonic())
+                if session.neutral_return and session.phase == "results" and identity and identity.owns(frame.image):
+                    session.neutral_epoch = -1
                 gate.previous = gate.last_y = None
                 continue
             if assist:

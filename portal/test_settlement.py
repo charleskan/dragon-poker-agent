@@ -173,3 +173,22 @@ class SettlementReplay(TestCase):
         self.assertTrue(session.neutral_return)
         self.assertFalse(session.win_confirmed)
         self.assertFalse(route.memory.changes)
+        from .settlement import same_next_page
+        from .vmos_panels import BOXES, crop, feature
+        before = session.before.image
+        refs = [feature(crop(before, box)) for box in BOXES["results"]]
+        followup = before.copy()
+        followup[120:720] = 0
+        with patch("portal.vmos_panels.patterns", return_value={"results": refs}):
+            self.assertTrue(same_next_page(session, followup))
+            self.assertFalse(same_next_page(session, before))
+            for top, bottom in ((120, 220), (500, 600)):
+                mixed = followup.copy()
+                mixed[top:bottom] = before[top:bottom]
+                self.assertFalse(same_next_page(session, mixed))
+            other = followup.copy()
+            other[730:980] = 0
+            self.assertFalse(same_next_page(session, other))
+            duplicate = followup.copy()
+            duplicate[300:360, 205:335] = before[1092:1152, 205:335]
+            self.assertFalse(same_next_page(session, duplicate))

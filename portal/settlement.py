@@ -88,6 +88,23 @@ def neutral_tap_matches(before, current, decision):
         locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), button) == decision.points for image in (before, current)))
 
 
+def same_next_page(session, image):
+    from .menu_session import RESULTS_GOAL, _same_tap
+    from .vmos_observer import same_menu
+    from .vmos_panels import BOXES, crop, feature, patterns, same
+
+    step = session.pending
+    if (image.shape != (1200, 540, 3) or not session.neutral_return or not step or step.source != RESULTS_GOAL or not session.before
+            or not step.edge or step.edge.get("target") != "次へ" or step.replay is not None):
+        return False
+    boxes, refs = BOXES["results"], patterns()["results"]
+    before = session.before.image
+    if not same_menu(before[800:1176], image[800:1176]) or same_menu(before, image):
+        return False
+    matched = [same(feature(crop(image, box)), ref) for box, ref in zip(boxes, refs)]
+    return matched == [False, True, False] and _same_tap(step, image)
+
+
 def model_tap_matches(before, current, decision, confirmed):
     gray = cv.cvtColor(current, cv.COLOR_BGR2GRAY)
     button = describe(decision, before)

@@ -322,7 +322,9 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
+    async def neutral_play(self, followup, *answers):
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
         def read(_):
@@ -333,16 +335,43 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         reader.played.return_value = False
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
-        answers = [tool("tap", 500, 300), tap, tool("finish")]
+        actions = [tool("tap", 500, 300), tap, *answers]
         with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"),
               patch("portal.settlement.neutral_tap_matches", return_value=True),
-              patch("drapo.vision_agent.recover", side_effect=answers)):
-            self.assertEqual(await self.run_stream(runs=2, reader=reader, limit=8, act=self.advance), 1)
+              patch("portal.vmos_route.same_next_page", return_value=followup),
+              patch("portal.settlement.same_next_page", return_value=followup),
+              patch("drapo.vision_agent.recover", side_effect=actions)):
+            return await self.run_stream(runs=2, reader=reader, limit=8, act=self.advance)
+
+    async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
+        self.assertEqual(await self.neutral_play(False, tool("finish")), 1)
         self.assertEqual(self.phone.act.call_count, 3)
-        self.assertEqual([e["results"] for e in self.events if e.get("outcome_unknown")], [1])
+        self.assertEqual([e["results"] for e in self.events if e.get("outcome_unknown") and e.get("returned")], [1])
         self.assertFalse(any({"victory", "defeat", "loss_returned"} & e.keys() for e in self.events))
         self.memory.learn.assert_called_once()
         self.assertEqual(self.memory.learn.call_args.args[3], "battle")
+
+    async def test_neutral_reuses_one_local_next_and_verifies_return_without_a_win(self):
+        self.assertEqual(await self.neutral_play(True, tool("finish")), 1)
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertEqual(self.phone.act.call_args_list[-2].args, self.phone.act.call_args_list[-1].args)
+        self.memory.count.assert_any_call("neutral_next_sent")
+        self.memory.count.assert_any_call("neutral_next_returned")
+        self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+        self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
+        self.memory.learn.assert_called_once()
+
+    async def test_neutral_stops_on_repeated_wait_without_resending(self):
+        with self.assertRaisesRegex(NavigationIncomplete, "沒有進展"):
+            await self.neutral_play(True, tool("wait"), tool("wait"), tool("wait"))
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertEqual(self.events[-1]["completed"], 0)
+        self.assertTrue(any(e.get("outcome_unknown") for e in self.events))
+
+    async def test_neutral_never_sends_a_model_followup(self):
+        with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
+            await self.neutral_play(False, tool("tap", 500, 935))
+        self.assertEqual(self.phone.act.call_count, 3)
 
     async def test_two_rounds_with_clear_banner_without_card_confirmation(self):
         self.enterContext(patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"))

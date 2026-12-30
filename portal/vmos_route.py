@@ -8,7 +8,8 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import RETURN_GOAL, RETURN_MENU, result_tap_matches, return_menu_match, terminal_tap, verified_return
+from .settlement import (RETURN_GOAL, RETURN_MENU, result_tap_matches, return_menu_match, same_next_page,
+                         terminal_tap, verified_return)
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip
@@ -133,10 +134,19 @@ class V08Route(CloudRoute):
         returning = phase == "loss_return" or phase == "results" and self.battle_seen and session.win_confirmed
         if returning and session.pending and self.screen_log is not None:
             self.screen_log.known()
+        reuse_next = (session.neutral_return and session.neutral_epoch is not None and not self.recheck_return
+                      and self.identity and self.identity.owns(frame.image) and same_next_page(session, frame.image))
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
-                            memory=None if phase == "loss_return" else self.memory, screen_log=self.screen_log, deadline=deadline)
+                            memory=None if phase == "loss_return" else self.memory,
+                            screen_log=None if reuse_next else self.screen_log, deadline=deadline)
+        if session.neutral_return and session.neutral_epoch is not None:
+            session.log = self.screen_log
+            if step.choice != "wait" and reuse_next:
+                session.learned = RecoveryDecision("tap", None, None, None, points=session.pending.points, target="次へ")
+                return session.recovery()
+            session.neutral_epoch = None
         if step.choice != "wait":
             if phase == "results":
                 session.hint = ""
