@@ -77,6 +77,9 @@ def _input_timing(row):
     start, ack = row.get("input_start_ms"), row.get("input_ack_ms")
     if type(start) is int and type(ack) is int and 0 <= start <= ack <= 2**31 - 1:
         result.update(input_start_ms=start, input_ack_ms=ack)
+        motion = row.get("hand_motion")
+        if type(motion) is list and len(motion) == 2 and all(type(n) is int and 0 <= n <= 255 for n in motion):
+            result["hand_motion"] = motion.copy()
         if type(y := row.get("marker_y")) is int and 0 <= y < 1200:
             result["marker_y"] = y
             probe = row.get("marker_probe")

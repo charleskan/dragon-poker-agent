@@ -42,6 +42,21 @@ class ConfirmationTrace(SimpleTestCase):
             self.assertTrue(ticks.keys().isdisjoint(row))
         self.assertTrue(timing.keys().isdisjoint(rows[-1]))
 
+    def test_hand_motion_only_comes_from_the_timed_input(self):
+        trace, detail = PlayTrace(0, 0), {}
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=1, input_ack_ms=2, hand_motion=[0, 255])
+        trace.record(detail, sent)
+        sent["hand_motion"][0] = 7
+        trace.record(detail, dict(play="seen_on_field", hand=sent["hand"], slot=2, hand_motion=[1, 2]))
+        row = safe_plays(detail["plays"])[0]
+        self.assertEqual(row["hand_motion"], [0, 255])
+        for bad in ([1], [1, 2, 3], [True, 2], [0, 1.0], [0, 256], [-1, 0], (1, 2)):
+            self.assertNotIn("hand_motion", safe_plays([dict(row, hand_motion=bad)])[0])
+        for change in (dict(input_ack_ms=0), dict(input_start_ms=None),
+                       dict(enabled=[], strategy="recovery_agent", reason="recovery_agent")):
+            self.assertNotIn("hand_motion", safe_plays([row | change])[0])
+
     def test_probe_requires_two_complete_frames_and_an_off_band_marker(self):
         trace, detail = PlayTrace(0, 0), {}
         frame = dict(ticks=None, cpu_only=False, skills=["none", "attack", "heal", "fusion"])
@@ -524,7 +539,7 @@ class TestRunTransport(TransactionTestCase):
 
         play = dict(round=1, seq=1, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
                     slot=2, rank="2", strategy="policy", reason="rank", outcome="seen_on_field",
-                    input_start_ms=10, input_ack_ms=120, after_ack_ms=500)
+                    input_start_ms=10, input_ack_ms=120, after_ack_ms=500, hand_motion=[255, 0])
         tap = dict(round=1, seq=2, count=1, frame=8, x=350, y=480, source="model", target="$difficulty")
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                  detail=dict(id="grass", count=1, plays=[play]))

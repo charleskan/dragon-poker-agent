@@ -405,7 +405,7 @@ def _failure_phase(runs, reason, cue, victory):
 
 
 async def process(phone, latest, initial, args, stop, *, reopen=None):
-    from .vision import CONFIRMATION_STAGES, Reader
+    from .vision import CONFIRMATION_STAGES, Reader, hand_motion
     from .skills import SkillReader
     from .runtime import event as default_event, analyze, Gate, Runs
     from .route import Route
@@ -536,8 +536,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if (getattr(args, "pool_guard", False) is not True or hasattr(args, "live_source") or live_guarded(phone)
                 or phone.screen_log is not screen_log or screen_log.round != "1" or runs.started != 1 or runs.limit != 1
                 or not runs.in_battle or type(phone.sequence) is not int or phone.sequence != seq
-                or not first.seq == frame.seq == seq - 1 or connection != restarts or not (n < number and at < last_frame)
-                or first is frame or first.image is frame.image or board.enabled != (1, 2, 3, 4)
+                or connection != restarts or not (n < number and at < last_frame) or board.enabled != (1, 2, 3, 4)):
+            return
+        with suppress(Exception):
+            if (evidence.seq == frame.seq == seq - 1 and penultimate_at == evidence_at < last_frame
+                    and confirm_same(prior_board, None, board, None) and len(board.hand) == 4
+                    and all(type(v) is int and 1 <= v <= 13 for v in board.hand)):
+                motion = hand_motion(evidence.image, prior_board, frame.image, board, pending.slot)
+                if motion is not None:
+                    info["hand_motion"] = motion
+        if (not first.seq == frame.seq == seq - 1 or first is frame or first.image is frame.image
                 or not confirm_same(prior, None, board, None)):
             return
         pending.hand_seq = seq
@@ -1438,7 +1446,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         break
                     new,other,_,new_page=read(video,new_at,number)
                     observed+=1
-                evidence,prior_board=frame,board
+                evidence,prior_board,evidence_at=frame,board,at
                 reacquire_until=min(deadline,at+budget,checked+.5)
                 while (router and confirm_same(board,page,other,new_page)
                        and not window.stable(time.monotonic())):
@@ -1449,7 +1457,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         number,video,new_at=await latest.get(number,timeout=min(.45,remaining))
                     except (asyncio.TimeoutError,VideoLost):
                         break
-                    evidence,prior_board=new,other
+                    evidence,prior_board,evidence_at=new,other,new_at
                     new,other,_,new_page=read(video,new_at,number)
                     observed+=1
                 if (not confirm_same(board,page,other,new_page)
@@ -1505,6 +1513,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 event(device=phone.name,discarded='skill_frame_changed')
                                 continue
                             situation=skills.stable(new.image,other,latest_frame.image,latest_board)
+                            evidence,prior_board,evidence_at=new,other,new_at
                             new,other,new_at=latest_frame,latest_board,fresh_at
                 frame,board,page=new,other,new_page
                 last_frame=new_at
@@ -1602,6 +1611,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     first_board = None
                 if learning and page:
                     learning.acknowledge(page)
+                penultimate_at = window.items[-2].at if probe_cue and len(window.items) >= 2 else None
                 window.reset(time.monotonic())
             count+=1
             last_progress=time.monotonic()

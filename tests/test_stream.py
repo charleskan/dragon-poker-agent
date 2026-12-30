@@ -476,14 +476,16 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
 
     async def test_marker_probe_requires_two_independent_frames_and_an_ack(self):
         from drapo.tactics import Situation
+        from drapo.vision import hand_motion
         from portal.menu_session import MenuSession
 
         cue = Board(BOARD.field, BOARD.hand, 1013, .97)
         commit = Board(cue.field, cue.hand, 1014, .97)
         first = np.zeros((1200, 540, 3), np.uint8)
-        last = first.copy()
+        last = np.full_like(first, 22)
+        extra_frame = np.full_like(first, 88)
         labels = ("unknown", "attack", "fusion", "unknown")
-        for case in ("ok", "duplicate", "shift", "untraced", "missing", "error", "unconfirmed"):
+        for case in ("ok", "duplicate", "shift", "untraced", "missing", "error", "motion_error", "reset", "unconfirmed"):
             calls = []
 
             def setup(args, phone, reopen, skills):
@@ -500,6 +502,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 def act(action, frame):
                     if case != "unconfirmed":
                         phone.sequence += 1
+                    if case == "reset":
+                        args.router.window.reset()
                     return {"seq": phone.sequence}
 
                 def probe(image, board):
@@ -512,22 +516,30 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
 
                 phone.act.side_effect = act
                 skills.marker_probe.side_effect = probe
-                return iter((BLACK, first, first if case == "duplicate" else last, last))
+                return iter((BLACK, first, first if case == "duplicate" else last, extra_frame))
 
-            with self.subTest(case=case), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+            with (self.subTest(case=case), patch.dict("sys.modules", {"portal.settlement": Mock()}),
+                  patch("drapo.vision.hand_motion", wraps=hand_motion) as motion):
+                if case == "motion_error":
+                    motion.side_effect = ValueError
                 extra = (Board(cue.field, cue.hand, 1022, .97),) if case == "shift" else ()
                 play = self.play_sequence(cue, cue, commit, *extra, ticks=(None, None, 4, None), setup=setup)
                 if case == "unconfirmed":
                     with self.assertRaisesRegex(RuntimeError, "sequence"):
                         await play
                     self.assertFalse(calls)
+                    motion.assert_not_called()
                     continue
                 rows, _ = await play
                 row, = rows
                 skipped = case in ("duplicate", "shift", "untraced")
                 self.assertEqual(calls, [] if skipped else [(82, True, 1013), (82, False, 1014)])
+                if case in ("duplicate", "untraced", "motion_error", "reset"):
+                    self.assertNotIn("hand_motion", row)
+                else:
+                    self.assertEqual(row["hand_motion"], [66, 66] if case == "shift" else [22, 22])
                 self.assertEqual(row["skills"], ["unknown"] * 4)
-                if case == "ok":
+                if case in ("ok", "motion_error", "reset"):
                     self.assertEqual(row["marker_probe"], [dict(ticks=6, cpu_only=True, skills=list(labels)),
                                                            dict(ticks=None, cpu_only=False, skills=list(labels))])
                 else:

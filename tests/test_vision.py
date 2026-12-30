@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from drapo.vision import Board, HAND_X, Reader
+from drapo.vision import Board, HAND_X, Reader, hand_motion
 
 
 class PlayedTests(TestCase):
@@ -21,6 +21,19 @@ class PlayedTests(TestCase):
         if isinstance(value, Exception):
             raise value
         return value if isinstance(value, tuple) else (value, .79, .041)
+
+    def test_hand_motion_aligns_each_card_body_and_excludes_selected_from_median(self):
+        prior = self.board
+        current = Board(prior.field, prior.hand, prior.y + 8, .96)
+        last = self.frame.copy()
+        for x, color in zip(HAND_X, (20, (255, 0, 0), 70, 50)):
+            self.frame[prior.y+50:prior.y+155, x-90:x+15] = color
+            last[current.y+50:current.y+155, x-90:x+15] = color
+        self.assertEqual(hand_motion(self.frame, prior, last, current, 2), [0, 0])
+        last.fill(0)
+        self.assertEqual(hand_motion(self.frame, prior, last, current, 2), [85, 50])
+        self.assertIsNone(hand_motion(self.frame, prior, last[:-1], current, 2))
+        self.assertIsNone(hand_motion(self.frame, prior, self.frame, current, 2))
 
     def check(self, confirmed, stage, calls, slot, others, field):
         for sampled in (False, True):

@@ -16,6 +16,24 @@ def normalize(image):
     return cv.resize(image, (640, round(h * 640 / w)), interpolation=cv.INTER_AREA)
 
 
+def _card_body(screen, y, x):
+    return screen[y+50:y+155, x-90:x+15]
+
+
+def hand_motion(first, previous, last, current, slot):
+    if (first is last or first.shape != last.shape or first.ndim != 3 or first.shape[2] != 3
+            or first.dtype != np.uint8 or last.dtype != np.uint8
+            or type(slot) is not int or slot not in (1, 2, 3, 4)):
+        return
+    a, b = normalize(first), normalize(last)
+    if any(type(y) is not int or y < 207 or y + 207 > len(a) for y in (previous.y, current.y)):
+        return
+    values = [round(float(cv.absdiff(_card_body(a, previous.y, x), _card_body(b, current.y, x)).mean()))
+              for x in HAND_X]
+    selected = values.pop(slot - 1)
+    return [selected, sorted(values)[1]]
+
+
 def cue(image):
     return cv.inRange(image, (0, 105, 200), (118, 255, 255))
 
@@ -129,7 +147,7 @@ class Reader:
         if y<207 or y+207>len(screen):
             return False
         x=HAND_X[slot-1]
-        area=screen[y+50:y+155,x-90:x+15]
+        area=_card_body(screen,y,x)
         confirmed = None
         if (area.max(axis=2)>110).mean()>.07:
             self.detail["confirmation_stage"] = 1
