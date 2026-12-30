@@ -365,7 +365,16 @@ def panel_button(image, panel, box, checks):
     left, width = map(int, main[0])
     right = left+width
     gray = cv.cvtColor(strip, cv.COLOR_BGR2GRAY)
-    edges = cv.morphologyEx(cv.Canny(gray, 45, 110), cv.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    edges = cv.Canny(gray, 45, 110)
+    contours, tree = cv.findContours(edges, cv.RETR_TREE, cv.CHAIN_APPROX_SIMPLE)
+    detached = False
+    for i, contour in enumerate(contours):
+        u, v, rw, rh = cv.boundingRect(contour)
+        if (tree[0, i, 3] == -1 and (u+rw <= left or u >= right)
+                and v < lane.stop and v+rh > lane.start and cv.contourArea(contour) > .5*rw*rh):
+            detached = True
+            break
+    edges = cv.morphologyEx(edges, cv.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     contours, tree = cv.findContours(edges, cv.RETR_TREE, cv.CHAIN_APPROX_SIMPLE)
     rims = []
     for i, contour in enumerate(contours):
@@ -384,25 +393,29 @@ def panel_button(image, panel, box, checks):
     bright = cv.inRange(strip, (125,)*3, (255,)*3)
     u, v, rw, rh = left, lane.start, width, h
     outside = bool(bright[lane, :left].any() or bright[lane, right:].any())
-    detached = False
     if checks["rim"]:
         rim = rims[0]
         u, v, rw, rh = cv.boundingRect(rim)
         filled = cv.drawContours(np.zeros_like(bright), rims, 0, 255, cv.FILLED)
         outside = bool(np.any(bright[lane] & ~filled[lane]))
-        detached = any(cv.pointPolygonTest(rim, (int(a), int(b)+lane.start), True) >= h/4
-                       for b, a in np.argwhere(bright[lane]) if a < left or a >= right)
+        detached = detached or any(cv.pointPolygonTest(rim, (int(a), int(b)+lane.start), True) >= h/4
+                                   for b, a in np.argwhere(bright[lane]) if a < left or a >= right)
     checks["red"] = not (red[:, :u].any() or red[:, u+rw:].any())
     bounds = start+u, origin+v, start+u+rw, origin+v+rh
     _, labels, stats, _ = cv.connectedComponentsWithStats(bright)
     core = set(np.unique(labels[y-origin-h//3:y-origin+h//3, x-start-30:x-start+30]))
     glyphs = []
+    side_height = 0
     for i, (u, v, rw, rh, _) in enumerate(stats[1:], 1):
         if left < u and u+rw < right and lane.start < v and v+rh < lane.stop:
             glyphs.append((start+u, origin+v, start+u+rw, origin+v+rh))
         elif i in core:
             detached = True
+        elif (u+rw <= left or u >= right) and lane.start < v and v+rh < lane.stop:
+            side_height = max(side_height, rh)
     glyphs.sort()
+    if len(glyphs) == 2 and side_height >= min(b-t for _, t, _, b in glyphs):
+        detached = True
     checks["wing_outside"] = outside
     checks["wing_detached"] = detached
     checks["wing_far"] = outside or detached

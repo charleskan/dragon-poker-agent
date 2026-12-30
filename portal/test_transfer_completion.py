@@ -398,7 +398,7 @@ class TransferCompletion(TestCase):
                                            (74, 537, 16, 40, 0, "panel_missing"),
                                            (100, 603, 73, 35, (0, 0, 180), "button_count"),
                                            (235, 614, 10, 17, 255, "button_conflict")):
-            with self.subTest(reason=reason):
+            with self.subTest(x=x, y=y, w=w, h=h, reason=reason):
                 changed = image.copy()
                 changed[y:y+h, x:x+w] = color
                 line.reset_mock()
@@ -422,11 +422,26 @@ class TransferCompletion(TestCase):
         self.assertTrue(first["button_ok"] and second["button_ok"])
         self.assertFalse(second["pair"])
 
+    def test_closed_frame_distinguishes_a_side_glyph_from_a_small_highlight(self):
+        image, _, _ = self.panel()
+        cv.rectangle(image, (208, 599), (324, 641), (255, 255, 255), 2)
+        marked = image.copy()
+        marked[614:631, 212:214] = 255
+        check, = self.refused(marked, "panel_wing")
+        self.assertTrue(check["rim"] and check["glyph_pair"] and check["wing_detached"])
+        self.assertFalse(check["wing_outside"])
+        image[622, 212] = 255
+        transfer = self.resume()
+        frame = Mock(image=image)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once_with(frame, (267, 620))
+
     def test_frame_cannot_extend_into_the_wing_or_the_letter_core(self):
         image, _, line = self.panel()
         cv.rectangle(image, (211, 601), (321, 639), (255, 255, 255), 3)
         for x, y, w, h in ((170, 617, 43, 4), (257, 601, 3, 16)):
-            with self.subTest(x=x):
+            with self.subTest(x=x, y=y, w=w, h=h):
                 changed = image.copy()
                 changed[y:y+h, x:x+w] = 255
                 line.side_effect = ["OK", "0K"]
