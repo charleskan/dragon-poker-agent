@@ -522,6 +522,7 @@ class Runner(Panel):
             logdir.mkdir(mode=0o700, exist_ok=True)
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
                 verdict = None
+                reviewed = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
@@ -530,6 +531,10 @@ class Runner(Panel):
                         if flush:
                             with suppress(Exception):
                                 verdict = flush()
+                                if (type(verdict) is str and verdict in ("clear", "defeat")
+                                        and self.screen_log.trace_selection is True):
+                                    reviewed = self.screen_log.usage.setdefault("1", {})
+                                    reviewed["neutral_reject_runner"] = 1
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -620,6 +625,8 @@ class Runner(Panel):
                         self.reason = "戰敗後已回到選單，沒有再進場"
                     elif verdict == "clear" and self.screen_log.trace_selection is True:
                         self.screen_log.usage.setdefault("1", {})["neutral_clear_shadow"] = 1
+                    if reviewed is not None:
+                        reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():

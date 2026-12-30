@@ -240,6 +240,7 @@ class TestRunTransport(TransactionTestCase):
         jobs[0].detail["usage"] = {"1": dict(clear_samples=7, clear_hits=2, clear_segments_hit=1, clear_gaps=1,
                                              clear_gap_samples=3, clear_gap_hits=1,
                                              clear_before_gap=1, clear_before_play=0, clear_errors=0,
+                                             nav_next_changed=1, nav_next_identity=2, nav_next_hud=3,
                                              transition_deferred=1, transition_settled=1, transition_expired=0)}
         jobs[0].save()
         totals = self.call("get_job_log", **args)["usage_total"]
@@ -426,6 +427,32 @@ class TestRunTransport(TransactionTestCase):
             job.detail = dict(detail, **change)
             job.save()
             self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+
+    def test_one_neutral_rejection_is_scoped_to_an_inspected_unknown_single(self):
+        key = "neutral_rejection"
+        row = dict(neutral_caption_defeat=1, neutral_reject_blocked=1)
+        detail = dict(id="grass", count=1, done=1, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail=detail)
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.call("get_job_log", error=True, **args)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        self.assertNotIn(key, self.call("get_job_log", **args))
+        job.active, job.result = False, "success"
+        job.save()
+        self.assertEqual(self.call("get_job_log", **args)[key], "blocked")
+        self.assertNotIn(key, self.call("get_job_log", job_id=str(job.pk)))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        data = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertFalse(data.get("isError"))
+        self.assertNotIn(key, json.loads(data["content"][0]["text"]))
+        for change in (dict(count=2), dict(outcome_unknown=False), dict(usage={"1": dict(row, neutral_reject_gap=1)}),
+                       dict(usage={"1": dict(row, neutral_reject_blocked=True)}),
+                       dict(usage={"1": dict(neutral_caption_clear=1, neutral_reject_private=1)}),
+                       dict(usage={"1": dict(neutral_caption_clear=1, neutral_clear_shadow=1, neutral_reject_runner=1)})):
+            job.detail = dict(detail, **change)
+            job.save()
+            self.assertNotIn(key, self.call("get_job_log", **args))
 
     def test_caption_is_isolated_from_normal_history_and_replay(self):
         usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1, "neutral_review_gap": 0}}

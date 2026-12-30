@@ -362,7 +362,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     if navigating:
         from .stream_menu import ScreenObserver, MenuStep
         from .window import menu_pixels
-        from portal.jev_menu import menu_image
         from portal.vmos_hud import battle_hud
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
@@ -430,6 +429,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if step is not None:
                 key += "_done" if step.task.done() else "_pending"
             counts[key] = counts.get(key, 0) + 1
+
+    def reject_next(reason):
+        nav_count("nav_next_" + reason)
+        raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
 
     def discard_menu(reason):
         nonlocal menu_step, discarded_request, discarded_result, discarded_hand
@@ -584,14 +587,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if menu_step and menu_step.next_until is not None:
                     until, menu_step.next_until = menu_step.next_until, None
                     if (window.items and not menu_blocked and session.neutral_epoch == menu_step.next_epoch
-                            and window.epoch == menu_step.next_epoch + 1 and at <= until
-                            and first_next and first_next[0] == seq == menu_step.seq and session.frames
-                            and not battle_hud(battle_indicators(session.frames[-1].image))):
+                            and window.epoch == menu_step.next_epoch + 1 and at <= until):
+                        if not first_next or first_next[0] != seq or seq != menu_step.seq or not session.frames:
+                            reject_next("guard")
+                        if battle_hud(battle_indicators(session.frames[-1].image)):
+                            reject_next("hud")
                         session.neutral_epoch = window.epoch
-                if (menu_step and session.neutral_epoch == window.epoch != menu_step.next_epoch
-                        and (not identity.owns(frame.image) or battle_hud(battle_indicators(frame.image))
-                             or not same_menu(session.frames[-1].image, menu_image(frame.image)))):
-                    session.neutral_epoch = None
+                if menu_step and session.neutral_epoch == window.epoch != menu_step.next_epoch:
+                    if not identity.owns(frame.image):
+                        reject_next("identity")
+                    if battle_hud(battle_indicators(frame.image)):
+                        reject_next("hud")
                 if not window.items or menu_blocked or session.neutral_epoch != window.epoch:
                     session.neutral_epoch = None
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
@@ -911,16 +917,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 or session.review_source != "local" or proposal is not session.learned
                                 or not session.frames or not session.pending or not first_next or first_next[0] != seq):
                             if session.review_source == "local":
-                                nav_count("nav_next_gap" if menu_step.next_epoch != window.epoch else "nav_next_guard")
+                                reject_next("gap" if session.neutral_epoch != window.epoch != menu_step.next_epoch else "guard")
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
                         check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
                         if check.startswith("wait"):
                             continue
                         session.neutral_epoch = None
-                        point = next_page_point(session, frame.image, learning.memory) if check == "confirmed" else None
+                        if check != "confirmed":
+                            reject_next("changed" if check == "reject_changed" else "menu")
+                        point = next_page_point(session, frame.image, learning.memory)
                         if not point or point != proposal.points:
-                            nav_count("nav_next_menu" if check != "confirmed" else "nav_next_point")
-                            raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
+                            reject_next("point")
                         proposal = replace(proposal, points=point)
                     elif proposal.choice == 'wait':
                         session.neutral_waits += 1

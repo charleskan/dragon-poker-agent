@@ -84,13 +84,13 @@ class SharedV08Controller(SimpleTestCase):
     def test_only_original_single_neutral_return_can_confirm_defeat(self):
         self.tenant.device, self.tenant.label = "phone-a", "offline"
         for case in ("confirmed", "mock", "error", "not_returned", "offset", "batch", "won", "stopped", "no_play",
-                     "shadow", "ordinary_clear", "unreturned_clear"):
+                     "shadow", "ordinary_clear", "unreturned_clear", "traced_defeat"):
             with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
                   patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
                   patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
                   patch("portal.screen_log.ScreenLog.flush_selections", return_value="defeat") as flush):
                 runner = Runner(self.tenant, "run")
-                runner.trace_selection = case in ("shadow", "unreturned_clear")
+                runner.trace_selection = case in ("traced_defeat", "shadow", "unreturned_clear")
                 runner.job_id, runner.execution = uuid4(), "worker"
                 runner.update, runner.set_device = Mock(), Mock()
                 runner.round_offset = int(case == "offset")
@@ -115,9 +115,12 @@ class SharedV08Controller(SimpleTestCase):
                 result, message = runner.live("grass", count, "off", uuid4().hex)
                 self.assertIs(runner.screen_log.review_outcome, case not in ("batch", "offset"))
                 self.assertEqual(runner.screen_log.snapshot().get("1", {}).get("neutral_clear_shadow"), 1 if case == "shadow" else None)
-                self.assertIs(runner.loss_returned, case == "confirmed")
+                self.assertEqual(runner.screen_log.snapshot().get("1", {}).get("neutral_reject_runner"),
+                                 1 if case == "unreturned_clear" else None)
+                confirmed = case in ("confirmed", "traced_defeat")
+                self.assertIs(runner.loss_returned, confirmed)
                 self.assertEqual(runner.current["victories"], int(case == "won"))
-                if case == "confirmed":
+                if confirmed:
                     self.assertEqual(result, "success")
                     self.assertIn("戰敗", message)
                     self.assertNotIn("outcome_unknown", runner.current)

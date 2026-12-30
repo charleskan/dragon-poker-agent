@@ -18,11 +18,13 @@ MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 MAX_REUSE = 128
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
+NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "direction", "error", "runner")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
               "transition_deferred", "transition_settled", "transition_expired", "nav_strokes_deferred",
               "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",
+              "nav_next_identity", "nav_next_hud", "nav_next_changed",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
               "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_motion_confirmed", "nav_menu_wait_identity", "nav_menu_wait_header",
@@ -398,9 +400,12 @@ class ScreenLog:
                 elif a in ("DUNGEONCLEAR", "QUESTCLEAR") and b in ("DUNGEONCLEAR", "QUESTCLEAR"):
                     status = "clear"
                     matched = a == b and self.trace_selection is True
+        trace = self.trace_selection is True and status in ("clear", "defeat")
         if self.trace_selection is True:
             row = self.usage.setdefault("1", {})
             row.update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
+            if trace:
+                row["neutral_reject_error"] = 1
             if play_gap is not None:
                 row["neutral_play_gap"] = int(play_gap)
             if caption is not None:
@@ -408,11 +413,22 @@ class ScreenLog:
                     self._store_caption(caption)
                 else:
                     row["neutral_caption_sensitive"] = 1
-        if (matched and self.review_outcome is True and self.failed is False and self._caption_open
-                and (play_gap is False or (play_gap is True and status == "clear" and self.trace_selection is True))
-                and self._clear_gap is False and caption is not None and caption[4] is False
-                and safety in ("safe", "hud_unreadable")
-                and unopposed_caption(caption[1], caption[2], status) is True):
+        if not matched:
+            reason = "conflict" if status == "defeat" else "words"
+        elif self.review_outcome is not True or self.failed is not False or not self._caption_open:
+            reason = "observation"
+        elif (not (play_gap is False or (play_gap is True and status == "clear" and self.trace_selection is True))
+              or self._clear_gap is not False or caption is None or caption[4] is not False):
+            reason = "gap"
+        elif safety not in ("safe", "hud_unreadable"):
+            reason = "blocked"
+        else:
+            reason = None if unopposed_caption(caption[1], caption[2], status) is True else "direction"
+        if trace:
+            row.pop("neutral_reject_error")
+            if reason:
+                row["neutral_reject_" + reason] = 1
+        if reason is None:
             return status
 
     def _flush_selections(self):

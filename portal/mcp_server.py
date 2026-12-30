@@ -30,7 +30,7 @@ from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_REJECTIONS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -870,6 +870,11 @@ def tools(*, test=False):
                             and result.get("outcome_unknown") and result.get("victories") == 0
                             and _counts(usage["1"], ("neutral_clear_shadow",)).get("neutral_clear_shadow") == 1):
                         result["neutral_clear_shadow"] = True
+                    elif (result["neutral_caption"] in ("clear", "defeat") and result.get("count") == 1
+                          and result.get("outcome_unknown") and result.get("victories") == 0):
+                        reasons = _counts(usage["1"], ("neutral_reject_" + name for name in NEUTRAL_REJECTIONS))
+                        if len(reasons) == 1 and next(iter(reasons.values())) == 1:
+                            result["neutral_rejection"] = next(iter(reasons)).removeprefix("neutral_reject_")
                     for name in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                         flag = usage["1"].get(name)
                         if type(flag) is int and flag in (0, 1):

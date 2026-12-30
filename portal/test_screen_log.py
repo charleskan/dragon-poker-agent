@@ -409,15 +409,17 @@ class ScreenLogTests(TestCase):
         from .vmos_panels import caption_bands
 
         flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
-        for case in ("DUNGEONCLEAR", "QUESTCLEAR", "mixed", "conflict", "angled", "after_ack"):
+        rejected = dict(mixed="words", conflict="direction", angled="direction", after_ack="observation", blocked="blocked")
+        for case in ("DUNGEONCLEAR", "QUESTCLEAR", *rejected):
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = log.review_outcome = True
             log.start_round(1)
             word = "QUESTCLEAR" if case == "QUESTCLEAR" else "DUNGEONCLEAR"
             views = (word, "QUESTCLEAR" if case == "mixed" else word)
             other = ("unknown", "defeat" if case == "conflict" else "unknown")
+            safety = "blocked" if case in ("mixed", "blocked") else "hud_unreadable"
             with (self.subTest(case=case), self.assertNumQueries(0),
-                  patch("portal.diagnostic_image.image_safety", return_value="hud_unreadable"),
+                  patch("portal.diagnostic_image.image_safety", return_value=safety),
                   patch("portal.vmos_panels.seen", return_value=True),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1., angled if case == "angled" else flat)]),
                   patch("portal.vmos_panels.caption_views", side_effect=[views, other])):
@@ -427,7 +429,10 @@ class ScreenLogTests(TestCase):
                 if case == "after_ack":
                     log.observe_clear(None)
                 self.assertEqual(log.flush_selections(), "clear" if case == word else None)
-                self.assertEqual(log.snapshot()["1"]["neutral_caption_clear"], 1)
+                usage = log.snapshot()["1"]
+                self.assertEqual(usage["neutral_caption_clear"], 1)
+                self.assertEqual({k: v for k, v in usage.items() if k.startswith("neutral_reject_")},
+                                 {"neutral_reject_" + rejected[case]: 1} if case in rejected else {})
 
     def test_only_shadow_clear_can_cross_a_window_before_the_candidate(self):
         from .vmos_panels import caption_bands
@@ -450,6 +455,8 @@ class ScreenLogTests(TestCase):
                 log.seal_caption(log.caption_at_review(3 if case == "late_review" else 2), True)
                 self.assertEqual(log.flush_selections(), "clear" if case == "window" else None)
                 self.assertEqual(log.snapshot()["1"].get("neutral_play_gap"), None if case == "missing_epoch" else 1)
+                self.assertEqual(log.snapshot()["1"].get("neutral_reject_gap"),
+                                 1 if case in ("defeat", "missing_epoch", "reconnect") else None)
 
     def test_neutral_caption_tracks_the_latest_window_after_a_gap(self):
         old, new = np.zeros((50, 444), np.uint8), np.ones((50, 444), np.uint8)

@@ -502,7 +502,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.log.counts = {}
         with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
             await self.neutral_play(True, menu_result="reject_changed")
-        self.assertEqual(self.log.counts["nav_next_menu"], 1)
+        self.assertEqual(self.log.counts["nav_next_changed"], 1)
         self.assertNotIn("nav_next_point", self.log.counts)
         self.assertEqual(self.phone.act.call_count, 3)
 
@@ -553,6 +553,10 @@ class PlayMenus(OfflineStream, SimpleTestCase):
                 raise VideoLost()
             if failure == "page":
                 self.frame.image[400:460] ^= 255
+            if failure == "animation":
+                self.frame.image[400:405, 200:205] ^= 255
+            if failure == "identity":
+                self.identity.owns.return_value = False
             if failure == "second_gap":
                 self.now += .30
             self.number += 1
@@ -560,6 +564,11 @@ class PlayMenus(OfflineStream, SimpleTestCase):
 
         async def reopen():
             return self
+
+        def indicators(image):
+            hud = injected and ((failure == "source_hud" and image is self.route.menu_session.frames[-1].image)
+                                or (failure == "hud" and image is self.frame.image))
+            return dict(sp_label=int(hud), cpu_seats=0)
 
         def checked(window, *args, **kwargs):
             result = original(window, *args, **kwargs)
@@ -571,7 +580,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         answer = tool("stop" if failure == "reconnect" else "finish")
         original = ScreenObserver.menu_check
         with (patch.object(self, "get", delayed), patch.object(self.route, "request", side_effect=slow_request),
-              patch("drapo.skills.SkillReader.battle_indicators", return_value=dict(sp_label=0, cpu_seats=0)),
+              patch("drapo.skills.SkillReader.battle_indicators", side_effect=indicators),
               patch("portal.vmos_hud.menu_header", return_value=True)):
             return await self.neutral_play((735, 940), answer, runs=1, live=live, reopen=reopen,
                                            menu_result=checked)
@@ -583,8 +592,16 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
         self.assertGreaterEqual(self.rechecked_span, .75)
 
+    async def test_local_review_allows_small_animation_after_new_stable_window(self):
+        self.assertEqual(await self.delayed_followup("animation"), 1)
+        self.assertEqual(self.log.counts["nav_next_rechecked"], 1)
+        self.assertGreaterEqual(self.rechecked_span, .75)
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
+
     async def test_local_gap_cannot_survive_a_second_break_or_changed_target(self):
-        for failure in ("page", "rejected", "second_gap", "point", "reconnect"):
+        reasons = dict(page="changed", identity="identity", hud="hud", source_hud="hud", point="point")
+        for failure in (*reasons, "rejected", "second_gap", "reconnect"):
             with self.subTest(failure=failure):
                 self.frame.image.fill(0)
                 self.select(self.route.quest)
@@ -592,6 +609,8 @@ class PlayMenus(OfflineStream, SimpleTestCase):
                     await self.delayed_followup(failure)
                 self.assertEqual(self.phone.act.call_count, 3)
                 self.assertNotIn("nav_next_rechecked", self.log.counts)
+                if failure in reasons:
+                    self.assertEqual(self.log.counts["nav_next_" + reasons[failure]], 1)
                 if failure == "reconnect":
                     self.assertEqual([e["reconnect"] for e in self.events if "reconnect" in e], [1])
                     self.assertEqual(self.neutral_model.call_count, 3)
