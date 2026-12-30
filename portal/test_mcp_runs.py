@@ -423,6 +423,112 @@ class TestRunTransport(TransactionTestCase):
         frames.create(phase="selection", created=after, decisions=[receipt], screenshot=jpeg)
         self.assertIsNone(compare())
 
+    def tier_inspection(self):
+        import cv2 as cv
+        import numpy as np
+
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete",
+                                 created=timezone.now()-timedelta(days=9), detail=dict(id="retired", count=1))
+        receipt = dict(target="$difficulty", source="replay", count=1, round=1, frame=53, seq=2, x=400, y=540)
+        image = np.full((1200, 540, 3), (12, 80, 144), np.uint8)
+        frame = job.screen_incidents.create(phase="selection", decisions=[receipt],
+                                            screenshot=cv.imencode(".jpg", image)[1].tobytes())
+        job.save()
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        return job, frame, dict(job_id=str(job.pk), incident_id=frame.pk, inspect_tiers=True)
+
+    def test_tier_inspection_uses_only_the_retained_selection_and_its_original_point(self):
+        job, frame, args = self.tier_inspection()
+        receipt, = frame.decisions
+        frame.decisions.append(dict(receipt, target="row_context"))
+        frame.save()
+        tiers = [dict(row=1, stp=0, clears=0, selected=False), dict(row=2, stp=9999, clears=999999, selected=True)]
+        with (patch("portal.tier_rule.inspect_tier_counts", return_value=tiers) as inspect,
+              patch("portal.mcp_server.catalogue_for") as catalogue, patch("portal.replay_frame.replay_frame") as replay):
+            result = self.call("replay_test_frame", **args)
+            self.assertEqual(result, dict(retrospective_only=True, tiers=tiers))
+            inspect.assert_called_once()
+            image, point = inspect.call_args.args
+            self.assertEqual((image.shape, point), ((1200, 540, 3), (400, 540)))
+            self.assertLess(image[0, 0, 0], image[0, 0, 2])
+            for unreadable in ([], [dict(row=1, stp=None, clears=None, selected=None)]):
+                inspect.return_value = unreadable
+                self.assertEqual(self.call("replay_test_frame", **args), dict(retrospective_only=True, tiers=unreadable))
+            catalogue.assert_not_called()
+            replay.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.detail, dict(id="retired", count=1))
+        self.assertEqual(job.screen_incidents.get().decisions, frame.decisions)
+
+    def test_tier_inspection_uses_the_difficulty_receipt_when_row_context_is_separate(self):
+        job, frame, args = self.tier_inspection()
+        tap, = frame.decisions
+        context = job.screen_incidents.create(phase="selection", created=frame.created,
+                                              decisions=[dict(tap, target="row_context", frame=40, seq=1, x=250)],
+                                              screenshot=frame.screenshot)
+        frame.decisions = [dict(tap, source="rule", source_key="a"*32, reference_id=7)]
+        frame.save()
+        with patch("portal.tier_rule.inspect_tier_counts", return_value=[]) as inspect:
+            self.call("replay_test_frame", error=True, **dict(args, incident_id=context.pk))
+            self.assertEqual(self.call("replay_test_frame", **args), dict(retrospective_only=True, tiers=[]))
+            inspect.assert_called_once()
+            self.assertEqual(inspect.call_args.args[1], (400, 540))
+
+    def test_tier_inspection_rejects_conflicting_options_unscoped_jobs_and_expired_or_unreadable_frames(self):
+        import cv2 as cv
+        import numpy as np
+
+        job, frame, args = self.tier_inspection()
+        other = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, detail=job.detail)
+        stray = other.screen_incidents.create(phase="selection", decisions=frame.decisions, screenshot=frame.screenshot)
+        other.save()
+        wrong_size = cv.imencode(".jpg", np.zeros((540, 1200, 3), np.uint8))[1].tobytes()
+        with patch("portal.tier_rule.inspect_tier_counts") as inspect:
+            for change in (dict(inspect_outcome=True), dict(compare_stage_id="scan-" + "a"*24),
+                           dict(reference_incident_id=frame.pk), dict(incident_id=stray.pk),
+                           dict(job_id=str(other.pk), incident_id=stray.pk)):
+                self.call("replay_test_frame", error=True, **(args | change))
+            invalid = self.rpc(name="replay_test_frame", **dict(args, inspect_tiers=1))
+            self.assertTrue(invalid.json()["result"]["isError"])
+            for change in (dict(phase="event_run"), dict(screenshot=None), dict(screenshot=wrong_size),
+                           dict(screenshot=b"\xff\xd8\xffbroken\xff\xd9"), dict(created=timezone.now()-timedelta(days=8)),
+                           dict(created=job.updated + timedelta(seconds=1))):
+                ScreenIncident.objects.filter(pk=frame.pk).update(**change)
+                self.call("replay_test_frame", error=True, **args)
+                frame.save()
+            self.grant.scan_events = True
+            self.grant.save()
+            for change in (dict(action="events"), dict(active=True), dict(detail=dict(count=True)), dict(detail=dict(count=2))):
+                Job.objects.filter(pk=job.pk).update(**change)
+                self.call("replay_test_frame", error=True, **args)
+                job.save()
+            inspect.assert_not_called()
+
+    def test_tier_inspection_requires_one_acknowledged_difficulty_tap_on_the_same_image(self):
+        job, frame, args = self.tier_inspection()
+        tap, = frame.decisions
+        with patch("portal.tier_rule.inspect_tier_counts") as inspect:
+            for records in ([], [dict(tap, target="row_context")], [tap, tap], [tap, dict(tap, frame=54, target="row_context")],
+                            [tap, dict(tap, x=200, target="row_context")], [dict(tap, count=2)], [dict(tap, count=True)],
+                            [dict(tap, seq=0)], [dict(tap, frame=0)], [dict(tap, x=540)], [dict(tap, y=1200)]):
+                ScreenIncident.objects.filter(pk=frame.pk).update(decisions=records)
+                self.call("replay_test_frame", error=True, **args)
+            frame.save()
+            job.screen_incidents.create(phase="selection", created=frame.created, decisions=[tap])
+            self.call("replay_test_frame", error=True, **args)
+            inspect.assert_not_called()
+
+    def test_tier_inspection_refuses_invalid_or_unbounded_measurements(self):
+        _, _, args = self.tier_inspection()
+        row = dict(row=1, stp=10, clears=1, selected=True)
+        with patch("portal.tier_rule.inspect_tier_counts") as inspect:
+            for rows in ([dict(row, raw="PRIVATE")], [dict(row, row=True)], [dict(row, stp=10000)],
+                         [dict(row, clears=-1)], [dict(row, selected=1)], [row, dict(row, row=2)],
+                         [row, dict(row, row=2, selected=None)], [dict(row, row=i+1, selected=None) for i in range(11)]):
+                inspect.return_value = rows
+                self.call("replay_test_frame", error=True, **args)
+
     def test_granted_frame_replay_scopes_navigation_and_defeat_comparison(self):
         import cv2 as cv
         import numpy as np

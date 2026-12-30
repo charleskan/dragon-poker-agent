@@ -16,6 +16,64 @@ from .targets import binding, digest
 from .vmos_observer import same_menu
 
 
+def inspect_tier_counts(image, point):
+    from drapo.linux_ocr import read
+    from drapo.registration import valid_level
+
+    if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
+        return []
+    anchors = [y for y, _ in badge_rows(image)]
+    crop = image[185:1098, 252:540]
+    if anchors:
+        strip = np.zeros_like(crop)
+        for y in anchors:
+            start, end = max(y + 5, 185), min(y + 72, 1098)
+            if start < end:
+                strip[start-185:end-185] = crop[start-185:end-185]
+        crop = strip
+    try:
+        lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
+    except (OSError, ValueError, CalledProcessError, TimeoutExpired, cv.error):
+        return []
+    if not isinstance(lines, list):
+        return []
+    labels, costs, counts = [], [], []
+    numeric = str.maketrans("０１２３４５６７８９ＳＴＰ（）", "0123456789STP()")
+    for line in lines:
+        if (not isinstance(line, dict) or type(line.get("text")) is not str
+                or not all(type(line.get(k)) is int for k in ("x", "y", "w", "h"))):
+            return []
+        x, y, w, h = (line[k] for k in ("x", "y", "w", "h"))
+        if not (0 < x < x+w < 540 and 0 < y < y+h < 1200):
+            continue
+        top = 185 + y * len(crop) / 1200
+        bottom = 185 + (y+h) * len(crop) / 1200
+        text = line["text"].strip().translate(numeric)
+        if match := re.fullmatch(r"STP(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
+            costs.append((top, bottom, int(match[1])))
+        elif match := re.fullmatch(r"クリアー?回数\s*(0|[1-9][0-9]{0,5})\s*回", text):
+            counts.append((top, bottom, int(match[1])))
+        elif not anchors and (valid_level(text) or re.fullmatch(r"[^【】]+【[^【】]+】", text)):
+            labels.append(round(top) + 30)
+    anchors = anchors or sorted(labels)
+    if not 1 <= len(anchors) <= 10 or any(b-a <= 72 or round((b-a)/115) != 1 for a, b in zip(anchors, anchors[1:])):
+        return []
+    if any(top < anchors[0]-35 for top, _, _ in costs + counts):
+        return []
+
+    def value(items, y, low, high):
+        hits = [n for top, bottom, n in items if y+low < top < y+high and bottom < y+high]
+        return hits[0] if len(hits) == 1 else None
+
+    selected = []
+    if (type(point) is tuple and len(point) == 2 and all(type(v) is int for v in point)
+            and 273 <= point[0] < 531):
+        selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098]
+    return [dict(row=i, stp=value(costs, y, 5, 36), clears=value(counts, y, 36, 72),
+                 selected=y == selected[0] if len(selected) == 1 else None)
+            for i, y in enumerate(anchors, 1)]
+
+
 def _tier_regions(before, after, old_y, new_y, x, dy):
     from .targets import _detail, _same_strokes
 

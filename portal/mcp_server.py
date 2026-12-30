@@ -322,6 +322,57 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
+def _inspect_tiers(scoped, job, incident_id):
+    import cv2 as cv
+    import numpy as np
+    from .tier_rule import inspect_tier_counts
+
+    if job.action != "run" or job.active or _counts(job.detail, ("count",)).get("count") != 1:
+        raise HTTPException(404, "No closed single run")
+    frames = _incidents(scoped).filter(phase="selection")
+    denied = HTTPException(404, "No unique difficulty selection")
+    seen, selected = set(), None
+    for pk, records in frames.values_list("pk", "decisions")[:3]:
+        taps = _selections(records)
+        if not taps or len(taps) != len(records):
+            raise denied
+        for tap in taps:
+            if tap["target"] in seen:
+                raise denied
+            seen.add(tap["target"])
+            if pk == incident_id and tap["target"] == "$difficulty":
+                if (tap["count"] != 1 or tap["frame"] < 1
+                        or any(other[k] != tap[k] for other in taps for k in ("source", "seq", "frame", "x", "y"))):
+                    raise denied
+                selected = records, (tap["x"], tap["y"])
+    if not selected:
+        raise denied
+    records, point = selected
+    frames = frames.filter(decisions=records, created__range=(job.created, job.updated))
+    raw = _retained_jpeg(frames, incident_id)
+    try:
+        image = cv.imdecode(np.frombuffer(raw, np.uint8), cv.IMREAD_COLOR)
+    except cv.error:
+        image = None
+    if image is None or image.shape != (1200, 540, 3):
+        raise HTTPException(404, "Invalid retained frame")
+    tiers = inspect_tier_counts(image, point)
+    invalid = HTTPException(404, "Invalid tier measurements")
+    if type(tiers) is not list or len(tiers) > 10:
+        raise invalid
+    for index, row in enumerate(tiers, 1):
+        if (type(row) is not dict or row.keys() != {"row", "stp", "clears", "selected"}
+                or type(row["row"]) is not int or row["row"] != index
+                or row["selected"] is not None and type(row["selected"]) is not bool
+                or any(row[k] is not None and (type(row[k]) is not int or not 0 <= row[k] <= limit)
+                       for k, limit in (("stp", 9999), ("clears", 999999)))):
+            raise invalid
+    flags = [r["selected"] for r in tiers]
+    if any(v is not None for v in flags) and (None in flags or flags.count(True) != 1):
+        raise invalid
+    return dict(retrospective_only=True, tiers=tiers)
+
+
 def _tier_followup(frames, job, stage, incident_id, created):
     if (job.action != "run" or job.active or job.result != "success" or job.detail.get("id") != stage
             or job.detail.get("count") != 1 or job.detail.get("done") != 1):
@@ -755,8 +806,9 @@ def tools(*, test=False):
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
         def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1),
                    compare_stage_id: str | None = None, reference_incident_id: int | None = None,
-                   inspect_outcome: bool = False):
-            """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns."""
+                   inspect_outcome: bool = False, inspect_tiers: bool = False):
+            """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns.
+            Use inspect_tiers alone for historical counts on a single run's difficulty selection."""
             close_old_connections()
             try:
                 grant = _grant(request)
@@ -765,6 +817,10 @@ def tools(*, test=False):
                 job = scoped.select_related("tenant").first()
                 if not job:
                     raise HTTPException(404, "Unknown test job")
+                if inspect_tiers:
+                    if inspect_outcome or compare_stage_id is not None or reference_incident_id is not None:
+                        raise HTTPException(400, "Conflicting replay options")
+                    return _inspect_tiers(scoped, job, incident_id)
                 from .replay_frame import replay_frame
                 if inspect_outcome:
                     from .replay_frame import replay_outcome
@@ -1069,7 +1125,7 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "evidence",
+        expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
@@ -1084,7 +1140,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key in ("inspect_frames", "metadata_only", "inspect_outcome"):
+            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

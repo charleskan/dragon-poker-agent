@@ -782,10 +782,38 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
-@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Filtering out newer examples cannot reconstruct overwritten memory.")
+def _replay_tiers(data):
+    rows = data.get("tiers")
+    invalid = {"error": "tiers_unavailable"}
+    if data.get("retrospective_only") is not True or type(rows) is not list or len(rows) > 10:
+        return invalid
+    selected = []
+    for number, row in enumerate(rows, 1):
+        if (type(row) is not dict or row.keys() != {"row", "stp", "clears", "selected"}
+                or type(row["row"]) is not int or row["row"] != number
+                or row["selected"] is not None and type(row["selected"]) is not bool):
+            return invalid
+        for key, limit in (("stp", 9999), ("clears", 999999)):
+            value = row[key]
+            if value is not None and (type(value) is not int or not 0 <= value <= limit):
+                return invalid
+        selected.append(row["selected"])
+    if any(flag is not None for flag in selected) and (None in selected or selected.count(True) != 1):
+        return invalid
+    return dict(retrospective_only=True, tiers=rows)
+
+
+@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Use inspect_tiers alone for retained tier rows. Filtering out newer examples cannot reconstruct overwritten memory.")
 def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None = None,
-                  reference_incident_id: StrictInt | None = None, inspect_outcome: StrictBool = False) -> dict:
+                  reference_incident_id: StrictInt | None = None, inspect_outcome: StrictBool = False,
+                  inspect_tiers: StrictBool = False) -> dict:
     options = {} if compare_stage_id is None else dict(compare_stage_id=compare_stage_id)
+    if type(inspect_tiers) is not bool:
+        return {"error": "invalid_replay_options"}
+    if inspect_tiers:
+        if compare_stage_id is not None or reference_incident_id is not None or inspect_outcome:
+            return {"error": "conflicting_replay_options"}
+        options["inspect_tiers"] = True
     if inspect_outcome:
         if compare_stage_id is not None or reference_incident_id is not None:
             return {"error": "conflicting_replay_options"}
@@ -795,6 +823,8 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
             return {"error": "missing_comparison_stage"}
         options["reference_incident_id"] = reference_incident_id
     data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id, **options)
+    if inspect_tiers:
+        return _replay_tiers(data)
     if "error" in data:
         return fields(data, "error status")
     if inspect_outcome:

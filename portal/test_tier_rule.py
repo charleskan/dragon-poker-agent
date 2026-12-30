@@ -5,16 +5,118 @@ from unittest.mock import patch
 import cv2 as cv
 import numpy as np
 from django.contrib.auth.models import User
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from .cloud_vision import event_key, event_quests
 from .models import Job, Knowledge, MCPTestGrant, ScreenIncident, Tenant, VisualTransition
 from .screen_log import ScreenLog
 from .targets import binding, digest
-from .tier_rule import compare_tiers, current_reference, propose, recheck
+from .tier_rule import compare_tiers, current_reference, inspect_tier_counts, propose, recheck
 from .visual_memory import Memory
 from .vmos_route import V08Route
+
+
+class TierCountWords(SimpleTestCase):
+    def test_only_tier_counts_reject_digits_across_words_in_one_ocr_pass(self):
+        from drapo.linux_ocr import read
+
+        image = np.zeros((1200, 540, 3), np.uint8)
+        tsv = ["level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"]
+        rows = [(325, ("STP4", "8消費")), (354, ("クリアー回数１", "0", "回")),
+                (439, ("STP", "48", "消費")), (469, ("クリア", "ー回数", "10", "回"))]
+        for line, (top, words) in enumerate(rows, 1):
+            for index, word in enumerate(words, 1):
+                tsv.append(f"5\t1\t1\t1\t{line}\t{index}\t{index*60}\t{2*(top-185)}\t60\t28\t95\t{word}")
+        with (patch("drapo.linux_ocr.subprocess.run") as run,
+              patch("portal.tier_rule.badge_rows", return_value=[(308, "銀★4"), (422, "銀★8")])):
+            run.return_value.stdout = "\n".join(tsv).encode()
+            default = read(cv.imencode(".png", image[185:1098, 252:])[1].tobytes())
+            self.assertEqual([r["text"] for r in default], ["STP48消費", "クリアー回数１0回", "STP48消費", "クリアー回数10回"])
+            run.assert_called_once()
+            original = run.call_args
+            run.reset_mock()
+            self.assertEqual(inspect_tier_counts(image, (378, 300)), [
+                dict(row=1, stp=None, clears=None, selected=True), dict(row=2, stp=48, clears=10, selected=False)])
+            run.assert_called_once_with(*original.args, **original.kwargs)
+
+
+class TierCounts(SimpleTestCase):
+    def setUp(self):
+        self.image = np.zeros((1200, 540, 3), np.uint8)
+        self.stars = self.enterContext(patch("portal.tier_rule.badge_rows", return_value=[(308, "銀★4"), (422, "銀★8")]))
+        self.read = self.enterContext(patch("drapo.linux_ocr.read"))
+
+    def line(self, top, text):
+        return dict(x=54, y=round((top-185)*1200/913), w=280, h=19, text=text)
+
+    def test_separate_same_cost_rows_and_counter_widths(self):
+        self.image[:] = 201
+        self.read.return_value = [self.line(469, "クリア回数 10 回"), self.line(325, "STP最大48消費（全3戦）"),
+                                  self.line(354, "クリアー回数９回"), self.line(439, "STP48消費")]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 300)), [
+            dict(row=1, stp=48, clears=9, selected=True), dict(row=2, stp=48, clears=10, selected=False)])
+        crop = cv.imdecode(np.frombuffer(self.read.call_args.args[0], np.uint8), cv.IMREAD_COLOR)
+        self.assertEqual(crop.shape, (913, 288, 3))
+        self.assertFalse(crop[:308-185].any())
+        self.assertFalse(crop[422+72-185:].any())
+        self.assertTrue((self.image == 201).all())
+
+    def test_named_rows_keep_unread_fields_in_place(self):
+        self.stars.return_value = []
+        self.read.return_value = [self.line(507, "祭【鬼級】"), self.line(278, "祭【初級】"),
+                                  self.line(393, "祭【上級】"), self.line(325, "STP0消費"),
+                                  self.line(582, "クリアー回数0回")]
+        self.assertEqual(inspect_tier_counts(self.image, (355, 514)), [
+            dict(row=1, stp=0, clears=None, selected=False), dict(row=2, stp=None, clears=None, selected=False),
+            dict(row=3, stp=None, clears=0, selected=True)])
+        self.read.return_value = [self.line(325, "STP48消費"), self.line(354, "クリアー回数9回")]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 300)), [])
+
+    def test_no_repair_of_partial_or_conflicting_numbers(self):
+        for text in ("クリアー回数1 0回", "クリア一回数10回", "クリアー回数1.0回", "クリアー回数1O回",
+                     "クリアー回数①回", "クリアー回数1、0回",
+                     "クリアー回数10", "クリアー回数-1回", "クリアー回数09回", "クリアー回数1000000回"):
+            with self.subTest(text=text):
+                self.read.return_value = [self.line(354, text), self.line(325, "STP4,8消費"),
+                                          self.line(438, "STP9999消費"), self.line(469, "クリアー回数999999回")]
+                self.assertEqual(inspect_tier_counts(self.image, (100, 300)), [
+                    dict(row=1, stp=None, clears=None, selected=None),
+                    dict(row=2, stp=9999, clears=999999, selected=None)])
+        self.read.return_value = [self.line(354, "クリアー回数10回"), self.line(354, "クリアー回数11回"),
+                                  self.line(325, "STP10消費"), self.line(325, "STP10消費")]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 300))[0],
+                         dict(row=1, stp=None, clears=None, selected=True))
+
+    def test_clipped_rows_and_invalid_selection_do_not_shift(self):
+        self.stars.return_value = [(943, "銀★4"), (1058, "銀★8")]
+        self.read.return_value = [self.line(1071, "STP8消費"), self.line(1096, "クリアー回数8回")]
+        for point in (None, (378, True), (378, 998), (378, 1058, 0), [378, 1058]):
+            with self.subTest(point=point):
+                self.assertEqual(inspect_tier_counts(self.image, point), [
+                    dict(row=1, stp=None, clears=None, selected=None), dict(row=2, stp=8, clears=None, selected=None)])
+        self.stars.return_value = [(308, "銀★4"), (536, "銀★8")]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 530)), [])
+        self.stars.return_value = [(308, "銀★4"), (309, "銀★8")]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 300)), [])
+        self.read.reset_mock()
+        for invalid in (None, self.image[1:], self.image.astype(float)):
+            self.assertEqual(inspect_tier_counts(invalid, (378, 300)), [])
+        self.read.assert_not_called()
+
+    def test_missing_anchors_and_invalid_ocr_never_create_measurements(self):
+        self.read.return_value = []
+        self.assertEqual(inspect_tier_counts(self.image, (378, 414)), [
+            dict(row=1, stp=None, clears=None, selected=False), dict(row=2, stp=None, clears=None, selected=True)])
+        self.stars.return_value = []
+        for rows in ([], None, [dict(self.line(325, "STP48消費"), y=True)],
+                     [self.line(325, "STP48消費"), self.line(393, "上級"), self.line(507, "鬼級")]):
+            with self.subTest(rows=rows):
+                self.read.return_value = rows
+                self.assertEqual(inspect_tier_counts(self.image, (378, 414)), [])
+        self.read.return_value = []
+        self.stars.return_value = [(220 + 80*i, "銀★4") for i in range(11)]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 300)), [])
 
 
 class TierRule(TestCase):

@@ -90,6 +90,37 @@ class TestTransfer(TestCase):
 
 
 class TestReplay(TestCase):
+    def test_tier_replay_is_exclusive_and_preserves_rows_and_unknowns(self):
+        key = uuid4()
+        rows = [dict(row=1, stp=0, clears=None, selected=False), dict(row=2, stp=9999, clears=999999, selected=True)]
+        with patch.object(harness, "request") as request:
+            for options in (dict(inspect_outcome=True), dict(compare_stage_id="stage"), dict(reference_incident_id=3)):
+                self.assertIn("error", harness.dorapo_replay(key, 5, inspect_tiers=True, **options))
+            self.assertIn("error", harness.dorapo_replay(key, 5, inspect_tiers=1))
+            request.assert_not_called()
+            request.return_value = {"error": "request_rejected"}
+            harness.dorapo_replay(key, 5)
+            request.assert_called_once_with("replay_test_frame", job_id=str(key), incident_id=5)
+            for tiers in ([], rows, [dict(row=1, stp=None, clears=0, selected=None)]):
+                expected = dict(retrospective_only=True, tiers=tiers)
+                request.return_value = dict(expected, jpeg="private")
+                self.assertEqual(harness.dorapo_replay(key, 5, inspect_tiers=True), expected)
+                request.assert_called_with("replay_test_frame", job_id=str(key), incident_id=5, inspect_tiers=True)
+
+    def test_tier_replay_rejects_the_entire_invalid_table(self):
+        row = dict(row=1, stp=40, clears=1, selected=True)
+        with patch.object(harness, "request") as request:
+            request.return_value = dict(retrospective_only=1, tiers=[row])
+            self.assertIn("error", harness.dorapo_replay(uuid4(), 5, inspect_tiers=True))
+            invalid = [[row | change] for change in (
+                dict(row=True), dict(row=2), dict(stp=False), dict(stp=10000), dict(clears=-1),
+                dict(clears=1000000), dict(selected=False), dict(selected=1), dict(text="private"))]
+            invalid.extend(([row, dict(row, row=2)], [row, dict(row, row=2, selected=None)],
+                            [dict(row, row=i, selected=None) for i in range(1, 12)]))
+            for tiers in invalid:
+                request.return_value = dict(retrospective_only=True, tiers=tiers)
+                self.assertEqual(harness.dorapo_replay(uuid4(), 5, inspect_tiers=True), {"error": "tiers_unavailable"})
+
     def test_private_diagnostic_only_for_verified_unknown_rounds_without_shadow(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                    sent=1, verified=1, neutral_caption="defeat", neutral_private_kind="digits", neutral_private_hud=False)
