@@ -746,14 +746,26 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)
             verified = (unknown and data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
                         and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0)
-            if (verified and "neutral_return_reconnect" not in data and data.get("neutral_pair") in (
-                    "clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")):
-                result["neutral_pair"] = data["neutral_pair"]
-                if (inspect_frames is True and data["neutral_pair"] == "blocked"
-                        and data.get("neutral_block") in ("conflict", "hard", "masked", "other", "missing", "numbers",
-                                                          "joined", "symbol", "mixed", "resource_numbers",
-                                                          "resource_symbol", "resource_mixed")):
-                    result["neutral_block"] = data["neutral_block"]
+            if verified and "neutral_return_reconnect" not in data:
+                pairs = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
+                blocks = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
+                          "resource_numbers", "resource_symbol", "resource_mixed")
+                if "gap_pair" in data or "gap_block" in data:
+                    row = data.get("usage", {}).get("1")
+                    label, block = data.get("gap_pair"), data.get("gap_block")
+                    if (inspect_frames is True and label in pairs
+                            and not {"neutral_pair", "neutral_block", "neutral_clear_shadow", "neutral_local_shadow"}.intersection(data)
+                            and (label, data.get("neutral_caption")) not in (("clear", "defeat"), ("defeat", "clear"))
+                            and data.get("neutral_play_gap") is True and type(row) is dict
+                            and type(row.get("clear_gaps")) is int and row["clear_gaps"] == 1
+                            and ("gap_block" not in data or label == "blocked" and block in blocks)):
+                        result["gap_pair"] = label
+                        if block:
+                            result["gap_block"] = block
+                elif data.get("neutral_pair") in pairs:
+                    result["neutral_pair"] = data["neutral_pair"]
+                    if inspect_frames is True and data["neutral_pair"] == "blocked" and data.get("neutral_block") in blocks:
+                        result["neutral_block"] = data["neutral_block"]
             if (verified and data.get("neutral_caption") in ("clear", "defeat")
                     and "neutral_local_shadow" not in data and "neutral_clear_shadow" not in data
                     and data.get("neutral_private_kind") in ("digits", "symbol", "other")):

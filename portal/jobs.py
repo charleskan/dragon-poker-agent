@@ -458,15 +458,27 @@ class Runner(Panel):
         row = log.usage.get("1", {})
         local = (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
                  and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row))
-        from .screen_log import NEUTRAL_PAIRS
+        from .screen_log import NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS
+        prefix = "neutral"
         pair = getattr(log, "paired_caption", None)
+        block = getattr(log, "paired_block", None)
+        if (pair is None and block is None and verdict is None and not local
+                and all(type(row.get(k)) is int and row[k] == 1 for k in ("clear_gaps", "neutral_play_gap"))
+                and not any(k.startswith(("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_")) for k in row)):
+            prefix = "gap"
+            pair = getattr(log, "gap_pair", None)
+            block = getattr(log, "gap_block", None)
         if (type(pair) is not str or pair not in NEUTRAL_PAIRS or log.review_outcome is not True
                 or "neutral_return_reconnect" in row or {"neutral_caption_clear", "neutral_caption_defeat"} <= row.keys()):
-            pair = None
-        elif (pair == "defeat" and (verdict == "clear" or "neutral_caption_clear" in row)
-              or pair == "clear" and "neutral_caption_defeat" in row):
+            return row if local else None, None
+        if (pair == "defeat" and (verdict == "clear" or "neutral_caption_clear" in row)
+                or pair == "clear" and "neutral_caption_defeat" in row):
             pair = "conflict"
-        return row if local else None, pair
+        diagnostics = {prefix + "_pair_" + pair: 1}
+        if (pair == "blocked" and type(block) is str and block in NEUTRAL_PAIR_BLOCKS
+                and not any(k.startswith(prefix + "_block_") for k in row)):
+            diagnostics[prefix + "_block_" + block] = 1
+        return row if local else None, diagnostics
 
     def live(self, key, count, sp, when):
         if settings.TESTING:
@@ -667,14 +679,7 @@ class Runner(Panel):
                         if local_clear is not None:
                             local_clear["neutral_local_shadow"] = 1
                         if paired is not None:
-                            row = self.screen_log.usage.setdefault("1", {})
-                            row["neutral_pair_" + paired] = 1
-                            if paired == "blocked":
-                                from .screen_log import NEUTRAL_PAIR_BLOCKS
-                                block = getattr(self.screen_log, "paired_block", None)
-                                if (type(block) is str and block in NEUTRAL_PAIR_BLOCKS
-                                        and not any(k.startswith("neutral_block_") for k in row)):
-                                    row["neutral_block_" + block] = 1
+                            self.screen_log.usage.setdefault("1", {}).update(paired)
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason

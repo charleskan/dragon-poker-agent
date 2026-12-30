@@ -437,6 +437,27 @@ class TestReplay(TestCase):
                 request.return_value = dict(retrospective_only=True, tiers=tiers)
                 self.assertEqual(harness.dorapo_replay(uuid4(), 5, inspect_tiers=True), {"error": "tiers_unavailable"})
 
+    def test_gap_pair_never_becomes_a_neutral_pair_or_an_outcome(self):
+        data = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                    sent=2, verified=2, neutral_play_gap=True, usage={"1": {"clear_gaps": 1}}, gap_pair="clear")
+        key = uuid4()
+        flags = {"gap_pair", "gap_block", "neutral_pair", "neutral_block"}
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertTrue(flags.isdisjoint(harness.dorapo_job(key)))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual((result["gap_pair"], result["outcome_unknown"], result["victories"]), ("clear", True, 0))
+            request.return_value = dict(data, gap_pair="blocked", gap_block="resource_mixed")
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual((result["gap_pair"], result["gap_block"]), ("blocked", "resource_mixed"))
+            self.assertTrue({"neutral_pair", "neutral_block"}.isdisjoint(result))
+            for change in (dict(verified=1), dict(active=True), dict(count=2), dict(neutral_return_reconnect=True),
+                           dict(neutral_play_gap=1), dict(usage={"1": {"clear_gaps": True}}), dict(usage={}),
+                           dict(neutral_pair="defeat"), dict(neutral_caption="defeat"), dict(neutral_clear_shadow=True),
+                           dict(gap_pair="PRIVATE"), dict(gap_block="hard"),
+                           dict(gap_pair="blocked", gap_block="PRIVATE")):
+                request.return_value = data | change
+                self.assertTrue(flags.isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_neutral_pair_only_for_inspected_verified_unknown_rounds_without_reconnect(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                    sent=1, verified=1, neutral_pair="clear")

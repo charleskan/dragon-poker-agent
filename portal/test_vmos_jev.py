@@ -240,6 +240,74 @@ class SharedV08Controller(SimpleTestCase):
                 self.assertIs(runner.loss_returned, False)
                 self.assertEqual(runner.current["victories"], 0)
 
+    def test_gap_pair_requires_a_verified_return_and_never_replaces_an_existing_diagnostic(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        expected = {
+            "clear": {"gap_pair_clear": 1}, "defeat": {"gap_pair_defeat": 1},
+            "blocked": {"gap_pair_blocked": 1, "gap_block_masked": 1},
+            "unpaired": {"gap_pair_unpaired": 1}, "opposed": {"gap_pair_conflict": 1},
+            "invalid_block": {"gap_pair_blocked": 1},
+            "original": {"neutral_pair_blocked": 1, "neutral_block_hard": 1},
+            "old_row": {"neutral_pair_unknown": 1}, "stale_pair": {"gap_pair_clear": 0},
+            "stale_block": {"gap_block_other": 1},
+        }
+        for case in (*expected, "missing", "multiple", "bool", "reconnect", "unverified", "manual", "not_returned",
+                     "other_job", "other_execution", "other_round", "pending", "stopped", "invalid", "mixed",
+                     "confirmed_clear", "confirmed_defeat"):
+            with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+                  patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
+                  patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
+                  patch("portal.screen_log.ScreenLog.flush_selections") as flush):
+                runner = Runner(self.tenant, "run")
+                runner.job_id, runner.execution, runner.trace_selection = uuid4(), "worker", True
+                runner.update, runner.set_device, runner._failure = Mock(), Mock(), Mock()
+                runner.reason = ""
+                runner.current = dict(count=1, done=0, sent=2, verified=1 if case == "unverified" else 2, victories=0)
+
+                def complete(args, stop):
+                    runner.report(round_start=2 if case == "other_round" else 1)
+                    if case == "manual":
+                        runner.router.counts["agentInputs"] = 1
+                    runner.report(returned="other" if case == "not_returned" else "menu", results=1, outcome_unknown=True)
+                    if case == "stopped":
+                        stop.set()
+                    return int(case != "pending")
+
+                def review():
+                    log = runner.screen_log
+                    log.gap_pair = {"invalid": "PRIVATE", "invalid_block": "blocked"}.get(
+                        case, case if case in ("defeat", "blocked", "unpaired") else "clear")
+                    log.gap_block = "PRIVATE" if case == "invalid_block" else "masked" if case == "blocked" else None
+                    row = log.usage.setdefault("1", {})
+                    row.update(clear_gaps=2 if case == "multiple" else 1,
+                               neutral_play_gap=True if case == "bool" else int(case != "missing"))
+                    if case == "original":
+                        log.paired_caption, log.paired_block = "blocked", "hard"
+                    elif case in ("old_row", "stale_pair", "stale_block"):
+                        row.update(expected[case])
+                    elif case == "reconnect":
+                        row["neutral_return_reconnect"] = 1
+                    elif case == "other_job":
+                        log.job_id = uuid4()
+                    elif case == "other_execution":
+                        log.execution = "other"
+                    elif case == "opposed":
+                        row["neutral_caption_defeat"] = 1
+                    elif case == "mixed":
+                        row.update(neutral_caption_clear=1, neutral_caption_defeat=1)
+                    elif case.startswith("confirmed_"):
+                        return case.removeprefix("confirmed_")
+
+                run.side_effect, flush.side_effect = complete, review
+                runner.live("grass", 1, "off", uuid4().hex)
+                row = runner.screen_log.snapshot()["1"]
+                keys = ("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_")
+                self.assertEqual({k: v for k, v in row.items() if k.startswith(keys)}, expected.get(case, {}))
+                self.assertEqual(runner.current["victories"], 0)
+                self.assertEqual(row.get("neutral_clear_shadow"), 1 if case == "confirmed_clear" else None)
+                self.assertIs(runner.loss_returned, case == "confirmed_defeat")
+                self.assertIs(runner.current.get("outcome_unknown"), None if case == "confirmed_defeat" else True)
+
     def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)
         self.assertEqual(self.execute(), 1)

@@ -70,6 +70,8 @@ def _input_timing(row):
     start, ack = row.get("input_start_ms"), row.get("input_ack_ms")
     if type(start) is int and type(ack) is int and 0 <= start <= ack <= 2**31 - 1:
         result.update(input_start_ms=start, input_ack_ms=ack)
+        if type(y := row.get("marker_y")) is int and 0 <= y < 1200:
+            result["marker_y"] = y
     return result
 
 

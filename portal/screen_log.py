@@ -219,6 +219,7 @@ class ScreenLog:
         self._play_epoch = None
         self._caption_open = False
         self._neutral_caption = None
+        self._gap_ticket = None
         self._reset_pair()
         self._local_review = True
         self._return_pending = False
@@ -268,6 +269,7 @@ class ScreenLog:
 
     def start_round(self, number):
         self.snapshot()
+        self._gap_ticket = None
         self._reset_pair()
         self._battle_at = None
         self.round = str(number)
@@ -290,6 +292,31 @@ class ScreenLog:
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = self._pair_sealed = None
         self.paired_caption = None
         self.paired_block = None
+        self.gap_pair = self.gap_block = None
+
+    def gap_ticket(self, seq, connection):
+        self._gap_ticket = None
+        if (type(seq) is int and seq > 0 and type(connection) is int and connection == 0
+                and self.round == "1" and self.trace_selection is True and self.review_outcome is True
+                and self.failed is False and self._caption_open and self._clear_gap is False
+                and self._neutral_caption is None and self._pair_review is None
+                and self._pair_play is not None and self._pair_play[:2] == (seq, connection)):
+            self._gap_ticket = seq
+        return self._gap_ticket
+
+    def resume_gap(self, ticket, connection):
+        issued, self._gap_ticket = self._gap_ticket, None
+        if (type(ticket) is int and ticket == issued and type(connection) is int and connection == 1
+                and self.round == "1" and self.trace_selection is True and self.review_outcome is True
+                and self.failed is False and self._caption_open and self._clear_gap is True
+                and self._neutral_caption is None and self._caption is None and self._pair_play is None
+                and self.usage.get("1", {}).get("clear_gaps") == 1):
+            self._pair_play = ticket, connection, 0, 0.
+
+    def discard_gap(self):
+        if self._clear_gap is True:
+            self._gap_ticket = None
+            self._reset_pair()
 
     def _pair_sample(self, prior, bands, image, epoch, frame_number, at):
         last = self._pair_best
@@ -332,7 +359,9 @@ class ScreenLog:
                                   and self._clear_gap is False and type(candidate) is tuple and candidate[4] is False)
             if (self._pair_review is not None and self._pair_review[0] is snapshot
                     and type(seq) is int and type(connection) is int and self._pair_play[:2] == (seq-1, connection)
-                    and self._caption_open and self.failed is False and self._clear_gap is False
+                    and self._caption_open and self.failed is False
+                    and (self._clear_gap is False or (self._clear_gap is True and connection == 1
+                         and play_gap is True and type(candidate) is tuple and candidate[4] is True))
                     and self.trace_selection is True and self.review_outcome is True):
                 self._pair_sealed = seq, connection, self._pair_review[1]
             self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
@@ -342,8 +371,11 @@ class ScreenLog:
         if (type(first_seq) is int and type(connection) is int
                 and self._pair_sealed is not None and self._pair_sealed[:2] == (first_seq, connection)
                 and self.failed is False and self.review_outcome is True and self._observing()):
-            self.paired_caption = "unpaired"
-            self.paired_block = None
+            if self._clear_gap:
+                self.gap_pair = "unpaired"
+            else:
+                self.paired_caption = "unpaired"
+                self.paired_block = None
 
     def note_return_reconnect(self):
         if self._neutral_caption is not None and self._local_review and not self._return_pending and self.failed is False:
@@ -355,6 +387,8 @@ class ScreenLog:
         tracked = (self.trace_selection is True and self.review_outcome is True and self.round == "1"
                    and type(at) in (int, float)
                    and all(type(n) is int and n >= 0 for n in (epoch, frame_number, seq, connection)))
+        if at is not None or self._clear_gap:
+            self._gap_ticket = None
         if at is None or image is None or played or self._neutral_caption is not None:
             self._reset_pair()
         elif self._pair_play is not None and (
@@ -491,7 +525,9 @@ class ScreenLog:
         matched = False
         safety = "blocked"
         private_kind = None
-        pair_risk = {} if self.paired_caption == "unpaired" and pair and pair[2] else None
+        resumed = (self.gap_pair == "unpaired" and self._clear_gap is True and self.failed is False
+                   and self.trace_selection is True and self.review_outcome is True and self._caption_open)
+        pair_risk = {} if (resumed or self.paired_caption == "unpaired") and pair and pair[2] else None
         if caption is not None:
             rejection = {}
             safety = image_safety(caption[1], caption=True, rejection=rejection,
@@ -577,21 +613,24 @@ class ScreenLog:
                         if type(strong) is bool:
                             issue = None if strong else "hud"
                 row["neutral_local_reject_" + issue if issue else "neutral_clear_local"] = 1
-        if pair_risk is not None and caption is not None and local:
+        if pair_risk is not None and caption is not None and (local or resumed):
             prior = rejection.get("local_reason")
             if safety not in ("safe", "hud_unreadable") or prior in ("fields", "unreadable", "transaction", "prompt"):
                 pair_risk["blocked"] = True
             pair_risk.update(saw_clear=self._saw_clear or status == "clear",
                              saw_defeat=status == "defeat" or prior == "defeat")
-            self.paired_caption = "unknown"
-            self.paired_block = None
+            label, block = "unknown", None
             with suppress(Exception):
                 from .vmos_panels import paired_caption
                 blocked = {}
                 outcome = paired_caption(*caption[1:3], *pair[2], first_risk=pair_risk, rejection=blocked)
-                self.paired_caption = _enum(outcome, NEUTRAL_PAIRS, "unknown")
-                if self.paired_caption == "blocked":
-                    self.paired_block = _enum(blocked.get("block"), NEUTRAL_PAIR_BLOCKS, "other")
+                label = _enum(outcome, NEUTRAL_PAIRS, "unknown")
+                if label == "blocked":
+                    block = _enum(blocked.get("block"), NEUTRAL_PAIR_BLOCKS, "other")
+            if resumed:
+                self.gap_pair, self.gap_block = label, block
+            else:
+                self.paired_caption, self.paired_block = label, block
         if reason is None:
             return status
 

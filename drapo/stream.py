@@ -48,6 +48,9 @@ class _PendingPlay:
     def measure_input(self, info, at, start, cue, commit):
         info["input_start_ms"] = max(0, round(1000 * (start - at)))
         info["input_ack_ms"] = max(info["input_start_ms"], round(1000 * (self.sent_at - at)))
+        y = getattr(self.board, "y", None)
+        if type(y) is int and 0 <= (marker_y := round(y * 540 / 640)) < 1200:
+            info["marker_y"] = marker_y
         if _valid_ticks(cue):
             info["cue_ticks"] = cue
         if _valid_ticks(commit):
@@ -435,6 +438,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     sealed_seq = None
     central_proof = None
     first_board = None
+    battle_seq = verified_seq = None
+    resumed_gap = False
     victory=False
     unreadable=0
     def finished():
@@ -499,6 +504,21 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
         return session.pending and session.pending.action == "tap" and seq == expected.get(session.pending.source)
 
+    def gap_ticket(session):
+        if (not trace_selection or restarts or not reopen or hasattr(args, "live_source")
+                or getattr(args, "pool_guard", False) is not True or phone.screen_log is not screen_log
+                or screen_log.round != "1" or runs.started != 1 or runs.limit != 1 or runs.finished
+                or not runs.in_battle or runs.returning or entry_session is not None or not learning.battle_seen
+                or victory or learning.loss_return or session.win_confirmed or session.neutral_return
+                or pending or watching or locked_hand is not None or menu_step or session.pending
+                or discarded_result or discarded_request and not discarded_request.done()
+                or assist and (assist.task or assist.response or assist.watching) or router.counts.get("agentInputs")
+                or not count == confirmed > 0 or battle_seq is None or battle_seq + confirmed != seq
+                or verified_seq != seq or type(current := phone.sequence) is not int or current != seq):
+            return None
+        ticket = screen_log.gap_ticket(seq, restarts)
+        return ticket if type(ticket) is int and ticket == seq else None
+
     def nav_count(key, step=None):
         counts = getattr(screen_log, "counts", None)
         if isinstance(counts, dict):
@@ -560,11 +580,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             assist.result(False)
 
     def read(video,at,n):
-        nonlocal cue, first_board
+        nonlocal cue, first_board, verified_seq, resumed_gap
         cue = None
         frame = _game_frame(video, initial, seq, screen_log)
         try:
             board=reader.read(frame.image)
+            if board:
+                verified_seq = None
+                if resumed_gap:
+                    resumed_gap = False
+                    with suppress(Exception):
+                        screen_log.discard_gap()
             marker=reader.detail.get('marker',0.)
             page=route.match(frame) if not navigating and not board and marker<.58 else None
             cue='hand' if board else page[0] if page else 'unknown'
@@ -610,6 +636,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 number,video,at=await latest.get(number,timeout)
             except (asyncio.TimeoutError,VideoLost) as error:
                 first_board = None
+                ticket = None
                 if clear_probe:
                     with suppress(Exception):
                         session = learning.menu_session
@@ -618,6 +645,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 and session.neutral_return is True and learning.loss_return is False
                                 and neutral_ack_matches(session, sealed_seq)):
                             screen_log.note_return_reconnect()
+                    with suppress(Exception):
+                        ticket = gap_ticket(learning.menu_session)
                     observe_clear(None)
                 if time.monotonic()>=deadline or stop.is_set():break
                 budget=2+int((time.monotonic()-began)//180)
@@ -635,6 +664,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 latest=renewed
                 number=last_frame=0
                 window.reset(time.monotonic(),reconnect=True)
+                if ticket is not None:
+                    with suppress(Exception):
+                        if type(current := phone.sequence) is int and current == ticket:
+                            screen_log.resume_gap(ticket, restarts)
+                            resumed_gap = True
                 if learning:
                     if menu_step:
                         discard_menu("nav_discard_reconnect")
@@ -756,6 +790,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     entry_session = None
                     gate = Gate()
                     sp_lock_until = 0.
+                    battle_seq = seq
                     runs.started += 1
                     runs.in_battle = True
                     learning.battle_seen = True
@@ -949,6 +984,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     played_slot=slot
                     if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
+                        verified_seq = seq
                     stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)), **stats)

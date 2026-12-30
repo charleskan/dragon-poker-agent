@@ -22,7 +22,7 @@ class ConfirmationTrace(SimpleTestCase):
     def test_tick_evidence_only_follows_the_sent_four_card_hand(self):
         trace, detail = PlayTrace(0, 0), {}
         hand = ["A", "2", "3", "4"]
-        timing = dict(cue_ticks=0, commit_ticks=7, input_start_ms=0, input_ack_ms=120)
+        timing = dict(cue_ticks=0, commit_ticks=7, input_start_ms=0, input_ack_ms=120, marker_y=1199)
         sent = dict(sent=True, hand=hand, field=[], enabled=[1, 2, 3, 4], pick=dict(slot=2, rank="2"), reason="rank",
                     **timing)
         ticks = dict(tick_samples=1, tick_min=0, tick_drop_ms=500)
@@ -46,9 +46,12 @@ class ConfirmationTrace(SimpleTestCase):
                    enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
         for bad in (dict(cue_ticks=True, commit_ticks=8), dict(cue_ticks=-1, commit_ticks="7"),
                     dict(input_start_ms=3, input_ack_ms=2), dict(input_start_ms=False, input_ack_ms=1),
-                    dict(input_start_ms=0), dict(input_ack_ms=2)):
+                    dict(input_start_ms=0, marker_y=1), dict(input_ack_ms=2, marker_y=1)):
             self.assertEqual(safe_plays([old | bad]), [old])
         timed = dict(old, input_start_ms=0, input_ack_ms=0)
+        self.assertEqual(safe_plays([dict(timed, marker_y=0)])[0]["marker_y"], 0)
+        for y in (-1, 1200, True, 1.0, "1"):
+            self.assertEqual(safe_plays([dict(timed, marker_y=y)]), [timed])
         zero = dict(timed, tick_samples=0)
         self.assertEqual(safe_plays([dict(zero, tick_min=0, tick_drop_ms=0)]), [zero])
         for bad in (dict(tick_samples=True), dict(tick_samples=-1), dict(tick_samples=2, tick_min=False),
@@ -935,6 +938,42 @@ class TestRunTransport(TransactionTestCase):
             result = self.call("get_job_log", **args)
             self.assertNotIn("video_stats", result)
             self.assertNotIn("PRIVATE", str(result))
+
+    def test_gap_pair_only_describes_one_pre_review_reconnect_on_a_verified_unknown_run(self):
+        row = dict(clear_gaps=1, neutral_play_gap=1, neutral_caption_unknown=1)
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success",
+                                 detail=dict(detail, usage={"1": dict(row, gap_pair_clear=1)}))
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        flags = {"gap_pair", "gap_block", "neutral_pair", "neutral_block"}
+        self.assertTrue(flags.isdisjoint(self.call("get_job_log", **args)))
+        job.active = False
+        job.save()
+        self.assertTrue(flags.isdisjoint(self.call("get_job_log", job_id=str(job.pk))))
+        for label, block in (("clear", None), ("defeat", None), ("blocked", None), ("blocked", "resource_mixed")):
+            metrics = row | {"gap_pair_" + label: 1}
+            if block:
+                metrics["gap_block_" + block] = 1
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual((data["gap_pair"], data.get("gap_block")), (label, block))
+            self.assertEqual((data["outcome_unknown"], data["victories"], data["neutral_play_gap"]), (True, 0, True))
+            self.assertTrue({"neutral_pair", "neutral_block"}.isdisjoint(data))
+        metrics = dict(row, gap_pair_blocked=1, gap_block_resource_mixed=1)
+        for change in (dict(clear_gaps=2), dict(clear_gaps=True), dict(neutral_play_gap=0), dict(neutral_return_reconnect=1),
+                       dict(neutral_clear_shadow=1), dict(neutral_caption_clear=1, neutral_caption_defeat=1),
+                       dict(gap_pair_clear=1), dict(gap_pair_blocked=True), dict(gap_pair_PRIVATE=1), dict(gap_block_PRIVATE=1),
+                       dict(gap_block_resource_mixed=1.0), dict(gap_block_hard=1), dict(neutral_pair_defeat=1),
+                       dict(neutral_block_other=1)):
+            with self.subTest(change=change):
+                job.detail = dict(detail, usage={"1": metrics | change})
+                job.save()
+                data = self.call("get_job_log", **args)
+                self.assertTrue(flags.isdisjoint(data))
+                self.assertNotIn("PRIVATE", str(data))
 
     def test_neutral_pair_only_exposes_one_class_on_a_verified_unknown_test_run(self):
         row = dict(neutral_pair_clear=1)

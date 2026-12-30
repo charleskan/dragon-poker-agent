@@ -318,12 +318,90 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
         np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
 
-    def paired_log(self):
+    def paired_log(self, connection=1):
         log = ScreenLog(self.job.pk, self.job.execution)
         log.trace_selection = log.review_outcome = True
         log.start_round(1)
-        log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=1)
+        log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
         return log
+
+    def test_gap_pair_uses_only_the_reopened_segment_and_keeps_the_original_gap(self):
+        band = np.zeros((50, 444), np.uint8)
+        for word, label, block in (("CPU", "clear", None), ("購入", "blocked", "hard"), ("全滅", "conflict", None)):
+            log = self.paired_log(0)
+            self.ocr.side_effect = [[dict(text="DUNGEONCLEAR")], [dict(text=word)]]
+            with (self.subTest(word=word), self.assertNumQueries(0), patch.object(log, "_store_caption") as store,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=("DUNGEONCLEAR", "DUNGEONCLEAR")),
+                  patch("portal.vmos_panels.unopposed_caption", return_value=True),
+                  patch("portal.vmos_panels._strong_caption_hud", return_value=True) as hud):
+                log.observe_clear(1.5, self.public, epoch=1, frame_number=11, seq=4, connection=0)
+                ticket = log.gap_ticket(4, 0)
+                self.assertEqual(ticket, 4)
+                log.observe_clear(None)
+                log.remember(None)
+                log.resume_gap(ticket, 1)
+                for n in (1, 2):
+                    log.observe_clear(2. + n, self.public + n, epoch=2, frame_number=n, seq=4, connection=1)
+                self.assertIs(log.seal_caption(log.caption_at_review(2), True, seq=5, connection=1), False)
+                log.note_pair_return(5, 1)
+                hud.assert_not_called()
+                self.assertIsNone(log.flush_selections())
+                self.assertIsNone(log.flush_selections())
+                self.assertEqual([int(c.args[0][0, 0, 0]) for c in hud.call_args_list], [181, 182])
+                self.assertEqual((log.gap_pair, log.gap_block), (label, block))
+                self.assertIsNone(log.paired_caption)
+                self.assertIsNone(log.paired_block)
+                self.assertIs(log.review_outcome, True)
+                store.assert_not_called()
+                row = log.snapshot()["1"]
+                for key in ("clear_gaps", "neutral_play_gap", "neutral_review_gap", "neutral_reject_gap"):
+                    self.assertEqual(row[key], 1)
+                self.assertFalse(any(k.startswith(("neutral_pair_", "neutral_block_", "neutral_clear_")) for k in row))
+                log.start_round(2)
+                self.assertIsNone(log.gap_pair)
+                self.assertIsNone(log.gap_block)
+
+    def test_gap_pair_fails_closed_without_a_fresh_pair_and_matching_receipts(self):
+        band = np.zeros((50, 444), np.uint8)
+        for case in ("ticket", "seq", "connection", "single", "epoch", "hand", "rejected_hand", "sealed_hand",
+                     "again", "ack", "return", "missing"):
+            log = self.paired_log(0)
+            self.ocr.return_value = [dict(text="DUNGEONCLEAR")]
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=("DUNGEONCLEAR", "DUNGEONCLEAR")),
+                  patch("portal.vmos_panels.paired_caption") as paired):
+                self.assertIsNone(log.gap_ticket(5, 0))
+                self.assertIsNone(log.gap_ticket(4, 1))
+                ticket = log.gap_ticket(4, 0)
+                log.observe_clear(None)
+                log.remember(None)
+                log.resume_gap(5 if case == "ticket" else ticket, 2 if case == "connection" else 1)
+                log.observe_clear(2., self.public, epoch=2, frame_number=1, seq=4, connection=1)
+                if case == "hand":
+                    log.observe_clear(2.5)
+                if case == "rejected_hand":
+                    log.discard_gap()
+                if case != "single":
+                    log.observe_clear(3., self.public, epoch=3 if case == "epoch" else 2, frame_number=2,
+                                      seq=5 if case == "seq" else 4, connection=1)
+                log.seal_caption(log.caption_at_review(3 if case == "epoch" else 2), False,
+                                 seq=6 if case == "ack" else 5, connection=1)
+                if case == "again":
+                    log.observe_clear(None)
+                if case == "sealed_hand":
+                    log.discard_gap()
+                if case != "missing":
+                    log.note_pair_return(6 if case == "return" else 5, 1)
+                self.assertIsNone(log.flush_selections())
+                paired.assert_not_called()
+                self.assertEqual(log.gap_pair, "unpaired" if case in ("single", "epoch") else None)
+                self.assertIsNone(log.paired_caption)
+                if case in ("rejected_hand", "sealed_hand"):
+                    self.assertEqual(log.snapshot()["1"]["neutral_reject_gap"], 1)
 
     def test_pair_keeps_only_the_reviewed_neighbor_and_does_not_change_the_verdict(self):
         flat = np.full((50, 444), 17, np.uint8)
@@ -343,6 +421,7 @@ class ScreenLogTests(TestCase):
                 snapshot = log.caption_at_review(2)
                 log.observe_clear(2.5, self.public+2, frame_number=33, seq=4, connection=1, epoch=3)
                 log.seal_caption(snapshot, True, seq=5, connection=1)
+                log.discard_gap()
                 log.note_pair_return(5, 1)
                 paired.assert_not_called()
                 self.assertIsNone(log.flush_selections())

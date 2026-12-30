@@ -322,7 +322,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 ack = fault == "ack"
                 self.assertEqual(await self.live_card(.01 if ack else .36, fault=fault), ([3], int(ack), 0, 0))
 
-    async def play_sequence(self, *samples, ticks=None):
+    async def play_sequence(self, *samples, ticks=None, setup=None):
         from drapo.semantic import Router
         from portal.plays import PlayTrace, safe_plays
 
@@ -350,11 +350,15 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 raise VideoLost()
             source.now += 10.1 if sample == "timeout" else .1
             source.number += 1
+            captured = source.now
+            if sample == "stale_hand":
+                source.now += .4
+                sample = BOARD
             board = sample if isinstance(sample, Board) else None
             reader.read.return_value = board
             reader.detail = {"marker": .92 if board else .1}
             reader.played.return_value = sample == "seen"
-            return source.number, object(), source.now
+            return source.number, object(), captured
 
         def report(**event):
             events.append(event)
@@ -364,26 +368,95 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         args = SimpleNamespace(calibrated=route, visual_route=route, router=Router(), identity=Mock(), screen_log=log,
                                seconds=30, idle=30, limit=8, team="mixed", execute=True, report=report,
                                grassland=ticks is not None)
+        reopen = AsyncMock(return_value=source)
+        if setup:
+            setup(args, phone, reopen)
         with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
               patch("drapo.stream.as_frame", side_effect=lambda _, w, h, seq: Frame(BLACK, PACKAGE, w, h, seq)),
               patch("drapo.skills.SkillReader", return_value=skills),
               patch("drapo.vision.Reader", return_value=reader)):
-            await process(phone, source, FIRST, args, stop, reopen=AsyncMock(return_value=source))
+            await process(phone, source, FIRST, args, stop, reopen=reopen)
         rows = safe_plays(detail["plays"])
         self.assertEqual(phone.act.call_count, len(rows))
         self.assertEqual(events[-1]["confirmed_cards"], sum(r["outcome"] == "seen_on_field" for r in rows))
         return rows, log.counts.get("same_hand_blocked", 0)
 
+    async def test_gap_ticket_only_for_the_same_verified_hand_on_the_first_reopen(self):
+        from portal.menu_session import MenuSession
+
+        for case in ("ok", "pending", "timeout", "new_hand", "extra", "conflict", "before", "after", "type",
+                     "ticket", "stale_hand"):
+            log = Mock(trace_selection=True, review_outcome=True, round="1", counts={})
+            log.gap_ticket.return_value = 82. if case == "ticket" else 82
+
+            def setup(args, phone, reopen):
+                self.phone = phone
+                args.pool_guard = True
+                args.screen_log = phone.screen_log = log
+                route = args.visual_route
+                route.agent_navigation, route.menu_session, route.loss_return = True, MenuSession(), case == "conflict"
+
+                def act(action, frame):
+                    seq = frame.seq + (2 if case == "extra" else 1)
+                    phone.sequence = seq + int(case == "before")
+                    return {"seq": seq}
+
+                def restart():
+                    if case == "after":
+                        phone.sequence += 1
+                    if case == "type":
+                        phone.sequence = float(phone.sequence)
+                    return reopen.return_value
+
+                phone.act.side_effect = act
+                reopen.side_effect = restart
+
+            last = {"pending": (None,), "timeout": ("timeout",), "new_hand": ("seen", BOARD)}.get(case, ("seen",))
+            with self.subTest(case=case), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                first = "stale_hand" if case == "stale_hand" else None
+                await self.play_sequence(BOARD, BOARD, BOARD, *last, VideoLost, first, VideoLost, None, setup=setup)
+                self.phone.observe.assert_not_called()
+                self.phone.act.assert_called_once()
+                if case in ("ok", "after", "type", "ticket", "stale_hand"):
+                    log.gap_ticket.assert_called_once_with(82, 0)
+                else:
+                    log.gap_ticket.assert_not_called()
+                if case in ("ok", "stale_hand"):
+                    log.resume_gap.assert_called_once_with(82, 1)
+                    calls = [c[0] for c in log.method_calls if c[0] in ("gap_ticket", "resume_gap")
+                             or c[0] in ("observe_clear", "remember") and c.args[0] is None]
+                    self.assertEqual(calls[:4], ["gap_ticket", "observe_clear", "remember", "resume_gap"])
+                    self.assertEqual(sum(c.kwargs["played"] for c in log.observe_clear.call_args_list), 1)
+                    if case == "stale_hand":
+                        log.discard_gap.assert_called_once_with()
+                        self.assertEqual(log.counts["nav_window_rejected"], 1)
+                    else:
+                        log.discard_gap.assert_not_called()
+                else:
+                    log.resume_gap.assert_not_called()
+
     async def test_countdown_on_same_board_uses_commit_or_first_valid_sample(self):
+        final = Board(BOARD.field, BOARD.hand, BOARD.y + 8, .97)
         for commit, end, drop in ((6, "seen", 100), (None, "timeout", 300)):
-            rows, _ = await self.play_sequence(BOARD, BOARD, BOARD, BOARD, OTHER, BOARD, BOARD, BOARD, BOARD, end,
+            rows, _ = await self.play_sequence(BOARD, BOARD, final, BOARD, OTHER, BOARD, BOARD, BOARD, BOARD, end,
                                                ticks=(7, 7, commit, 5, 1, 4, True, 8, 3))
             row, = rows
+            self.assertEqual(row["marker_y"], 629)
             self.assertEqual(row["cue_ticks"], 7)
             self.assertEqual(row.get("commit_ticks"), commit)
             self.assertEqual("commit_ticks" in row, commit is not None)
             self.assertEqual(row["outcome"], "seen_on_field" if end == "seen" else "unverified")
             self.assertEqual((row["tick_samples"], row["tick_min"], row["tick_drop_ms"]), (3, 3, drop))
+
+    def test_input_marker_only_reports_valid_pixel_heights(self):
+        from drapo.stream import _PendingPlay
+
+        for y, expected in ((0, 0), (1421, 1199), (1422, None), (-1, None), (True, None), (745., None), (None, None)):
+            info = {}
+            board = SimpleNamespace(y=y) if y is not None else SimpleNamespace()
+            _PendingPlay(board, 2, None, 10.).measure_input(info, 9., 9.5, None, None)
+            self.assertEqual("marker_y" in info, expected is not None)
+            self.assertEqual(info.get("marker_y"), expected)
 
     def test_countdown_ignores_duplicate_and_expired_observations(self):
         from drapo.stream import _PendingPlay

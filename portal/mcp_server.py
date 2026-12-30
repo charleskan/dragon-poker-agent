@@ -1175,7 +1175,20 @@ def tools(*, test=False):
                             and "neutral_return_reconnect" not in row and "operatorReceipt" not in job.detail
                             and type(routes) is dict
                             and type(inputs := routes.get("agentInputs", 0)) is int and inputs == 0):
-                        if label := _neutral_mark(row, "neutral_pair_", NEUTRAL_PAIRS):
+                        if any(k.startswith(("gap_pair_", "gap_block_")) for k in row):
+                            label = _neutral_mark(row, "gap_pair_", NEUTRAL_PAIRS)
+                            block = _neutral_mark(row, "gap_block_", NEUTRAL_PAIR_BLOCKS)
+                            if (label and not any(k.startswith(("neutral_pair_", "neutral_block_")) for k in row)
+                                    and all(type(row.get(k)) is int and row[k] == 1 for k in ("clear_gaps", "neutral_play_gap"))
+                                    and not {"neutral_clear_shadow", "neutral_local_shadow"}.intersection(row)
+                                    and not {"neutral_caption_clear", "neutral_caption_defeat"} <= row.keys()
+                                    and not (label == "clear" and "neutral_caption_defeat" in row
+                                             or label == "defeat" and "neutral_caption_clear" in row)
+                                    and (not any(k.startswith("gap_block_") for k in row) or label == "blocked" and block)):
+                                result["gap_pair"] = label
+                                if block:
+                                    result["gap_block"] = block
+                        elif label := _neutral_mark(row, "neutral_pair_", NEUTRAL_PAIRS):
                             result["neutral_pair"] = label
                             if label == "blocked" and (block := _neutral_mark(row, "neutral_block_", NEUTRAL_PAIR_BLOCKS)):
                                 result["neutral_block"] = block
