@@ -23,6 +23,8 @@ class VideoLost(RuntimeError):
 
 class _PendingPlay:
     def __init__(self, board, slot, hand, at, connection=0):
+        from .vision import CONFIRMATION_STAGES
+
         self.board = board
         self.connection = connection
         self.slot = slot
@@ -30,6 +32,8 @@ class _PendingPlay:
         self.sent_at = self.last = at
         self.attempts = 0
         self.stage = 0
+        self.stages = [0] * len(CONFIRMATION_STAGES)
+        self.same_board_frames = self.changed_board_frames = 0
         self.max_gap = 0.
 
     def observe(self, at):
@@ -40,8 +44,9 @@ class _PendingPlay:
     def played(self, reader, image):
         self.attempts += 1
         confirmed = reader.played(image, self.board, self.slot)
-        if not confirmed:
-            self.stage = max(self.stage, reader.detail.pop("confirmation_stage", 0))
+        if not confirmed and (stage := reader.detail.pop("confirmation_stage", 0)):
+            self.stage = max(self.stage, stage)
+            self.stages[stage-1] += 1
         return confirmed
 
 
@@ -840,13 +845,21 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 usable = not router or bool(window.items)
                 if usable or at-sent_at>10:
                     pending.observe(at)
-                expired=bool(board and skills and at>sent_at and
-                             confirm_same(prior,None,board,None) and skills.ticks(frame.image,board)==0)
+                expired = False
+                if board and at > sent_at:
+                    if confirm_same(prior, None, board, None):
+                        pending.same_board_frames += 1
+                        expired = bool(skills and skills.ticks(frame.image, board) == 0)
+                    else:
+                        pending.changed_board_frames += 1
                 if at-sent_at>10 or expired:
                     event(device=phone.name,play='unverified',slot=slot,hand=pending.hand,
                           after_ack_ms=round(1000*(at-sent_at)),confirmation_attempts=pending.attempts,
                           max_observation_gap_ms=round(1000*pending.max_gap),
                           confirmation_stage=CONFIRMATION_STAGES[pending.stage-1] if pending.stage else None,
+                          same_board_frames=pending.same_board_frames, changed_board_frames=pending.changed_board_frames,
+                          confirmation_stages=pending.stages, deadline_no_board=usable and not board,
+                          confirmation_reconnected=pending.connection != restarts,
                           reason='timer_elapsed' if expired else 'no_confirmation')
                     pending=None
                     if assist:

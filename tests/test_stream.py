@@ -94,6 +94,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             if not expected:
                 self.assertFalse(play.played(reader, np.full_like(BLACK, 255)))
                 self.assertEqual(CONFIRMATION_STAGES[play.stage-1], "selected_rank_shortfall")
+            self.assertEqual(play.stages, [1, 0, 0, 1])
 
     def test_first_board_measures_only_continuous_hand(self):
         row = {}
@@ -276,12 +277,61 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             trace.record(detail, missed)
             retained, = safe_plays(detail["plays"])
             self.assertEqual(retained["confirmation_stage"], "other_hand_unverified")
+            for row in (missed, retained):
+                self.assertEqual((row["same_board_frames"], row["changed_board_frames"]), (0, 0))
+                self.assertEqual(row["confirmation_stages"], [0, 1, 0, 0])
+                self.assertIs(row["deadline_no_board"], True)
+                self.assertIs(row["confirmation_reconnected"], False)
             for change in (dict(confirmation_stage="unknown"), dict(confirmation_attempts=0)):
                 self.assertNotIn("confirmation_stage", safe_plays([dict(retained, **change)])[0])
             self.assertEqual((missed["hand"], missed["slot"]), (sent["hand"], sent["pick"]["slot"]))
             self.assertEqual((missed["reason"], missed["after_ack_ms"], missed["confirmation_attempts"],
                               missed["max_observation_gap_ms"]), ("no_confirmation", 10100, 1, gap))
             reader.played.assert_called_once()
+            phone.act.assert_called_once()
+
+    async def test_unverified_visible_boards_do_not_trigger_extra_confirmation_after_reconnect(self):
+        for reason, end in (("timer_elapsed", 11.2), ("no_confirmation", 20.5)):
+            source = FakeSource()
+            source.now = 10.
+            times = iter((10.1, 10.2, 10.3, None, 10.6, 10.8, 11., end))
+            stop, events = Event(), []
+
+            async def get(last, timeout):
+                at = next(times)
+                if at is None:
+                    raise VideoLost("video dropped")
+                source.now = at
+                source.number += 1
+                return source.number, object(), at
+
+            def report(**data):
+                if data.get("play") == "unverified":
+                    events.append(data)
+                    stop.set()
+
+            source.get = get
+            phone = Mock(path="/devices/mock")
+            phone.call.return_value = {"data": {"foreground": True}}
+            phone.act.return_value = {"seq": 82}
+            reader = Mock(detail={"marker": .92})
+            reader.read.side_effect = [BOARD] * 4 + [OTHER, Board(BOARD.field, BOARD.hand, BOARD.y + 9, .97), BOARD]
+            skills = Mock()
+            skills.ticks.side_effect = lambda *_: 0 if source.now == end and reason == "timer_elapsed" else 7
+            args = SimpleNamespace(route=Path("tests/no_route"), seconds=30, limit=2, idle=30,
+                                   team="mixed", execute=True, report=report, grassland=True)
+            with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
+                  patch("drapo.stream.as_frame", return_value=FIRST), patch("drapo.vision.Reader", return_value=reader),
+                  patch("drapo.skills.SkillReader", return_value=skills)):
+                await process(phone, source, FIRST, args, stop, reopen=AsyncMock(return_value=source))
+            missed, = events
+            self.assertEqual(missed["reason"], reason)
+            self.assertEqual((missed["same_board_frames"], missed["changed_board_frames"]), (2, 2))
+            self.assertEqual(missed["confirmation_attempts"], 0)
+            self.assertEqual(missed["confirmation_stages"], [0, 0, 0, 0])
+            self.assertIs(missed["deadline_no_board"], False)
+            self.assertIs(missed["confirmation_reconnected"], True)
+            reader.played.assert_not_called()
             phone.act.assert_called_once()
 
     async def test_changed_after_foreground_check(self):

@@ -38,6 +38,47 @@ class ConfirmationTrace(SimpleTestCase):
                     dict(confirmation_attempts=-1), dict(max_observation_gap_ms=1201)):
             self.assertNotIn("confirmation_reason", safe_plays([dict(rows[3], **bad)])[0])
 
+    def test_confirmation_counts_follow_only_the_unverified_pending_play(self):
+        trace, detail = PlayTrace(0, 0), {}
+        hand = ["A", "2", "3", "4"]
+        sent = dict(sent=True, hand=hand, field=[], enabled=[1, 2, 3, 4], pick=dict(slot=2, rank="2"), reason="rank")
+        counts = dict(same_board_frames=8, changed_board_frames=0, confirmation_stages=[1, 0, 2, 0],
+                      deadline_no_board=True, confirmation_reconnected=True)
+        missed = dict(play="unverified", hand=hand, slot=2, reason="no_confirmation", after_ack_ms=10010,
+                      confirmation_attempts=4, max_observation_gap_ms=1200, confirmation_stage="field_incomplete",
+                      raw="PRIVATE", **counts)
+        for change in (dict(hand=hand[::-1]), dict(slot=3), dict(play="seen_on_field"), {}):
+            trace.record(detail, sent)
+            trace.record(detail, dict(missed, **change))
+        missed["confirmation_stages"][0] = 7
+        rows = safe_plays(detail["plays"])
+        for row in rows[:3]:
+            self.assertTrue(counts.keys().isdisjoint(row))
+        self.assertEqual(rows[3]["confirmation_stages"], [1, 0, 2, 0])
+        self.assertEqual(rows[3]["confirmation_stage"], "field_incomplete")
+        self.assertEqual((rows[3]["same_board_frames"], rows[3]["changed_board_frames"]), (8, 0))
+        self.assertIs(rows[3]["deadline_no_board"], True)
+        self.assertIs(rows[3]["confirmation_reconnected"], True)
+        self.assertNotIn("raw", detail["plays"][3])
+
+    def test_confirmation_counts_preserve_zeroes_and_drop_incomplete_or_invalid_groups_only(self):
+        old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                   strategy="tactics", reason="rank", outcome="unverified", confirmation_reason="timer_elapsed",
+                   after_ack_ms=1200, confirmation_attempts=0, max_observation_gap_ms=1200)
+        zeros = dict(same_board_frames=0, changed_board_frames=0, confirmation_stages=[0, 0, 0, 0],
+                     deadline_no_board=False, confirmation_reconnected=False)
+        self.assertEqual(safe_plays([old, old | zeros]), [old, old | zeros])
+        old = dict(old, confirmation_attempts=3, confirmation_stage="other_hand_unverified")
+        valid = dict(zeros, confirmation_stages=[1, 2, 0, 0])
+        for key in valid:
+            self.assertEqual(safe_plays([old | {k: v for k, v in valid.items() if k != key}]), [old])
+        for bad in (dict(same_board_frames=True), dict(changed_board_frames=-1), dict(changed_board_frames=1025),
+                    dict(deadline_no_board=0), dict(deadline_no_board=True), dict(confirmation_reconnected=1)):
+            self.assertEqual(safe_plays([old | valid | bad]), [old])
+        for stages in ([1, 2], [0, 1, 0, 0, 0], [False, 2, 0, 0], [-1, 2, 0, 0], [2, 2, 0, 0],
+                       [0, 1, 0, 1], [0, 0, 0, 0], "PRIVATE"):
+            self.assertEqual(safe_plays([dict(old | valid, confirmation_stages=stages)]), [old])
+
 
 @override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)
 class TestRunTransport(TransactionTestCase):

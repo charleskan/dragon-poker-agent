@@ -42,10 +42,22 @@ def _confirmation(row, reason):
             and type(attempts) is int and 0 <= attempts <= 1024 and type(gap) is int and 0 <= gap <= elapsed):
         result = dict(confirmation_reason=reason, after_ack_ms=elapsed, confirmation_attempts=attempts,
                       max_observation_gap_ms=gap)
-        if attempts and "confirmation_stage" in row:
-            from drapo.vision import CONFIRMATION_STAGES
-            if row["confirmation_stage"] in CONFIRMATION_STAGES:
-                result["confirmation_stage"] = row["confirmation_stage"]
+        if "confirmation_stages" not in row and not (attempts and "confirmation_stage" in row):
+            return result
+        from drapo.vision import CONFIRMATION_STAGES
+        if attempts and row.get("confirmation_stage") in CONFIRMATION_STAGES:
+            result["confirmation_stage"] = row["confirmation_stage"]
+        stages = row.get("confirmation_stages")
+        same, changed = row.get("same_board_frames"), row.get("changed_board_frames")
+        deadline, reconnected = row.get("deadline_no_board"), row.get("confirmation_reconnected")
+        if (type(stages) is list and len(stages) == len(CONFIRMATION_STAGES)
+                and all(type(n) is int and 0 <= n <= attempts for n in stages) and sum(stages) <= attempts
+                and all(type(n) is int and 0 <= n <= 1024 for n in (same, changed))
+                and type(deadline) is bool and type(reconnected) is bool and not (reason == "timer_elapsed" and deadline)):
+            deepest = next((k for k, n in zip(reversed(CONFIRMATION_STAGES), reversed(stages)) if n), None)
+            if deepest == result.get("confirmation_stage"):
+                result.update(same_board_frames=same, changed_board_frames=changed, confirmation_stages=stages.copy(),
+                              deadline_no_board=deadline, confirmation_reconnected=reconnected)
         return result
     return {}
 
