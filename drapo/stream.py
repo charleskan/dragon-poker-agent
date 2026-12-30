@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, AsyncExitStack, suppress
+from dataclasses import replace
 import time
 import secrets
 
@@ -21,8 +22,9 @@ class VideoLost(RuntimeError):
 
 
 class _PendingPlay:
-    def __init__(self, board, slot, hand, at):
+    def __init__(self, board, slot, hand, at, connection=0):
         self.board = board
+        self.connection = connection
         self.slot = slot
         self.hand = hand
         self.sent_at = self.last = at
@@ -360,6 +362,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     if navigating:
         from .stream_menu import ScreenObserver, MenuStep
         from .window import menu_pixels
+        from portal.jev_menu import menu_image
+        from portal.vmos_hud import battle_hud
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
         from portal.settlement import confirm_neutral_next, confirm_return_menu, next_page_point
@@ -372,8 +376,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     screen_log = (getattr(args, 'screen_log', None)
                   if learning and args.execute and identity is not None else None)
     battle_tick = getattr(screen_log, 'battle_tick', None)
+    trace_selection = getattr(screen_log, 'trace_selection', False) is True
     clear_probe = (getattr(screen_log, 'observe_clear', None) if navigating
-                   and getattr(screen_log, 'trace_selection', False) is True else None)
+                   and (trace_selection or getattr(screen_log, 'review_outcome', False) is True) else None)
 
     def observe_clear(at, image=None, *, played=False):
         try:
@@ -576,6 +581,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 session = learning.menu_session
                 if session.neutral_epoch == -1 and at - window.fence <= window.gap:
                     session.neutral_epoch = window.epoch
+                if menu_step and menu_step.next_until is not None:
+                    until, menu_step.next_until = menu_step.next_until, None
+                    if (window.items and not menu_blocked and session.neutral_epoch == menu_step.next_epoch
+                            and window.epoch == menu_step.next_epoch + 1 and at <= until
+                            and first_next and first_next[0] == seq == menu_step.seq and session.frames
+                            and not battle_hud(battle_indicators(session.frames[-1].image))):
+                        session.neutral_epoch = window.epoch
+                if (menu_step and session.neutral_epoch == window.epoch != menu_step.next_epoch
+                        and (not identity.owns(frame.image) or battle_hud(battle_indicators(frame.image))
+                             or not same_menu(session.frames[-1].image, menu_image(frame.image)))):
+                    session.neutral_epoch = None
                 if not window.items or menu_blocked or session.neutral_epoch != window.epoch:
                     session.neutral_epoch = None
             check_menu = navigating and (.58 <= marker < .66 or menu_step is not None and menu_step.check_menu)
@@ -818,7 +834,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 elif usable and at>=sent_at and not board and pending.played(reader,frame.image):
                     confirmed+=1
                     played_slot=slot
-                    if clear_probe and runs.in_battle:
+                    if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)))
@@ -870,8 +886,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = MenuStep(seq, request)
                         menu_step.review_caption = None
                         menu_step.next_epoch = window.epoch
-                        if (session.neutral_return and session.review_source == "local" and session.learned
-                                and session.learned.choice == "tap" and clear_probe and runs.started == runs.limit == 1
+                        followup = (session.neutral_return and session.review_source == "local" and session.learned
+                                    and session.learned.choice == "tap" and not check_menu)
+                        menu_step.next_until = requested if followup else None
+                        if (followup and trace_selection and clear_probe and runs.started == runs.limit == 1
                                 and getattr(screen_log, "round", None) == "1" and type(screen_log.usage) is dict):
                             row = screen_log.usage.setdefault("1", {})
                             if "neutral_request_ms" not in row:
@@ -899,9 +917,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         if check.startswith("wait"):
                             continue
                         session.neutral_epoch = None
-                        if check != "confirmed" or next_page_point(session, frame.image, learning.memory) != proposal.points:
+                        point = next_page_point(session, frame.image, learning.memory) if check == "confirmed" else None
+                        if not point or point != proposal.points:
                             nav_count("nav_next_menu" if check != "confirmed" else "nav_next_point")
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
+                        proposal = replace(proposal, points=point)
                     elif proposal.choice == 'wait':
                         session.neutral_waits += 1
                         if session.neutral_waits >= 3 or session.neutral_waits >= 2 and session.duplicates:
@@ -1037,8 +1057,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if session.result_tap == "neutral" and session.central_next:
                         central_proof = (seq, restarts, session.central_next[0], session.review_source, session.vector)
                     if session.neutral_return and session.phase == "loss_return":
+                        if menu_step.next_epoch != window.epoch:
+                            nav_count("nav_next_rechecked")
                         learning.memory.count("neutral_next_sent")
-                        if (clear_probe and runs.started == runs.limit == 1 and seq == first_next[0] + 1
+                        if (trace_selection and clear_probe and runs.started == runs.limit == 1 and seq == first_next[0] + 1
                                 and type(getattr(screen_log, "usage", None)) is dict):
                             screen_log.usage.setdefault("1", {}).update(
                                 neutral_from_x=first_next[1], neutral_from_y=first_next[2],
@@ -1086,7 +1108,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq,partial,slot,details=swipe
                     count+=1
                     last_progress=time.monotonic()
-                    pending=_PendingPlay(partial,slot,details.get('hand'),last_progress)
+                    pending=_PendingPlay(partial,slot,details.get('hand'),last_progress,restarts)
                     window.reset(last_progress)
                     event(device=phone.name,sent=True,**details)
                     if count>=args.limit:
@@ -1288,7 +1310,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if args.execute and board and len(board.enabled)==4:
                 if assist:
                     assist.result(False)
-                pending=_PendingPlay(board,info['pick']['slot'],info.get('hand'),last_progress)
+                pending=_PendingPlay(board,info['pick']['slot'],info.get('hand'),last_progress,restarts)
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)

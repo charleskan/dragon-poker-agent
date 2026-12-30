@@ -235,7 +235,7 @@ class ScreenLogTests(TestCase):
     def test_neutral_caption_seals_once_and_reads_only_at_exit(self):
         band = np.zeros((50, 444), np.uint8)
         for review, ack, views, status in (
-                (1, 1, ("clear", "clear"), "clear"),
+                (1, 1, ("DUNGEONCLEAR", "DUNGEONCLEAR"), "clear"),
                 (1, 1, ("clear", "defeat"), "unknown"),
                 (2, 2, None, "gap_before_review"),
                 (1, 2, ("defeat", "defeat"), "defeat")):
@@ -243,7 +243,7 @@ class ScreenLogTests(TestCase):
             log.trace_selection = True
             log.start_round(1)
             with (self.subTest(status=status), self.assertNumQueries(0),
-                  patch("portal.diagnostic_image.sensitive", return_value=True),
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked"),
                   patch("portal.vmos_panels.caption_candidate", side_effect=[[(1., band)], [(2., band.copy())]]),
                   patch("portal.vmos_panels.caption_views", return_value=views) as read):
                 log.observe_clear(1, played=True, epoch=1)
@@ -275,7 +275,7 @@ class ScreenLogTests(TestCase):
         later = np.full_like(band, 198)
         with (patch("portal.vmos_panels.caption_candidate", side_effect=[[(1., band)], [(2., later)]]),
               patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat")) as read,
-              patch("portal.diagnostic_image.sensitive", return_value=False) as sensitive):
+              patch("portal.diagnostic_image.image_safety", return_value="safe") as sensitive):
             log.observe_clear(1, played=True, epoch=1)
             log.observe_clear(2, self.public, epoch=1)
             snapshot = log.caption_at_review(1)
@@ -285,7 +285,7 @@ class ScreenLogTests(TestCase):
             log.remember(None)
             log.flush_selections()
             log.flush_selections()
-        read.assert_called_once_with(band)
+        read.assert_called_once_with(band, exact=True)
         np.testing.assert_array_equal(sensitive.call_args.args[0], self.public)
         row = self.job.screen_incidents.get()
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
@@ -308,7 +308,7 @@ class ScreenLogTests(TestCase):
         if stopped:
             self.job.stop = "stop"
             self.job.save(update_fields=["stop"])
-        with (patch("portal.diagnostic_image.sensitive", return_value=sensitive) as check,
+        with (patch("portal.diagnostic_image.image_safety", return_value="blocked" if sensitive else "safe") as check,
               patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat"))):
             log.flush_selections()
             log.flush_selections()
@@ -345,8 +345,8 @@ class ScreenLogTests(TestCase):
             log.start_round(1)
             with (self.subTest(missing=missing), self.assertNumQueries(0),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
-                  patch("portal.vmos_panels.caption_views", return_value=("clear", "clear")) as read,
-                  patch("portal.diagnostic_image.sensitive", return_value=True) as sensitive):
+                  patch("portal.vmos_panels.caption_views", return_value=("QUESTCLEAR", "QUESTCLEAR")) as read,
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked") as sensitive):
                 log.observe_clear(1, played=True)
                 if not missing:
                     log.observe_clear(2, self.public, epoch=1)
@@ -361,6 +361,96 @@ class ScreenLogTests(TestCase):
                 self.assertEqual(usage["neutral_caption_no_candidate" if missing else "neutral_caption_sensitive"], 1)
         self.assertFalse(self.job.screen_incidents.exists())
 
+    def test_defeat_review_is_single_use_and_independent_of_retention(self):
+        from .vmos_panels import caption_bands
+
+        flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        for case in ("ordinary", "missing_hud", "blocked", "clear", "mixed", "flat", "conflict",
+                     "hand", "after_ack", "before_review", "reconnect", "unsealed", "unverified", "failed",
+                     "new_play", "seen_clear", "earlier_error"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.review_outcome = True
+            log.trace_selection = case == "missing_hud"
+            log.start_round(1)
+            self.ocr.reset_mock()
+            self.ocr.return_value = [dict(text={"missing_hud": "GAME OVER", "blocked": "ログイン"}.get(case, "CPU"))]
+            views = {"clear": ("QUESTCLEAR", "QUESTCLEAR"), "mixed": ("defeat", "unknown")}.get(case, ("defeat", "defeat"))
+            other = ("unknown", "clear" if case == "conflict" else "unknown")
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.seen", return_value=case == "seen_clear") as seen,
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., flat if case == "flat" else angled)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=[views, other])):
+                if case != "unverified":
+                    log.observe_clear(1, played=True, epoch=1)
+                if case == "earlier_error":
+                    seen.side_effect = [ValueError(), False]
+                    log.observe_clear(1.5, self.public, epoch=1)
+                if case in ("reconnect", "new_play", "earlier_error"):
+                    log.observe_clear(None)
+                if case in ("new_play", "earlier_error"):
+                    log.observe_clear(1.8, played=True, epoch=2)
+                epoch = 2 if case in ("before_review", "new_play", "earlier_error") else 1
+                log.observe_clear(2, self.public, epoch=epoch)
+                if case != "unsealed":
+                    log.seal_caption(log.caption_at_review(epoch), True)
+                if case == "after_ack":
+                    log.observe_clear(None)
+                if case == "hand":
+                    log.observe_clear(3)
+                log.failed = case == "failed"
+                self.assertEqual(log.flush_selections(), "defeat" if case in ("ordinary", "missing_hud", "new_play") else None)
+                self.assertIsNone(log.flush_selections())
+                if case == "missing_hud":
+                    self.assertEqual(log.snapshot()["1"]["neutral_caption_sensitive"], 1)
+                    self.ocr.assert_called_once()
+        self.assertFalse(self.job.screen_incidents.exists())
+
+    def test_shadow_clear_needs_exact_horizontal_words_and_no_opposite(self):
+        from .vmos_panels import caption_bands
+
+        flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        for case in ("DUNGEONCLEAR", "QUESTCLEAR", "mixed", "conflict", "angled", "after_ack"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            word = "QUESTCLEAR" if case == "QUESTCLEAR" else "DUNGEONCLEAR"
+            views = (word, "QUESTCLEAR" if case == "mixed" else word)
+            other = ("unknown", "defeat" if case == "conflict" else "unknown")
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.diagnostic_image.image_safety", return_value="hud_unreadable"),
+                  patch("portal.vmos_panels.seen", return_value=True),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., angled if case == "angled" else flat)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=[views, other])):
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                log.seal_caption(log.caption_at_review(1), True)
+                if case == "after_ack":
+                    log.observe_clear(None)
+                self.assertEqual(log.flush_selections(), "clear" if case == word else None)
+                self.assertEqual(log.snapshot()["1"]["neutral_caption_clear"], 1)
+
+    def test_only_shadow_clear_can_cross_a_window_before_the_candidate(self):
+        from .vmos_panels import caption_bands
+
+        flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        for case in ("window", "defeat", "late_review", "missing_epoch", "reconnect"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            band, word = (angled, "defeat") if case == "defeat" else (flat, "DUNGEONCLEAR")
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.diagnostic_image.image_safety", return_value="hud_unreadable"),
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=[(word, word), ("unknown", "unknown")])):
+                log.observe_clear(1, played=True, epoch=None if case == "missing_epoch" else 1)
+                if case == "reconnect":
+                    log.observe_clear(None)
+                log.observe_clear(2, self.public, epoch=2)
+                log.seal_caption(log.caption_at_review(3 if case == "late_review" else 2), True)
+                self.assertEqual(log.flush_selections(), "clear" if case == "window" else None)
+                self.assertEqual(log.snapshot()["1"].get("neutral_play_gap"), None if case == "missing_epoch" else 1)
+
     def test_neutral_caption_tracks_the_latest_window_after_a_gap(self):
         old, new = np.zeros((50, 444), np.uint8), np.ones((50, 444), np.uint8)
         for before, reset, after, status in (
@@ -374,9 +464,9 @@ class ScreenLogTests(TestCase):
             log.trace_selection = True
             log.start_round(1)
             with (self.subTest(reset=reset, status=status), self.assertNumQueries(0),
-                  patch("portal.diagnostic_image.sensitive", return_value=True),
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked"),
                   patch("portal.vmos_panels.caption_candidate", side_effect=[before, after]),
-                  patch("portal.vmos_panels.caption_views", return_value=("clear", "clear")) as read):
+                  patch("portal.vmos_panels.caption_views", return_value=("QUESTCLEAR", "QUESTCLEAR")) as read):
                 log.observe_clear(1, played=True, epoch=1)
                 log.observe_clear(2, self.public, epoch=1)
                 if reset == "disconnect":

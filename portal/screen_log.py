@@ -22,7 +22,7 @@ SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "ti
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
               "transition_deferred", "transition_settled", "transition_expired", "nav_strokes_deferred",
-              "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point",
+              "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
               "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_motion_confirmed", "nav_menu_wait_identity", "nav_menu_wait_header",
@@ -175,6 +175,7 @@ def _jpeg(preview):
 
 class ScreenLog:
     trace_selection = False
+    review_outcome = False
 
     def __init__(self, job_id, execution):
         try:
@@ -190,6 +191,7 @@ class ScreenLog:
         self._clear_next = None
         self._clear_gap = False
         self._clear_hit = False
+        self._saw_clear = False
         self._caption = None
         self._caption_epoch = None
         self._play_epoch = None
@@ -254,8 +256,11 @@ class ScreenLog:
         row["battle_ms"] = row.get("battle_ms", 0) + ms
         row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
 
+    def _observing(self):
+        return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
+
     def caption_at_review(self, epoch):
-        if self.trace_selection is not True or self.round != "1":
+        if not self._observing():
             return
         if not self._caption_open:
             return "no_play", None
@@ -267,19 +272,21 @@ class ScreenLog:
         return self._caption, play_gap
 
     def seal_caption(self, snapshot, gap):
-        if self.trace_selection is True and self.round == "1" and self._neutral_caption is None and snapshot is not None:
+        if self._observing() and self._neutral_caption is None and snapshot is not None:
             self._neutral_caption = (*snapshot, gap)
             self._caption = None
 
     def observe_clear(self, at, image=None, *, played=False, epoch=None):
-        if self.trace_selection is not True or self.round != "1":
+        if self._neutral_caption is not None:
+            self.review_outcome = False
+        if not self._observing():
             return
         if image is None and at is not None and not played:
             self._caption = None
             self._caption_epoch = None
             self._caption_open = False
             return
-        row = self.usage.setdefault(self.round, {})
+        row = self.usage.setdefault(self.round, {}) if self.trace_selection is True else {}
         if played or at is None:
             self._caption = None
             if played:
@@ -299,19 +306,21 @@ class ScreenLog:
             return
         self._clear_next = at + .5
         try:
-            from .vmos_panels import seen
+            from .vmos_panels import caption_candidate, seen
             if image.shape != (1200, 540, 3):
                 raise ValueError
             hit = seen(image, "clear")
+            if self._caption_open and self._neutral_caption is None:
+                for score, band in caption_candidate(image):
+                    if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
+                        self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
+                        self._caption_epoch = epoch
         except Exception:
+            self.review_outcome = False
             row["clear_errors"] = row.get("clear_errors", 0) + 1
             return
-        if self._caption_open and self._neutral_caption is None:
-            from .vmos_panels import caption_candidate
-            for score, band in caption_candidate(image):
-                if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
-                    self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
-                    self._caption_epoch = epoch
+        if hit:
+            self._saw_clear = True
         if self._clear_gap:
             row["clear_gap_samples"] = row.get("clear_gap_samples", 0) + 1
             row["clear_gap_hits"] = row.get("clear_gap_hits", 0) + int(hit)
@@ -362,30 +371,51 @@ class ScreenLog:
         self._pending_selections = pending
 
     def flush_selections(self):
+        from .diagnostic_image import image_safety
+        from .vmos_panels import caption_views, unopposed_caption
+
         sealed, self._neutral_caption = self._neutral_caption, None
         caption, self._caption = self._caption, None
-        if sealed is not None:
-            candidate, play_gap, gap = sealed
-            caption = None if isinstance(candidate, str) else candidate
-        try:
-            self._flush_selections(caption, sealed is not None)
-        finally:
-            if sealed is not None and self.trace_selection is True and self.round == "1":
-                if caption is None:
-                    status = candidate
+        self._flush_selections()
+        if not self._observing():
+            return
+        if sealed is None:
+            if self.trace_selection is True and caption and not self.failed and image_safety(caption[1], caption=True) == "safe":
+                self._store_caption(caption)
+            return
+        candidate, play_gap, gap = sealed
+        caption = None if isinstance(candidate, str) else candidate
+        status = candidate if caption is None else "unknown"
+        matched = False
+        safety = "blocked"
+        if caption is not None:
+            safety = image_safety(caption[1], caption=True)
+            if safety in ("safe", "hud_unreadable") or self.trace_selection is True:
+                a, b = caption_views(caption[2], exact=True)
+                if a == b == "defeat":
+                    status = "defeat"
+                    matched = not self._saw_clear
+                elif a in ("DUNGEONCLEAR", "QUESTCLEAR") and b in ("DUNGEONCLEAR", "QUESTCLEAR"):
+                    status = "clear"
+                    matched = a == b and self.trace_selection is True
+        if self.trace_selection is True:
+            row = self.usage.setdefault("1", {})
+            row.update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
+            if play_gap is not None:
+                row["neutral_play_gap"] = int(play_gap)
+            if caption is not None:
+                if safety == "safe":
+                    self._store_caption(caption)
                 else:
-                    try:
-                        from .vmos_panels import caption_views
-                        a, b = caption_views(caption[2])
-                        status = a if a == b and a in ("clear", "defeat") else "unknown"
-                    except Exception:
-                        status = "unknown"
-                row = self.usage.setdefault("1", {})
-                row.update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
-                if play_gap is not None:
-                    row["neutral_play_gap"] = int(play_gap)
+                    row["neutral_caption_sensitive"] = 1
+        if (matched and self.review_outcome is True and self.failed is False and self._caption_open
+                and (play_gap is False or (play_gap is True and status == "clear" and self.trace_selection is True))
+                and self._clear_gap is False and caption is not None and caption[4] is False
+                and safety in ("safe", "hud_unreadable")
+                and unopposed_caption(caption[1], caption[2], status) is True):
+            return status
 
-    def _flush_selections(self, caption, neutral):
+    def _flush_selections(self):
         pending, self._pending_selections = self._pending_selections, ()
         if self.round != "1" or self.trace_selection is not True:
             return
@@ -399,22 +429,18 @@ class ScreenLog:
                     data = None
                 ScreenIncident.objects.create(job_id=self.job_id, phase="selection", created=captured,
                                               screenshot=data, decisions=rows)
-        if caption and (neutral or not self.failed):
-            from .diagnostic_image import sensitive
-            _, image, band, captured, gap = caption
-            if sensitive(image, caption=True):
-                if neutral:
-                    self.usage.setdefault("1", {})["neutral_caption_sensitive"] = 1
+
+    def _store_caption(self, caption):
+        _, _, band, captured, gap = caption
+        data = _jpeg(band)
+        with transaction.atomic():
+            if not data or not self._authorized() or not Job.objects.filter(
+                    pk=self.job_id, action="run", options__testRun=True, stop="").exists():
                 return
-            data = _jpeg(band)
-            with transaction.atomic():
-                if not data or not self._authorized() or not Job.objects.filter(
-                        pk=self.job_id, action="run", options__testRun=True, stop="").exists():
-                    return
-                rows = ScreenIncident.objects.filter(job_id=self.job_id)
-                if rows.filter(phase="caption").exists() or rows.filter(screenshot__isnull=False).count() >= MAX_IMAGES - 1:
-                    return
-                rows.create(job_id=self.job_id, phase="caption", created=captured, screenshot=data, decisions=[{"gap": gap}])
+            rows = ScreenIncident.objects.filter(job_id=self.job_id)
+            if rows.filter(phase="caption").exists() or rows.filter(screenshot__isnull=False).count() >= MAX_IMAGES - 1:
+                return
+            rows.create(job_id=self.job_id, phase="caption", created=captured, screenshot=data, decisions=[{"gap": gap}])
 
     def unknown(self, phase, image=None, *, final=False):
         normalized = normalize_phase(phase)

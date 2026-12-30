@@ -4,7 +4,7 @@ from unittest.mock import patch
 import numpy as np
 
 from drapo.registration import Unrecognized
-from .diagnostic_image import sensitive
+from .diagnostic_image import image_safety, sensitive
 
 
 class DiagnosticImageTests(TestCase):
@@ -60,3 +60,13 @@ class DiagnosticImageTests(TestCase):
         self.assertFalse(sensitive(self.image, caption=True))
         self.image[444:478, 110:400] = 255
         self.assertTrue(sensitive(self.image, caption=True))
+
+    def test_caption_missing_hud_never_overrides_protected_or_unreadable_content(self):
+        for text in ("", "?!", "別の端末", "パスワード", "ログイン", "チャット", "test@example.com"):
+            self.read.return_value = [dict(text=text)]
+            self.assertEqual(image_safety(self.image, caption=True), "blocked")
+        self.read.return_value = [dict(text="GAME OVER")]
+        self.assertEqual(image_safety(self.image, caption=True), "hud_unreadable")
+        self.assertTrue(sensitive(self.image, caption=True))
+        self.read.side_effect = Unrecognized("timeout")
+        self.assertEqual(image_safety(self.image, caption=True), "blocked")

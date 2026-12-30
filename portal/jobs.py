@@ -465,6 +465,7 @@ class Runner(Panel):
                 from .screen_log import ScreenLog
                 self.screen_log = args.screen_log = ScreenLog(self.job_id, self.execution)
                 self.screen_log.trace_selection = getattr(self, "trace_selection", False)
+                self.screen_log.review_outcome = self.action == "run" and count == 1 and getattr(self, "round_offset", 0) == 0
                 self.screen_log.counts = self.router.counts
                 if self.current is not None:
                     self.current["routes"] = self.router.counts
@@ -520,6 +521,7 @@ class Runner(Panel):
             logdir = t.folder / "runs"
             logdir.mkdir(mode=0o700, exist_ok=True)
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
+                verdict = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
@@ -527,7 +529,7 @@ class Runner(Panel):
                         flush = getattr(getattr(args, "screen_log", None), "flush_selections", None)
                         if flush:
                             with suppress(Exception):
-                                flush()
+                                verdict = flush()
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -606,6 +608,18 @@ class Runner(Panel):
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
+                if (type(verdict) is str and self.neutral_returned is True and self.action == "run" and t.provider == "vmos"
+                        and completed == count == self.current.get("count") == 1 and not getattr(self, "round_offset", 0)
+                        and self.current.get("outcome_unknown") is True and self.current.get("victories", 0) == 0
+                        and self.current.get("verified", 0) > 0 and not self.stop.is_set() and not self.finish.is_set()):
+                    if verdict == "defeat":
+                        self.current.pop("outcome_unknown")
+                        self.current["victories"] = 0
+                        self.neutral_returned = False
+                        self.loss_returned = True
+                        self.reason = "戰敗後已回到選單，沒有再進場"
+                    elif verdict == "clear" and self.screen_log.trace_selection is True:
+                        self.screen_log.usage.setdefault("1", {})["neutral_clear_shadow"] = 1
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
@@ -675,7 +689,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
                     and data["result"] == "success" and data["done"] < data["count"]):
                 data.update(result="incomplete", message="原機租期將結束，已停止測試，沒有另租手機。")
             if (data["result"] == "success" and job.action == "run" and data["done"] == data["count"]
-                    and not data.get("outcome_unknown")):
+                    and not data.get("outcome_unknown") and getattr(runner, "loss_returned", False) is not True):
                 data["message"] = f'已完成 {data["done"]} 輪'
             if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
                 t.profile = profile

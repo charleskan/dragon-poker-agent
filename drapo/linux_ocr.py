@@ -37,12 +37,14 @@ def read(data, *, digits=False):
     return _recognize(data, gray.shape, "6" if digits else "11", digits)
 
 
-def single_line(gray):
+def single_line(gray, *, strict=False):
     from .registration import clean
     data = cv.imencode(".png", gray)[1].tobytes()
     try:
         rows = _recognize(data, gray.shape, "7", False)
     except (OSError, ValueError, subprocess.SubprocessError):
+        if strict:
+            raise
         return None
     if len(rows) == 1:
         return clean(rows[0]["text"]), rows[0]["confidence"]

@@ -403,6 +403,30 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn(key, multi)
         self.assertNotIn("neutral_request_ms", multi)
 
+    def test_clear_shadow_only_for_an_inspected_closed_single_unknown_result(self):
+        key = "neutral_clear_shadow"
+        row = dict(neutral_caption_clear=1, neutral_clear_shadow=1)
+        detail = dict(id="grass", count=1, done=1, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk))
+        self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+        job.active = False
+        job.result = "success"
+        job.save()
+        self.assertNotIn(key, self.call("get_job_log", **args))
+        data = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertIs(data[key], True)
+        self.assertIs(data["outcome_unknown"], True)
+        self.assertEqual(data["victories"], 0)
+        for change in (dict(count=2), dict(done=0), dict(victories=1), dict(victories=False), dict(outcome_unknown=False),
+                       dict(usage={"1": dict(row, neutral_caption_defeat=1)}),
+                       dict(usage={"1": dict(row, neutral_clear_shadow=True)})):
+            job.detail = dict(detail, **change)
+            job.save()
+            self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+
     def test_caption_is_isolated_from_normal_history_and_replay(self):
         usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1, "neutral_review_gap": 0}}
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass", "usage": usage})

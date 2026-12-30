@@ -358,7 +358,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed"):
+    async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed", played=False):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
@@ -368,12 +368,13 @@ class PlayMenus(OfflineStream, SimpleTestCase):
             reader.detail["marker"] = .92 if playing else 0
             return hand if playing else None
         reader.read.side_effect = read
-        reader.played.return_value = False
+        reader.played.return_value = played
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
         actions = [tool("tap", 500, 300), tap, *answers]
         point = tap.points if followup is True else followup
-        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value=menu_result) as check,
+        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value=menu_result,
+                    side_effect=menu_result if callable(menu_result) else None) as check,
               patch("portal.settlement.neutral_tap_matches", return_value=True),
               patch("portal.vmos_route.next_page_point", return_value=point),
               patch("portal.settlement.next_page_point", return_value=live or point),
@@ -416,6 +417,27 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertTrue(any("reconnect" in e for e in self.events))
         confirm.assert_not_called()
 
+    async def test_play_confirmed_after_reconnect_does_not_open_new_caption_segment(self):
+        from drapo.stream import VideoLost
+        self.log.review_outcome = True
+        original = self.get
+
+        async def disconnect(number, timeout):
+            if self.phone.act.call_count == 2:
+                self.get = original
+                raise VideoLost()
+            return await original(number, timeout)
+
+        async def reopen():
+            return self
+
+        self.get = disconnect
+        self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1, reopen=reopen, played=True), 1)
+        self.assertTrue(any("reconnect" in e for e in self.events))
+        self.assertTrue(any(e.get("play") == "seen_on_field" for e in self.events))
+        self.log.observe_clear.assert_called()
+        self.assertFalse(any(c.kwargs["played"] for c in self.log.observe_clear.call_args_list))
+
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
         self.log.round = "1"
         self.assertEqual(await self.neutral_play(False, tool("finish")), 1)
@@ -428,8 +450,13 @@ class PlayMenus(OfflineStream, SimpleTestCase):
 
     async def test_only_original_single_finish_can_use_motion_without_tracing(self):
         self.log.trace_selection = False
+        self.log.review_outcome = True
+        self.log.usage = {}
         self.log.round = "1"
         self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1), 1)
+        self.log.seal_caption.assert_called_once()
+        self.assertNotIn("neutral_from_x", self.log.usage.get("1", {}))
+        self.assertNotIn("neutral_to_x", self.log.usage.get("1", {}))
         self.assertEqual([c.kwargs.get("neutral_finish", False) for c in self.menu_check.call_args_list], [False, True])
 
     async def test_resumed_batch_last_finish_keeps_strict_motion(self):
@@ -495,6 +522,71 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.log.usage["1"]["neutral_request_ms"], 600)
         self.assertEqual(self.log.usage["1"]["neutral_frame_ms"], 850)
         self.assertEqual(self.phone.act.call_count, 3)
+
+    async def delayed_followup(self, failure=None):
+        from drapo.stream import VideoLost
+        from drapo.stream_menu import ScreenObserver
+
+        self.log.counts, self.log.trace_selection = {}, False
+        request, get = self.route.request, self.get
+        captured = None
+
+        def slow_request(*args):
+            nonlocal captured
+            proposal = request(*args)
+            if proposal and self.route.menu_session.neutral_return and self.phone.act.call_count == 3:
+                captured = self.now
+                self.now += 1.23
+            return proposal
+
+        async def delayed(number, timeout):
+            nonlocal captured
+            if captured is None:
+                return await get(number, timeout)
+            at, captured = captured + 1.20, None
+            if failure == "reconnect":
+                raise VideoLost()
+            if failure == "page":
+                self.frame.image[400:460] ^= 255
+            if failure == "second_gap":
+                self.now += .30
+            self.number += 1
+            return self.number, self.frame.image, at - (.4 if failure == "rejected" else 0)
+
+        async def reopen():
+            return self
+
+        def checked(window, *args, **kwargs):
+            result = original(window, *args, **kwargs)
+            if result == "confirmed" and not kwargs.get("returning"):
+                self.rechecked_span = window.items[-1].at - window.items[0].at
+            return result
+
+        live = (760, 940) if failure == "point" else (735, 940)
+        answer = tool("stop" if failure == "reconnect" else "finish")
+        original = ScreenObserver.menu_check
+        with (patch.object(self, "get", delayed), patch.object(self.route, "request", side_effect=slow_request),
+              patch("drapo.skills.SkillReader.battle_indicators", return_value=dict(sp_label=0, cpu_seats=0)),
+              patch("portal.vmos_hud.menu_header", return_value=True)):
+            return await self.neutral_play((735, 940), answer, runs=1, live=live, reopen=reopen,
+                                           menu_result=checked)
+
+    async def test_frame_received_during_local_review_needs_a_new_stable_window(self):
+        self.assertEqual(await self.delayed_followup(), 1)
+        self.assertEqual(self.log.counts["nav_next_rechecked"], 1)
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
+        self.assertGreaterEqual(self.rechecked_span, .75)
+
+    async def test_local_gap_cannot_survive_a_second_break_or_changed_target(self):
+        for failure in ("page", "rejected", "second_gap", "point", "reconnect"):
+            with self.subTest(failure=failure):
+                self.frame.image.fill(0)
+                self.select(self.route.quest)
+                with self.assertRaises(NavigationIncomplete):
+                    await self.delayed_followup(failure)
+                self.assertEqual(self.phone.act.call_count, 3)
+                self.assertNotIn("nav_next_rechecked", self.log.counts)
 
     async def test_neutral_stops_on_repeated_wait_without_resending(self):
         with self.assertRaisesRegex(NavigationIncomplete, "沒有進展"):

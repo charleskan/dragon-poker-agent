@@ -865,6 +865,11 @@ def tools(*, test=False):
                 labels = _counts(usage.get("1"), ("neutral_caption_" + name for name in NEUTRAL_CAPTIONS))
                 if len(labels) == 1 and next(iter(labels.values())) == 1:
                     result["neutral_caption"] = next(iter(labels)).removeprefix("neutral_caption_")
+                    if (result["neutral_caption"] == "clear" and result["result"] == "success"
+                            and result.get("count") == result.get("done") == 1
+                            and result.get("outcome_unknown") and result.get("victories") == 0
+                            and _counts(usage["1"], ("neutral_clear_shadow",)).get("neutral_clear_shadow") == 1):
+                        result["neutral_clear_shadow"] = True
                     for name in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                         flag = usage["1"].get(name)
                         if type(flag) is int and flag in (0, 1):

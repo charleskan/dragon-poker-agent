@@ -121,22 +121,31 @@ def caption_candidate(image):
         yield coverage + light.mean() - light[[0, -1]].mean(), band
 
 
-def caption_views(band):
+def caption_views(band, *, strict=False, exact=False):
     from drapo.linux_ocr import single_line
     from drapo.registration import clean
 
     def read(view):
-        line = single_line(view)
+        line = single_line(view, strict=True) if strict else single_line(view)
         if not line or not .5 <= line[1] <= 1:
             return "unknown"
         text = clean(line[0]).upper().rstrip("!")
         if text in ("DUNGEONCLEAR", "QUESTCLEAR"):
-            return "clear"
+            return text if exact else "clear"
         return "defeat" if text == "GAMEOVER" else "unknown"
 
     gray = cv.bitwise_not(band)
     contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)[1]
     return read(gray), read(contrast)
+
+
+def unopposed_caption(image, band, status):
+    flat, angled = caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY))
+    source, other = (flat, angled) if status == "clear" else (angled, flat)
+    if not np.array_equal(band, source):
+        return False
+    a, b = caption_views(other, strict=True)
+    return a in ("unknown", status) and b in ("unknown", status)
 
 
 def seen(im, name):

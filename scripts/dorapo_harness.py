@@ -24,7 +24,7 @@ RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_lea
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "transition_deferred transition_settled transition_expired nav_strokes_deferred "
-              "nav_next_gap nav_next_guard nav_next_menu nav_next_point "
+              "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_menu_reject_expired nav_menu_reject_target nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
@@ -511,6 +511,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if data.get("neutral_caption") in ("clear", "defeat", "unknown", "no_play", "no_candidate",
                                            "gap_before_review", "gap_after_review"):
             result["neutral_caption"] = data["neutral_caption"]
+            if data["neutral_caption"] == "clear" and data.get("neutral_clear_shadow") is True:
+                result["neutral_clear_shadow"] = True
             for key in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                 if type(data.get(key)) is bool:
                     result[key] = data[key]

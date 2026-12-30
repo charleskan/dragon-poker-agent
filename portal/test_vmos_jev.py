@@ -81,6 +81,49 @@ class SharedV08Controller(SimpleTestCase):
                 runner.live("grass", 1, "off", uuid4().hex)
         flush.assert_called_once_with()
 
+    def test_only_original_single_neutral_return_can_confirm_defeat(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        for case in ("confirmed", "mock", "error", "not_returned", "offset", "batch", "won", "stopped", "no_play",
+                     "shadow", "ordinary_clear", "unreturned_clear"):
+            with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+                  patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
+                  patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
+                  patch("portal.screen_log.ScreenLog.flush_selections", return_value="defeat") as flush):
+                runner = Runner(self.tenant, "run")
+                runner.trace_selection = case in ("shadow", "unreturned_clear")
+                runner.job_id, runner.execution = uuid4(), "worker"
+                runner.update, runner.set_device = Mock(), Mock()
+                runner.round_offset = int(case == "offset")
+                count = 2 if case == "batch" else 1
+                runner.current = dict(count=count, done=1, outcome_unknown=True, verified=int(case != "no_play"),
+                                      victories=int(case == "won"))
+                runner.reason = "unknown"
+
+                def complete(args, stop):
+                    runner.neutral_returned = case not in ("not_returned", "unreturned_clear")
+                    if case == "stopped":
+                        stop.set()
+                    return 1
+
+                run.side_effect = complete
+                if case in ("shadow", "ordinary_clear", "unreturned_clear"):
+                    flush.return_value = "clear"
+                if case == "mock":
+                    flush.return_value = Mock()
+                if case == "error":
+                    flush.side_effect = ValueError
+                result, message = runner.live("grass", count, "off", uuid4().hex)
+                self.assertIs(runner.screen_log.review_outcome, case not in ("batch", "offset"))
+                self.assertEqual(runner.screen_log.snapshot().get("1", {}).get("neutral_clear_shadow"), 1 if case == "shadow" else None)
+                self.assertIs(runner.loss_returned, case == "confirmed")
+                self.assertEqual(runner.current["victories"], int(case == "won"))
+                if case == "confirmed":
+                    self.assertEqual(result, "success")
+                    self.assertIn("戰敗", message)
+                    self.assertNotIn("outcome_unknown", runner.current)
+                else:
+                    self.assertIs(runner.current["outcome_unknown"], True)
+
     def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)
         self.assertEqual(self.execute(), 1)
