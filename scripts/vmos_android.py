@@ -19,6 +19,9 @@ _ports = LifoQueue()
 for _port in range(18575, 18571, -1):
     _ports.put(_port)
 _adb_start = threading.Lock()
+_LIVE_CHECK = r"""device=$(settings get secure android_id) && [ "${#device}" -le 32 ] &&
+focus=$({ dumpsys window && echo FOCUS_OK; } | grep -E '^[[:space:]]*mCurrentFocus=|^FOCUS_OK$') &&
+[ "${#focus}" -le 990 ] && printf '%s\n%s\n' "$device" "$focus" """
 
 
 @contextmanager
@@ -40,16 +43,45 @@ class V08(Android):
     screen_log = None
     live_guard = None
 
+    def _check_input(self):
+        if self.live_guard is None:
+            return super()._check_input()
+        try:
+            result = self.cmd("shell", _LIVE_CHECK)
+            if isinstance(result, bytes) and len(result) <= 1024:
+                device, focus, done = result.splitlines()
+                match = re.fullmatch(rb"[ \t]*mCurrentFocus=Window\{[\w \t]+ ([\w.]+)/[\w.$]+\}", focus)
+                if (done == b"FOCUS_OK" and device and device.decode("ascii") == self.android_id
+                        and match and match[1] == PACKAGE.encode()):
+                    return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        if self.screen_log:
+            self.screen_log.remember(None)
+        raise RuntimeError("Live video device or foreground changed")
+
     def act(self, action, *, frame=None, before_input=None):
         guard = self.live_guard
         if guard is None:
             return super().act(action, frame=frame, before_input=before_input)
         if action.get("op") not in ("tap", "swipe", "back"):
             raise RuntimeError("Unsupported live video input")
+        started = time.monotonic()
 
         def verify():
+            checked = time.monotonic()
             if guard.authorize() is not True:
                 raise RuntimeError("Live video input not authorized")
+            authorized = time.monotonic()
+            counts = getattr(self.screen_log, "counts", None)
+            if isinstance(counts, dict):
+                counts["live_prepares"] = counts.get("live_prepares", 0) + 1
+                counts["live_check_ms"] = counts.get("live_check_ms", 0) + round(1000 * (checked - started))
+                counts["live_auth_ms"] = counts.get("live_auth_ms", 0) + round(1000 * (authorized - checked))
+                captured = getattr(frame, "captured", None)
+                if type(captured) in (float, int) and 0 <= captured <= authorized:
+                    counts["live_frames"] = counts.get("live_frames", 0) + 1
+                    counts["live_frame_ms"] = counts.get("live_frame_ms", 0) + round(1000 * (authorized - captured))
             if before_input is not None:
                 before_input()
             if guard.is_set() or guard.ended.is_set():

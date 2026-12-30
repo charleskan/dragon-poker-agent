@@ -61,10 +61,14 @@ class Android(Adb):
             self.sequence += 1
             return Frame(im, PACKAGE, 1080, 2400, self.sequence)
 
+    def _check_input(self):
+        self.pin()
+        super()._check_input()
+
     def act(self, action, *, frame=None, before_input=None):
         with self.lock:
-            self.pin()
             if action.get("op") == "open_app" and action.get("package") == PACKAGE:
+                self.pin()
                 super().act(action)
             else:
                 if (

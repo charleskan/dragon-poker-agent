@@ -1,7 +1,7 @@
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import uuid4
 
 from django.test import SimpleTestCase
@@ -15,6 +15,9 @@ from .vmos_runtime import VIDEO_SECONDS, VMOS, _LiveGuard, valid_live_video_stat
 
 
 class VideoProbeTests(SimpleTestCase):
+    focus = f"  mCurrentFocus=Window{{123abc u0 {PACKAGE}/.MainActivity}}\n".encode()
+    live_reply = b"fixture\n" + focus + b"FOCUS_OK\n"
+
     def setUp(self):
         self.stats = dict(code=0, fresh=210, late=0, span_ms=209000, pts_span_ms=209000,
                           gap_ms=1000, lag_ms=0, first_ms=100)
@@ -139,21 +142,35 @@ class VideoProbeTests(SimpleTestCase):
 
     def test_live_inputs_reauthorize_inside_commit_and_stop_after_revocation(self):
         phone = V08("offline", "fixture")
-        phone.pin, phone.foreground, phone.cmd = Mock(), Mock(return_value=PACKAGE), Mock()
+        phone.cmd = Mock(return_value=self.live_reply)
+        phone.screen_log = self.log
         phone.sequence = 1
-        frame = SimpleNamespace(package=PACKAGE, seq=1)
+        frame = SimpleNamespace(package=PACKAGE, seq=1, captured=9.95)
         self.runner.live_video_allowed = allowed = Mock(side_effect=[True, False])
         phone.live_guard = _LiveGuard(self.runner, 630)
         with self.assertRaises(RuntimeError):
             phone.act(dict(op="open_app", package=PACKAGE))
         before = Mock()
         tap = dict(op="tap", x=120, y=240)
-        self.assertEqual(phone.act(tap, frame=frame, before_input=before), {"seq": 2})
+        with patch("scripts.vmos_android.time") as clock:
+            clock.monotonic.side_effect = [10., 10.02, 10.13]
+            self.assertEqual(phone.act(tap, frame=frame, before_input=before), {"seq": 2})
+        expected = dict(live_prepares=1, live_frames=1, live_check_ms=20, live_auth_ms=110, live_frame_ms=180)
+        self.assertEqual(self.log.counts, expected)
+        query, injection = phone.cmd.call_args_list
+        shell, command = query.args
+        self.assertEqual(shell, "shell")
+        for part in ("settings get secure android_id", "dumpsys window", "mCurrentFocus=", "FOCUS_OK"):
+            self.assertIn(part, command)
+        self.assertNotIn("fixture", command)
+        self.assertEqual(injection, call("shell", "input", "tap", 120, 240))
+        phone.cmd.reset_mock()
         frame.seq = 2
         for _ in range(2):
             with self.assertRaises(RuntimeError):
                 phone.act(tap, frame=frame)
         self.assertEqual(allowed.call_count, 2)
+        self.assertEqual(self.log.counts, expected)
         before.assert_called_once_with()
         self.runner.live_video_allowed = Mock(return_value=True)
         phone.live_guard = _LiveGuard(self.runner, 630)
@@ -162,12 +179,56 @@ class VideoProbeTests(SimpleTestCase):
             self.runner.live_video_allowed.assert_called_once()
             raise RuntimeError("expired decision")
 
-        with self.assertRaisesRegex(RuntimeError, "expired decision"):
-            phone.act(tap, frame=frame, before_input=expire)
-        with self.assertRaises(RuntimeError):
-            phone.act(tap, frame=frame, before_input=phone.live_guard.ended.set)
+        with patch("scripts.vmos_android.time") as clock:
+            clock.monotonic.side_effect = [11., 11.02, 11.5, 12., 12.01, 12.03]
+            frame.captured = 11.
+            with self.assertRaisesRegex(RuntimeError, "expired decision"):
+                phone.act(tap, frame=frame, before_input=expire)
+            frame.captured = None
+            with self.assertRaises(RuntimeError):
+                phone.act(tap, frame=frame, before_input=phone.live_guard.ended.set)
         self.assertEqual(phone.sequence, 2)
-        phone.cmd.assert_called_once_with("shell", "input", "tap", 120, 240)
+        self.assertTrue(all(item == query for item in phone.cmd.call_args_list))
+        self.assertEqual(self.log.counts, dict(live_prepares=3, live_frames=2, live_check_ms=50,
+                                               live_auth_ms=610, live_frame_ms=680))
+        self.assertTrue(all(type(v) is int for v in self.log.counts.values()))
+
+    def test_live_check_rejects_ambiguous_focus_wrong_identity_and_query_failure(self):
+        phone = V08("offline", "fixture")
+        phone.sequence = 1
+        frame = SimpleNamespace(package=PACKAGE, seq=1)
+        self.runner.live_video_allowed = Mock(return_value=True)
+        phone.live_guard = _LiveGuard(self.runner, 630)
+        good = self.live_reply
+        for i, response in enumerate((
+                b"", good.removeprefix(b"fixture\n"), good.replace(b"fixture", b"other"),
+                good.replace(self.focus, b"mCurrentFocus=null\n"), good.removesuffix(b"FOCUS_OK\n"),
+                good + b"FOCUS_OK\n", good.replace(self.focus, self.focus * 2),
+                good.replace(PACKAGE.encode(), PACKAGE.encode() + b".other"),
+                good.replace(b"/.MainActivity", b""), good + b"extra\n",
+                good.replace(b"123abc", b"\xff"), good.replace(b"123abc", b"a"*1024),
+                TimeoutError("fixture"))):
+            with self.subTest(i=i):
+                phone.cmd = Mock(side_effect=[response])
+                phone.screen_log = Mock(counts={})
+                with self.assertRaises(RuntimeError) as error:
+                    phone.act(dict(op="back"), frame=frame)
+                self.assertNotIn("fixture", str(error.exception))
+                phone.cmd.assert_called_once()
+                phone.screen_log.remember.assert_called_once_with(None)
+                self.assertEqual(phone.screen_log.counts, {})
+                self.assertEqual(phone.sequence, 1)
+        self.runner.live_video_allowed.assert_not_called()
+
+    def test_standard_v08_keeps_separate_pin_and_foreground_checks(self):
+        phone = V08("offline", "fixture")
+        phone.sequence = 1
+        phone.cmd = Mock(side_effect=[b"fixture\n", self.focus, b""])
+        self.assertEqual(phone.act(dict(op="back"), frame=SimpleNamespace(package=PACKAGE, seq=1)), {"seq": 2})
+        self.assertEqual(phone.cmd.call_args_list, [
+            call("shell", "settings", "get", "secure", "android_id"),
+            call("shell", "dumpsys", "window"),
+            call("shell", "input", "keyevent", "KEYCODE_BACK")])
 
     def test_after_original_stream_only_same_phone_and_no_image_input_or_log_change(self):
         calls = []

@@ -44,6 +44,7 @@ DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed 
               "transition_deferred transition_settled transition_expired nav_strokes_deferred "
               "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "
               "nav_next_identity nav_next_hud nav_next_changed "
+              "live_prepares live_check_ms live_auth_ms live_frames live_frame_ms live_hand_expired "
               "hud_waits hud_hands hud_resumed hud_expiries same_hand_blocked nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_menu_reject_expired nav_menu_reject_target nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "

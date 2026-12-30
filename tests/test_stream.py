@@ -260,39 +260,67 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.exercise([BOARD]*3),3)
         self.phone.act.assert_called_once_with(BOARD.swipe(2,1080,2400),frame=FIRST)
 
+    async def live_card(self, delay, *, then=None, fault=None):
+        from drapo.semantic import Router
+
+        phone = Mock(path="/devices/mock", live_guard=SimpleNamespace(ended=Event()), sequence=FIRST.seq)
+        phone.call.return_value = {"data": {"foreground": True}}
+        source, stop, log, attempts = FakeSource(), Event(), Mock(counts={}), []
+        source.now = 10.
+        moved = Board(BOARD.field, BOARD.hand, BOARD.y + 20, .97)
+
+        async def get(last, timeout):
+            self.assertEqual(last, source.number)
+            source.number += 1
+            source.now += .1
+            return source.number, object(), source.now
+
+        def act(action, *, frame, before_input):
+            self.assertEqual((frame.captured, frame.seq), (source.now, FIRST.seq))
+            attempts.append(source.number)
+            source.now += then if then is not None and len(attempts) > 1 else delay
+            if fault == "denied":
+                raise RuntimeError("Live video input not authorized")
+            if fault == "stop":
+                stop.set()
+            if fault == "ended":
+                phone.live_guard.ended.set()
+            before_input()
+            phone.sequence += 1
+            if fault == "ack":
+                raise RuntimeError("Live action expired before input")
+            return {"seq": phone.sequence}
+
+        source.get = get
+        phone.act.side_effect = act
+        route = Mock(steps=(), agent_navigation=False)
+        args = SimpleNamespace(calibrated=route, visual_route=route, router=Router(), identity=Mock(), screen_log=log,
+                               seconds=4, limit=1, idle=4, team="mixed", execute=True, report=Mock())
+        reader = Mock(detail={"marker": .92})
+        reader.read.side_effect = lambda _: moved if then and source.number > 3 else BOARD
+        with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
+              patch("drapo.stream.as_frame", return_value=FIRST), patch("drapo.vision.Reader", return_value=reader)):
+            if fault:
+                with self.assertRaisesRegex(RuntimeError, "not authorized" if fault == "denied" else "expired before input"):
+                    await process(phone, source, FIRST, args, stop)
+            else:
+                await process(phone, source, FIRST, args, stop)
+        if then:
+            self.assertEqual(phone.act.call_args.args[0], moved.swipe(2, 1080, 2400))
+        summary = args.report.call_args.kwargs
+        self.assertEqual(summary["confirmed_cards"], 0)
+        return attempts, phone.sequence - FIRST.seq, summary["actions"], log.counts.get("live_hand_expired", 0)
+
     async def test_live_card_rechecks_age_after_successful_authorization(self):
-        for delay in (.01, .36):
-            phone = Mock(path="/devices/mock", live_guard=Event(), sequence=FIRST.seq)
-            phone.call.return_value = {"data": {"foreground": True}}
-            source = FakeSource()
-            source.now = 10.
+        self.assertEqual(await self.live_card(.01), ([3], 1, 1, 0))
+        self.assertEqual(await self.live_card(.36, then=.01), ([3, 6], 1, 1, 1))
+        self.assertEqual(await self.live_card(.36), ([3, 6, 9, 12], 0, 0, 4))
 
-            async def get(last, timeout):
-                source.number += 1
-                source.now += .1
-                return source.number, object(), source.now
-
-            def act(action, *, frame, before_input):
-                source.now += delay
-                before_input()
-                phone.sequence += 1
-                return {"seq": phone.sequence}
-
-            source.get = get
-            phone.act.side_effect = act
-            args = SimpleNamespace(route=Path("tests/no_route"), seconds=2, limit=1, idle=2,
-                                   team="mixed", execute=True, report=Mock())
-            reader = Mock(detail={"marker": .92})
-            reader.read.return_value = BOARD
-            with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
-                  patch("drapo.stream.as_frame", return_value=FIRST), patch("drapo.vision.Reader", return_value=reader)):
-                if delay > .35:
-                    with self.assertRaisesRegex(RuntimeError, "expired before input"):
-                        await process(phone, source, FIRST, args, Event())
-                else:
-                    await process(phone, source, FIRST, args, Event())
-            phone.act.assert_called_once()
-            self.assertEqual(phone.sequence, FIRST.seq + int(delay < .35))
+    async def test_live_card_never_rearms_after_stop_revocation_or_unknown_ack(self):
+        for fault in ("stop", "ended", "denied", "ack"):
+            with self.subTest(fault=fault):
+                ack = fault == "ack"
+                self.assertEqual(await self.live_card(.01 if ack else .36, fault=fault), ([3], int(ack), 0, 0))
 
     async def play_sequence(self, *samples):
         from drapo.semantic import Router

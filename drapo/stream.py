@@ -21,6 +21,10 @@ class VideoLost(RuntimeError):
     pass
 
 
+class _LiveHandExpired(Exception):
+    pass
+
+
 class _PendingPlay:
     def __init__(self, board, slot, hand, at, connection=0):
         from .vision import CONFIRMATION_STAGES
@@ -1419,15 +1423,32 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     args.snapshot(page[0],frame.image)
                 if first_board:
                     first_board.row.pop("first_sent", None)
+                guarded = live_guarded(phone)
+                live_hand = guarded and board is not None and sp_end is None
+
                 def verify_action():
                     now = time.monotonic()
                     late = too_late(now) if sp_end is None else (
                         now >= sp_end or now - last_frame > .35 or stop.is_set())
+                    if (late and live_hand and now < deadline and not stop.is_set()
+                            and not (finish and finish.is_set()) and not getattr(latest, "error", None)):
+                        ended = getattr(phone.live_guard, "ended", None)
+                        if not (ended and ended.is_set()):
+                            raise _LiveHandExpired
                     if late or finished():
                         raise RuntimeError("Live action expired before input")
 
-                seq=await guarded_input(phone,info['action'],frame,
-                                        before_input=verify_action if live_guarded(phone) else None)
+                try:
+                    seq=await guarded_input(phone,info['action'],replace(frame, captured=last_frame) if live_hand else frame,
+                                            before_input=verify_action if guarded else None)
+                except _LiveHandExpired:
+                    gate.unsent(board)
+                    if first_board:
+                        first_board.checked(True)
+                    skipped+=1
+                    nav_count("live_hand_expired")
+                    event(device=phone.name,discarded='late_or_stopped')
+                    continue
                 if first_board:
                     first_board.acknowledged(board)
                     first_board = None
