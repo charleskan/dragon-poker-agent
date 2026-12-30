@@ -166,6 +166,11 @@ def check_worker():
           "Eligible imports:", len(result["devices"]), "Switchable reservations:", choices, flush=True)
 
 
+def _confirmed_transfer(lease):
+    return all(lease.get(k) is True for k in (
+        "restored", "transfer_sent", "transfer_ack_sent", "transfer_confirmed", "download_sent"))
+
+
 class Rental:
     def __init__(self, tenant, runner, client):
         self.t, self.runner, self.client = tenant, runner, client
@@ -202,6 +207,15 @@ class Rental:
                 raise SetupError(ACCESS)
             previous = getattr(self.runner, "recheck_transfer", None)
             receipt = getattr(self.runner, "operator_receipt", None)
+            home = getattr(self.runner, "recheck_home", False) is True
+            if home or "recheckHome" in job.options or "recheckHome" in job.detail:
+                require(home and previous and job.options.get("recheckHome") is True
+                        and job.detail.get("recheckHome") is True and receipt is None
+                        and self.runner.vmos_transfer is False and self.runner.vmos_download is False
+                        and _confirmed_transfer(lease) and not lease.get("imported")
+                        and changes.keys() <= {"installed_code", "verified"}
+                        and ("verified" not in changes or
+                             changes["verified"] is True and lease.get("verified", False) is False))
             if receipt is not None or "operatorReceipt" in job.options or "operatorReceipt" in job.detail:
                 require(previous and type(receipt) is dict and receipt.keys() == {"job", "at"}
                         and type(receipt["at"]) is int and type(receipt["job"]) is str and receipt["job"]
@@ -212,7 +226,7 @@ class Rental:
                 require(previous and opts.get("recheckTransfer") == previous and job.action == "sync"
                         and t.pool and t.signature and opts.get("testRun") is True
                         and opts.get("slot") == opts.get("sameSlot") == self.runner.same_slot
-                        and opts.get("vmosDownload") is True and opts.get("vmosTransfer") is False
+                        and opts.get("vmosDownload") is (not home) and opts.get("vmosTransfer") is False
                         and opts.get("rentVmos") is False and not job.command and not device and not record
                         and changes.keys() <= {"installed_code", "transfer_ack_sent", "transfer_confirmed",
                                                "download_sent", "verified"})
@@ -496,15 +510,22 @@ class VMOS:
                     or args.quest_entry.key != args.quest
                     or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
                 raise SetupError("未能核對角色或關卡，已停止。")
-            if getattr(runner, "recheck_transfer", None) is not None:
+            home = getattr(runner, "recheck_home", False) is True
+            if home or getattr(runner, "recheck_transfer", None) is not None:
                 from .vmos_visit import VmosVisit
                 lease = self.t.handover["vmos"]
-                require(runner.action == "sync" and runner.same_slot and self.t.pool and self.t.signature
-                        and runner.vmos_transfer is False and runner.vmos_download is True
+                require(runner.recheck_transfer and runner.action == "sync" and runner.same_slot
+                        and self.t.pool and self.t.signature
+                        and runner.vmos_transfer is False and runner.vmos_download is (not home)
                         and isinstance(args.identity, V08Identity) and args.identity.raw == bytes(self.t.signature)
                         and isinstance(args.inspect_account, VmosVisit) and args.inspect_account.identity is args.identity
-                        and lease.get("transfer_sent") is True and all(lease.get(key, False) is False for key in (
-                            "verified", "transfer_confirmed", "transfer_ack_sent", "download_sent")))
+                        and lease.get("transfer_sent") is True and lease.get("verified", False) is False)
+                if home:
+                    require(_confirmed_transfer(lease) and not lease.get("imported")
+                            and getattr(runner, "operator_receipt", None) is None)
+                else:
+                    require(all(lease.get(key, False) is False for key in (
+                        "transfer_confirmed", "transfer_ack_sent", "download_sent")))
             elif self.t.pool:
                 from . import pool_secret
                 pool_secret.read(self.t).clear()
@@ -559,6 +580,10 @@ class VMOS:
         runner = self.runner
         rental.update()
         resume = getattr(runner, "recheck_transfer", None) is not None
+        home = getattr(runner, "recheck_home", False) is True
+        if home:
+            require(resume and runner.action == "sync" and self.t.pool and inspect
+                    and rental.lease.get("verified", False) is False)
         if log := getattr(args, "screen_log", None):
             from .game_memory import game_version
             runner.memory.set_version(game_version(self.t))
@@ -589,7 +614,7 @@ class VMOS:
                 visit.phone, visit.args, visit.cancel = phone, args, stop
                 visit.guard = SessionGuard(stop, min(1800, args.vmos_until-time.monotonic()))
                 visit.sequence = None
-                if resume:
+                if resume and not home:
                     from .vmos_transfer import Transfer
                     Transfer(visit).resume_complete()
                     require(rental.lease.get("transfer_ack_sent") is True and rental.lease.get("transfer_confirmed") is True)

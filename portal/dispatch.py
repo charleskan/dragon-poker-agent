@@ -371,6 +371,7 @@ def _launch(job):
         runner.execution = job.execution
         runner.same_slot = opts.get("sameSlot")
         runner.recheck_transfer = opts.get("recheckTransfer")
+        runner.recheck_home = opts.get("recheckHome") is True
         runner.operator_receipt = opts.get("operatorReceipt")
         runner.upgrade = opts.get("upgrade") is True
         runner.run_after_link = opts.get("afterLink") is True

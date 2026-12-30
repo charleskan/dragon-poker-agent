@@ -263,22 +263,32 @@ class VmosVisit(CloudVisit):
                 if job and job.options.pop("roleCheck", None):
                     job.save(update_fields=["options"])
 
-    def home_pair(self, first=None, *, retry=True):
+    def home_pair(self, first=None, *, retry=True, native_only=False):
         if first is None:
             first = self.capture()
+        if native_only:
+            self.check_frame(first)
         self.pause(.35)
         second = self.capture()
+        if native_only:
+            from .vmos_unknown import keyboard_hidden
+            if (second.seq != first.seq + 1 or second.captured < first.captured
+                    or not keyboard_hidden(self.phone)):
+                raise Unrecognized("未能核對原機連續首頁畫面，沒有操作。")
+            self.check_frame(second)
         for f in (first, second):
-            if _blocked(f.image):
+            if _blocked(f.image) or native_only and (rectangles(f.image) or transfer_title(f.image)):
                 raise Unrecognized("遊戲首頁仍有其他前景，未完成綁定。")
             if not seen(f.image, "home"):
+                if native_only:
+                    raise Unrecognized("未能在原機辨認角色首頁，沒有操作。")
                 result = read_menu(f.image, goal="Verify the unobstructed home lobby.",
                                    options={"home": _LOBBY}, screen_log=getattr(self.runner, "screen_log", None))
                 if result.choice != "home":
                     raise Unrecognized("未能確認遊戲首頁，未完成綁定。")
         tag = self.identity or V08Identity.capture(first.image)
         if not all(tag.owns(f.image) for f in (first, second)):
-            if retry and self.identity is not None:
+            if retry and not native_only and self.identity is not None:
                 self.pause(.6)
                 return self.home_pair(retry=False)
             raise UnsafeMenu("角色畫面與原有登記不符，沒有繼續。")
@@ -293,8 +303,7 @@ class VmosVisit(CloudVisit):
             self.check()
         self.confirm_tag(tag)
 
-    def bind(self):
-        self.pause(2)
+    def _prepare_login(self):
         lease = self.rental.lease
         delegated = "grant" in lease or bool(self.rental.t.pool)
         resume = bool(lease.get("imported") or lease.get("transfer_sent"))
@@ -327,8 +336,25 @@ class VmosVisit(CloudVisit):
                     raise
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
+
+    def bind(self):
+        self.pause(2)
+        home_only = getattr(self.runner, "recheck_home", False) is True
+        if home_only:
+            from .vmos_runtime import _confirmed_transfer
+            previous = getattr(self.runner, "recheck_transfer", None)
+            lease = self.rental.lease
+            if not (type(previous) is str and previous and self.rental.t.pool
+                    and self.runner.vmos_transfer is False and self.runner.vmos_download is False
+                    and _confirmed_transfer(lease) and not lease.get("imported")
+                    and lease.get("verified", False) is False and self.phone.screen_log is None
+                    and isinstance(self.identity, V08Identity) and self.identity.raw == bytes(self.rental.t.signature or b"")):
+                raise Unrecognized("未能核對原機的引繼、下載或角色紀錄，沒有操作。")
+            self.rental.update()
+        else:
+            self._prepare_login()
         enrolled = self.identity is not None
-        tag, first, fresh = self.home_pair()
+        tag, first, fresh = self.home_pair(native_only=home_only)
         if not enrolled:
             tenant = self.rental.t
             if tenant.character:

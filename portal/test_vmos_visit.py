@@ -23,6 +23,7 @@ from .tests import synthetic_identity
 from .transfer_screen import Page, UNKNOWN
 from .visual_memory import Memory
 from .vmos_fallback import Proposal, decide
+from .vmos_route import V08Identity
 from .vmos_transfer import Transfer
 from .vmos_visit import StaleTap, VmosVisit
 
@@ -91,6 +92,78 @@ class VisitTests(TestCase):
         self.enterContext(patch("portal.vmos_update.mandatory_update", return_value=False))
         return self.enterContext(patch("portal.vmos_fallback.read_menu",
                                        return_value=Decision("download", .99, .99, Box(.6, .51, .73, .554, .99))))
+
+    def configure_home_recheck(self):
+        v = self.v
+        v.runner.recheck_transfer = "original"
+        v.runner.recheck_home = True
+        v.runner.vmos_download = v.runner.vmos_transfer = False
+        v.runner.tenant.pool["bound"] = True
+        v.runner.tenant.signature = synthetic_identity().raw
+        v.identity = V08Identity(v.runner.tenant.signature)
+        self.lease.update(transfer_ack_sent=True, download_sent=True)
+        v.phone.screen_log = None
+        v.phone.cmd.return_value = b"mInputShown=false"
+        v._prepare_login = Mock(side_effect=AssertionError("unexpected login"))
+        self.enterContext(patch("portal.vmos_visit.read_menu", side_effect=AssertionError("unexpected model")))
+        self.enterContext(patch("portal.vmos_visit.V08Identity.capture", side_effect=AssertionError("unexpected enrolment")))
+
+    def test_home_recheck_only_verifies_two_native_frames_of_the_registered_role(self):
+        self.configure_home_recheck()
+        self.screens("home", "home")
+        self.v.bind()
+        self.assertEqual(self.v.capture.call_count, 2)
+        self.assertTrue(self.lease["verified"])
+        self.assertEqual(len(self.v.images), 1)
+        self.assertEqual([c.kwargs for c in self.v.rental.update.call_args_list if c.kwargs],
+                         [dict(verified=True, event="已核對還原後的角色名牌")])
+        self.v.phone.act.assert_not_called()
+        self.decide.assert_not_called()
+        self.v.runner.screen_log.remember.assert_not_called()
+
+    def test_home_recheck_stops_on_unknown_overlay_stale_frame_or_either_wrong_tag(self):
+        self.configure_home_recheck()
+        for issue in ("notice", "download", "unknown", "keyboard", "stale", "duplicate", "first_tag", "second_tag"):
+            with self.subTest(issue=issue):
+                self.screens("home", issue if issue in ("notice", "download", "unknown") else "home")
+                first, second = self.v.capture(), self.v.capture()
+                if issue.endswith("_tag"):
+                    (first if issue == "first_tag" else second).image[43:63, 18:126] = 0
+                if issue == "stale":
+                    second.captured -= 60
+                    first.captured -= 60
+                if issue == "duplicate":
+                    second.seq = first.seq
+                self.v.phone.cmd.return_value = b"mInputShown=true" if issue == "keyboard" else b"mInputShown=false"
+                frames = iter((first, second))
+
+                def capture():
+                    frame = next(frames)
+                    self.v.sequence = frame.seq
+                    return frame
+
+                self.v.capture = Mock(side_effect=capture)
+                with self.assertRaises(Unrecognized):
+                    self.v.bind()
+                self.assertNotIn("verified", self.lease)
+                self.assertFalse(self.v.images)
+        self.v.phone.act.assert_not_called()
+        self.decide.assert_not_called()
+
+    def test_home_recheck_requires_the_existing_role_and_consumed_permissions_before_capture(self):
+        self.configure_home_recheck()
+        self.screens("home", "home")
+        for key in ("restored", "transfer_sent", "transfer_ack_sent", "transfer_confirmed", "download_sent"):
+            with self.subTest(key=key), patch.dict(self.lease, {key: False}), self.assertRaises(Unrecognized):
+                self.v.bind()
+        for obj, key, value in ((self.v, "identity", None), (self.v.runner.tenant, "signature", b"other"),
+                                (self.v.runner, "vmos_transfer", True), (self.v.runner, "vmos_download", True),
+                                (self.v.runner, "recheck_transfer", None), (self.v.phone, "screen_log", Mock())):
+            with self.subTest(key=key), patch.object(obj, key, value), self.assertRaises(Unrecognized):
+                self.v.bind()
+        self.v.capture.assert_not_called()
+        self.v.rental.update.assert_not_called()
+        self.v.phone.act.assert_not_called()
 
     def test_download_still_visible_after_input_can_be_observed_without_resubmitting(self):
         self.screens("download", "download", "download", "home")

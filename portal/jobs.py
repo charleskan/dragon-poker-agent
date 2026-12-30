@@ -657,7 +657,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("operatorReceipt", None)
-    for key in ("retryOf", "recheckTransfer", "operatorReceipt"):
+    data.pop("recheckHome", None)
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome"):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -1086,14 +1087,17 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("這個帳號已有工作正在執行。", 409)
             automatic_pool = grant and grant.pool_grant
             recovery = None
+            recheck_home = False
             if transfer is not None:
                 from .pool import transfer_retry_slot
                 if (not automatic_pool or automatic_pool != t.pool.get("grant") or retry_run or "recover" in data
                         or transfer not in grant.job_ids):
                     raise Problem("未授權核對引繼原機。", 403)
                 recovery = transfer_retry_slot(t, request.user, transfer)
+                recheck_home = recovery.receipt.get("transfer_confirmed") is True
                 if operator_receipt is not None and (
-                        grant.job_ids[-1] != operator_receipt["job"] or not operator_receipt_valid(t, transfer, operator_receipt)):
+                        recheck_home or grant.job_ids[-1] != operator_receipt["job"]
+                        or not operator_receipt_valid(t, transfer, operator_receipt)):
                     raise Problem("未能核對最近一次原機回執或回執已過期。", 409)
             if retry_run:
                 from .pool import navigation_retry_slot, update
@@ -1208,6 +1212,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 first["retryOf"] = str(retry_run)
             if transfer is not None:
                 first["recheckTransfer"] = transfer
+                if recheck_home:
+                    first["recheckHome"] = True
                 if operator_receipt is not None:
                     first["operatorReceipt"] = operator_receipt
             if pooled:
@@ -1222,6 +1228,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
+                             **({"recheckHome": True, "vmosDownload": False, "vmosTransfer": False,
+                                 "rentVmos": False} if recheck_home else {}),
                              **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),
                              **({"recheckTransfer": transfer} if transfer is not None else
                                 {"recheckScan": str(recheck)} if recheck else {}),

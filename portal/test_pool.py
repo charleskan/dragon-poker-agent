@@ -762,6 +762,8 @@ class PoolTest(TestCase):
             self.assertEqual((job.pk, job.action, job.options["sameSlot"]), (task.pk, "sync", str(slot.pk)))
             self.assertFalse(job.options["rentVmos"] or job.options["vmosTransfer"])
             self.assertTrue(job.options["vmosDownload"])
+            self.assertNotIn("recheckHome", job.options)
+            self.assertNotIn("recheckHome", job.detail)
             rental.runner.same_slot = job.options["sameSlot"]
             rental.runner.recheck_transfer = job.options["recheckTransfer"]
             rental.prepare()
@@ -845,6 +847,97 @@ class PoolTest(TestCase):
         self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original,
                                                   checked_job=checked.pk, observed_at=at).pk, job.pk)
 
+    def downloaded_transfer(self):
+        from . import pool
+
+        grant, original, slot, checked = self.checked_transfer()
+        self.launch_checked_transfer(grant, original, checked)
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
+        rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        rental.update(download_sent=True, event="確認一次已核對的遊戲資源下載")
+        jobs.persist(job, rental.runner, "end", dict(done=0, phase="off", result="incomplete"),
+                     {"state": "leased"}, self.t.profile)
+        job.refresh_from_db()
+        slot.refresh_from_db()
+        self.assertFalse(pool.transfer_not_attempted(job))
+        return grant, original, slot, job
+
+    def test_confirmed_transfer_rechecks_only_home_until_identity_verified(self):
+        from . import pool
+
+        grant, original, slot, downloaded = self.downloaded_transfer()
+        orders = list(self.cloud.submissions)
+        with self.assertRaises(Problem):
+            self.launch_checked_transfer(grant, original, downloaded)
+        for verified in (False, True):
+            with self.assertRaises(Problem):
+                jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+            task = jobs.start_test_operation(grant, "sync", uuid4(), original)
+            grant.job_ids.append(str(task.pk))
+            grant.save()
+            job, rental = self.claim()
+            self.assertEqual((job.pk, job.options["sameSlot"], rental.t.device), (task.pk, str(slot.pk), slot.device))
+            for data in (job.options, job.detail):
+                self.assertIs(data["recheckHome"], True)
+                self.assertEqual(data["recheckTransfer"], str(original))
+                self.assertNotIn("operatorReceipt", data)
+            for key in ("vmosTransfer", "vmosDownload", "rentVmos"):
+                self.assertIs(job.options[key], False)
+            rental.runner.same_slot = str(slot.pk)
+            rental.runner.recheck_transfer = str(original)
+            rental.runner.recheck_home = True
+            rental.runner.vmos_download = rental.runner.vmos_transfer = False
+            rental.prepare()
+            for key in ("submitted", "clone_sent", "transfer_sent", "transfer_ack_sent", "transfer_confirmed", "download_sent"):
+                with self.subTest(key=key), self.assertRaises(InventoryError):
+                    rental.update(**{key: True})
+            if verified:
+                rental.update(verified=True)
+            self.complete(job, rental)
+            self.t.refresh_from_db()
+            slot.refresh_from_db()
+            self.assertIs(job.detail["recheckHome"], True)
+            self.assertFalse(pool.transfer_not_attempted(job))
+            self.assertEqual(self.cloud.submissions, orders)
+            if not verified:
+                self.assertEqual((job.result, slot.state, self.t.device), ("incomplete", "quarantined", None))
+                self.assertTrue(self.t.pool["paused"])
+                with transaction.atomic():
+                    Job.objects.filter(pk=job.pk).update(detail=dict(job.detail, recheckHome=False))
+                    with self.assertRaises(Problem):
+                        jobs.start_test_operation(grant, "sync", uuid4(), original)
+                    transaction.set_rollback(True)
+        self.assertEqual((job.result, slot.state, self.t.device), ("success", "idle", slot.device))
+        self.assertFalse(self.t.pool["paused"])
+
+    def test_confirmed_transfer_requires_exact_receipt_and_ordered_audit(self):
+        grant, original, slot, downloaded = self.downloaded_transfer()
+        for change in ({"download_sent": False}, {"transfer_ack_sent": False}, {"transfer_confirmed": False},
+                       {"order": "wrong"}, {"verified": True}):
+            with self.subTest(change=change), transaction.atomic():
+                PoolSlot.objects.filter(pk=slot.pk).update(receipt={**slot.receipt, **change})
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                transaction.set_rollback(True)
+        ack, confirmed, download = ("準備確認一次已核對的遊戲引繼完成提示", "遊戲確認引繼完成", "確認一次已核對的遊戲資源下載")
+        trail = Audit.objects.filter(tenant=self.t, at__gte=downloaded.created)
+        for names in ((), (ack, confirmed, confirmed), (ack, download, confirmed)):
+            with self.subTest(names=names), transaction.atomic():
+                rows = list(trail.filter(event__in=(ack, confirmed, download)).order_by("pk"))
+                self.assertEqual([r.event for r in rows], [ack, confirmed, download])
+                if not names:
+                    trail.filter(event__in=(ack, confirmed, download)).delete()
+                for row, name in zip(rows, names):
+                    trail.filter(pk=row.pk).update(event=name)
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                transaction.set_rollback(True)
+
     def test_checked_transfer_requires_fresh_latest_safe_sync(self):
         grant, original, slot, checked = self.checked_transfer()
         at = int(timezone.now().timestamp())
@@ -874,6 +967,8 @@ class PoolTest(TestCase):
         self.assertEqual(task.options["sameSlot"], str(slot.pk))
 
     def test_transfer_recheck_rejects_ambiguous_receipts_and_unverified_identity(self):
+        from . import pool
+
         grant, original, slot = self.paused_transfer()
         for change in ({"order": "wrong"}, {"transfer_confirmed": True}, {"transfer_ack_sent": True},
                        {"transfer_sent": False}, {"verified": True}, {"download_sent": True}):
@@ -898,6 +993,7 @@ class PoolTest(TestCase):
         slot.refresh_from_db()
         self.assertTrue(self.t.pool["paused"])
         self.assertEqual((slot.state, self.t.device, job.result), ("quarantined", None, "incomplete"))
+        self.assertFalse(pool.transfer_not_attempted(job))
         with self.assertRaises(Problem):
             jobs.start_test_operation(grant, "sync", uuid4(), original)
 
