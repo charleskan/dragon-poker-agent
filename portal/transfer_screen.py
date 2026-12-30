@@ -22,6 +22,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_conflict", "crop_conflict", "wing_outside", "wing_detached", "glyph_pair",
     "frame_marks", "frame_letters", "frame_numeric_or_jp", "frame_danger",
     "crop_marks", "crop_letters", "crop_numeric_or_jp", "crop_danger",
+    "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -342,7 +343,7 @@ def check_button_row(image, panel, box, bounds, glyphs, checks):
     return ()
 
 
-def panel_button(image, panel, box, checks):
+def panel_button(image, panel, box, band, checks):
     p, q, pw, ph = panel[1]
     x, y, w, h = box
     top, start = y-h//2, p+6
@@ -367,8 +368,9 @@ def panel_button(image, panel, box, checks):
                 and v < lane.stop and v+rh > lane.start and cv.contourArea(contour) > .5*rw*rh):
             detached = True
             break
-    edges = cv.morphologyEx(edges, cv.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    contours, tree = cv.findContours(edges, cv.RETR_TREE, cv.CHAIN_APPROX_SIMPLE)
+    kernel = np.ones((3, 3), np.uint8)
+    closed = cv.morphologyEx(edges, cv.MORPH_CLOSE, kernel)
+    contours, tree = cv.findContours(closed, cv.RETR_TREE, cv.CHAIN_APPROX_SIMPLE)
     rims = []
     for i, contour in enumerate(contours):
         if tree[0, i, 3] >= 0 or tree[0, i, 2] < 0:
@@ -393,6 +395,15 @@ def panel_button(image, panel, box, checks):
         outside = bool(np.any(bright[lane] & ~filled[lane]))
         detached = detached or any(cv.pointPolygonTest(rim, (int(a), int(b)+lane.start), True) >= h/4
                                    for b, a in np.argwhere(bright[lane]) if a < left or a >= right)
+        if len(band) == 1:
+            r = band[0]
+            a, b = r["x"]-start, r["y"]-origin
+            c, d = a+r["w"], b+r["h"]
+            face = np.zeros_like(edges)
+            face[lane, left:right] = 255
+            outline = cv.drawContours(np.zeros_like(edges), rims, 0, 255, 1)
+            border = outline & edges & ~cv.dilate(face, kernel)
+            checks["frame_rim"] = bool(u <= a < c <= u+rw and v <= b < d <= v+rh and border[b:d, a:c].any())
     checks["red"] = not (red[:, :u].any() or red[:, u+rw:].any())
     bounds = start+u, origin+v, start+u+rw, origin+v+rh
     _, labels, stats, _ = cv.connectedComponentsWithStats(bright)
@@ -424,10 +435,14 @@ def panel_button(image, panel, box, checks):
     return reason, glyphs, bounds
 
 
+def panel_command(word):
+    token = "".join(c for c in unicode_normalize("NFKC", word) if c.isalnum())
+    return bool(BUTTON_CONTROL.fullmatch(token) or token.upper() in ("BUY", "SEND", "GO", "取消", "次")
+                or not token and re.search(r"[×✕✖]", word))
+
+
 def panel_control(word):
-    token = word.strip(PANEL_MARKS+"!！。")
-    return bool(BUTTON_CONTROL.fullmatch(token) or token.upper() in ("BUY", "SEND", "GO")
-                or re.search(r"[?@×✕✖]|取消|中止|次|認証|発行", word))
+    return panel_command(word) or bool(re.search(r"[?@×✕✖]|取消|中止|次|認証|発行", word))
 
 
 def frame_button(band, bounds, glyphs, checks):
@@ -441,7 +456,7 @@ def frame_button(band, bounds, glyphs, checks):
     checks.update(frame_ok=word == "OK", frame_bracket=word in BRACKET_OK,
                   frame_case=upper != word and (upper == "OK" or upper in BRACKET_OK),
                   frame_extra="OK" in upper and upper != "OK" and upper not in BRACKET_OK,
-                  frame_ascii=word.isascii(), frame_japanese=bool(re.search(r"[ぁ-ヿ一-鿿]", word)),
+                  frame_ascii=r["text"].isascii(), frame_japanese=bool(re.search(r"[ぁ-ヿ一-鿿]", word)),
                   frame_covers=covers_glyphs(glyphs, l, t, right, bottom))
     if not bounds:
         return False
@@ -453,7 +468,14 @@ def frame_button(band, bounds, glyphs, checks):
     checks["frame_danger"] = panel_control(word)
     plain = upper.strip("-=─━_―·•.。|")
     decoration = bool(word) and all(c in PANEL_MARKS for c in word)
-    checks["frame_conflict"] = checks["frame_danger"] or not (plain == "OK" or plain in BRACKET_OK or decoration)
+    letters = re.findall(r"[A-Za-z]", word)
+    checks["frame_pair"] = len(letters) == 2
+    checks["frame_print"] = bool(letters) and checks["frame_ascii"] and all(c.isalpha() or c in PANEL_MARKS for c in word)
+    checks["frame_control"] = checks["frame_danger"]
+    known = plain == "OK" or plain in BRACKET_OK or decoration
+    fragment = checks["frame_print"] and "".join(letters).upper() in ("O", "K")
+    checks["frame_opposed"] = checks["frame_control"] or not (known or fragment)
+    checks["frame_conflict"] = checks["frame_opposed"] or not (known or checks.get("frame_rim", False))
     return checks["frame_button"] and checks["frame_covers"] and not checks["frame_conflict"]
 
 
@@ -561,7 +583,14 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         top = y - h // 2
         band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
         checks = probe["checks"] = {"panel": bool(panel)}
-        shape, glyphs, bounds = panel_button(image, panel, boxes[0], checks) if panel else (None, [], ())
+        if panel:
+            p, q, pw, ph = panel[1]
+            if any((r["y"] >= top+h or r["y"]+r["h"] <= top)
+                   and p <= r["x"]+r["w"]//2 < p+pw and q <= r["y"]+r["h"]//2 < q+ph
+                   and panel_command(r["text"]) for r in rows):
+                checks["frame_control"] = True
+                return reject(probe, "panel_control")
+        shape, glyphs, bounds = panel_button(image, panel, boxes[0], band, checks) if panel else (None, [], ())
         same_ok = frame_button(band, bounds, glyphs, checks)
         issue = panel_text(panel, boxes[0], band, glyphs, same_ok, checks)
         reason = shape or issue

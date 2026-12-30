@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
-from drapo.registration import Unrecognized
+from drapo.registration import Unrecognized, recognize
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
 from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify
@@ -319,6 +319,69 @@ class TransferCompletion(TestCase):
                 self.assertFalse(check["frame_button"] and check["frame_covers"])
         line.assert_not_called()
 
+    def test_single_letter_requires_pixels_of_the_same_closed_rim_and_two_exact_reads(self):
+        image, rows, line = self.panel()
+        cv.rectangle(image, (211, 600), (321, 640), (255, 255, 255), 3)
+        right = int(np.flatnonzero(image[620, :400, 0])[-1]) + 1
+        label = dict(text="[K]", x=222, y=614, w=right-222, h=17, confidence=.97)
+        for word in ("O", "K", "[k]", "[K]"):
+            with self.subTest(word=word):
+                rows[-1] = dict(label, text=word)
+                self.band.reset_mock()
+                transfer = self.resume()
+                frame = Mock(image=image)
+                transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
+                transfer.resume_complete()
+                transfer.visit.tap.assert_called_once_with(frame, (267, 620))
+                self.assertEqual(self.band.call_count, 2)
+                self.assertFalse(transfer.visit.runner.current)
+        for end in (307, 318):
+            with self.subTest(end=end):
+                rows[-1] = dict(label, w=end-222)
+                check, = self.refused(image, "button_text")
+                self.assertTrue(check["frame_button"] and check["frame_covers"])
+                self.assertFalse(check["frame_rim"])
+        rows[-1] = label
+        with patch("portal.vmos_transfer.recognize", return_value=rows + [dict(label, text="A", x=125, w=18)]):
+            check, = self.refused(image, "panel_text")
+            self.assertFalse(check["frame_single"])
+        for text in ("A", "[A]", "Ⅰ", "0", "AK", "XY", "X", "NO", "B.U.Y", "SEND", "QUIT", "→", "$", "0K", "次"):
+            with self.subTest(text=text):
+                other = rows[:-1] + [dict(label, text=text)]
+                with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
+                    first, second = self.refused(image, "button_text", captures=2)
+                self.assertTrue(first["frame_rim"] and first["band_ok"] and first["words"] and first["frame_print"])
+                self.assertTrue(second["frame_rim"])
+                self.assertTrue(second["frame_opposed"])
+                if text == "AK":
+                    self.assertTrue(second["frame_pair"])
+                if text == "Ⅰ":
+                    self.assertFalse(second["frame_ascii"])
+                if text == "B.U.Y":
+                    self.assertTrue(second["frame_control"])
+                self.assertNotIn("pair", second)
+        for raw in ("Ⅰ", "０", "①"):
+            with self.subTest(raw=raw), patch("portal.vmos_transfer.recognize", recognize):
+                with patch("drapo.registration.text_lines", return_value=rows[:-1] + [dict(label, text=raw)]):
+                    check, = self.refused(image, "button_text")
+                self.assertTrue(check["frame_ascii"] and check["frame_rim"] and check["frame_opposed"])
+        self.band.side_effect = [tsv(TOKEN), tsv(("0K", *TOKEN[1:]))]
+        _, second = self.refused(image, "band_conflict", captures=2)
+        self.assertFalse(second["band_ok"])
+        line.assert_not_called()
+
+    def test_controls_elsewhere_inside_the_completion_panel_block_before_the_row_read(self):
+        image, rows, line = self.panel()
+        rows[-1] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97)
+        for text in ("NO", "BUY", "SEND", "GO", "B.U.Y", "取消", "次", "×"):
+            with self.subTest(text=text):
+                control = dict(text=text, x=150, y=575, w=54, h=16, confidence=.94)
+                with patch("portal.vmos_transfer.recognize", return_value=rows + [control]):
+                    check, = self.refused(image, "panel_control")
+                self.assertTrue(check["frame_control"])
+        self.band.assert_not_called()
+        line.assert_not_called()
+
     def test_centered_row_does_not_override_a_different_full_screen_control(self):
         image, rows, line = self.panel()
         center = dict(text="(OK)", x=247, y=612, w=46, h=21, confidence=.97)
@@ -368,6 +431,7 @@ class TransferCompletion(TestCase):
                                (dict(text="4"), "background_conflict"), (dict(confidence=.95), "background_conflict"),
                                (dict(text="[]"), "background_conflict"),
                                (dict(text="NO"), "panel_control"), (dict(text="GO"), "panel_control"),
+                               (dict(text="B.U.Y"), "panel_control"),
                                (dict(text="購入"), "danger")):
             with self.subTest(change=change):
                 rows[-1] = dict(weak, **change)
