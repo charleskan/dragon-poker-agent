@@ -16,7 +16,7 @@ COPY --link portal/*.py ./portal/
 COPY --link portal/migrations/*.py ./portal/migrations/
 COPY --link portal/static/ ./portal/static/
 COPY --link scripts/farm.py scripts/dashboard.py scripts/play_session.py scripts/google_play.py ./scripts/
-COPY --link scripts/vmos_android.py scripts/vmos_clipboard.py ./scripts/
+COPY --link scripts/vmos_android.py scripts/vmos_clipboard.py scripts/vmos_video.py ./scripts/
 COPY --link --chmod=0555 scripts/vmos_askpass ./scripts/
 COPY --link model/pve.npz model/skills.npz model/vmos_labels.json ./model/
 COPY --link desktop/scenes.js ./desktop/
@@ -25,5 +25,6 @@ USER 65532:65532
 RUN DRAPO_COMPONENT=worker DRAPO_ORIGIN=https://example.invalid DATABASE_URL=postgresql://test:test@example.invalid/unit \
     python manage.py check && test -r portal/migrations/__init__.py && test -r portal/migrations/0001_initial.py \
     && adb version && ssh -V && test -x scripts/vmos_askpass && tesseract --list-langs | grep -qx jpn \
-    && python -c 'import aiortc, cv2, psycopg, google.auth, fastapi, uvicorn, fastapi_mcp; import portal.cloud; from drapo.vision import Reader; Reader()'
+    && python -c 'import aiortc, cv2, psycopg, google.auth, fastapi, uvicorn, fastapi_mcp; import portal.cloud; from drapo.vision import Reader; Reader()' \
+    && python -c 'from scripts.vmos_video import observe_video; from portal.worker_version import worker_version; worker_version()'
 ENTRYPOINT ["python", "-m", "portal.cloud"]

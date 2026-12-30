@@ -39,7 +39,7 @@ def category(path):
         "requirements.txt", "requirements-cloud.txt", "requirements-stream.txt", "requirements-web.txt",
         "Dockerfile.cloud", "Dockerfile.cloud.dockerignore", "manage.py", "model/pve.npz", "model/skills.npz", "model/vmos_labels.json",
         "scripts/dashboard.py", "scripts/farm.py", "scripts/play_session.py", "scripts/google_play.py",
-        "scripts/vmos_android.py", "scripts/vmos_clipboard.py", "scripts/vmos_askpass",
+        "scripts/vmos_android.py", "scripts/vmos_clipboard.py", "scripts/vmos_video.py", "scripts/vmos_askpass",
     }:
         return "runtime"
     return "infra"

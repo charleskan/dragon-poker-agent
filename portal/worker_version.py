@@ -10,7 +10,7 @@ def worker_version():
              if not p.name.startswith("test") and p.name != "qa_settings.py"]
     files.extend(root / name for name in (
         "scripts/farm.py", "scripts/dashboard.py", "scripts/play_session.py", "scripts/google_play.py",
-        "scripts/vmos_android.py", "scripts/vmos_clipboard.py",
+        "scripts/vmos_android.py", "scripts/vmos_clipboard.py", "scripts/vmos_video.py",
         "model/pve.npz", "model/skills.npz", "model/vmos_labels.json",
     ))
     digest = sha256()
