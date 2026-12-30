@@ -381,19 +381,17 @@ def replay_template(job, quest, raw, *, teacher, tap, proposal, sent):
             if not hit and reason not in ("target_missing", "ambiguous"):
                 return
             match = ("same_point" if hit == point else "other_point") if hit else reason
-            recommendation = "route_unavailable"
-            if route:
-                memory.edges[key] = candidate
-                try:
-                    step = memory.recommend(goal, vector, screen=image)
-                finally:
-                    memory.edges[key] = edge
-                if not step:
-                    recommendation = "miss"
-                elif step[-1] != key:
-                    recommendation = "other_edge"
-                else:
-                    recommendation = "same_point" if step[3] == point else "other_point"
+            memory.edges[key] = candidate
+            try:
+                step = memory.recommend(goal, vector, screen=image)
+            finally:
+                memory.edges[key] = edge
+            if not step:
+                recommendation = "miss"
+            elif step[-1] != key:
+                recommendation = "other_edge"
+            else:
+                recommendation = "same_point" if step[3] == point else "other_point"
             result[name] = dict(match=match, recommendation=recommendation)
         return dict(retrospective_only=True, template=result)
     except (cv.error, ValueError, TypeError, OverflowError):

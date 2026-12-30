@@ -221,6 +221,7 @@ class SharedV08Controller(SimpleTestCase):
                 def review():
                     log = runner.screen_log
                     log.paired_caption = pair
+                    log.paired_block = "masked"
                     log.usage.setdefault("1", {})["neutral_caption_" + caption] = 1
                     return "clear" if caption == "clear" else None
 
@@ -229,6 +230,8 @@ class SharedV08Controller(SimpleTestCase):
                 row = runner.screen_log.snapshot()["1"]
                 self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_pair_")},
                                  {"neutral_pair_" + expected: 1} if expected else {})
+                self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_block_")},
+                                 {"neutral_block_masked": 1} if expected == "blocked" else {})
                 self.assertEqual(row.get("neutral_clear_shadow"), 1 if caption == "clear" else None)
                 self.assertEqual(row["neutral_caption_" + caption], 1)
                 self.assertEqual(result, "success")

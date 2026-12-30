@@ -72,35 +72,81 @@ def _local_reason(full, protected):
             return "unknown"
 
 
-def _pair_risk(full, labels, protected):
-    if (protected or _hard_risk(full, numbers=False)
+def _pair_hazard(full):
+    return (_hard_risk(full, numbers=False)
             or _PROMPT.search(full) or re.search(r"継続|続行|再開|コンテ[ィイ]?ニュー|もう一回|再試行|やり直し|"
                                               r"リベンジ|resume|revival|cancel|confirm|input|pin|id[:\d]", full, re.I)
-            or re.search(r"\d{1,4}-\d{2,4}-\d{3,4}", full)
-            or re.findall(r"\d{6,}", full) != [s for s in labels if re.fullmatch(r"[0-9]{6,7}", s)]):
-        return {}
+            or re.search(r"\d{1,4}-\d{2,4}-\d{3,4}", full))
+
+
+def _block_source(full, labels, numbers_ok):
+    if protected_game([dict(text=full)]) or _pair_hazard(full.replace("@", "")):
+        return "hard"
+    residue = [s for s in labels if not re.fullmatch(r"チャット|フレンド|メッセージ|chat|message|@|[0-9]{6,7}", s, re.I)]
+    text = "".join(residue)
+    if _pair_hazard(text.replace("@", "")) or protected_game([dict(text=text)]):
+        return "hard"
+    if (numbers_ok and full.count("@") <= 1 and len(residue) < len(labels)
+            and all(not re.sub(_BATTLE.pattern + "|GAMEOVER", "", s, flags=re.I).strip("!") for s in residue)):
+        return "masked"
+    return "other"
+
+
+def _pair_risk(full, labels, protected):
     opposed = re.search(r"撤退|未クリア|not(?:dungeon|quest)?clear", full, re.I)
     clear = not (opposed or _DEFEAT.search(full))
-    return dict(dungeon=clear and "QUESTCLEAR" not in full.upper(),
+    risk = dict(dungeon=clear and "QUESTCLEAR" not in full.upper(),
                 quest=clear and "DUNGEONCLEAR" not in full.upper(),
                 loss=not (opposed or re.search(r"勝利|クリア|victory|win|clear", full, re.I)))
+    numbers_ok = re.findall(r"\d{6,}", full) == [s for s in labels if re.fullmatch(r"[0-9]{6,7}", s)]
+    if protected or _pair_hazard(full) or not numbers_ok:
+        risk["blocked"] = True
+        with suppress(Exception):
+            risk[_block_source(full, labels, numbers_ok)] = True
+    return risk
 
 
-def paired_veto(image, word, risk=None):
-    if risk is None:
-        risk = {}
-        image_safety(image, caption=True, pair_risk=risk)
-    if risk.get("saw_clear" if word == "defeat" else "saw_defeat") is True:
+def _veto(risk, key):
+    if risk.get("saw_clear" if key == "loss" else "saw_defeat") is True:
         return "conflict"
-    key = {"defeat": "loss", "DUNGEONCLEAR": "dungeon", "QUESTCLEAR": "quest"}[word]
     if risk.get("blocked") is True or type(risk.get(key)) is not bool:
         return "blocked"
     if not risk[key]:
         return "conflict"
 
 
+def paired_veto(image, image2, word, first, rejection):
+    key = {"defeat": "loss", "DUNGEONCLEAR": "dungeon", "QUESTCLEAR": "quest"}[word]
+    if first is None:
+        first = {}
+        image_safety(image, caption=True, pair_risk=first)
+    result = _veto(first, key)
+    second = {}
+    if result is None:
+        image_safety(image2, caption=True, pair_risk=second)
+        result = _veto(second, key)
+    elif result == "blocked" and rejection is not None:
+        try:
+            image_safety(image2, caption=True, pair_risk=second)
+        except Exception:
+            second.clear()
+    if result == "blocked" and rejection is not None:
+        pair = first, second
+        if any(risk.get(key) is False for risk in pair):
+            rejection["block"] = "conflict"
+        elif any(risk.get("hard") is True for risk in pair):
+            rejection["block"] = "hard"
+        elif all(risk.get(key) is True and (risk.get("masked") is True or _veto(risk, key) is None) for risk in pair):
+            rejection["block"] = "masked"
+        else:
+            rejection["block"] = "other"
+    return result
+
+
 def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
     def blocked(reason):
+        if caption and pair_risk is not None and reason == "fields":
+            pair_risk["hard"] = True
         if rejection is not None:
             rejection["reason"] = reason
             if caption and reason in ("fields", "unreadable"):
@@ -150,7 +196,7 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
                    and (bars or label not in ("パスキー発行", "パスワード設定")))
     if CREDENTIALS.search(text) or CONTEXT.search(text) and (bars or re.search(r"[●•*]{4,}", text)):
         if caption and pair_risk is not None:
-            pair_risk.clear()
+            pair_risk.update(blocked=True, hard=True)
         if caption and rejection is not None:
             rejection.update(local_safe=False, local_reason="private", private_kind="other")
         return blocked("sensitive")

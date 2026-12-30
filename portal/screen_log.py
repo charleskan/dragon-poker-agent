@@ -23,6 +23,7 @@ JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
 JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
+NEUTRAL_PAIR_BLOCKS = ("conflict", "hard", "masked", "other")
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")
@@ -286,6 +287,7 @@ class ScreenLog:
     def _reset_pair(self):
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = self._pair_sealed = None
         self.paired_caption = None
+        self.paired_block = None
 
     def _pair_sample(self, prior, bands, image, epoch, frame_number, at):
         last = self._pair_best
@@ -339,6 +341,7 @@ class ScreenLog:
                 and self._pair_sealed is not None and self._pair_sealed[:2] == (first_seq, connection)
                 and self.failed is False and self.review_outcome is True and self._observing()):
             self.paired_caption = "unpaired"
+            self.paired_block = None
 
     def note_return_reconnect(self):
         if self._neutral_caption is not None and self._local_review and not self._return_pending and self.failed is False:
@@ -579,10 +582,14 @@ class ScreenLog:
             pair_risk.update(saw_clear=self._saw_clear or status == "clear",
                              saw_defeat=status == "defeat" or prior == "defeat")
             self.paired_caption = "unknown"
+            self.paired_block = None
             with suppress(Exception):
                 from .vmos_panels import paired_caption
-                outcome = paired_caption(*caption[1:3], *pair[2], first_risk=pair_risk)
+                blocked = {}
+                outcome = paired_caption(*caption[1:3], *pair[2], first_risk=pair_risk, rejection=blocked)
                 self.paired_caption = _enum(outcome, NEUTRAL_PAIRS, "unknown")
+                if self.paired_caption == "blocked":
+                    self.paired_block = _enum(blocked.get("block"), NEUTRAL_PAIR_BLOCKS, "other")
         if reason is None:
             return status
 

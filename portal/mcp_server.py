@@ -33,8 +33,9 @@ from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
 from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS,
-                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS,
-                         NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
+                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
+                         NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS,
+                         normalize_phase, recent_decisions)
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -110,6 +111,13 @@ def _counts(data, fields):
     if type(data) is not dict:
         return {}
     return {k: data[k] for k in fields if type(data.get(k)) is int and 0 <= data[k] <= 2**31 - 1}
+
+
+def _neutral_mark(row, prefix, labels):
+    keys = [k for k in row if k.startswith(prefix)]
+    if (len(keys) == 1 and (label := keys[0].removeprefix(prefix)) in labels
+            and type(value := row[keys[0]]) is int and value == 1):
+        return label
 
 
 def _jev_usage(row):
@@ -1130,10 +1138,10 @@ def tools(*, test=False):
                             and "neutral_return_reconnect" not in row and "operatorReceipt" not in job.detail
                             and type(routes) is dict
                             and type(inputs := routes.get("agentInputs", 0)) is int and inputs == 0):
-                        pairs = [k for k in row if k.startswith("neutral_pair_")]
-                        if (len(pairs) == 1 and (label := pairs[0].removeprefix("neutral_pair_")) in NEUTRAL_PAIRS
-                                and type(mark := row[pairs[0]]) is int and mark == 1):
+                        if label := _neutral_mark(row, "neutral_pair_", NEUTRAL_PAIRS):
                             result["neutral_pair"] = label
+                            if label == "blocked" and (block := _neutral_mark(row, "neutral_block_", NEUTRAL_PAIR_BLOCKS)):
+                                result["neutral_block"] = block
                 steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
                                                   "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))
                 if (result.get("count") == 1 and len(steps) == 7 and steps["neutral_next_sent"] == 1

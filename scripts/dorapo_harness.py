@@ -641,9 +641,10 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
             stats = data.get("video_stats")
-            if (inspect_frames is True and type(stats) is dict
-                    and stats.keys() == {"code", "fresh", "late", "span_ms", "pts_span_ms", "gap_ms", "lag_ms", "first_ms"}
-                    and all(type(v) is int and v >= 0 for v in stats.values()) and stats["code"] <= 9
+            limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=210000, pts_span_ms=215000,
+                          gap_ms=5000, lag_ms=210000, first_ms=8000)
+            if (inspect_frames is True and type(stats) is dict and stats.keys() == limits.keys()
+                    and all(type(v) is int and 0 <= v <= limits[k] for k, v in stats.items())
                     and (stats["code"] != 0 or stats["fresh"] >= 2 and min(stats["span_ms"], stats["pts_span_ms"]) > 180000)):
                 result["video_stats"] = stats
             if data.get("neutral_return_reconnect") is True:
@@ -654,6 +655,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if (verified and "neutral_return_reconnect" not in data and data.get("neutral_pair") in (
                     "clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")):
                 result["neutral_pair"] = data["neutral_pair"]
+                if (inspect_frames is True and data["neutral_pair"] == "blocked"
+                        and data.get("neutral_block") in ("conflict", "hard", "masked", "other")):
+                    result["neutral_block"] = data["neutral_block"]
             if (verified and data.get("neutral_caption") in ("clear", "defeat")
                     and "neutral_local_shadow" not in data and "neutral_clear_shadow" not in data
                     and data.get("neutral_private_kind") in ("digits", "symbol", "other")):
@@ -827,14 +831,16 @@ def _replay_template(data):
     if (type(template) is not dict or template.keys() != {"route", "original", "proposal", "sent"}
             or template["route"] not in ("unique", "route_unavailable")):
         return invalid
-    recommendations = (("same_point", "other_point", "other_edge", "miss") if template["route"] == "unique"
-                       else ("route_unavailable",))
+    unavailable = 0
     for key in ("original", "proposal", "sent"):
         row = template[key]
         if (type(row) is not dict or row.keys() != {"match", "recommendation"}
                 or row["match"] not in ("same_point", "other_point", "ambiguous", "target_missing")
-                or row["recommendation"] not in recommendations):
+                or row["recommendation"] not in ("same_point", "other_point", "other_edge", "miss", "route_unavailable")):
             return invalid
+        unavailable += row["recommendation"] == "route_unavailable"
+    if unavailable and (unavailable != 3 or template["route"] != "route_unavailable"):
+        return invalid
     return data
 
 

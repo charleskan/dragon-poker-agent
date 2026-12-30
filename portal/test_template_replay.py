@@ -54,14 +54,16 @@ class TestTemplateReplay(TestCase):
             route="unique", original=miss, proposal=miss, sent=hit)))
         self.assertEqual(rows, (list(VisualTransition.objects.values()), list(Knowledge.objects.values())))
 
-    def test_missing_route_preserves_localization_only(self):
+    def test_missing_route_checks_current_fallback_for_each_template(self):
         with (patch.object(Memory, "_route", return_value=set()),
-              patch.object(Memory, "recommend", side_effect=AssertionError)):
+              patch.object(Memory, "recommend", autospec=True, side_effect=Memory.recommend) as recommend):
             result = self.replay()["template"]
+        self.assertEqual(recommend.call_count, 3)
         self.assertEqual(result["route"], "route_unavailable")
         self.assertEqual(result["sent"]["match"], "same_point")
-        for name in ("original", "proposal", "sent"):
-            self.assertEqual(result[name]["recommendation"], "route_unavailable")
+        self.assertEqual(result["sent"]["recommendation"], "same_point")
+        with patch.object(Memory, "_route", return_value={"other"}):
+            self.assertIsNone(self.replay())
 
     def test_requires_the_original_proposal_identity_point_and_unique_teacher_trace(self):
         self.assertIsNone(self.replay(proposal=self.sent))

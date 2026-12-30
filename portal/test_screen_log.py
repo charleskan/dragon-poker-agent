@@ -353,8 +353,35 @@ class ScreenLogTests(TestCase):
                 self.assertIs(other, peer if first else flat)
                 self.assertEqual((a[0, 0, 0], b[0, 0, 0]), (180, 181) if first else (181, 180))
                 self.assertEqual(log.paired_caption, result if result in ("clear", "defeat") else "unknown")
+                self.assertIsNone(log.paired_block)
                 self.assertEqual(log.snapshot()["1"]["neutral_caption_unknown"], 1)
                 self.assertFalse(any(k.startswith("neutral_pair_") for k in log.snapshot()["1"]))
+
+    def test_pair_block_is_local_to_one_sealed_pair_and_does_not_store_the_caption(self):
+        log = self.paired_log()
+        band = np.zeros((50, 444), np.uint8)
+        self.ocr.side_effect = [[dict(text="CPU"), dict(text="チャット")], [dict(text="購入")]]
+        with (self.assertNumQueries(0), patch.object(log, "_store_caption") as store,
+              patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+              patch("portal.vmos_panels.caption_views", return_value=("DUNGEONCLEAR", "DUNGEONCLEAR")),
+              patch("portal.vmos_panels.unopposed_caption", return_value=True),
+              patch("portal.vmos_panels._strong_caption_hud", return_value=True),
+              patch("portal.screen_log._strong_hud", return_value=True)):
+            for n in (11, 12):
+                log.observe_clear(n, self.public, epoch=1, frame_number=n, seq=4, connection=1)
+            log.seal_caption(log.caption_at_review(1), False, seq=5, connection=1)
+            log.note_pair_return(5, 1)
+            self.assertIsNone(log.paired_block)
+            self.assertIsNone(log.flush_selections())
+            self.assertEqual((log.paired_caption, log.paired_block), ("blocked", "hard"))
+            self.assertEqual(self.ocr.call_count, 2)
+            store.assert_not_called()
+            row = log.snapshot()["1"]
+            self.assertEqual(row["neutral_reject_sensitive"], 1)
+            self.assertFalse(any(k.startswith(("neutral_pair_", "neutral_block_")) for k in row))
+            log.start_round(2)
+            self.assertIsNone(log.paired_block)
 
     def test_pair_never_bridges_missing_samples_or_crosses_plays_connections_or_acks(self):
         flat = np.zeros((50, 444), np.uint8)
@@ -401,6 +428,7 @@ class ScreenLogTests(TestCase):
                 log.flush_selections()
                 paired.assert_not_called()
                 self.assertEqual(log.paired_caption, "unpaired" if case in unpaired else None)
+                self.assertIsNone(log.paired_block)
 
     def test_pair_carries_original_safety_and_clear_conflict_without_replacing_old_defeat(self):
         band = np.zeros((88, 472), np.uint8)

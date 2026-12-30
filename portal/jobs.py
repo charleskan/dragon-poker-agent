@@ -663,7 +663,14 @@ class Runner(Panel):
                         if local_clear is not None:
                             local_clear["neutral_local_shadow"] = 1
                         if paired is not None:
-                            self.screen_log.usage.setdefault("1", {})["neutral_pair_" + paired] = 1
+                            row = self.screen_log.usage.setdefault("1", {})
+                            row["neutral_pair_" + paired] = 1
+                            if paired == "blocked":
+                                from .screen_log import NEUTRAL_PAIR_BLOCKS
+                                block = getattr(self.screen_log, "paired_block", None)
+                                if (type(block) is str and block in NEUTRAL_PAIR_BLOCKS
+                                        and not any(k.startswith("neutral_block_") for k in row)):
+                                    row["neutral_block_" + block] = 1
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason

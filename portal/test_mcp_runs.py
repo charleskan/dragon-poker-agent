@@ -882,6 +882,23 @@ class TestRunTransport(TransactionTestCase):
             self.assertEqual(data["neutral_pair"], label)
             self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
             self.assertNotIn("neutral_pair_", str(data))
+            self.assertNotIn("neutral_block", data)
+        blocked = dict(neutral_pair_blocked=1)
+        for reason in ("conflict", "hard", "masked", "other"):
+            job.detail = dict(detail, usage={"1": blocked | {"neutral_block_" + reason: 1}})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual((data["neutral_pair"], data["neutral_block"]), ("blocked", reason))
+            self.assertNotIn("neutral_block_", str(data))
+        for metrics in (dict(row, neutral_block_hard=1), dict(blocked, neutral_block_hard=True),
+                        dict(blocked, neutral_block_hard=1.0), dict(blocked, neutral_block_PRIVATE=1),
+                        dict(blocked, neutral_block_hard=1, neutral_block_PRIVATE=0),
+                        dict(blocked, neutral_block_hard=1, neutral_block_masked=1)):
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual(data["neutral_pair"], "clear" if metrics.get("neutral_pair_clear") else "blocked")
+            self.assertNotIn("neutral_block", str(data))
         for change in (dict(count=2), dict(done=0), dict(sent=0, verified=0), dict(verified=1),
                        dict(sent=True, verified=1), dict(victories=1), dict(outcome_unknown=False),
                        dict(operatorReceipt={}), dict(routes={"agentInputs": 1}), dict(usage={"1": row, "2": {}})):

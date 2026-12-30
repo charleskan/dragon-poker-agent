@@ -17,12 +17,78 @@ class PairedCaptionTests(TestCase):
         self.full = self.enterContext(patch("portal.diagnostic_image.recognize", return_value=[dict(text="CPU")]))
         self.hud = self.enterContext(patch("portal.vmos_panels._strong_caption_hud", return_value=True))
 
-    def read(self, word="DUNGEON CLEAR", *, second=None, other=None, last=None, first_risk=None):
+    def read(self, word="DUNGEON CLEAR", *, second=None, other=None, last=None, first_risk=None, rejection=None):
         region = self.angled if word == "GAME OVER" else self.flat
         second = second or word
         words = (word, word, other, None, second, last or second, None, None)
         self.line.side_effect = [(text, .98) if text else None for text in words]
-        return paired_caption(self.a, region, self.b, region.copy(), first_risk=first_risk)
+        return paired_caption(self.a, region, self.b, region.copy(), first_risk=first_risk, rejection=rejection)
+
+    def test_block_source_uses_both_pages_without_changing_the_original_veto(self):
+        for left, right, block in (
+            (("チャット", "123456"), ("＠",), "masked"),
+            (("フレンド",), (), "masked"),
+            (("CPU@",), ("チャット",), "other"),
+            (("チャット", "不明"), ("@",), "other"),
+            (("12345678",), ("@",), "other"),
+            (("123", "456"), ("@",), "other"),
+            (("CP", "@", "U"), (), "other"),
+            (("購入",), ("不明", "チャット"), "hard"),
+            (("ログイン",), ("GAME OVER", "購入"), "conflict"),
+            (("チャット",), ("未クリア", "購入"), "conflict"),
+        ):
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(first=first, second=second):
+                    self.full.reset_mock()
+                    self.full.side_effect = [[dict(text=t) for t in ("CPU", *page)] for page in (first, second)]
+                    risk, rejection = {}, {}
+                    image_safety(self.a, caption=True, pair_risk=risk)
+                    self.assertTrue(all(type(v) is bool for v in risk.values()))
+                    self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
+                    self.assertEqual(rejection, dict(block=block))
+                    self.assertEqual(self.full.call_count, 2)
+                    self.assertIs(self.full.call_args.args[0], self.b)
+
+    def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):
+        for labels in (("name", "@", "example.org"), ("パス", "チャット", "ワード"), ("ユーザーID",),
+                       ("入力",), ("電話",), ("090-1234-5678",), ("購入",), ("別の端末",), ("再試行",)):
+            with self.subTest(labels=labels):
+                self.full.side_effect = [[dict(text="CPU"), dict(text="@")], [dict(text=t) for t in labels]]
+                rejection = {}
+                self.assertEqual(self.read(rejection=rejection), "blocked")
+                self.assertEqual(rejection, dict(block="hard"))
+        self.full.reset_mock()
+        self.full.side_effect = [[dict(text="CPU"), dict(text="チャット")]]
+        self.b[300:330, 90:450] = 255
+        self.assertEqual(self.read(rejection=rejection), "blocked")
+        self.assertEqual(rejection, dict(block="hard"))
+        self.full.assert_called_once_with(self.a)
+
+    def test_optional_second_read_failure_preserves_block_and_cannot_prove_masking(self):
+        for failure in (Unrecognized("unavailable"), OSError(), ValueError()):
+            self.full.side_effect = [[dict(text="CPU"), dict(text="@")], failure]
+            rejection = {}
+            self.assertEqual(self.read(rejection=rejection), "blocked")
+            self.assertEqual(rejection, dict(block="other"))
+        self.full.reset_mock()
+        self.full.side_effect = [[dict(text="GAME OVER")]]
+        self.assertEqual(self.read(rejection=rejection), "conflict")
+        self.assertEqual(rejection, {})
+        self.full.assert_called_once_with(self.a)
+        self.full.reset_mock()
+        self.assertEqual(self.read(last="fragment", rejection=rejection), "words")
+        self.full.assert_not_called()
+
+    def test_opposite_page_can_explain_a_block_but_not_reverse_a_defeat_veto(self):
+        rejection = {}
+        self.full.side_effect = [[dict(text="復活")], [dict(text="QUEST CLEAR")]]
+        self.assertEqual(self.read("GAME OVER", rejection=rejection), "blocked")
+        self.assertEqual(rejection, dict(block="conflict"))
+        self.full.reset_mock()
+        self.full.side_effect = [[dict(text="QUEST CLEAR")]]
+        self.assertEqual(self.read("GAME OVER", rejection=rejection), "conflict")
+        self.assertEqual(rejection, {})
+        self.full.assert_called_once_with(self.a)
 
     def test_both_frames_need_independent_strict_reads_strong_hud_and_full_page(self):
         for word, status in (("DUNGEON CLEAR", "clear"), ("QUEST CLEAR!", "clear"), ("GAME OVER", "defeat")):

@@ -44,7 +44,8 @@ class TestVideoProbe(IsolatedAsyncioTestCase):
                 request.return_value = row | change
                 self.assertNotIn("video_stats", harness.dorapo_job(key, inspect_frames=True))
             for change in (dict(code=10), dict(code=False), dict(fresh=1), dict(fresh=True), dict(late=-1),
-                           dict(span_ms=180000), dict(pts_span_ms=180000), dict(gap_ms=1.5), dict(raw="PRIVATE")):
+                           dict(span_ms=180000), dict(pts_span_ms=180000), dict(gap_ms=1.5), dict(gap_ms=5001),
+                           dict(raw="PRIVATE")):
                 request.return_value = dict(row, video_stats=stats | change)
                 self.assertNotIn("video_stats", harness.dorapo_job(key, inspect_frames=True))
             for missing in stats:
@@ -158,6 +159,7 @@ class TestReplay(TestCase):
             template["sent"] = dict(match="target_missing", recommendation="other_point")
             self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             template["route"] = "route_unavailable"
+            self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             for name in ("original", "proposal", "sent"):
                 template[name]["recommendation"] = "route_unavailable"
             self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
@@ -171,7 +173,10 @@ class TestReplay(TestCase):
         template = dict(route="unique", original=row, proposal=row, sent=row)
         reply = dict(retrospective_only=True, template=template)
         invalid = [None, {"error": "PRIVATE"}, dict(reply, retrospective_only=1), dict(reply, jpeg="PRIVATE")]
-        for change in (dict(route="PRIVATE"), dict(route="route_unavailable"), dict(original=None),
+        missing = dict(row, recommendation="route_unavailable")
+        for change in (dict(route="PRIVATE"), dict(route="route_unavailable", sent=missing), dict(original=None),
+                       dict(route="route_unavailable", original=missing, proposal=missing),
+                       dict(original=missing, proposal=missing, sent=missing),
                        dict(text="PRIVATE"), dict(proposal=dict(row, match=["other_point"])),
                        dict(sent=dict(row, recommendation="route_unavailable")), dict(original=dict(row, x=42)),
                        dict(sent=dict(match="same_point")), dict(proposal=dict(row, recommendation="PRIVATE"))):
@@ -220,10 +225,13 @@ class TestReplay(TestCase):
         with patch.object(harness, "request", return_value=row) as request:
             self.assertNotIn("neutral_pair", harness.dorapo_job(key))
             for label in ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired"):
-                request.return_value = row | dict(neutral_pair=label)
+                request.return_value = row | dict(neutral_pair=label, neutral_block="hard")
                 result = harness.dorapo_job(key, inspect_frames=True)
                 self.assertEqual(result["neutral_pair"], label)
+                self.assertEqual(result.get("neutral_block"), "hard" if label == "blocked" else None)
                 self.assertEqual((result["victories"], result["outcome_unknown"]), (0, True))
+            request.return_value = row | dict(neutral_pair="blocked", neutral_block="PRIVATE")
+            self.assertNotIn("neutral_block", harness.dorapo_job(key, inspect_frames=True))
             for change in (dict(action="sync"), dict(active=True), dict(count=True), dict(count=2), dict(done=0),
                            dict(result="incomplete"), dict(verified=True), dict(sent=2), dict(sent=0, verified=0),
                            dict(victories=False), dict(victories=1), dict(outcome_unknown=False),

@@ -96,11 +96,70 @@ def norm(value):
     return re.sub(r"[\W_]", "", value)
 
 
-def tier_hits(frame, stages, lines):
+def _named_rows(stages, lines):
     levels = {}
     for stage in stages:
         if stage.get("event") and stage.get("level"):
             levels.setdefault(norm(stage["level"]), []).append(stage)
+    visible = [r for r in lines if 245 < r["y"] < 1048]
+    whole = [norm(r["text"]) for r in visible]
+    right = [r for r in lines if r["x"] > 244 and 155 < r["y"] < 1098]
+    groups = []
+    for r in sorted((r for r in visible if r["x"] > 244), key=lambda r: r["y"]):
+        if not groups or r["y"] - groups[-1][-1]["y"] > 8:
+            groups.append([])
+        groups[-1].append(r)
+    names = {}
+    blocked = {name for name in levels if whole.count(name) > 1}
+    for group in groups:
+        if len(group) != 2:
+            continue
+        a, b = sorted(group, key=lambda r: r["x"])
+        name = norm(a["text"] + b["text"])
+        if name in levels:
+            names.setdefault(name, []).append((a, b))
+            blocked.update(norm(r["text"]) for r in group if norm(r["text"]) in levels)
+    titles = {norm(stage.get("title") or "") for name in set(names) | {norm(r["text"]) for r in right}
+              for stage in levels.get(name, ())}
+    titles.update({norm(s.get("title") or "") for s in stages if s.get("event")}
+                  & {norm(r["text"]) for r in right if r["y"] <= 245})
+    joined = dict.fromkeys(names.keys() | blocked)
+    for name, pairs in names.items():
+        if name in whole or len(pairs) != 1 or len(levels[name]) != 1:
+            continue
+        stage, = levels[name]
+        title = norm(stage.get("title") or "")
+        a, b = pairs[0]
+        if (not title or titles != {title} or not name.startswith(title) or name == title
+                or stage.get("expired") or stage.get("unlock") or "★" in stage["level"]
+                or type(stage.get("stp")) is not int or not 0 <= stage["stp"] < 10000
+                or any(not norm(r["text"]) or norm(r["text"]) in levels for r in (a, b))
+                or any(not (0 < r.get("w", 0) < 540 - r["x"] and 8 <= r.get("h", 0) <= 32) for r in (a, b))
+                or abs(a["y"] - b["y"]) > 5 or 2 * max(a["h"], b["h"]) > 3 * min(a["h"], b["h"])
+                or a["x"] >= b["x"] or not -6 <= b["x"] - a["x"] - a["w"] <= 10
+                or a["x"] + a["w"] >= b["x"] + b["w"]):
+            continue
+        try:
+            if stage.get("until") is not None and datetime.fromisoformat(stage["until"]) <= datetime.now(timezone.utc):
+                continue
+        except (TypeError, ValueError):
+            continue
+        prices = [r for r in right if 35 < r["y"] - a["y"] < 66 or 35 < r["y"] - b["y"] < 66]
+        if len(prices) != 1 or not all(35 < prices[0]["y"] - r["y"] < 66 for r in (a, b)):
+            continue
+        price, = prices
+        band = [r for r in right if 35 < price["y"] - r["y"] < 66]
+        if len(band) != 2:
+            joined.update({norm(r["text"]): None for r in band if norm(r["text"]) in levels})
+            continue
+        if re.fullmatch(rf"STP最大{stage['stp']}消費(?:全[1-9][0-9]*戦|\(全[1-9][0-9]*戦\)|（全[1-9][0-9]*戦）)",
+                        re.sub(r"\s+", "", price["text"])):
+            joined[name] = max((a, b), key=lambda r: r["w"])
+    return levels, joined
+
+
+def tier_hits(frame, stages, lines):
+    levels, joined = _named_rows(stages, lines)
     labels = [r for r in lines if 244 < r["x"] and 155 < r["y"] < 1098]
     rows = [(norm(r["text"]), r["y"]) for r in labels]
     badges = badge_rows(frame)
@@ -122,8 +181,10 @@ def tier_hits(frame, stages, lines):
     costs = read(cv.resize(strip, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
     amounts = rows + [(norm(r["text"]), r["y"] * len(strip) / 1200 + 185) for r in costs]
     hits = []
-    for label in sorted(labels, key=lambda r: r["y"]):
-        name, y = norm(label["text"]), label["y"]
+    headings = [(norm(r["text"]), r) for r in labels if norm(r["text"]) not in joined]
+    headings.extend((name, r) for name, r in joined.items() if r is not None)
+    for name, label in sorted(headings, key=lambda pair: pair[1]["y"]):
+        y = label["y"]
         candidates = levels.get(name)
         stars = [(cy, badge) for cy, badge in badges if 16 < cy - y < 52]
         ranked = False
@@ -140,6 +201,8 @@ def tier_hits(frame, stages, lines):
                   and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", s))}
         if prices == {stage["stp"]}:
             item["stp"] = stage["stp"]
+        elif name in joined:
+            continue
         if ranked:
             if "stp" not in item or not stage["level"].endswith(" " + badge):
                 continue
@@ -227,9 +290,15 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
             row = hits[0]
             state["level"] = stage["level"]
         else:
-            row = find(stage["level"], 245, 1048)
-            require(row and any(0 < r["y"] - row["y"] < 70 and f"STP最大{stage['stp']}消費" in norm(r["text"])
-                                for r in rows), "unrecognized_view")
+            levels, joined = _named_rows(stages, rows)
+            name = norm(stage["level"])
+            if name in joined:
+                row = joined[name]
+                require(row and levels[name][0] == stage, "unrecognized_view")
+            else:
+                row = find(stage["level"], 245, 1048)
+                require(row and any(0 < r["y"] - row["y"] < 70 and f"STP最大{stage['stp']}消費" in norm(r["text"])
+                                    for r in rows), "unrecognized_view")
         return "tier", row
     names = ("キャンセル", "デッキ選択", "OK")
     target = names[0] if sent == ["decline"] else names[2]

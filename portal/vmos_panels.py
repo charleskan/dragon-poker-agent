@@ -183,9 +183,11 @@ def _strong_caption_hud(image):
     return ScreenObserver.strong_hud(SkillReader().battle_indicators, image)
 
 
-def paired_caption(image, band, image2, band2, *, first_risk=None):
+def paired_caption(image, band, image2, band2, *, first_risk=None, rejection=None):
     from .diagnostic_image import paired_veto
 
+    if rejection is not None:
+        rejection.pop("block", None)
     if image is image2:
         return "unknown"
     word = None
@@ -207,7 +209,7 @@ def paired_caption(image, band, image2, band2, *, first_risk=None):
                 return "direction"
             if _strong_caption_hud(frame) is not True:
                 return "hud"
-        return paired_veto(image, word, first_risk) or paired_veto(image2, word) or status
+        return paired_veto(image, image2, word, first_risk, rejection) or status
     except (OSError, ValueError, cv.error, subprocess.SubprocessError):
         return "unknown"
 

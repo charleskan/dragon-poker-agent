@@ -95,6 +95,84 @@ class TestRefillRecognition(TestCase):
             self.intro([deck, ok], {}, shift=20)
 
 
+class TestNamedTiers(TestCase):
+    def setUp(self):
+        self.frame = np.zeros((1200, 540, 3), np.uint8)
+        self.stages = [dict(id=str(i), title="星空の試練", level=f"星空の試練【{level}】", stp=40, event=True)
+                       for i, level in enumerate(("初級", "中級", "上級", "鬼級", "竜級"))]
+        self.stage = self.stages[3]
+        self.a = dict(text="星空の試練【", x=273, y=619, w=94, h=20)
+        self.b = dict(text="鬼級】", x=363, y=622, w=71, h=15)
+        self.price = dict(text="STP最大40消費（全3戦）", x=285, y=669, w=180, h=17)
+        self.read = self.enterContext(patch.object(stp, "read"))
+        self.enterContext(patch.object(stp, "badge_rows", return_value=[]))
+        self.enterContext(patch.object(stp, "matches", return_value=True))
+
+    def check(self, rows, expected=None, *, stages=None, stage=None):
+        stages, stage = stages or self.stages, stage or self.stage
+        self.read.reset_mock()
+        self.read.side_effect = [rows, []]
+        if expected is None:
+            with self.assertRaisesRegex(stp.Halt, "unrecognized_view"):
+                stp.choose(self.frame, self.frame, stage, stages, dict(sent=[]))
+        else:
+            self.assertEqual(stp.choose(self.frame, self.frame, stage, stages, dict(sent=[])), ("tier", expected))
+        self.read.assert_called_once_with(self.frame)
+        hits = stp.tier_hits(self.frame, stages, rows)
+        self.assertEqual([r for item, r in hits if item["id"] == stage["id"]], [] if expected is None else [expected])
+        self.assertEqual(self.read.call_count, 2)
+        return hits
+
+    def test_same_price_rows_use_the_full_name_and_wider_original_box(self):
+        rows = [self.b, self.price, self.a]
+        for i, stage in enumerate(self.stages):
+            if stage != self.stage:
+                y = 274 + 115*i
+                rows.extend([dict(self.a, y=y, text=stage["level"]), dict(self.price, y=y+50)])
+        hits = self.check(rows, self.a)
+        self.assertEqual([(item["id"], item["stp"]) for item, _ in hits], [(s["id"], 40) for s in self.stages])
+        right = dict(self.b, x=352, w=92)
+        self.check([dict(self.a, w=75), right, self.price], right)
+        whole = dict(self.a, text=self.stage["level"])
+        self.check([whole, self.price], whole)
+
+    def test_ambiguous_or_incomplete_rows_are_rejected_before_price_selection(self):
+        a, b, price = self.a, self.b, self.price
+        wrong = dict(price, y=554, text="STP最大10消費全3戦")
+        for rows in ([a, b], [dict(a, w=5), dict(b, x=a["x"]), price],
+                     [a, b, price, price], [a, b, price, dict(price, text="STP最大50消費全3戦")],
+                     [a, b, price, dict(a, y=504, text=self.stage["level"]), wrong],
+                     [a, b, price, dict(a, y=504), dict(b, y=507), wrong],
+                     [a, b, price, dict(b, x=440, text="別")], [a, b, dict(price, x=120)],
+                     [a, b, dict(price, y=657)], [a, b, dict(price, y=685)],
+                     [a, b, dict(price, text="STP最大4,0消費全3戦")], [a, b, dict(price, text="STP最大40消費全")]):
+            self.check(rows)
+        for change in (dict(x=402), dict(x=305), dict(y=633), dict(h=9), dict(text="別の鬼級】")):
+            self.check([a, dict(b, **change), price])
+
+    def test_one_price_cannot_support_another_heading_or_a_known_fragment(self):
+        rows = [self.a, self.b, self.price]
+        competing = [*rows, dict(self.a, y=631, text=self.stages[0]["level"])]
+        self.check(competing)
+        self.check(competing, stage=self.stages[0])
+        for part in (self.a, self.b):
+            other = dict(self.stage, id="other", level=part["text"])
+            self.check(rows, stages=[self.stage, other])
+            self.check(rows, stages=[self.stage, other], stage=other)
+
+    def test_named_fragments_must_identify_one_active_event_without_opposing_evidence(self):
+        rows = [self.a, self.b, self.price]
+        for change in (dict(expired=True), dict(unlock=2), dict(until="2000-01-01T00:00:00+00:00"),
+                       dict(title="別の試練"), dict(title=self.stage["level"]), dict(title="")):
+            stage = self.stage | change
+            self.check(rows, stages=[stage], stage=stage)
+        other = dict(self.stage, id="other", title="別の試練")
+        for level in (self.a["text"], self.b["text"], self.stage["level"]):
+            self.check(rows, stages=[self.stage, dict(other, level=level)])
+        other["level"] = "別の試練【中級】"
+        self.check([*rows, dict(self.a, y=190, text=other["title"])], stages=[self.stage, other])
+
+
 class TestRefillRead(TestCase):
     def setUp(self):
         self.state = dict(stage="level", cost=30, sent=["tier"], device="original")
