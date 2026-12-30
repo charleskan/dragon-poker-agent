@@ -67,21 +67,24 @@ class VmosVisit(CloudVisit):
         finally:
             connections.close_all()
 
+    def check_frame(self, frame, max_age=8, until=None):
+        self.check()
+        if frame.seq != self.sequence:
+            raise Unrecognized("VMOS 畫面序號已改變，未送出點擊。")
+        now = time.monotonic()
+        age = now - frame.captured
+        if age > max_age:
+            raise StaleTap(age, max_age)
+        if not age >= 0:
+            raise Unrecognized("VMOS 畫面時間無效，未送出點擊。")
+        if self.menu_session.until is not None and now >= self.menu_session.until:
+            raise NavigationIncomplete("選單核對已逾時，沒有操作。")
+        if until is not None and until <= datetime.now(timezone.utc):
+            raise Unrecognized("活動已結束，沒有點擊。")
+
     def _act(self, frame, action, max_age, until=None):
         def fresh():
-            self.check()
-            if frame.seq != self.sequence:
-                raise Unrecognized("VMOS 畫面序號已改變，未送出點擊。")
-            now = time.monotonic()
-            age = now - frame.captured
-            if age > max_age:
-                raise StaleTap(age, max_age)
-            if not age >= 0:
-                raise Unrecognized("VMOS 畫面時間無效，未送出點擊。")
-            if self.menu_session.until is not None and now >= self.menu_session.until:
-                raise NavigationIncomplete("選單核對已逾時，沒有操作。")
-            if until is not None and until <= datetime.now(timezone.utc):
-                raise Unrecognized("活動已結束，沒有點擊。")
+            self.check_frame(frame, max_age, until)
 
         fresh()
         reply = self.phone.act(action, frame=frame, before_input=fresh)

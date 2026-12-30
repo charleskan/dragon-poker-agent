@@ -480,6 +480,18 @@ class VisitTests(TestCase):
             self.assertEqual(phone.sequence, frame.seq)
         self.assertEqual(self.inputs, [("shell", "input", "tap", 333, 829)])
 
+    def test_frame_precheck_does_not_authorize_a_later_tap(self):
+        self.screens("notice")
+        frame = self.v.capture()
+        with patch("portal.vmos_visit.time.monotonic", return_value=frame.captured + 8) as clock:
+            self.v.check_frame(frame)
+            clock.return_value += .01
+            with self.assertRaises(StaleTap):
+                self.v.check_frame(frame)
+            with self.assertRaises(StaleTap):
+                self.v.tap(frame, (250, 622))
+        self.v.phone.act.assert_not_called()
+
     def test_invalid_tap_is_distinct_from_expiry(self):
         self.screens("notice")
         frame = self.v.capture()

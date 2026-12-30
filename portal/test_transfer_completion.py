@@ -115,40 +115,51 @@ class TransferCompletion(TestCase):
         visit.tap.assert_not_called()
         visit.rental.receive.assert_not_called()
 
-    def test_probe_waits_for_loading_but_does_not_promote_a_weak_read(self):
+    def test_probe_needs_both_local_reads_on_each_frame_and_a_stable_phrase(self):
         image, rows, line = self.completed_screen()
         weak = dict(text="K", x=260, y=614, w=9, h=12, confidence=.3)
-        with patch("portal.vmos_transfer.recognize", side_effect=[[], rows + [weak], rows]):
-            self.refused(image, "inside_weak_pair", captures=3)
-        self.assertEqual(line.call_count, 2)
-        with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], rows + [weak]]):
-            self.refused(image, "inside_weak_pair", captures=2)
         other = [dict(rows[0], text="機種変更完了。")]
         with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], other]):
-            self.refused(image, "inside_weak_mismatch", captures=2)
+            self.refused(image, "pair_mismatch", captures=2)
+        self.assertEqual(line.call_count, 4)
         with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], rows + [dict(weak, text="購入")]]):
             self.refused(image, "danger", captures=2)
         rows.append(weak)
         line.reset_mock()
         self.assertEqual(read_page(image, submitted=True).kind, "blocked")
         line.assert_not_called()
+        line.side_effect = ["OK", "OK", "OK", "0K"]
+        self.refused(image, "crop_disagree", captures=2)
+        line.side_effect = ["", "OK"]
+        self.refused(image, "crop_disagree")
+        line.side_effect = None
         line.return_value = "0K"
-        self.refused(image, "inside_weak_non_ok")
+        self.refused(image, "crop_non_ok")
 
     def test_probe_rejects_danger_and_other_controls_before_local_ocr(self):
         image, rows, line = self.completed_screen()
         for word, reason in (("@", "isolated_at"), ("?", "isolated_question"), ("a@example.org", "danger"),
                              ("購入", "danger"), ("認証", "danger"), ("認証失敗", "denied"),
                              ("最終確認", "confirm"), ("ていません", "negative"),
-                             ("0K", "row_conflict"), ("YES", "row_conflict"), ("NO", "row_conflict"),
-                             ("閉じる", "row_conflict"), ("移行する", "row_conflict")):
+                             ("0K", "row_digit"), ("四", "row_digit"), ("XY", "row_text"),
+                             ("YES", "row_control"), ("NO", "row_control"), ("×", "row_control"),
+                             ("X", "row_control"), ("次", "row_control"), ("Y", "row_control"),
+                             ("閉じる", "row_control"), ("移行する", "row_control")):
             with self.subTest(word=word):
                 rows.append(dict(text=word, x=260, y=614, w=9, h=12, confidence=.3))
                 self.refused(image, reason)
                 rows.pop()
         for change in (dict(x=230), dict(y=601), dict(w=60), dict(h=30), dict(confidence=.5)):
             rows.append(dict(dict(text="O", x=260, y=614, w=9, h=12, confidence=.3), **change))
-            self.refused(image, "row_conflict")
+            self.refused(image, "row_strong" if "confidence" in change else "row_external")
+            rows.pop()
+        with patch("portal.vmos_transfer.recognize", return_value=rows + [
+            dict(text=s, x=x, y=614, w=9, h=12, confidence=.3) for s, x in (("O", 250), ("K", 270))
+        ]):
+            self.refused(image, "row_multiple")
+        for y in (590, 627):
+            rows.append(dict(text="NO", x=252, y=y, w=26, h=24, confidence=.3))
+            self.refused(image, "row_external")
             rows.pop()
         rows.append(dict(rows[0]))
         self.refused(image, "duplicate_completion")
@@ -175,17 +186,18 @@ class TransferCompletion(TestCase):
             self.refused(image, "ocr_error")
 
     def test_resume_needs_two_identical_completions_and_never_submits(self):
+        image, rows, line = self.completed_screen()
         transfer = self.resume()
         visit = transfer.visit
-        frame = Mock()
-        visit.capture.side_effect = [Mock(), Mock(), Mock(), frame]
-        page = Page("complete", OK[1:], completion=PHRASE)
-        pages = [Page("complete", OK[1:], completion="機種変更完了"),
-                 Page("complete", (271, 640), completion=PHRASE), page, page]
-        with patch("portal.vmos_transfer.read_page", side_effect=pages) as read:
+        frame = Mock(image=image)
+        visit.capture.side_effect = [Mock(image=image), Mock(image=image), frame]
+        weak = dict(text="オ", x=260, y=614, w=9, h=12, confidence=.3)
+        with patch("portal.vmos_transfer.recognize", side_effect=[[], rows + [weak], rows + [weak]]):
             transfer.resume_complete()
-        self.assertTrue(all(c.kwargs["submitted"] for c in read.call_args_list))
-        visit.tap.assert_called_once_with(frame, OK[1:])
+        self.assertEqual(line.call_count, 4)
+        visit.check_frame.assert_called_once_with(frame)
+        visit.tap.assert_called_once()
+        self.assertIs(visit.tap.call_args.args[0], frame)
         self.assertTrue(visit.rental.lease["transfer_ack_sent"])
         self.assertTrue(visit.rental.lease["transfer_confirmed"])
         visit.rental.receive.assert_not_called()
@@ -193,6 +205,21 @@ class TransferCompletion(TestCase):
         transfer.enter.assert_not_called()
         visit.runner.screen_log.known.assert_not_called()
         self.assertNotIn("transfer_probe", visit.runner.current)
+
+    def test_resume_rejects_changed_box_even_with_same_center_and_checks_age_before_intent(self):
+        image, _, _ = self.completed_screen()
+        box = (267, 620, 97, 35)
+        for other in ((267, 620, 99, 35), (267, 620, 97, 34), (268, 620, 97, 35)):
+            with patch("portal.transfer_screen.red_boxes", side_effect=[[box], [other], [other]]):
+                self.refused(image, "pair_mismatch", captures=2)
+        transfer = self.resume()
+        visit = transfer.visit
+        visit.capture.return_value = Mock(image=image)
+        visit.check_frame.side_effect = Unrecognized("stale")
+        with self.assertRaisesRegex(Unrecognized, "stale"):
+            transfer.resume_complete()
+        visit.tap.assert_not_called()
+        self.assertNotIn("transfer_ack_sent", visit.rental.lease)
 
     def test_resume_does_not_repeat_a_lost_ack_or_touch_an_open_editor(self):
         transfer = self.resume()
@@ -203,7 +230,8 @@ class TransferCompletion(TestCase):
         visit.capture.assert_not_called()
         self.keyboard.return_value = False
         visit.tap.side_effect = Unrecognized("lost ack")
-        with patch("portal.vmos_transfer.read_page", return_value=Page("complete", OK[1:], completion=PHRASE)):
+        page = Page("complete", OK[1:], completion=PHRASE, completion_box=(270, 640, 97, 35))
+        with patch("portal.vmos_transfer.read_page", return_value=page):
             for _ in range(2):
                 with self.assertRaises(Unrecognized):
                     transfer.resume_complete()

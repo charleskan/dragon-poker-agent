@@ -101,7 +101,7 @@ class Transfer:
 
     def stable(self, expected, seconds, *, form_only=False, probe=None):
         until = time.monotonic() + seconds
-        last = unknown = weak = None
+        last = unknown = None
         public_title = "title" in expected and not form_only
         submitted = "complete" in expected
         while time.monotonic() < until:
@@ -121,19 +121,13 @@ class Transfer:
                 timeout = isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc.__cause__, subprocess.TimeoutExpired)
                 probe["reason"] = "ocr_timeout" if timeout else "ocr_error"
                 raise Unrecognized("無法辨認畫面，請核對文字辨認程式。") from None
-            if weak is not None:
-                if probe.get("reason") in (None, "inside_weak"):
-                    pair = (page.completion, page.target) if page.kind == "complete" else probe.pop("pair", None)
-                    probe["reason"] = "inside_weak_pair" if weak == pair else "inside_weak_mismatch"
-                raise Unrecognized("未能核對遊戲引繼，沒有重送。")
-            if probe is not None and probe.get("reason") == "inside_weak":
-                weak = probe.pop("pair")
-                self.visit.pause(.8)
-                continue
             if not submitted and page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
                 log.known()
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
+            if probe is not None and last and not page.matches(last):
+                probe["reason"] = "pair_mismatch"
+                raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
             if page.kind not in ("title", "unknown"):
                 public_title = False
             if public_title and page == UNKNOWN:
@@ -162,6 +156,11 @@ class Transfer:
             if probe is not None:
                 probe["reason"] = "keyboard"
             raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
+        if probe is not None:
+            if len(page.completion_box) != 4 or page.completion_box[:2] != page.target:
+                probe["reason"] = "button_shape"
+                raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
+            visit.check_frame(frame)
         visit.rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
         visit.tap(frame, page.target)
         visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")

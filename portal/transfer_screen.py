@@ -16,6 +16,7 @@ TRANSFER_PROBES = frozenset((
     "isolated_at", "isolated_question", "danger", "denied", "confirm", "negative", "button_count",
     "button_shape", "phrase_position", "other_ok", "row_conflict", "inside_weak", "inside_weak_non_ok",
     "inside_weak_pair", "inside_weak_mismatch", "crop_non_ok", "pair_mismatch",
+    "row_external", "row_multiple", "row_strong", "row_digit", "row_control", "row_text", "crop_disagree",
 ))
 
 TITLE = re.compile(r"機種変更はこちら(?:から)?[〉»▶>→]?")
@@ -59,6 +60,7 @@ class Page:
     source: str = ""
     start: tuple | None = None
     completion: str = ""
+    completion_box: tuple = ()
 
     def matches(self, other):
         if self.completion:
@@ -256,23 +258,45 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
     points = [(r["x"] + r["w"] // 2, r["y"] + r["h"] // 2) for r in observed if r["text"] == "OK"]
     if len(points) > 1 or any(abs(x-a) > w//2 or abs(y-b) > h//2 for a, b in points):
         return reject(probe, "other_ok")
-    conflict = [r for r in observed if r["text"] != "OK"
-                and (SUBMIT.fullmatch(r["text"]) or abs(r["y"] + r["h"] // 2 - y) <= h // 2)]
-    if conflict:
-        r = conflict[0]
-        if (probe is None or len(conflict) != 1 or points or r["text"] not in {"O", "o", "K", "k", ".", "。", "·"}
-                or not 0 <= r["confidence"] < .5
-                or not x - 30 <= r["x"] < r["x"] + r["w"] <= x + 30
-                or not y - 15 <= r["y"] < r["y"] + r["h"] <= y + 15):
-            return reject(probe, "row_conflict")
+    if any(r["text"] != "OK" and SUBMIT.fullmatch(r["text"]) for r in observed):
+        return reject(probe, "row_control")
+    if probe is None:
+        band = [r for r in observed if abs(r["y"] + r["h"] // 2 - y) <= h // 2]
+    else:
+        top = y - h // 2
+        band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
+    if len(band) > 1:
+        return reject(probe, "row_multiple")
+    if band:
+        r = band[0]
+        word = r["text"]
+        if probe is not None and not (x - 30 <= r["x"] < r["x"] + r["w"] <= x + 30
+                                      and y - 15 <= r["y"] < r["y"] + r["h"] <= y + 15):
+            return reject(probe, "row_external")
+        if word != "OK":
+            if probe is None:
+                return BLOCKED
+            if not 0 <= r["confidence"] < .5:
+                return reject(probe, "row_strong")
+            if any(c.isnumeric() for c in word):
+                return reject(probe, "row_digit")
+            if re.fullmatch(r"yes|no|cancel|close|back|はい|戻る|閉じる|次へ|決定|同意|[xyn]", word, re.I):
+                return reject(probe, "row_control")
+            if len(word) != 1:
+                return reject(probe, "row_text")
+            if not re.fullmatch(r"[A-Za-zぁ-んァ-ヶ.。·]", word):
+                return reject(probe, "row_control")
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
-    if line(ink, "eng", scale=6) != "OK":
-        return reject(probe, "inside_weak_non_ok" if conflict else "crop_non_ok", UNKNOWN)
-    if conflict:
-        probe["pair"] = (phrase, (x, y))
-        return reject(probe, "inside_weak")
-    return Page("complete", (x, y), completion=phrase)
+    first = line(ink, "eng", scale=6)
+    if probe is not None:
+        gray = cv.cvtColor(button, cv.COLOR_BGR2GRAY)
+        contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)[1]
+        if line(contrast, "eng", scale=6) != first:
+            return reject(probe, "crop_disagree")
+    if first != "OK":
+        return reject(probe, "crop_non_ok", UNKNOWN)
+    return Page("complete", (x, y), completion=phrase, completion_box=boxes[0] if probe is not None else ())
 
 
 def labelled(labels, x, y):
