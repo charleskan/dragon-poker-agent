@@ -1356,6 +1356,58 @@ def cancel(request, tid):
     return {"stopping": how}
 
 
+def resolve_interrupted_test_run(grant, job_id, step):
+    from . import dispatch, pool
+    from .models import Audit, PoolSlot
+
+    denied = Problem("未能核對失聯測試工作或管理授權，沒有更改。", 409)
+    if (not settings.CLOUD or step not in ("close", "resume") or not grant.pool_grant
+            or not grant.job_ids or grant.job_ids[-1] != str(job_id)):
+        raise denied
+    row = dispatch.lock()
+    user = grant.user
+    t = tenant_for(SimpleNamespace(user=user), grant.tenant_id, operate=True)
+    job = t.jobs.select_for_update().first()
+    p = t.pool
+    if (not job or job.pk != job_id or job.actor_id != user.pk or job.action != "run"
+            or job.stop or job.command or job.execution in ("", "starting") or job.detail.get("count") != 1
+            or not job.detail.get("id") or not (grant.all_stages or job.detail["id"] in grant.stage_ids)
+            or t.provider != "vmos" or t.removing or not t.signature or not pool.operator(t, user)
+            or not (p.get("automatic") and p.get("bound") and p.get("saved")) or grant.pool_grant != p.get("grant")
+            or row.inventory_pending or row.vmos_pending or dispatch._master_work().exists() or MasterImage.blocked()
+            or pool.pending_removals().exists() or Job.objects.filter(active=True).exclude(pk=job_id).exists()):
+        raise denied
+    event = "結清失聯測試工作"
+    trail = Audit.objects.filter(tenant=t)
+    slots = PoolSlot.objects.select_for_update().filter(tenant=t)
+    if step == "close":
+        cutoff = timezone.now() - dispatch.HEARTBEAT_TIMEOUT
+        if (not job.active or job.result != "running" or job.options.get("testRun") is not True
+                or not t.device or p.get("paused") is not False or job.options.get("pool") != grant.pool_grant
+                or job.options.get("revision") != t.revision or row.execution != job.execution
+                or row.updated >= cutoff or job.updated >= cutoff
+                or trail.filter(at__gte=job.created, event__in=("暫停自動管理", "恢復自動管理")).exists()):
+            raise denied
+        slot = slots.filter(job=job, state="busy", device=t.device, owner_id=pool.scope(t)).first()
+        if not slot or str(slot.pk) != job.options.get("slot"):
+            raise denied
+        pool.interrupted(job)
+        row.execution, row.updated = "", timezone.now()
+        row.save(update_fields=["execution", "updated"])
+        t.refresh_from_db(fields=["revision"])
+        audit(user, event, t, f"{job_id}:{t.revision}")
+    else:
+        last = trail.first()
+        if (job.active or job.result != "error" or job.detail.get("phase") != "paused" or row.execution
+                or p.get("paused") is not True or t.device or "vmos" in t.handover or slots.exists()
+                or not last or last.event != event or last.who != user.username or last.note != f"{job_id}:{t.revision}"):
+            raise denied
+        p["paused"] = False
+        pool.update(t)
+        audit(user, "恢復自動管理", t, str(job_id))
+    return job
+
+
 def stop_test_run(user, tid, job_id, grant):
     from . import dispatch
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid

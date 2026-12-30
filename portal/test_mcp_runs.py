@@ -10,7 +10,7 @@ from django.utils import timezone
 from fastapi.testclient import TestClient
 
 from . import api, jobs
-from .models import Audit, Job, MCPTestGrant, PoolSlot, ScreenIncident
+from .models import Audit, Dispatch, Job, MasterImage, MCPTestGrant, PoolSlot, ScreenIncident
 from .plays import PlayTrace, safe_plays
 from .tests import FAST, STRONG, fixtures, send
 
@@ -73,11 +73,12 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
-                                 "get_job_screenshot", "replay_test_frame", "get_test_diagnostics"})
+                                 "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("retry_test_run", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
+        self.assertNotIn("resolve_interrupted_test_run", read_tools)
         self.grant.delete()
         self.assertEqual(self.rpc().status_code, 401)
 
@@ -784,6 +785,104 @@ class TestRunTransport(TransactionTestCase):
         self.t.pool["grant"] = "changed"
         self.t.save()
         self.assertFalse(self.call("get_test_scope")["automatic_pool"])
+
+    def interrupted_run(self):
+        from .pool_api import new_pool
+
+        stale = timezone.now() - timedelta(minutes=3, seconds=1)
+        slot_id = uuid4()
+        self.t.provider, self.t.device, self.t.signature = "vmos", "v08", b"role"
+        self.t.handover = dict(pool=dict(new_pool(self.owner), saved=True, bound=True), vmos=dict(assigned="v08"))
+        self.t.save()
+        self.grant.pool_grant = self.t.pool["grant"]
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="running", execution="worker",
+                                 created=stale - timedelta(minutes=1),
+                                 options=dict(testRun=True, pool=self.grant.pool_grant, slot=str(slot_id), revision=self.t.revision),
+                                 detail=dict(id="grass", phase="battle", done=0, count=1, usage={"1": {"micro_usd": 93}}))
+        Job.objects.filter(pk=job.pk).update(updated=stale)
+        job.updated = stale
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        slot = PoolSlot.objects.create(pk=slot_id, sponsor=self.owner, tenant=self.t, job=job, device=self.t.device,
+                                       state="busy", days=1, price=100, sku=13, template="base")
+        row, _ = Dispatch.objects.update_or_create(pk=1, defaults=dict(execution=job.execution, updated=stale))
+        self.wake = self.enterContext(patch("portal.dispatch.wake"))
+        return job, slot, row
+
+    def test_close_and_resume_are_separate_and_never_dispatch(self):
+        job, slot, row = self.interrupted_run()
+        tool, key = "resolve_interrupted_test_run", str(job.pk)
+        self.call(tool, job_id=key, step="resume", error=True)
+        result = self.call(tool, job_id=key, step="close")
+        self.assertEqual((result["job_id"], result["active"], result["result"], result["phase"]),
+                         (key, False, "error", "paused"))
+        row.refresh_from_db()
+        self.t.refresh_from_db()
+        slot.refresh_from_db()
+        self.assertEqual(row.execution, "")
+        self.assertTrue(self.t.pool["paused"])
+        self.assertIsNone(self.t.device)
+        self.assertEqual((slot.state, slot.job_id, slot.tenant_id), ("quarantined", None, None))
+        self.call(tool, job_id=key, step="close", error=True)
+        self.call(tool, job_id=key, step="resume")
+        self.call(tool, job_id=key, step="resume", error=True)
+        self.t.refresh_from_db()
+        slot.refresh_from_db()
+        job.refresh_from_db()
+        self.assertFalse(self.t.pool["paused"])
+        self.assertEqual((slot.state, slot.job_id, slot.tenant_id), ("quarantined", None, None))
+        self.assertEqual((job.active, job.result, job.detail["usage"]), (False, "error", {"1": {"micro_usd": 93}}))
+        self.assertEqual(Job.objects.count(), 1)
+        self.wake.assert_not_called()
+
+    def test_interrupted_close_requires_exclusive_stale_execution_and_current_consent(self):
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        job, slot, row = self.interrupted_run()
+        tool = "resolve_interrupted_test_run"
+        args = dict(job_id=str(job.pk), step="close")
+        self.assertEqual(self.rpc(token=read, name=tool, **args).status_code, 401)
+        self.assertTrue(self.rpc(name=tool, job_id=str(job.pk), step="restart").json()["result"]["isError"])
+        self.call(tool, job_id=str(uuid4()), step="close", error=True)
+        now = timezone.now()
+        for obj, fields in ((job, dict(actor_id=self.u.pk)), (job, dict(updated=now)), (row, dict(updated=now)),
+                            (row, dict(execution="another")), (row, dict(inventory_pending=True)),
+                            (slot, dict(state="idle")), (job, dict(options=dict(job.options, testRun=False))),
+                            (self.grant, dict(pool_grant="stale")), (self.t, dict(revision=self.t.revision + 1)),
+                            (self.t, dict(handover=dict(self.t.handover, pool=dict(self.t.pool, automatic=False)))),
+                            (self.t, dict(handover=dict(self.t.handover, pool=dict(self.t.pool, paused=True))))):
+            with self.subTest(model=type(obj).__name__, fields=list(fields)):
+                record = type(obj).objects.filter(pk=obj.pk)
+                record.update(**fields)
+                self.call(tool, error=True, **args)
+                record.update(**{k: getattr(obj, k) for k in fields})
+        other = Job.objects.create(tenant=self.other, actor=self.owner, action="run")
+        self.call(tool, error=True, **args)
+        other.delete()
+        MasterImage.objects.update_or_create(pk=1, defaults=dict(state="running"))
+        self.call(tool, error=True, **args)
+        self.assertTrue(Job.objects.filter(pk=job.pk, active=True, result="running").exists())
+        self.assertTrue(PoolSlot.objects.filter(pk=slot.pk, job=job, state="busy").exists())
+        self.grant.expires = now
+        self.grant.save()
+        self.assertEqual(self.rpc(name=tool, **args).status_code, 401)
+        self.wake.assert_not_called()
+
+    def test_resume_rejects_changed_revision_and_later_manual_pause(self):
+        job, _, _ = self.interrupted_run()
+        tool, key = "resolve_interrupted_test_run", str(job.pk)
+        self.call(tool, job_id=key, step="close")
+        self.t.refresh_from_db()
+        revision = self.t.revision
+        self.t.revision += 1
+        self.t.save()
+        self.call(tool, job_id=key, step="resume", error=True)
+        self.t.revision = revision
+        self.t.save()
+        Audit.objects.create(tenant=self.t, who=self.owner.username, event="暫停自動管理")
+        self.call(tool, job_id=key, step="resume", error=True)
+        self.t.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        self.wake.assert_not_called()
 
     def paused_navigation(self):
         from .pool_api import new_pool

@@ -2,6 +2,7 @@ from base64 import b64encode
 from collections import Counter
 from datetime import datetime, timedelta
 import re
+from typing import Literal
 from uuid import UUID
 
 import httpx
@@ -34,7 +35,7 @@ from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, 
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
-              "replay_test_frame", "get_test_diagnostics")
+              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -776,6 +777,11 @@ def tools(*, test=False):
             """Stop this grant's specified test job only."""
             return _mutate(request, _stop, job_id)
 
+        @service.post("/runs/{job_id}/resolve", operation_id="resolve_interrupted_test_run",
+                      description="Close an interrupted test run or resume management separately. Neither step starts a run.")
+        def resolve(request: Request, job_id: UUID, step: Literal["close", "resume"]):
+            return _mutate(request, jobs.resolve_interrupted_test_run, job_id, step)
+
     @service.get("/characters", operation_id="list_characters")
     def characters(request: Request):
         """List enabled game characters with their game_id, level and available stamina."""
@@ -931,6 +937,9 @@ class _DrapoMCP(FastApiMCP):
             elif key == "evidence":
                 if value not in ("grant", "latest"):
                     raise ValueError("Invalid evidence scope")
+            elif key == "step":
+                if tool_name != "resolve_interrupted_test_run" or value not in ("close", "resume"):
+                    raise ValueError("Invalid resolution step")
             elif key in ("incident_id", "reference_incident_id"):
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid incident ID")

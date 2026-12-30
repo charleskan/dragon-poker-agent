@@ -15,6 +15,7 @@ from .vmos_access import authorized
 
 
 GAME_ACTIONS = ("run", "link", "events", "sync")
+HEARTBEAT_TIMEOUT = timedelta(minutes=3)
 UPDATE_REQUIRED = "Dragon Poker 需要更新，已暫停新工作。管理員發布新版後即可繼續。"
 
 
@@ -108,10 +109,10 @@ def _interrupted(row):
 
 
 def check_heartbeat():
-    if Dispatch.objects.filter(pk=1, updated__lt=timezone.now()-timedelta(minutes=3)).exclude(execution="").exists():
+    if Dispatch.objects.filter(pk=1, updated__lt=timezone.now()-HEARTBEAT_TIMEOUT).exclude(execution="").exists():
         with transaction.atomic():
             row = lock()
-            if row.execution and row.updated < timezone.now() - timedelta(minutes=3):
+            if row.execution and row.updated < timezone.now() - HEARTBEAT_TIMEOUT:
                 _interrupted(row)
     idle_at = Dispatch.objects.filter(pk=1, execution="").values_list("updated", flat=True).first()
     if idle_at and pool.pending_removals().exists():

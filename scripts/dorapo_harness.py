@@ -6,6 +6,7 @@ import sys
 from base64 import b64decode
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 import httpx
@@ -40,7 +41,8 @@ def exclusive():
 
 
 def request(name, **params):
-    if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role"):
+    if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role",
+                "resolve_interrupted_test_run"):
         try:
             with exclusive():
                 return _request(name, **params)
@@ -487,6 +489,11 @@ def dorapo_sync(nonce: UUID) -> dict:
 @server.tool(description="Stop a single real test job in the current grant.")
 def dorapo_stop(job_id: UUID) -> dict:
     return job(request("stop_test_run", job_id=str(job_id)))
+
+
+@server.tool(description="Close an interrupted test run or resume management separately. Neither step starts a run.")
+def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume"]) -> dict:
+    return job(request("resolve_interrupted_test_run", job_id=str(job_id), step=step))
 
 
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")
