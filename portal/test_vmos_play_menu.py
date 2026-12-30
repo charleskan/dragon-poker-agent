@@ -402,11 +402,11 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         confirm = self.central_teacher()
         original = self.get
 
-        async def disconnect(*args):
+        async def disconnect(number, timeout):
             if self.phone.act.call_count == 3:
                 self.get = original
                 raise VideoLost()
-            return await original(*args)
+            return await original(number, timeout)
 
         async def reopen():
             return self
