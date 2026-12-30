@@ -102,7 +102,7 @@ class Transfer:
 
     def stable(self, expected, seconds, *, form_only=False, probe=None):
         until = time.monotonic() + seconds
-        last = unknown = None
+        last = unknown = missing_panel = None
         public_title = "title" in expected and not form_only
         submitted = "complete" in expected
         while time.monotonic() < until:
@@ -133,6 +133,7 @@ class Transfer:
             if probe is not None and page == UNKNOWN and probe.get("missing_phrase") is True:
                 last = None
                 probe.pop("previous_checks", None)
+                missing_panel = probe.pop("checks", {}).get("panel")
             if probe is not None and last and not page.matches(last):
                 probe["pair"] = False
                 probe["reason"] = ("panel_mismatch" if page.kind == "complete"
@@ -159,6 +160,8 @@ class Transfer:
             self.visit.pause(.8)
         if probe is not None:
             probe.setdefault("reason", "pair_mismatch" if last else "no_completion")
+            if probe.get("missing_phrase") is True and type(missing_panel) is bool:
+                probe["checks"] = {"panel": missing_panel}
         raise Unrecognized("未能核對遊戲引繼頁，請在 VMOSCloud 查看原機。")
 
     def acknowledge_complete(self, frame, page, *, probe=None):
