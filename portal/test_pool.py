@@ -752,10 +752,14 @@ class PoolTest(TestCase):
         nonce = uuid4()
         orders = list(self.cloud.submissions)
         with patch("portal.pool_secret.read", side_effect=AssertionError("must not load transfer data")):
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True)
             task = jobs.start_test_operation(grant, "sync", nonce, original)
             grant.job_ids.append(str(task.pk))
             grant.save()
             self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, task.pk)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, home_only=True)
             with self.assertRaises(Problem):
                 jobs.start_test_operation(grant, "sync", nonce)
             job, rental = self.claim()
@@ -874,12 +878,24 @@ class PoolTest(TestCase):
         orders = list(self.cloud.submissions)
         with self.assertRaises(Problem):
             self.launch_checked_transfer(grant, original, downloaded)
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True,
+                                      checked_job=downloaded.pk, observed_at=int(timezone.now().timestamp()))
+        for action, previous, mode in (("sync", None, True), ("events", original, True), ("sync", original, 1)):
+            with self.subTest(action=action, previous=previous, mode=mode), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, action, uuid4(), previous, home_only=mode)
         for verified in (False, True):
             with self.assertRaises(Problem):
                 jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
-            task = jobs.start_test_operation(grant, "sync", uuid4(), original)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", uuid4(), original)
+            nonce = uuid4()
+            task = jobs.start_test_operation(grant, "sync", nonce, original, home_only=True)
             grant.job_ids.append(str(task.pk))
             grant.save()
+            self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original, home_only=True).pk, task.pk)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original)
             job, rental = self.claim()
             self.assertEqual((job.pk, job.options["sameSlot"], rental.t.device), (task.pk, str(slot.pk), slot.device))
             for data in (job.options, job.detail):
@@ -903,6 +919,9 @@ class PoolTest(TestCase):
             slot.refresh_from_db()
             self.assertIs(job.detail["recheckHome"], True)
             self.assertFalse(pool.transfer_not_attempted(job))
+            self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original, home_only=True).pk, task.pk)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original)
             self.assertEqual(self.cloud.submissions, orders)
             if not verified:
                 self.assertEqual((job.result, slot.state, self.t.device), ("incomplete", "quarantined", None))
@@ -910,7 +929,9 @@ class PoolTest(TestCase):
                 with transaction.atomic():
                     Job.objects.filter(pk=job.pk).update(detail=dict(job.detail, recheckHome=False))
                     with self.assertRaises(Problem):
-                        jobs.start_test_operation(grant, "sync", uuid4(), original)
+                        jobs.start_test_operation(grant, "sync", nonce, original)
+                    with self.assertRaises(Problem):
+                        jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True)
                     transaction.set_rollback(True)
         self.assertEqual((job.result, slot.state, self.t.device), ("success", "idle", slot.device))
         self.assertFalse(self.t.pool["paused"])
@@ -922,7 +943,7 @@ class PoolTest(TestCase):
             with self.subTest(change=change), transaction.atomic():
                 PoolSlot.objects.filter(pk=slot.pk).update(receipt={**slot.receipt, **change})
                 with self.assertRaises(Problem):
-                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                    jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True)
                 transaction.set_rollback(True)
         ack, confirmed, download = ("準備確認一次已核對的遊戲引繼完成提示", "遊戲確認引繼完成", "確認一次已核對的遊戲資源下載")
         trail = Audit.objects.filter(tenant=self.t, at__gte=downloaded.created)
@@ -935,7 +956,7 @@ class PoolTest(TestCase):
                 for row, name in zip(rows, names):
                     trail.filter(pk=row.pk).update(event=name)
                 with self.assertRaises(Problem):
-                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                    jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True)
                 transaction.set_rollback(True)
 
     def test_checked_transfer_requires_fresh_latest_safe_sync(self):

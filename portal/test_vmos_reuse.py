@@ -1,11 +1,11 @@
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import numpy as np
 from django.test import SimpleTestCase, override_settings
 
-from drapo.device import PACKAGE
+from drapo.device import Frame, PACKAGE
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from .models import Tenant
@@ -128,6 +128,43 @@ class ReuseTests(SimpleTestCase):
         self.assertIs(self.phone.screen_log, args.screen_log)
         self.assertTrue(self.lease["verified"])
         self.secret.assert_not_called()
+        self.assertFalse(self.cloud.submissions)
+
+    def test_home_recheck_exposes_only_native_read_operations(self):
+        args = self.transfer_recheck()
+        visit = args.inspect_account
+        del visit.home_pair
+        self.runner.recheck_home = True
+        self.runner.vmos_download = False
+        self.lease.update(transfer_ack_sent=True, transfer_confirmed=True, download_sent=True)
+        image = np.zeros((1200, 540, 3), np.uint8)
+        image[43:63, 18:126] = synthetic_identity().label[:, :, None]
+        self.phone.observe.side_effect = [Frame(image, PACKAGE, 1080, 2400, n) for n in (1, 2)]
+        self.phone.cmd.side_effect = [self.phone.cmd.return_value, b"mInputShown=false"]
+        with (patch("portal.vmos_visit.seen", side_effect=lambda im, key: key == "home"),
+              patch("portal.vmos_visit.rectangles", return_value=()),
+              patch("portal.vmos_visit.transfer_title", return_value=False),
+              patch("portal.vmos_visit.read_menu") as model,
+              patch("portal.vmos_transfer.Transfer.resume_complete") as confirm):
+            self.assertEqual(self.vm.run(args, self.runner.stop), 1)
+        self.assertTrue(self.lease["verified"])
+        self.assertEqual(self.phone.observe.call_count, 2)
+        self.assertEqual(self.phone.check_game.call_count, 2)
+        self.assertEqual(self.phone.deadline, args.vmos_until)
+        self.assertIsNone(self.phone.screen_log)
+        self.assertIsNone(visit.phone.screen_log)
+        with self.assertRaises(AttributeError):
+            visit.phone.screen_log = args.screen_log
+        for op in ("act", "call", "video", "image", "stop_app", "install"):
+            self.assertFalse(hasattr(visit.phone, op))
+        for cmd in (("shell", "input", "tap", "3", "4"), ("shell", "dumpsys", "package", "other"),
+                    ("shell", "dumpsys", "input_method", "extra"), ("install", "app.apk")):
+            with self.assertRaises(Unrecognized):
+                visit.phone.cmd(*cmd)
+        self.assertEqual(self.phone.cmd.call_args_list, [call("shell", "dumpsys", "package", PACKAGE),
+                                                       call("shell", "dumpsys", "input_method")])
+        for mock in (model, confirm, visit.advance, self.phone.act, args.screen_log.remember, self.secret):
+            mock.assert_not_called()
         self.assertFalse(self.cloud.submissions)
 
     def test_transfer_recheck_never_falls_back_to_a_new_transfer(self):

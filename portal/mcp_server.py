@@ -26,7 +26,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for
+from .jobs import RECOVERY_STATUS, catalogue_for, matches_home_request
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -36,7 +36,7 @@ from .screen_log import DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMA
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
-              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run", "retry_test_transfer")
+              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -509,14 +509,21 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None):
+def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
+           home_only=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     if ((checked_job is None) != (observed_at is None)
-            or checked_job is not None and (action != "sync" or previous is None)):
+            or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
     history = _grant_jobs(grant)
+    if type(home_only) is not bool or home_only and (
+            action != "sync" or not isinstance(previous, UUID)
+            or not history.filter(pk=previous, action="run", active=False, result="incomplete").exists()):
+        raise HTTPException(409, "Home verification requires the original incomplete run")
+    if home_only and (not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
+        raise HTTPException(403, "Home verification outside grant")
     if action == "run" and previous:
         source = history.filter(pk=previous, action="run", active=False).first()
         if not source or source.detail.get("id") != stage_id or count != 1:
@@ -525,8 +532,9 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
     if prior:
         origin = str(previous) if previous else None
         receipt = {"job": str(checked_job), "at": observed_at} if checked_job is not None else None
-        if (prior.action != action or action == "sync" and (prior.detail.get("recheckTransfer") != origin
-                                                           or prior.detail.get("operatorReceipt") != receipt)
+        if (prior.action != action or not matches_home_request(prior, home_only, origin)
+                or action == "sync" and (prior.detail.get("recheckTransfer") != origin
+                                         or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
                                         or prior.detail.get("retryOf") != origin)):
             raise HTTPException(409, "Nonce already used for a different batch")
@@ -544,6 +552,10 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous)
+    elif home_only:
+        job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True)
+        if not matches_home_request(job, True, str(previous)):
+            raise HTTPException(409, "Home verification job mismatch")
     elif checked_job is not None:
         job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at)
     else:
@@ -836,6 +848,13 @@ def tools(*, test=False):
                            observed_at: int | None = None):
             return _mutate(request, _start, None, nonce, "sync", job_id, checked_job=checked_job, observed_at=observed_at)
 
+        @service.post("/sync/{job_id}/verify-home/{nonce}", operation_id="verify_test_home",
+                      description="Use the original run UUID after transfer confirmation and a recorded download request. Briefly open and close ADB "
+                                  "to read the original phone's home screen without game input. Successful role verification "
+                                  "updates the binding and resumes automatic management. Reuse the nonce on retries.")
+        def verify_home(request: Request, job_id: UUID, nonce: UUID):
+            return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True), home_only=True)
+
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
@@ -908,7 +927,7 @@ def tools(*, test=False):
         close_old_connections()
         try:
             jobs = _jobs(request, job_id)
-            job = jobs.only("action", "active", "result", "created", "updated", "detail").first()
+            job = jobs.only("action", "active", "result", "created", "updated", "detail", "options").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
             path = ()
@@ -918,8 +937,13 @@ def tools(*, test=False):
                     from .replay_frame import scan_sources
                     path = scan_sources(grant.tenant)
             result = _log(job)
+            if (test and job.action == "sync" and isinstance(job.detail, dict) and "recheckHome" in job.detail
+                    and (origin := job.detail.get("recheckTransfer")) in _grant(request).job_ids
+                    and matches_home_request(job, True, origin)):
+                result["home_only"] = True
             if (test and inspect_frames and job.action == "sync" and not job.active
-                    and isinstance(job.detail, dict) and isinstance(job.detail.get("recheckTransfer"), str)
+                    and matches_home_request(job, False, None)
+                    and isinstance(job.detail.get("recheckTransfer"), str)
                     and job.detail["recheckTransfer"] in (job_ids := _grant(request).job_ids)):
                 from .pool import transfer_not_attempted
                 receipt = job.detail.get("operatorReceipt")

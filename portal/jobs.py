@@ -974,23 +974,45 @@ def operator_receipt_valid(t, previous, receipt, current=None):
             and rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True)
 
 
-def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None):
+def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, home_only=False):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
     receipt = None
     if checked_job is not None or observed_at is not None:
-        if (action != "sync" or not previous or not isinstance(checked_job, UUID) or type(observed_at) is not int):
+        if (home_only or action != "sync" or not previous or not isinstance(checked_job, UUID) or type(observed_at) is not int):
             raise Problem("引繼核對資料不完整。", 400)
         receipt = {"job": str(checked_job), "at": observed_at}
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
-                   operator_receipt=receipt)
+                   operator_receipt=receipt, home_only=home_only)
 
 
-def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None):
+def matches_home_request(job, home_only, origin):
+    if type(home_only) is not bool or type(job.detail) is not dict or type(job.options) is not dict:
+        return False
+    if not home_only:
+        return "recheckHome" not in job.detail and "recheckHome" not in job.options
+    if job.action != "sync" or not origin:
+        return False
+    fields = [job.detail]
+    if job.active or job.options:
+        if any(job.options.get(k) is not False for k in ("vmosDownload", "vmosTransfer", "rentVmos")):
+            return False
+        fields.append(job.options)
+    return all(data.get("recheckHome") is True and data.get("recheckTransfer") == origin
+               and "operatorReceipt" not in data for data in fields)
+
+
+def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
+    if type(home_only) is not bool or home_only and (
+            not settings.CLOUD or not grant or not grant.pool_grant or grant.user_id != request.user.pk
+            or grant.tenant_id != tid or action != "sync" or action not in grant.actions
+            or not isinstance(recheck, UUID) or transfer not in grant.job_ids
+            or operator_receipt is not None or retry_run is not None or "recover" in data):
+        raise Problem("未授權核對引繼原機的角色首頁。", 403)
     if action not in ("refresh", "sync", "run", "preview", "link", "events"):
         raise Problem("不支援這個操作。")
     if set(data) - {
@@ -1070,9 +1092,11 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("雲端只支援 Clousd 及 VMOS 手機。")
             if t.provider == "vmos" and not settings.CLOUD:
                 raise Problem("VMOS 只可由雲端 Worker 處理。")
+            if home_only and (t.provider != "vmos" or grant.pool_grant != t.pool.get("grant")):
+                raise Problem("未授權核對引繼原機的角色首頁。", 403)
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
-                if (previous.actor_id != request.user.pk or
+                if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("requestedAction", previous.action) != action):
@@ -1087,16 +1111,14 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("這個帳號已有工作正在執行。", 409)
             automatic_pool = grant and grant.pool_grant
             recovery = None
-            recheck_home = False
             if transfer is not None:
                 from .pool import transfer_retry_slot
                 if (not automatic_pool or automatic_pool != t.pool.get("grant") or retry_run or "recover" in data
                         or transfer not in grant.job_ids):
                     raise Problem("未授權核對引繼原機。", 403)
-                recovery = transfer_retry_slot(t, request.user, transfer)
-                recheck_home = recovery.receipt.get("transfer_confirmed") is True
+                recovery = transfer_retry_slot(t, request.user, transfer, home_only=home_only)
                 if operator_receipt is not None and (
-                        recheck_home or grant.job_ids[-1] != operator_receipt["job"]
+                        grant.job_ids[-1] != operator_receipt["job"]
                         or not operator_receipt_valid(t, transfer, operator_receipt)):
                     raise Problem("未能核對最近一次原機回執或回執已過期。", 409)
             if retry_run:
@@ -1212,7 +1234,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 first["retryOf"] = str(retry_run)
             if transfer is not None:
                 first["recheckTransfer"] = transfer
-                if recheck_home:
+                if home_only:
                     first["recheckHome"] = True
                 if operator_receipt is not None:
                     first["operatorReceipt"] = operator_receipt
@@ -1229,7 +1251,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
                              **({"recheckHome": True, "vmosDownload": False, "vmosTransfer": False,
-                                 "rentVmos": False} if recheck_home else {}),
+                                 "rentVmos": False} if home_only else {}),
                              **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),
                              **({"recheckTransfer": transfer} if transfer is not None else
                                 {"recheckScan": str(recheck)} if recheck else {}),

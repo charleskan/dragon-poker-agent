@@ -428,10 +428,41 @@ class Rental:
         self.update()
 
 
+class _HomeReader:
+    __slots__ = ("__phone",)
+    screen_log = None
+
+    def __init__(self, phone):
+        phone.screen_log = None
+        self.__phone = phone
+
+    def pin(self):
+        self.__phone.pin()
+
+    def foreground(self):
+        return self.__phone.foreground()
+
+    def check_game(self):
+        self.__phone.check_game()
+
+    def observe(self):
+        return self.__phone.observe()
+
+    def cmd(self, *args):
+        if args == ("shell", "dumpsys", "input_method"):
+            return self.__phone.cmd("shell", "dumpsys", "input_method")
+        if args == ("shell", "dumpsys", "package", PACKAGE):
+            return self.__phone.cmd("shell", "dumpsys", "package", PACKAGE)
+        raise Unrecognized("原機核身只可讀取遊戲狀態。")
+
+
 @contextmanager
-def handset(rental):
+def handset(rental, *, deadline=None):
     from scripts.vmos_android import connect
     runner = rental.runner
+    home = getattr(runner, "recheck_home", False) is True
+    if home:
+        require(not rental.just_restored and deadline is not None and time.monotonic() < deadline)
     with ExitStack() as stack:
         for attempt in range(3):
             rental.update()
@@ -452,6 +483,9 @@ def handset(rental):
             except Exception as exc:
                 stage = getattr(rental.client, "connection_stage", "連線")
                 raise SetupError(f"原機{stage}失敗，未進入遊戲。") from exc
+        if home:
+            phone.deadline = deadline
+            phone = _HomeReader(phone)
         yield phone
 
 
@@ -551,7 +585,7 @@ class VMOS:
             args.manage = args.network_check = False
             args.vmos_until = time.monotonic() + remaining
             runner.set_device("connecting")
-            with handset(rental) as phone:
+            with handset(rental, deadline=args.vmos_until) as phone:
                 try:
                     if target:
                         verify_installation(phone, rental, target)
@@ -582,17 +616,18 @@ class VMOS:
         resume = getattr(runner, "recheck_transfer", None) is not None
         home = getattr(runner, "recheck_home", False) is True
         if home:
-            require(resume and runner.action == "sync" and self.t.pool and inspect
+            require(isinstance(phone, _HomeReader) and resume and runner.action == "sync" and self.t.pool and inspect
                     and rental.lease.get("verified", False) is False)
-        if log := getattr(args, "screen_log", None):
-            from .game_memory import game_version
-            runner.memory.set_version(game_version(self.t))
-            log.game = getattr(runner.memory, "game", None)
-            if not resume:
-                phone.screen_log = log
-        if resume:
-            phone.screen_log = None
-        phone.deadline = args.vmos_until
+        else:
+            if log := getattr(args, "screen_log", None):
+                from .game_memory import game_version
+                runner.memory.set_version(game_version(self.t))
+                log.game = getattr(runner.memory, "game", None)
+                if not resume:
+                    phone.screen_log = log
+            if resume:
+                phone.screen_log = None
+            phone.deadline = args.vmos_until
         runner.set_device("attached")
         runner.update("已接上 VMOS 香港 V08，正在核對遊戲。", phase="login")
         if phone.foreground() != PACKAGE:

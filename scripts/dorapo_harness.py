@@ -59,7 +59,7 @@ def exclusive():
 
 def request(name, **params):
     if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role",
-                "resolve_interrupted_test_run", "retry_test_transfer"):
+                "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home"):
         try:
             with exclusive():
                 return _request(name, **params)
@@ -131,6 +131,8 @@ def job(data):
     summary = fields(data, "error status job_id action active result phase count done victories outcome_unknown sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
     if data.get("action") == "run":
         summary.update(fields(data, "id"))
+    elif data.get("action") == "sync" and data.get("home_only") is True:
+        summary["home_only"] = True
     if data.get("evidence_incomplete") is True:
         summary["evidence_incomplete"] = True
         _partial_cost(summary)
@@ -535,6 +537,11 @@ def dorapo_retry_transfer(job_id: UUID, nonce: UUID, checked_job: UUID | None = 
     return dict(job(request("retry_test_transfer", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
 
 
+@server.tool(description="Create a separate home verification job for the interrupted run ID after transfer confirmation and recorded download intent. Briefly enable and disable ADB to read the original phone without input. Success updates the role binding and resumes automatic management.")
+def dorapo_verify_home(job_id: UUID, nonce: UUID) -> dict:
+    return dict(job(request("verify_test_home", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
+
+
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_sync(nonce: UUID) -> dict:
     return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))
@@ -598,9 +605,10 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
-        if data.get("action") == "sync" and data.get("active") is False and data.get("transfer_check_reason") in (
+        if (data.get("action") == "sync" and not result.get("home_only") and data.get("active") is False
+                and data.get("transfer_check_reason") in (
                 "ocr_unavailable", "blocked", "keyboard", "stale", "no_ack", "timeout",
-                "prompt_unverified", "precondition", "device", "unknown"):
+                "prompt_unverified", "precondition", "device", "unknown")):
             result["transfer_check_reason"] = data["transfer_check_reason"]
             result["transfer_ack"] = "not_attempted" if data.get("transfer_ack") == "not_attempted" else "unknown"
             if data.get("operator_checked") is True:

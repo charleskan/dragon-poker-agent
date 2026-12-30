@@ -74,11 +74,12 @@ class TestRunTransport(TransactionTestCase):
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run",
-                                 "retry_test_transfer"})
+                                 "retry_test_transfer", "verify_test_home"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("retry_test_run", read_tools)
         self.assertNotIn("retry_test_transfer", read_tools)
+        self.assertNotIn("verify_test_home", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.assertNotIn("resolve_interrupted_test_run", read_tools)
         self.grant.delete()
@@ -1186,6 +1187,78 @@ class TestRunTransport(TransactionTestCase):
             self.call("sync_test_role", error=True, nonce=args["nonce"])
             self.call("retry_test_transfer", error=True, job_id=str(uuid4()), nonce=args["nonce"])
             start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
+
+    def test_home_verification_is_bound_to_the_granted_run_and_its_own_nonce(self):
+        from fastapi import HTTPException
+        from .mcp_server import _start
+        from .pool_api import new_pool
+
+        self.t.provider = "vmos"
+        self.t.handover = dict(pool=dict(new_pool(self.owner), saved=True, bound=True, paused=True))
+        self.t.save()
+        source, other = [Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                            result="incomplete") for _ in range(2)]
+        origin, nonce = str(source.pk), uuid4()
+        transfer = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                      detail=dict(recheckTransfer=origin))
+        self.grant.job_ids = [origin, str(transfer.pk)]
+        self.grant.save()
+        args = dict(job_id=origin, nonce=str(nonce))
+        with patch.object(jobs, "start_test_operation") as start:
+            self.call("verify_test_home", error=True, **args)
+            self.grant.sync_role = True
+            self.grant.save()
+            self.call("verify_test_home", error=True, **args)
+            self.grant.pool_grant = self.t.pool["grant"]
+            self.grant.save()
+            for job_id in (other.pk, transfer.pk):
+                self.call("verify_test_home", error=True, job_id=str(job_id), nonce=str(nonce))
+            self.call("verify_test_home", error=True, job_id=origin, nonce=str(transfer.request_key))
+            for action, previous, extra in (("run", source.pk, {}), ("sync", None, {}),
+                                            ("sync", source.pk, dict(checked_job=transfer.pk, observed_at=1))):
+                with self.assertRaises(HTTPException):
+                    _start(self.grant, "grass", nonce, action, previous, home_only=True, **extra)
+            start.assert_not_called()
+            marker = dict(recheckTransfer=origin, recheckHome=True)
+            home = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce, detail=marker,
+                                      options=dict(marker, vmosDownload=False, vmosTransfer=False, rentVmos=False))
+            start.return_value = home
+            result = self.call("verify_test_home", **args)
+            self.assertEqual(result["job_id"], str(home.pk))
+            self.assertIs(result["home_only"], True)
+            self.assertEqual(self.call("verify_test_home", **args), result)
+            self.call("retry_test_transfer", error=True, **args)
+            self.call("sync_test_role", error=True, nonce=args["nonce"])
+            home.options["vmosDownload"] = True
+            home.save()
+            self.call("verify_test_home", error=True, **args)
+            self.assertNotIn("home_only", self.call("get_job_log", job_id=str(home.pk)))
+            home.active, home.result, home.options = False, "success", {}
+            home.save()
+            self.assertEqual(self.call("verify_test_home", **args)["job_id"], str(home.pk))
+            self.grant.refresh_from_db()
+            self.grant.pool_grant = "changed"
+            self.grant.save()
+            self.call("verify_test_home", error=True, **args)
+            self.grant.pool_grant = self.t.pool["grant"]
+            self.grant.save()
+            start.assert_called_once_with(self.grant, "sync", nonce, source.pk, home_only=True)
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.job_ids, [origin, str(transfer.pk), str(home.pk)])
+        with patch("portal.pool.transfer_not_attempted") as probe:
+            for inspect in (False, True):
+                log = self.call("get_job_log", job_id=str(home.pk), inspect_frames=inspect)
+                self.assertIs(log["home_only"], True)
+                self.assertNotIn("transfer_ack", log)
+                self.assertNotIn("transfer_check_reason", log)
+                self.assertNotIn(origin, str(log))
+            probe.assert_not_called()
+        for change in (dict(recheckHome=False), dict(recheckHome=1), dict(operatorReceipt=None)):
+            home.detail = dict(recheckTransfer=origin, recheckHome=True) | change
+            home.save()
+            self.call("verify_test_home", error=True, **args)
+            self.call("retry_test_transfer", error=True, **args)
+            self.assertNotIn("home_only", self.call("get_job_log", job_id=str(home.pk)))
 
     def test_transfer_operator_check_is_paired_and_bound_to_the_same_nonce(self):
         from fastapi import HTTPException

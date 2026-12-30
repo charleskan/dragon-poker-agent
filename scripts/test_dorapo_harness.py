@@ -53,6 +53,29 @@ class TestTransfer(TestCase):
             send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce))
             self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
 
+    def test_verify_home_only_starts_a_separate_exclusive_verification_job(self):
+        source, nonce, check = uuid4(), uuid4(), uuid4()
+        reply = dict(action="sync", job_id=str(check), active=True, home_only=True)
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "_request", return_value=reply) as send:
+            result = harness.dorapo_verify_home(source, nonce)
+            lock.assert_called_once_with()
+            send.assert_called_once_with("verify_test_home", job_id=str(source), nonce=str(nonce))
+            self.assertEqual(result, dict(reply, nonce=str(nonce)))
+
+    def test_home_only_sync_does_not_report_transfer_diagnostics(self):
+        row = dict(action="sync", active=False, result="incomplete", home_only=True, transfer_check_reason="blocked",
+                   transfer_ack="not_attempted", transfer_probe="danger", operator_checked=True, transfer_checks=[dict(red=True)])
+        with patch.object(harness, "request", return_value=row):
+            key = uuid4()
+            self.assertIs(harness.dorapo_job(key)["home_only"], True)
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertTrue({"transfer_check_reason", "transfer_ack", "transfer_probe", "operator_checked",
+                             "transfer_checks"}.isdisjoint(result))
+            row["home_only"] = 1
+            self.assertNotIn("home_only", harness.dorapo_job(key))
+            row.update(home_only=True, action="run")
+            self.assertNotIn("home_only", harness.dorapo_job(key))
+
     def test_operator_check_requires_both_fields_and_forwards_only_the_pair(self):
         source, nonce, checked = uuid4(), uuid4(), uuid4()
         with patch.object(harness, "request", return_value={"action": "sync"}) as send:

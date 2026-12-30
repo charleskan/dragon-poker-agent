@@ -464,12 +464,13 @@ def transfer_not_attempted(job):
     return True
 
 
-def transfer_retry_slot(t, user, previous, current=None, *, inspect=None):
+def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_only=False):
     from .identity import Identity
 
     denied = RecoveryRequired("未能核對已送出引繼的原機，沒有另租或重送。")
     p = t.pool
-    if (t.provider != "vmos" or t.removing or not t.signature or t.device or "vmos" in t.handover
+    if (type(home_only) is not bool or home_only and inspect is not None
+            or t.provider != "vmos" or t.removing or not t.signature or t.device or "vmos" in t.handover
             or not all(p.get(k) is True for k in ("shared", "bound", "paused", "automatic", "saved"))
             or not operator(t, user) or not PoolCredential.objects.filter(tenant=t).exists()):
         raise denied
@@ -489,9 +490,8 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None):
     if ([str(j.pk) for j in chain] != tail or inspect and chain[-1].pk != inspect
             or any(a.updated >= b.created for a, b in zip(chain, chain[1:]))):
         raise denied
-    if current:
-        chain.pop()
-    if not chain or chain[0].action != "run" or inspect and len(chain) < 2:
+    pending = chain.pop() if current else None
+    if not chain or chain[0].action != "run" or (inspect or home_only) and len(chain) < 2:
         raise denied
     source, last = chain[0], chain[-1]
     if any(j.actor_id != user.pk or j.execution in ("", "starting") or j.active or j.result != "incomplete"
@@ -514,11 +514,13 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None):
     if len(slots) != 1 or not isinstance(slots[0].receipt, dict):
         raise denied
     slot = slots[0]
-    home = slot.receipt.get("transfer_confirmed") is True
-    if (home and (inspect is not None or len(chain) < 2)
-            or not _closed_assignment(slot, verified=False, confirmed=home)
+    if pending and (pending.options.get("sameSlot") != str(slot.pk)
+                    or any(data.get("recheckHome", False) is not home_only
+                           or data.get("recheckTransfer") != str(previous) for data in (pending.options, pending.detail))):
+        raise denied
+    if (not _closed_assignment(slot, verified=False, confirmed=home_only)
             or slot.expires <= timezone.now() + timedelta(seconds=SETUP)
-            or any(slot.receipt.get(k, False) is not home for k in ("transfer_ack_sent", "download_sent"))):
+            or any(slot.receipt.get(k, False) is not home_only for k in ("transfer_ack_sent", "download_sent"))):
         raise denied
     assigned = ("分配位置，須先還原", "只核對已提交的原訂單，不再租機")
     events = ("已核對並綁定 VMOS 子機", "將已核對 VMOS 備份還原至本訂單子機", "VMOS 子機還原完成", "向日版遊戲送出一次 VMOS 引繼")
@@ -539,10 +541,10 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None):
         if job.detail.get("recheckHome", False) is not confirmed or confirmed and "operatorReceipt" in job.detail:
             raise denied
         expected.append((pinned, job))
-        if home and not confirmed and len(trail) > len(expected) and trail[len(expected)][0] == receipt[0]:
+        if home_only and not confirmed and len(trail) > len(expected) and trail[len(expected)][0] == receipt[0]:
             expected.extend((name, job) for name in receipt)
             confirmed = True
-    if confirmed != home or len(trail) != len(expected) or any(a[3] > b[3] for a, b in zip(trail, trail[1:])):
+    if confirmed != home_only or len(trail) != len(expected) or any(a[3] > b[3] for a, b in zip(trail, trail[1:])):
         raise denied
     for (event, note, who, at), (name, job) in zip(trail, expected):
         if event != name or who != user.username or not job.created <= at <= job.updated:
@@ -565,6 +567,7 @@ def allocate(job, offer=None):
     resume = False
     pinned = job.options.get("sameSlot")
     transfer = job.options.get("recheckTransfer")
+    home_only = job.options.get("recheckHome", False)
     if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome")):
         if not granted(t, job) or job.options.get("revision") != t.revision:
             raise RecoveryRequired()
@@ -577,11 +580,11 @@ def allocate(job, offer=None):
         raise RecoveryRequired()
     recheck = job.options.get("recheckScan")
     if recheck or transfer:
-        slot = (transfer_retry_slot(t, job.actor, transfer, job.pk) if transfer
+        slot = (transfer_retry_slot(t, job.actor, transfer, job.pk, home_only=home_only) if transfer
                 else scan_retry_slot(t, job.actor, recheck, job.pk))
         if own or job.action != ("sync" if transfer else "events") or str(slot.pk) != pinned or not job.options.get("testRun"):
             raise RecoveryRequired()
-        if transfer and job.options.get("recheckHome", False) is not slot.receipt.get("transfer_confirmed", False):
+        if transfer and home_only is not slot.receipt.get("transfer_confirmed", False):
             raise RecoveryRequired()
         t.device, t.label = slot.device, "VMOS · V08 · " + slot.pk.hex[:6]
         t.handover.update(vmos=dict(slot.receipt), started=True)
@@ -634,7 +637,7 @@ def allocate(job, offer=None):
     slot.save()
     job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device and not resume,
                        vmosTransfer=not recheck and not transfer and (not own or slot.pk != own.pk),
-                       vmosDownload=not recheck and not job.options.get("recheckHome"))
+                       vmosDownload=not recheck and not home_only)
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
     event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
     if resume:
