@@ -1134,6 +1134,56 @@ class TestRunTransport(TransactionTestCase):
             self.call("retry_test_transfer", error=True, job_id=str(uuid4()), nonce=args["nonce"])
             start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
 
+    def test_transfer_operator_check_is_paired_and_bound_to_the_same_nonce(self):
+        from fastapi import HTTPException
+        from .mcp_server import _start
+
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="error",
+                                    detail=dict(id="grass"))
+        origin = str(source.pk)
+        checked = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                     detail=dict(recheckTransfer=origin))
+        self.grant.sync_role = True
+        self.grant.job_ids = [origin, str(checked.pk)]
+        self.grant.save()
+        nonce, at = uuid4(), int((timezone.now() - timedelta(days=1)).timestamp())
+        args = dict(job_id=origin, nonce=str(nonce))
+        evidence = dict(checked_job=str(checked.pk), observed_at=at)
+        with patch.object(jobs, "start_test_operation") as start:
+            for action, previous in (("sync", None), ("run", source.pk)):
+                with self.assertRaises(HTTPException) as failure:
+                    _start(self.grant, "grass", nonce, action, previous, 1, checked_job=checked.pk, observed_at=at)
+                self.assertEqual(failure.exception.status_code, 409)
+            for key, value in evidence.items():
+                self.call("retry_test_transfer", error=True, **args, **{key: value})
+            self.call("retry_test_transfer", error=True, **dict(args, nonce=str(checked.request_key)), **evidence)
+            start.assert_not_called()
+            receipt = dict(job=str(checked.pk), at=at)
+            check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                       active=False, result="success", detail=dict(recheckTransfer=origin, operatorReceipt=receipt))
+            start.return_value = check
+            result = self.call("retry_test_transfer", **args, **evidence)
+            self.assertEqual(result["job_id"], str(check.pk))
+            self.assertEqual(self.call("retry_test_transfer", **args, **evidence), result)
+            for changed in ({}, dict(evidence, checked_job=str(uuid4())), dict(evidence, observed_at=at+1)):
+                self.call("retry_test_transfer", error=True, **args, **changed)
+            self.call("retry_test_transfer", error=True, **dict(args, job_id=str(uuid4())), **evidence)
+            start.assert_called_once_with(self.grant, "sync", nonce, source.pk, checked_job=checked.pk, observed_at=at)
+        self.grant.refresh_from_db()
+        self.assertEqual(self.grant.job_ids, [origin, str(checked.pk), str(check.pk)])
+        with patch("portal.pool.transfer_not_attempted", return_value=False):
+            plain = self.call("get_job_log", job_id=str(check.pk))
+            inspected = self.call("get_job_log", job_id=str(check.pk), inspect_frames=True)
+            self.assertNotIn("operator_checked", plain)
+            self.assertIs(inspected["operator_checked"], True)
+            for data in (result, plain, inspected):
+                self.assertNotIn("operatorReceipt", str(data))
+                self.assertNotIn(str(checked.pk), str(data))
+                self.assertNotIn(str(at), str(data))
+            self.grant.job_ids.remove(str(checked.pk))
+            self.grant.save()
+            self.assertNotIn("operator_checked", self.call("get_job_log", job_id=str(check.pk), inspect_frames=True))
+
     def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
         from scripts import dorapo_harness
         from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES

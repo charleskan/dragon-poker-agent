@@ -16,6 +16,7 @@ OK = ("OK", 270, 640)
 PHRASE = "ユーザー情報の変更が完了致しました"
 TOKEN = ("OK", 158, 19, 44, 22, 96)
 CORE = ("OK", 8, 8, 39, 17, 96)
+RECEIPT = {"job": "00000000-0000-4000-8000-000000000001", "at": 1800000000}
 
 
 def tsv(*tokens):
@@ -104,8 +105,9 @@ class TransferCompletion(TestCase):
             self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
             reader.assert_not_called()
 
-    def resume(self):
+    def resume(self, receipt=None):
         visit = Mock()
+        visit.runner.operator_receipt = receipt
         visit.runner.tenant.pool = {"saved": True}
         visit.runner.current = {}
         visit.phone.screen_log = None
@@ -115,8 +117,8 @@ class TransferCompletion(TestCase):
         transfer.enter = Mock()
         return transfer
 
-    def refused(self, image, reason, captures=1, *, following=None):
-        transfer = self.resume()
+    def refused(self, image, reason, captures=1, *, following=None, receipt=None):
+        transfer = self.resume(receipt)
         visit = transfer.visit
         images = [image, following] if following is not None else [image] * captures
         visit.capture.side_effect = [Mock(image=im) for im in images]
@@ -495,6 +497,65 @@ class TransferCompletion(TestCase):
                 self.band.side_effect = [tsv(row), tsv(core)]
                 self.refused(image, "button_text")
         line.assert_not_called()
+
+    def test_operator_receipt_cannot_use_the_unframed_grayscale_path(self):
+        image, _, line = self.completed_screen()
+        self.refused(image, "panel_missing", receipt=RECEIPT.copy())
+        line.assert_not_called()
+        self.band.assert_not_called()
+
+    def test_operator_receipt_requires_row_inside_rim_and_word_inside_red_face(self):
+        image, rows, line = self.framed_label("[AK]")
+        rows[-1]["confidence"] = .25
+        receipt = RECEIPT.copy()
+        self.refused(image, "button_text", receipt=Mock())
+        probe = {"operator": True}
+        self.assertEqual(read_page(image, submitted=True, probe=probe).kind, "blocked")
+        for height in (22, 31):
+            with self.subTest(height=height):
+                reads = [tsv(("OK", 158, 18, 44, height, 96)), tsv(CORE)]
+                self.band.side_effect = reads
+                check, = self.refused(image, "button_text")
+                self.assertTrue(check["crop_conflict"] and check["band_ok"] and check["button_ok"])
+                self.band.side_effect = reads * 2
+                transfer = self.resume(receipt)
+                frame = Mock(image=image)
+                transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
+                transfer.resume_complete()
+                transfer.visit.check_frame.assert_called_once_with(frame)
+                transfer.visit.tap.assert_called_once_with(frame, (267, 620))
+                transfer.visit.rental.receive.assert_not_called()
+                self.assertFalse(transfer.visit.runner.current)
+        self.band.side_effect = [tsv(("OK", 158, 18, 44, 35, 96)), tsv(CORE)]
+        check, = self.refused(image, "button_text", receipt=receipt)
+        self.assertFalse(check["band_inside"])
+        self.assertTrue(check["band_covers"] and check["crop_conflict"])
+        line.assert_not_called()
+
+    def test_operator_receipt_cannot_replace_the_second_frame_or_any_safety_check(self):
+        image, rows, line = self.framed_label("[AK]")
+        rows[-1]["confidence"] = .25
+        receipt = RECEIPT.copy()
+        for change in (dict(text="AK"), dict(w=79), dict(x=265, w=59), dict(text="[X]"),
+                       dict(text="NO|OK"), dict(text="[A1]"), dict(text="[A$]")):
+            with self.subTest(change=change):
+                other = rows[:-1] + [dict(rows[-1], **change)]
+                with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
+                    self.refused(image, "button_text", captures=2, receipt=receipt)
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows, rows + [dict(rows[0], text="購入")]]):
+            self.refused(image, "danger", captures=2, receipt=receipt)
+        with patch("portal.vmos_transfer.recognize", return_value=rows[:1] + rows[-1:]), patch("portal.vmos_transfer.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 66]
+            self.refused(image, "no_completion", receipt=receipt)
+        for row, core in (("0K", "OK"), ("OK", "0K")):
+            self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv((row, *TOKEN[1:])), tsv((core, *CORE[1:]))]
+            self.refused(image, "button_text", captures=2, receipt=receipt)
+        self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv(TOKEN), tsv(("OK", 9, 8, 39, 17, 96))]
+        self.refused(image, "panel_mismatch", captures=2, receipt=receipt)
+        line.assert_not_called()
+        broken = image.copy()
+        broken[537:577, 74:90] = 0
+        self.refused(broken, "panel_missing", receipt=receipt)
 
     def test_matching_proofs_survive_a_changed_full_screen_box_but_not_an_extra_command(self):
         image, mixed, line = self.framed_label("AK")

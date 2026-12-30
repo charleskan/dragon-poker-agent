@@ -12,6 +12,7 @@ from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
 
+OPERATOR_RECHECK = object()
 TRANSFER_CHECKS = frozenset((
     "panel", "red", "rim", "wings", "glyphs", "text", "external", "crossing",
     "control", "strong", "digit", "center", "fragment", "words", "crop1", "crop2",
@@ -660,7 +661,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             return BLOCKED
     else:
         panels = completion_panels(image, boxes[0])
-        if len(panels) > 1:
+        if len(panels) > 1 or not panels and probe.get("operator") is OPERATOR_RECHECK:
             return reject(probe, "panel_missing")
         panel, hole = panels[0] if panels else ((), None)
         top = y - h // 2
@@ -696,7 +697,9 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             location = check_button_row(image, panel, boxes[0], bounds, glyphs, checks)
             word = check_button_word(image, face, glyphs, checks) if not shape else ()
             if ambiguous:
-                checks["crop_conflict"] = not (location and word and reads_inside(band[0], face, location, word))
+                assisted = probe.get("operator") is OPERATOR_RECHECK and checks["frame_layout"]
+                checks["crop_conflict"] = not (location and word and (
+                    assisted or reads_inside(band[0], face, location, word)))
                 if not checks["crop_conflict"]:
                     reason = None
                     checks["text"] = True

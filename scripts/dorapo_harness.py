@@ -513,9 +513,15 @@ def dorapo_retry_scan(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("retry_test_scan", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 
 
-@server.tool(description="Verify the granted role after transfer on the original phone. No new rental, transfer or game run. Reuse the nonce on transport errors.")
-def dorapo_retry_transfer(job_id: UUID, nonce: UUID) -> dict:
-    return dict(job(request("retry_test_transfer", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
+@server.tool(description="Recheck the original phone. Supply checked_job and observed_at (Unix seconds) only after independent operator confirmation of one clear transfer success prompt and one OK on two live frames. Reuse the nonce on retries.")
+def dorapo_retry_transfer(job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
+                          observed_at: StrictInt | None = None) -> dict:
+    options = {}
+    if checked_job is not None or observed_at is not None:
+        if not isinstance(checked_job, UUID) or type(observed_at) is not int:
+            return {"error": "invalid_operator_check"}
+        options.update(checked_job=str(checked_job), observed_at=observed_at)
+    return dict(job(request("retry_test_transfer", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
 
 
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
@@ -583,6 +589,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 "prompt_unverified", "precondition", "device", "unknown"):
             result["transfer_check_reason"] = data["transfer_check_reason"]
             result["transfer_ack"] = "not_attempted" if data.get("transfer_ack") == "not_attempted" else "unknown"
+            if data.get("operator_checked") is True:
+                result["operator_checked"] = True
             if data.get("result") in ("incomplete", "error"):
                 probe = data.get("transfer_probe")
                 if type(probe) is str and probe in TRANSFER_PROBES:

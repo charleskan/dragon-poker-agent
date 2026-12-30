@@ -482,10 +482,13 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
+def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
+    if ((checked_job is None) != (observed_at is None)
+            or checked_job is not None and (action != "sync" or previous is None)):
+        raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
     history = _grant_jobs(grant)
     if action == "run" and previous:
         source = history.filter(pk=previous, action="run", active=False).first()
@@ -494,7 +497,9 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
     prior = history.filter(request_key=nonce).first()
     if prior:
         origin = str(previous) if previous else None
-        if (prior.action != action or action == "sync" and prior.detail.get("recheckTransfer") != origin
+        receipt = {"job": str(checked_job), "at": observed_at} if checked_job is not None else None
+        if (prior.action != action or action == "sync" and (prior.detail.get("recheckTransfer") != origin
+                                                           or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
                                         or prior.detail.get("retryOf") != origin)):
             raise HTTPException(409, "Nonce already used for a different batch")
@@ -512,6 +517,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous)
+    elif checked_job is not None:
+        job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at)
     else:
         job = jobs.start_test_operation(grant, action, nonce, previous)
     grant.job_ids.append(str(job.pk))
@@ -519,11 +526,11 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
     return job
 
 
-def _mutate(request, operation, *args):
+def _mutate(request, operation, *args, **kwargs):
     close_old_connections()
     try:
         with transaction.atomic():
-            return _summary(operation(_grant(request, lock=True), *args))
+            return _summary(operation(_grant(request, lock=True), *args, **kwargs))
     except Problem as exc:
         raise HTTPException(exc.status, exc.message) from exc
     finally:
@@ -795,9 +802,12 @@ def tools(*, test=False):
             return _mutate(request, _start, None, nonce, "sync")
 
         @service.post("/sync/{job_id}/retry/{nonce}", operation_id="retry_test_transfer",
-                      description="Verify the granted role after transfer on the original phone without renting, transferring again or starting a run.")
-        def retry_transfer(request: Request, job_id: UUID, nonce: UUID):
-            return _mutate(request, _start, None, nonce, "sync", job_id)
+                      description="Verify the granted role on the original phone without renting, transferring again or starting a run. "
+                                  "Only supply checked_job (prior sync UUID) and observed_at (Unix seconds) together after "
+                                  "verifying the full transfer completion message and a single OK on two fresh frames of that phone.")
+        def retry_transfer(request: Request, job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
+                           observed_at: int | None = None):
+            return _mutate(request, _start, None, nonce, "sync", job_id, checked_job=checked_job, observed_at=observed_at)
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):
@@ -883,8 +893,12 @@ def tools(*, test=False):
             result = _log(job)
             if (test and inspect_frames and job.action == "sync" and not job.active
                     and isinstance(job.detail, dict) and isinstance(job.detail.get("recheckTransfer"), str)
-                    and job.detail["recheckTransfer"] in _grant(request).job_ids):
+                    and job.detail["recheckTransfer"] in (job_ids := _grant(request).job_ids)):
                 from .pool import transfer_not_attempted
+                receipt = job.detail.get("operatorReceipt")
+                if (type(receipt) is dict and receipt.keys() == {"job", "at"}
+                        and type(receipt["at"]) is int and receipt["job"] in job_ids):
+                    result["operator_checked"] = True
                 message = job.detail.get("message")
                 reason = message.removesuffix(" 已暫停管理。") if type(message) is str else ""
                 result["transfer_check_reason"] = TRANSFER_CHECK_REASONS.get(reason, "unknown")

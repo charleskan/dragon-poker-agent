@@ -785,6 +785,94 @@ class PoolTest(TestCase):
         self.assertEqual(Job.objects.get(pk=original).result, "incomplete")
         self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, job.pk)
 
+    def checked_transfer(self):
+        from django.db.models import F
+
+        grant, original, slot = self.paused_transfer()
+        task = jobs.start_test_operation(grant, "sync", uuid4(), original)
+        grant.job_ids.append(str(task.pk))
+        grant.save()
+        checked, rental = self.claim()
+        rental.runner.same_slot = checked.options["sameSlot"]
+        rental.runner.recheck_transfer = checked.options["recheckTransfer"]
+        rental.prepare()
+        checks = dict.fromkeys(("panel red rim wings glyphs glyph_pair frame_single frame_rim frame_button "
+                                "frame_covers frame_print band_single band_ok band_inside band_covers band_center "
+                                "button_single button_ok button_inside button_covers button_center "
+                                "crop_conflict frame_opposed frame_layout frame_pair").split(), True)
+        checks.update(dict.fromkeys(("control digit crossing external frame_control frame_danger "
+                                     "frame_numeric_or_jp frame_other_text").split(), False))
+        detail = dict(result="incomplete", phase="off", done=0, transfer_probe="button_text", transfer_checks=[checks])
+        jobs.persist(checked, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+        lag = timedelta(seconds=2)
+        self.t.jobs.update(created=F("created")-lag, updated=F("updated")-lag)
+        PoolSlot.objects.filter(pk=slot.pk).update(updated=F("updated")-lag)
+        Audit.objects.filter(tenant=self.t).update(at=F("at")-lag)
+        checked.refresh_from_db()
+        slot.refresh_from_db()
+        return grant, original, slot, checked
+
+    def launch_checked_transfer(self, grant, original, checked):
+        task = jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk,
+                                         observed_at=int(timezone.now().timestamp()))
+        grant.job_ids.append(str(task.pk))
+        grant.save()
+        return task
+
+    def test_checked_transfer_binds_receipt_and_nonce_through_close(self):
+        grant, original, slot, checked = self.checked_transfer()
+        task = self.launch_checked_transfer(grant, original, checked)
+        receipt = task.detail["operatorReceipt"]
+        self.assertEqual(receipt, {"job": str(checked.pk), "at": task.options["operatorReceipt"]["at"]})
+        self.assertEqual(task.options["operatorReceipt"], receipt)
+        self.assertEqual(task.options["sameSlot"], str(slot.pk))
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        for kind in ("progress", "end"):
+            detail = dict(result="incomplete", phase="off", done=0, operatorReceipt={"job": "wrong", "at": 0})
+            jobs.persist(job, rental.runner, kind, detail, {"state": "leased"}, self.t.profile)
+            self.assertEqual(Job.objects.get(pk=task.pk).detail["operatorReceipt"], receipt)
+        job.refresh_from_db()
+        self.assertFalse(job.active or job.options)
+        nonce, at = job.request_key, receipt["at"]
+        for key, source, stamp in ((nonce, None, None), (nonce, checked.pk, at-1), (nonce, original, at),
+                                   (uuid4(), checked.pk, at)):
+            with self.subTest(source=source, at=stamp), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", key, original, checked_job=source, observed_at=stamp)
+        self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original,
+                                                  checked_job=checked.pk, observed_at=at).pk, job.pk)
+
+    def test_checked_transfer_requires_fresh_latest_safe_sync(self):
+        grant, original, slot, checked = self.checked_transfer()
+        at = int(timezone.now().timestamp())
+        for source, stamp in ((None, at), (checked.pk, None), (checked.pk, True), (original, at), (uuid4(), at),
+                              (checked.pk, at+60), (checked.pk, int(checked.updated.timestamp())-1)):
+            with self.subTest(source=source, at=stamp), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=source, observed_at=stamp)
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), checked_job=checked.pk, observed_at=at)
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", checked.request_key, original, checked_job=checked.pk, observed_at=at)
+        frame, = checked.detail["transfer_checks"]
+        for change in ({"transfer_probe": "danger"}, {"transfer_checks": []},
+                       *({"transfer_checks": [dict(frame, **{k: not frame[k]})]} for k in
+                         ("panel", "frame_rim", "button_ok", "band_ok", "glyph_pair", "control", "digit", "frame_danger"))):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=checked.pk).update(detail={**checked.detail, **change})
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk, observed_at=at)
+                transaction.set_rollback(True)
+        now = timezone.now().replace(microsecond=0)
+        with patch("portal.jobs.timezone.now", return_value=now + timedelta(seconds=91)), self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk, observed_at=at)
+        with patch("portal.jobs.timezone.now", return_value=now + timedelta(seconds=90)):
+            task = jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk,
+                                             observed_at=int(now.timestamp()))
+        self.assertEqual(task.options["sameSlot"], str(slot.pk))
+
     def test_transfer_recheck_rejects_ambiguous_receipts_and_unverified_identity(self):
         grant, original, slot = self.paused_transfer()
         for change in ({"order": "wrong"}, {"transfer_confirmed": True}, {"transfer_ack_sent": True},
@@ -1878,3 +1966,50 @@ class PoolTest(TestCase):
         self.assertEqual(Dispatch.objects.get().execution, "")
         self.assertEqual(Job.objects.get(pk=task.pk).result, "success")
         self.assertEqual(len(self.cloud.submissions), 2)
+
+    def test_operator_receipt_is_checked_at_intent_but_does_not_expire_during_binding(self):
+        grant, original, slot, checked = self.checked_transfer()
+        task = self.launch_checked_transfer(grant, original, checked)
+        job, rental = self.claim()
+        self.assertEqual(task.pk, job.pk)
+        with patch("portal.cloud_vision.prepare"), patch("portal.dispatch.Thread"), \
+                patch("portal.jobs.Runner", return_value=rental.runner):
+            runner, _ = dispatch._launch(job)
+        receipt = task.detail["operatorReceipt"]
+        self.assertEqual(runner.operator_receipt, receipt)
+        rental.prepare()
+        for now in (receipt["at"] - 1, receipt["at"] + 181):
+            with self.subTest(now=now), patch("portal.vmos_runtime.time") as clock:
+                clock.time.return_value = now
+                with self.assertRaises(InventoryError):
+                    rental.update(transfer_ack_sent=True)
+        for replacement in (None, False, dict(receipt, at=float(receipt["at"])), dict(receipt, job=str(original))):
+            with self.subTest(replacement=replacement), transaction.atomic():
+                Job.objects.filter(pk=job.pk).update(detail=dict(job.detail, operatorReceipt=replacement))
+                with self.assertRaises(InventoryError):
+                    rental.update(transfer_ack_sent=True)
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            Job.objects.filter(pk=receipt["job"]).update(result="success")
+            with self.assertRaises(InventoryError):
+                rental.update(transfer_ack_sent=True)
+            transaction.set_rollback(True)
+        self.assertFalse(rental.lease.get("transfer_ack_sent"))
+        with patch("portal.vmos_runtime.time") as clock:
+            clock.time.return_value = receipt["at"] + 180
+            rental.update(transfer_ack_sent=True)
+            clock.time.return_value += 1
+            rental.update(transfer_confirmed=True)
+            rental.update(verified=True)
+        self.assertTrue(rental.lease["verified"])
+        self.assertEqual(rental.t.device, slot.device)
+
+    def test_operator_receipt_is_rejected_outside_a_transfer_recheck(self):
+        self.launch(self.t)
+        job, rental = self.claim()
+        receipt = {"job": str(uuid4()), "at": int(time.time())}
+        rental.runner.operator_receipt = receipt
+        Job.objects.filter(pk=job.pk).update(options=dict(job.options, operatorReceipt=receipt),
+                                             detail=dict(job.detail, operatorReceipt=receipt))
+        with self.assertRaises(InventoryError):
+            rental.update()

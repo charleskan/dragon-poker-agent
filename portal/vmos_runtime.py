@@ -201,6 +201,12 @@ class Rental:
                     or not authorized(job, t))):
                 raise SetupError(ACCESS)
             previous = getattr(self.runner, "recheck_transfer", None)
+            receipt = getattr(self.runner, "operator_receipt", None)
+            if receipt is not None or "operatorReceipt" in job.options or "operatorReceipt" in job.detail:
+                require(previous and type(receipt) is dict and receipt.keys() == {"job", "at"}
+                        and type(receipt["at"]) is int and type(receipt["job"]) is str and receipt["job"]
+                        and all(data.get("operatorReceipt") == receipt and type(data["operatorReceipt"]["at"]) is int
+                                for data in (job.options, job.detail)))
             if previous is not None or "recheckTransfer" in job.options:
                 opts = job.options
                 require(previous and opts.get("recheckTransfer") == previous and job.action == "sync"
@@ -232,6 +238,10 @@ class Rental:
                 require(lease["order"] == "dp" + slot.pk.hex and lease["template"] == slot.template
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
+                if receipt is not None and changes.get("transfer_ack_sent"):
+                    from .jobs import operator_receipt_valid
+                    require(operator_receipt_valid(t, previous, receipt, current=job)
+                            and 0 <= time.time() - receipt["at"] <= 180)
                 if changes.get("transfer_confirmed"):
                     require(lease.get("transfer_sent") and not lease.get("transfer_confirmed"))
                 if changes.get("submitted"):

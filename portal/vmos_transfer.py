@@ -12,7 +12,7 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import (TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line,
+from .transfer_screen import (OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line,
                               rectangles, red_ok, reject, title_button)
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
@@ -197,6 +197,8 @@ class Transfer:
         self.visit.rental.update()
         self.visit.update("正在核對原機的引繼完成提示，不會重送。", phase="transfer")
         probe = {}
+        if type(getattr(self.visit.runner, "operator_receipt", None)) is dict:
+            probe["operator"] = OPERATOR_RECHECK
         try:
             pair = self.stable({"complete"}, 65, probe=probe)
             self.acknowledge_complete(*pair, probe=probe)

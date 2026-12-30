@@ -656,10 +656,10 @@ def persist_pool(job, runner, kind, detail, device, profile):
     before = job.detail
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
-    if "retryOf" in before:
-        data["retryOf"] = before["retryOf"]
-    if "recheckTransfer" in before:
-        data["recheckTransfer"] = before["recheckTransfer"]
+    data.pop("operatorReceipt", None)
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt"):
+        if key in before:
+            data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
     if "usage" in before:
@@ -952,14 +952,41 @@ def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None):
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous)
 
 
-def start_test_operation(grant, action, nonce, previous=None):
+def operator_receipt_valid(t, previous, receipt, current=None):
+    if type(receipt) is not dict or receipt.keys() != {"job", "at"} or type(receipt["at"]) is not int:
+        return False
+    last = t.jobs.exclude(pk=current.pk if current else None).first()
+    now = (current.created if current else timezone.now()).timestamp()
+    if (not last or last.action != "sync" or last.active or last.result != "incomplete" or type(last.detail) is not dict
+            or str(last.pk) != receipt["job"] or last.detail.get("recheckTransfer") != str(previous)
+            or not last.updated.timestamp() <= receipt["at"] <= now <= receipt["at"] + 90
+            or last.detail.get("transfer_probe") != "button_text"):
+        return False
+    rows = last.detail.get("transfer_checks")
+    required = ("panel red rim wings glyphs glyph_pair frame_single frame_button frame_covers "
+                "band_single band_ok band_inside band_covers band_center "
+                "button_single button_ok button_inside button_covers button_center").split()
+    veto = "control digit crossing external frame_control frame_danger frame_numeric_or_jp frame_other_text".split()
+    return (type(rows) is list and 1 <= len(rows) <= 2
+            and all(type(row) is dict and all(row.get(k) is True for k in required)
+                    and all(row.get(k) is False for k in veto) for row in rows)
+            and rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True)
+
+
+def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
+    receipt = None
+    if checked_job is not None or observed_at is not None:
+        if (action != "sync" or not previous or not isinstance(checked_job, UUID) or type(observed_at) is not int):
+            raise Problem("引繼核對資料不完整。", 400)
+        receipt = {"job": str(checked_job), "at": observed_at}
     data = dict(action=action, nonce=nonce, confirmed=True)
-    return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous)
+    return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
+                   operator_receipt=receipt)
 
 
-def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
+def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
@@ -1046,6 +1073,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
             if previous:
                 if (previous.actor_id != request.user.pk or
                         previous.detail.get("recheckTransfer") != transfer or
+                        previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
                 if grant and (str(previous.pk) not in grant.job_ids or action == "run" and (previous.detail.get("id") != data["id"]
@@ -1064,6 +1092,9 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                         or transfer not in grant.job_ids):
                     raise Problem("未授權核對引繼原機。", 403)
                 recovery = transfer_retry_slot(t, request.user, transfer)
+                if operator_receipt is not None and (
+                        grant.job_ids[-1] != operator_receipt["job"] or not operator_receipt_valid(t, transfer, operator_receipt)):
+                    raise Problem("未能核對最近一次原機回執或回執已過期。", 409)
             if retry_run:
                 from .pool import navigation_retry_slot, update
                 if not automatic_pool or action != "run" or data["count"] != 1:
@@ -1177,6 +1208,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                 first["retryOf"] = str(retry_run)
             if transfer is not None:
                 first["recheckTransfer"] = transfer
+                if operator_receipt is not None:
+                    first["operatorReceipt"] = operator_receipt
             if pooled:
                 first.update(phase="queued", message="已加入工作佇列。", requestedAction=action)
             job = Job.objects.create(
@@ -1189,6 +1222,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
+                             **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),
                              **({"recheckTransfer": transfer} if transfer is not None else
                                 {"recheckScan": str(recheck)} if recheck else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),

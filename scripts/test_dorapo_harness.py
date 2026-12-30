@@ -15,6 +15,11 @@ class TestTransfer(TestCase):
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["transfer_check_reason"], result["transfer_ack"]), ("ocr_unavailable", "not_attempted"))
             self.assertEqual(result["transfer_probe"], "ocr_error")
+            row["operator_checked"] = True
+            self.assertNotIn("operator_checked", harness.dorapo_job(key))
+            self.assertIs(harness.dorapo_job(key, inspect_frames=True)["operator_checked"], True)
+            row["operator_checked"] = 1
+            self.assertNotIn("operator_checked", harness.dorapo_job(key, inspect_frames=True))
             checks = [dict(center=False, crop1=True, wing_far=False, band_ok=True, frame_japanese=False,
                            band_inside=True, button_ok=False, crop_conflict=True, wing_detached=False, glyph_pair=True,
                            frame_numeric_or_jp=False, crop_marks=True, crop_danger=False, frame_rim=True,
@@ -46,6 +51,18 @@ class TestTransfer(TestCase):
             result = harness.dorapo_retry_transfer(source, nonce)
             lock.assert_called_once_with()
             send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce))
+            self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
+
+    def test_operator_check_requires_both_fields_and_forwards_only_the_pair(self):
+        source, nonce, checked = uuid4(), uuid4(), uuid4()
+        with patch.object(harness, "request", return_value={"action": "sync"}) as send:
+            for previous, at in ((checked, None), (None, 1800000000), (checked, True)):
+                self.assertEqual(harness.dorapo_retry_transfer(source, nonce, previous, at),
+                                 {"error": "invalid_operator_check"})
+            send.assert_not_called()
+            result = harness.dorapo_retry_transfer(source, nonce, checked, 1800000000)
+            send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce),
+                                         checked_job=str(checked), observed_at=1800000000)
             self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
 
 
