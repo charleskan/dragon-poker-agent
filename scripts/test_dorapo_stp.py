@@ -190,7 +190,7 @@ class TestRankedPrice(TestCase):
             (fragments + fragments[:2], True, "unconfirmed_price"),
             (fragments + prior, False, "inspect_only"),
             (fragments + prior + live, True, "screen_changed"),
-            (fragments + prior + fragments[:2] + [conflict], True, "ambiguous_tier"),
+            (fragments + prior + fragments[:2] + [conflict, [self.price]], True, "ambiguous_tier"),
             (fragments + prior + fragments[:3] + [[dict(self.price, text="STP最大14消費")]], True, "ambiguous_tier"),
             (fragments + prior + fragments[:3] + [[dict(self.price, text="STP最大114消費全4戦")]], True, "ambiguous_tier"),
             (fragments[:2] + [[dict(self.red, text="STP最大114消費全03戦")], [self.price]], True, "ambiguous_tier"),
