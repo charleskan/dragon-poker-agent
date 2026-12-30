@@ -30,7 +30,7 @@ class MenuObserverTests(TestCase):
         scores = {key: probability if key == label else (1-probability) / 3
                   for key in ("stable", "danger", "wait", "unknown")}
         choice = dict(type="choice", choice=label, confidence=confidence, probabilities=scores)
-        payload = dict(model=MODEL, usage={"input_tokens": 1200},
+        payload = dict(model=MODEL, usage={"input_tokens": 1200, "cost": .000090405},
                        answers={"choice": choice, **(extra or {})})
         self.response._content = json.dumps(payload).encode()
 
@@ -71,7 +71,18 @@ class MenuObserverTests(TestCase):
         row = self.log.decision.call_args.kwargs
         self.assertGreaterEqual(row.pop("elapsed_ms"), 0)
         self.assertEqual(row, dict(model=MODEL, action="rescan", outcome="proposed", reason="",
-                                   confidence=.96, called=True))
+                                   confidence=.96, called=True, cost=.000090405))
+
+    def test_passive_classification_keeps_a_missing_price_distinct_from_zero(self):
+        payload = json.loads(self.response.content)
+        del payload["usage"]["cost"]
+        self.response._content = json.dumps(payload).encode()
+        self.assertEqual(self.observe(), "stable")
+        self.assertIsNone(self.log.decision.call_args.kwargs["cost"])
+        payload["usage"]["cost"] = 0
+        self.response._content = json.dumps(payload).encode()
+        self.assertEqual(self.observe(), "stable")
+        self.assertEqual(self.log.decision.call_args.kwargs["cost"], 0)
 
     def test_deduplicates_minor_noise_and_accepts_a_single_current_frame(self):
         near = self.current.copy()

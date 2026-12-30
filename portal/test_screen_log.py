@@ -118,11 +118,38 @@ class ScreenLogTests(TestCase):
         log.counts.update(local_waits=2, wait_success=1, nav_miss_target_missing=3)
         setup, first, second = log.snapshot().values()
         self.assertEqual((setup["wait"], setup["calls"], setup["unpriced"], setup["elapsed_ms"]), (1, 1, 0, 23))
+        self.assertEqual((setup["jev_calls"], setup["jev_unpriced"], setup["jev_nano_usd"]), (1, 1, 0))
+        self.assertEqual((first["jev_calls"], first["jev_unpriced"], first["jev_nano_usd"]), (0, 0, 0))
         self.assertEqual(progress["1"]["calls"], 1)
         self.assertEqual((first["nav_miss_target_missing"], second["nav_miss_target_missing"]), (2, 1))
         self.assertEqual((first["calls"], first["navigation"], first["outcome"], first["elapsed_ms"]), (2, 1, 1, 639))
         self.assertEqual((first["micro_usd"], first["unpriced"], first["memory"], first["replay_success"]), (21, 1, 1, 1))
         self.assertEqual((second["memory"], second["replayed"], second["local_waits"], second["wait_success"]), (0, 0, 2, 1))
+
+    def test_jev_prices_are_separate_from_gemini_and_reuse_even_without_an_incident(self):
+        log = self.log
+        self.assertEqual(tuple(log.snapshot()["0"][k] for k in screen_log.JEV_KEYS), (0, 0, 0))
+        wait = dict(model="typesafe/jev-1.16", action="wait", outcome="waiting", reason="not_ready")
+        for price in (90405, 90363, 90489, 90531, 90363, 90510, 90510, 90510):
+            log.decision(**wait, cost=price / 1_000_000_000)
+        log.decision(**wait, called=False, cost=.1)
+        log.decision(**wait, called=1, cost=.1)
+        setup = log.snapshot()["0"]
+        self.assertEqual(tuple(setup[k] for k in screen_log.JEV_KEYS), (8, 0, 723681))
+        self.assertFalse(any(setup.get(k) for k in ("calls", "wait", "micro_usd", "unpriced", "replayed")))
+        log.start_round(1)
+        log.decision(**wait, cost=0)
+        log.decision(**wait, cost=3)
+        for price in (None, -1, float("nan"), float("inf"), 1e308, 1e-12):
+            log.decision(**wait, cost=price)
+        first = log.snapshot()["1"]
+        self.assertEqual(tuple(first[k] for k in screen_log.JEV_KEYS), (8, 6, 3_000_000_000))
+        self.assertEqual(log.snapshot()["0"], setup)
+        log.start_round(2)
+        log.decision(**wait, cost=9_000_000)
+        log.decision(**wait, cost=10_000)
+        second = log.snapshot()["2"]
+        self.assertEqual(tuple(second[k] for k in screen_log.JEV_KEYS), (2, 1, 9_000_000_000_000_000))
 
     def test_billed_navigation_wait_and_outcome_split_and_motion_evidence(self):
         from .screen_log import recent_decisions

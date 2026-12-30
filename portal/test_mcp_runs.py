@@ -207,6 +207,59 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn(event, str(full))
         self.assertTrue(self.rpc(name="get_test_diagnostics", evidence="unknown").json()["result"]["isError"])
 
+    def test_jev_usage_keeps_setup_and_failed_calls_separate_from_gemini(self):
+        setup = dict(jev_calls=8, jev_unpriced=0, jev_nano_usd=723681)
+        zero = dict.fromkeys(setup, 0)
+        retry = dict(jev_calls=2, jev_unpriced=1, jev_nano_usd=3_000_000_000)
+        for i, (action, result, usage) in enumerate((
+            ("run", "success", {"0": setup, "1": dict(zero, calls=1, unpriced=0, micro_usd=17)}),
+            ("run", "incomplete", {"1": dict(retry, nav_replays=1)}),
+            ("events", "error", {"0": setup}),
+        )):
+            job = Job.objects.create(tenant=self.t, actor=self.owner, action=action, result=result, active=False,
+                                     detail=dict(id="grass", usage=usage, victories=int(i == 0)),
+                                     created=timezone.now()+timedelta(seconds=i))
+            self.grant.job_ids.append(str(job.pk))
+        self.grant.scan_events = self.grant.all_stages = True
+        self.grant.save()
+        log = self.call("get_job_log", job_id=self.grant.job_ids[0])
+        self.assertEqual(log["usage"]["0"], setup)
+        self.assertEqual({k: log["usage_total"][k] for k in setup}, setup)
+        self.assertEqual(log["usage_total"]["calls"], 1)
+        report = self.call("get_test_diagnostics", evidence="grant")["evidence"]
+        group = report["ordinary"]
+        self.assertEqual((group["known_micro_usd"], group["calls"], group["unpriced"]), (17, 1, 0))
+        self.assertEqual((group["jev_calls"], group["jev_unpriced"], group["jev_nano_usd"]), (10, 1, 3_000_723_681))
+        for row, expected in ((group["first"], zero), (group["later"], retry), (report["scans"], setup)):
+            self.assertEqual({k: row[k] for k in setup}, expected)
+
+    def test_jev_totals_do_not_default_missing_or_invalid_measurements_to_zero(self):
+        from .pool import LOST
+
+        valid = dict(jev_calls=1, jev_unpriced=0, jev_nano_usd=1)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="error")
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        for bad in ({}, dict(jev_calls=0), dict(valid, jev_unpriced=True), dict(valid, jev_unpriced=2),
+                    dict(valid, jev_nano_usd=-1), dict(valid, jev_nano_usd=2**53), dict(valid, jev_calls=2**31)):
+            with self.subTest(bad=bad):
+                job.detail = dict(id="grass", usage={"0": valid, "1": dict(bad, calls=1), "2": valid})
+                job.save()
+                log = self.call("get_job_log", job_id=str(job.pk))
+                self.assertTrue(valid.keys().isdisjoint(log["usage"]["1"]))
+                self.assertTrue(valid.keys().isdisjoint(log["usage_total"]))
+        job.detail["usage"] = {"1": valid, "2": dict(valid, jev_nano_usd=2**53-1)}
+        job.save()
+        log = self.call("get_job_log", job_id=str(job.pk))
+        self.assertEqual(log["usage"]["2"]["jev_nano_usd"], 2**53-1)
+        self.assertTrue(valid.keys().isdisjoint(log["usage_total"]))
+        job.detail.update(phase="paused", message=LOST, usage={"1": dict(valid, calls=1)})
+        job.save()
+        log = self.call("get_job_log", job_id=str(job.pk))
+        group = self.call("get_test_diagnostics", evidence="grant")["evidence"]["ordinary"]
+        for row in (log["usage"]["1"], log["usage_total"], group, group["first"]):
+            self.assertTrue(valid.keys().isdisjoint(row))
+
     def test_optional_frame_check_is_scoped_and_does_not_return_pixels(self):
         import cv2 as cv
         import numpy as np

@@ -112,6 +112,34 @@ class TestCostBound(TestCase):
         self.logs[str(key)] = dict(row, **fields)
         return key
 
+    def test_jev_meter_is_separate_from_gemini_and_missing_prices(self):
+        meter = dict(jev_calls=2, jev_unpriced=1, jev_nano_usd=2**32)
+        paid = dict(meter, calls=1, micro_usd=23, unpriced=0)
+        incident = dict(incident_id=4, phase="event_run", black_playfield=False, decisions=[
+            dict(model="typesafe/jev-1.16", called=True, action="tap"),
+            dict(model="google/gemini-4-neon", called=True, action="wait")])
+        key = self.job(23, usage_total=paid, usage={"1": paid}, incidents=[incident])
+        with patch.object(harness, "request", return_value=self.logs[str(key)]):
+            result = harness.dorapo_job(key, inspect_frames=True)
+        self.assertEqual(result["retained_calls"], {"wait": [4]})
+        for row in (result["usage"], result["rounds"]["1"]):
+            self.assertEqual({k: row[k] for k in meter}, meter)
+            self.assertEqual((row["calls"], row["micro_usd"]), (1, 23))
+        self.logs[str(key)]["evidence_incomplete"] = True
+        lost = harness.dorapo_job(key)
+        self.assertTrue(meter.keys().isdisjoint(lost["usage"]) and meter.keys().isdisjoint(lost["rounds"]["1"]))
+
+    def test_jev_evidence_preserves_measured_zero_but_omits_unknown_or_invalid_groups(self):
+        zero = dict(jev_calls=0, jev_unpriced=0, jev_nano_usd=0)
+        partial = dict(jev_calls=2, jev_unpriced=1, jev_nano_usd=14)
+        report = dict(special=dict(partial, first=zero, later=partial), scans=zero, ordinary={}, unclassified={})
+        with patch.object(harness, "request", return_value=dict(evidence=report)):
+            self.assertEqual(harness.dorapo_evidence(), report)
+            for invalid in (dict(jev_calls=1), dict(zero, jev_calls=True), dict(zero, jev_nano_usd=1),
+                            dict(partial, jev_nano_usd=2**53), dict(partial, jev_calls=2**31)):
+                report["scans"] = invalid
+                self.assertEqual(harness.dorapo_evidence()["scans"], {})
+
     def test_failed_last_revisit_scores_zero_but_includes_retry_costs(self):
         failed = dict(result="incomplete", done=0, victories=0)
         trials = [[self.job(100)], [self.job(20, victories=0)], [self.job(7, **failed), self.job(3, **failed)]]

@@ -18,6 +18,8 @@ MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 MAX_REUSE = 128
+JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
+JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
@@ -51,7 +53,7 @@ NAV_MISS_KEYS = (
 PHASES = frozenset(("event_run", "selection", "loadout", "home", "everyone", "areas", "stage", "confirm", "battle", "results", "loss_return", "return",
                     "menu", "sync", "events", "event_list", "collab", "difficulty", "return_home",
                     "transfer", "login", "download", "unknown", "category", "cards", "deck", "sp"))
-MODELS = frozenset(("google/gemini-4-neon", "typesafe/jev-1.16", "agent", "local"))
+MODELS = frozenset(("google/gemini-4-neon", JEV_MODEL, "agent", "local"))
 ACTIONS = frozenset(("record_event", "tap", "swipe", "screenshot", "finish", "victory", "defeat", "wait", "resume", "notice", "download", "transfer", "stop", "unknown", "rescan",
                      "home", "cards", "deck", "sp", "scroll", "special", "event_list", "collab",
                      "difficulty", "category", "entrance", "back", "dungeon", "everyone", "area",
@@ -243,7 +245,8 @@ class ScreenLog:
         for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success",
                     *SCAN_KEYS, "nav_replays", *REPLAY_KEYS, *NAV_MISS_KEYS):
             row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
-        return {k: v.copy() for k, v in self.usage.items()}
+        empty = dict.fromkeys(JEV_KEYS, 0)
+        return {k: empty | v for k, v in self.usage.items()}
 
     def start_round(self, number):
         self.snapshot()
@@ -525,6 +528,16 @@ class ScreenLog:
                                        target_box_supplied=target_box_supplied, win_box_supplied=win_box_supplied,
                                        template_source=template_source,
                                        memory_miss=memory_miss, target_gate=target_gate, timestamp=timezone.now().isoformat()))
+        if entry["called"] and entry["model"] == JEV_MODEL:
+            row = self.usage.setdefault(self.round, {})
+            row["jev_calls"] = row.get("jev_calls", 0) + 1
+            nano = entry.get("cost", -1) * 1_000_000_000
+            charge = round(nano) if 0 <= nano < 2**53 else None
+            known = row.get("jev_nano_usd", 0)
+            if charge is None or (charge == 0 and nano != 0) or known + charge >= 2**53:
+                row["jev_unpriced"] = row.get("jev_unpriced", 0) + 1
+            else:
+                row["jev_nano_usd"] = known + charge
         if entry["called"] and entry["model"] == "google/gemini-4-neon":
             settlement = phase in ("results", "loss_return")
             kind = "wait" if action == "wait" else "outcome" if settlement else "navigation"

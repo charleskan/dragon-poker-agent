@@ -327,30 +327,37 @@ class PlayerSetup(TestCase):
 
 
 class ConsoleOnly(TestCase):
+    def visit(self, lease, automatic):
+        visit = VmosVisit(None, Mock())
+        tenant = SimpleNamespace(pool={}, character="Test hero")
+        visit.rental = Mock(lease=lease, t=tenant)
+        visit.runner = SimpleNamespace(tenant=tenant, current={}, vmos_transfer=automatic, vmos_download=automatic)
+        for name in ("pause", "check", "login", "advance", "manual", "confirm_tag", "check_first_name",
+                     "home_pair", "remember"):
+            setattr(visit, name, Mock())
+        return visit
+
     def test_unknown_setup_never_requests_manual_phone_access(self):
-        visit = Mock(identity=None)
-        visit.rental.lease = {"grant": {"member": 2}}
-        visit.runner.vmos_transfer = visit.runner.vmos_download = True
+        visit = self.visit({"grant": {"member": 2}}, True)
         with patch("portal.vmos_visit.Transfer") as transfer:
             transfer.return_value.run.side_effect = Unrecognized("unsupported")
             with self.assertRaises(Unrecognized):
-                VmosVisit.bind(visit)
+                visit.bind()
             transfer.return_value.run.side_effect = None
             visit.advance.side_effect = Unrecognized("unknown")
             with self.assertRaises(Unrecognized):
-                VmosVisit.bind(visit)
+                visit.bind()
+        visit.home_pair.assert_not_called()
         visit.manual.assert_not_called()
         visit.confirm_tag.assert_not_called()
 
     def test_import_or_resume_rechecks_home_without_transfer_or_manual_handoff(self):
         for lease in ({"imported": True}, {"grant": {}, "transfer_sent": True, "download_sent": True}):
-            visit = Mock(identity=None)
-            visit.rental.lease = lease
-            visit.runner.vmos_transfer = visit.runner.vmos_download = False
+            visit = self.visit(lease, False)
             frame = Mock()
             visit.home_pair.return_value = (synthetic_identity(), frame, frame)
             with patch("portal.vmos_visit.Transfer") as transfer:
-                VmosVisit.bind(visit)
+                visit.bind()
                 transfer.assert_not_called()
             visit.manual.assert_not_called()
             (visit.login if lease.get("imported") else visit.advance).assert_called_once()

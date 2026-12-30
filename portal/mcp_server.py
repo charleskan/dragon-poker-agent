@@ -32,7 +32,7 @@ from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -110,6 +110,27 @@ def _counts(data, fields):
     return {k: data[k] for k in fields if type(data.get(k)) is int and 0 <= data[k] <= 2**31 - 1}
 
 
+def _jev_usage(row):
+    if type(row) is not dict or not all(type(row.get(k)) is int for k in JEV_KEYS):
+        return {}
+    calls, unpriced, amount = (row[k] for k in JEV_KEYS)
+    if not (0 <= unpriced <= calls < 2**31 and 0 <= amount < 2**53 and (calls > unpriced or not amount)):
+        return {}
+    return {k: row[k] for k in JEV_KEYS}
+
+
+def _add_jev(total, row, *, first):
+    if not first and "jev_calls" not in total:
+        return
+    if "jev_calls" in row:
+        for key in JEV_KEYS:
+            total[key] = total.get(key, 0) + row[key]
+        if total["jev_calls"] < 2**31 and total["jev_nano_usd"] < 2**53:
+            return
+    for key in JEV_KEYS:
+        total.pop(key, None)
+
+
 def _reuse_trace(rows, count):
     return [dict(round=row["round"], key=row["key"], kind=row["kind"], action=row["action"])
             for row in rows[-MAX_REUSE:] if isinstance(row, dict)
@@ -171,6 +192,10 @@ def _log(job):
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
+        if not result.get("evidence_incomplete") and len(result["usage"]) == len(data["usage"]):
+            for i, (n, row) in enumerate(result["usage"].items()):
+                row.update(_jev_usage(data["usage"][n]))
+                _add_jev(totals, row, first=i == 0)
         first = _counts(data["usage"].get("1"), ("first_board_samples", "first_observed_ms", "first_board_elapsed_ms",
                                                  "first_next_ms", "first_ready", "first_sent"))
         if first.get("first_board_samples") == 1:
@@ -244,6 +269,7 @@ def _evidence(campaign, scope):
         group.update(jobs=1, successful_jobs=int(job.result == "success" and not unknown), missing_worker=int(not version),
                      incomplete_cost_jobs=int(incomplete or not _priced(rows)), known_micro_usd=total.get("micro_usd", 0),
                      unpriced=total.get("unpriced", 0), calls=total.get("calls", 0))
+        _add_jev(group, total, first=group["jobs"] == 1)
         if job.action == "events":
             group.update(partial=int(bool(log.get("scanPartial"))), timeouts=int(bool(log.get("scanTimeout"))),
                          complete=int(job.result == "success" and log.get("scanStage") == "done"
@@ -260,6 +286,7 @@ def _evidence(campaign, scope):
             stats = rounds.setdefault(category, {}).setdefault(bucket, Counter())
             stats.update(rows=1, incomplete_cost_rows=int(incomplete or not _priced({number: row})),
                          known_micro_usd=row.get("micro_usd", 0))
+            _add_jev(stats, row, first=stats["rows"] == 1)
             stats.update(_counts(row, ("navigation", "nav_replays", "replayed", "replay_success",
                                        "transfer_replays", "transfer_success", "same_event_replays", "same_event_success")))
     for category, group in groups.items():

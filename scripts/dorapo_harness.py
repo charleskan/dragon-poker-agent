@@ -110,6 +110,15 @@ def bounded(data, optional=()):
     return data
 
 
+def _jev(row):
+    keys = ("jev_calls", "jev_unpriced", "jev_nano_usd")
+    if (all(type(row.get(k)) is int and 0 <= row[k] < 2**53 for k in keys)
+            and row["jev_unpriced"] <= row["jev_calls"] < 2**31
+            and (row["jev_calls"] > row["jev_unpriced"] or row["jev_nano_usd"] == 0)):
+        return {k: row[k] for k in keys}
+    return {}
+
+
 def _partial_cost(row):
     known = row.pop("micro_usd", None)
     for key in ("usd_per_win", "navigation_micro_usd", "wait_micro_usd", "outcome_micro_usd"):
@@ -256,11 +265,13 @@ def dorapo_evidence(latest_worker: bool = False) -> dict:
         detail = fields(group, "jobs successful_jobs unknown_jobs missing_worker incomplete_cost_jobs known_micro_usd unpriced calls "
                         "partial timeouts complete victories missing_wins setup_micro_usd first_stage_ids "
                         "missing_first_round usd_per_win")
+        detail.update(_jev(group))
         for cohort in ("first", "later"):
             if cohort in group:
                 detail[cohort] = fields(group[cohort], "rows incomplete_cost_rows known_micro_usd navigation nav_replays "
                                         "replayed replay_success transfer_replays transfer_success "
                                         "same_event_replays same_event_success")
+                detail[cohort].update(_jev(group[cohort]))
         summary[key] = detail
     return bounded(summary)
 
@@ -544,6 +555,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
     totals = data.get("usage_total", {})
     usage = fields(totals, "micro_usd unpriced input_tokens navigation_micro_usd wait_micro_usd outcome_micro_usd calls navigation outcome wait nav_replays replayed replay_success")
+    if data.get("evidence_incomplete") is not True:
+        usage.update(_jev(totals))
     misses = ("no_memory", "visual_mismatch", "target_missing", "ambiguous", "stale_frame", "no_progress",
               "wait_expired", "similar_page", "unchanged", "loop", "repeat_pending")
     usage.update({k: v for k, v in fields(totals, " ".join("nav_miss_" + s for s in misses)).items() if v})
@@ -574,6 +587,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 counts["micro_usd"] = row.get("micro_usd")
                 _partial_cost(counts)
             else:
+                counts.update(_jev(row))
                 counts["micro_usd"] = row.get("micro_usd") if row.get("unpriced") == 0 else None
                 if not any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "unpriced", "micro_usd")):
                     counts["micro_usd"] = 0

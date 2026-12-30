@@ -57,7 +57,7 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
     choice, action, outcome, reason = "unknown", "unknown", "failed", "invalid"
     confidence = None
     diagnostics = None
-    client = None
+    client = decision = None
     try:
         if (not _masked(current) or previous is not None and not _masked(previous)
                 or last_action is not None and (type(last_action) is not str or last_action not in _ACTIONS)
@@ -88,6 +88,7 @@ def observe_menu(previous, current, *, elapsed_ms, last_action, screen_log):
     except Exception:
         pass
     screen_log.decision(model=MODEL, action=action, outcome=outcome, reason=reason,
-                        confidence=confidence, elapsed_ms=round(1000 * (monotonic() - began)),
+                        confidence=confidence, cost=getattr(decision, "cost", None),
+                        elapsed_ms=round(1000 * (monotonic() - began)),
                         called=getattr(client, "request_attempted", False) is True, **(diagnostics or {}))
     return choice
