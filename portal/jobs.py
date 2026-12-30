@@ -650,6 +650,7 @@ def _trace_plays(job):
 
 
 def persist_pool(job, runner, kind, detail, device, profile):
+    from django.db.models import CharField, F, Func, Q
     from . import dispatch, pool
     final = kind == "end"
     before = job.detail
@@ -684,11 +685,28 @@ def persist_pool(job, runner, kind, detail, device, profile):
     with transaction.atomic():
         if final:
             dispatch.lock()
-        t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
-        current = Job.objects.select_for_update().filter(pk=job.pk, active=True, execution=job.execution).first()
+        tenants = Tenant.objects.select_for_update()
+        t = (tenants if final else tenants.only("pk")).get(pk=job.tenant_id)
+        rows = Job.objects.select_for_update().filter(pk=job.pk, active=True, execution=job.execution)
+        projected = not final and connections[rows.db].vendor == "postgresql"
+        if projected:
+            rows = rows.only("pk").annotate(
+                detail_type=Func(F("detail"), function="jsonb_typeof", output_field=CharField()),
+                previous_done=F("detail__done"), had_done=Q(detail__has_key="done"))
+        elif not final:
+            rows = rows.only("detail")
+        current = rows.first()
         if not current:
             return
-        if data["done"] < current.detail.get("done", 0) or data["done"] > data["count"]:
+        if projected:
+            if current.detail_type != "object":
+                raise RuntimeError("Invalid checkpoint")
+            previous = current.previous_done if current.had_done else 0
+        else:
+            if not final and not isinstance(current.detail, dict):
+                raise RuntimeError("Invalid checkpoint")
+            previous = current.detail.get("done", 0)
+        if (not final and type(previous) is not int) or data["done"] < previous or data["done"] > data["count"]:
             raise RuntimeError("Invalid checkpoint")
         current.detail = data
         if final:

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from review import NUMBER, REPO, WEB, WORKER, ORIGIN, review
+from review import NUMBER, REPO, WEB, WORKER, ORIGIN, latest_worker, review
 from state import check_state, STATE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,6 +50,23 @@ def example():
 
 
 class AutoApply(unittest.TestCase):
+    def test_latest_worker_reports_only_ordered_utc_times(self):
+        plan = example()
+        row = dict(name="hidden", create_time="2024-02-29T01:02:03.000000002Z",
+                   completion_time="2024-02-29T01:02:03.1Z")
+        before = plan["resource_changes"][1]["change"]["before"] = dict(latest_created_execution=[row])
+        original = deepcopy(plan)
+        self.assertIn("建立 2024-02-29T01:02:03.000000002Z 已有結束時間 2024-02-29T01:02:03.100000000Z",
+                      latest_worker(plan))
+        self.assertNotIn("hidden", latest_worker(plan))
+        self.assertEqual(plan, original)
+        for rows in (None, [], [row, row], [dict(row, create_time="2023-02-29T01:02:03Z")],
+                     [dict(row, completion_time="2024-02-29T01:02:03.000000001Z")],
+                     [dict(row, completion_time="2024-02-29T01:02:04Z\nhidden")]):
+            before["latest_created_execution"] = rows
+            self.assertIn("終止狀態未知", latest_worker(plan))
+            self.assertNotIn("hidden", latest_worker(plan))
+
     def test_worker_update_may_remove_but_not_add_model_configuration(self):
         plan = example()
         web, worker = (r["change"] for r in plan["resource_changes"])
@@ -200,6 +217,10 @@ echo "$TEST_MAIN"
             def run(mode):
                 (d / "calls").write_text("")
                 r = subprocess.run(["bash", "ci.sh", mode], cwd=d, env=env, capture_output=True)
+                if mode == "plan" and not r.returncode:
+                    line = latest_worker(example())
+                    self.assertIn(line, r.stdout.decode())
+                    self.assertIn(line, (d / "summary").read_text())
                 return r.returncode, (d / "calls").read_text().splitlines()
             self.assertEqual(run("plan"), (0, ["init local", "validate local", "plan local", "show local"]))
             def outputs():

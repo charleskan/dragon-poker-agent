@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 
 PROJECT = "drapo-prod-12345"
 NUMBER = "481892049079"
@@ -96,12 +97,38 @@ def review(plan, sha, number, release):
     return fingerprint, lines
 
 
+def latest_worker(plan):
+    def utc(value):
+        if not isinstance(value, str):
+            return
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(?:Z|\+00:00)", value, re.ASCII)
+        if match:
+            try:
+                stamp = datetime.fromisoformat(match[1])
+            except ValueError:
+                return
+            return f"{stamp.isoformat()}.{(match[2] or '').ljust(9, '0')}Z"
+
+    line = "- Worker 僅最近一次執行（不判斷結果）"
+    before = next(r["change"].get("before") for r in plan["resource_changes"] if r["address"] == WORKER)
+    rows = before.get("latest_created_execution") if isinstance(before, dict) else None
+    if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+        created = utc(rows[0].get("create_time"))
+        completed = utc(rows[0].get("completion_time"))
+        if created:
+            line += f" 建立 {created}"
+            if completed and completed >= created:
+                return f"{line} 已有結束時間 {completed}"
+    return line + " 終止狀態未知"
+
+
 def main():
     mode, = sys.argv[1:]
     if mode not in ("plan", "verify", "apply"):
         sys.exit("未知計劃步驟。")
     release = json.loads(os.environ["TF_VAR_release"])
-    fingerprint, lines = review(json.load(sys.stdin), os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"], release)
+    plan = json.load(sys.stdin)
+    fingerprint, lines = review(plan, os.environ["GITHUB_SHA"], os.environ["PROJECT_NUMBER"], release)
     if mode == "plan":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print(f"fingerprint={fingerprint}", file=out)
@@ -114,6 +141,10 @@ def main():
         print("### drapo-prod-12345 · 東京", file=out)
         print("版本 " + os.environ["GITHUB_SHA"], file=out)
         print("\n".join(lines) or "沒有變更。", file=out)
+        if mode == "plan":
+            line = latest_worker(plan)
+            print(line)
+            print(line, file=out)
 
 
 if __name__ == "__main__":

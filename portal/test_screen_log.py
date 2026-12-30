@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Sum
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -535,6 +535,43 @@ class ScreenLogTests(TestCase):
         self.assertEqual(admin["routes"]["vision"], 3)
         merged = dict(calls=2, micro_usd=16, input_tokens=300, images_sent=3, public_hits=3, new_tiers=3)
         self.assertEqual(admin["usage"], {"1": dict(calls=1), "2": merged})
+
+    def test_pool_progress_projects_only_checkpoint_fields_and_defaults_missing_done_to_zero(self):
+        from .jobs import persist_pool
+
+        projections = []
+
+        def capture(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if sql.startswith("SELECT"):
+                projections.append({col[0] for col in context["cursor"].description})
+            return result
+
+        self.job.detail = dict(started="now", count=2)
+        self.job.save()
+        with connection.execute_wrapper(capture):
+            persist_pool(self.job, None, "progress", {}, {}, None)
+        tenant, job = projections
+        self.assertEqual(tenant, {"id"})
+        if connection.vendor == "postgresql":
+            self.assertEqual(job.intersection(f.column for f in Job._meta.concrete_fields), {"id"})
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.detail["done"], 0)
+
+    def test_pool_progress_rejects_invalid_or_stale_checkpoint_without_overwrite(self):
+        from .jobs import persist_pool
+
+        self.job.detail = dict(started="now", count=3)
+        row = Job.objects.filter(pk=self.job.pk)
+        for checkpoint in ({"done": None}, {"done": "1"}, {"done": True}, [], {"done": 2}):
+            with self.subTest(checkpoint=checkpoint):
+                row.update(detail=checkpoint)
+                with self.assertRaisesRegex(RuntimeError, "Invalid checkpoint"):
+                    persist_pool(self.job, None, "progress", {"done": 1}, {}, None)
+                self.assertEqual(row.get().detail, checkpoint)
+        row.update(detail={"done": 0}, execution="replacement")
+        persist_pool(self.job, None, "progress", {"done": 1}, {}, None)
+        self.assertEqual(row.get().detail, {"done": 0})
 
     def test_partial_scan_saves_current_frame_without_rechecking_phone(self):
         from .vmos_visit import VmosVisit
