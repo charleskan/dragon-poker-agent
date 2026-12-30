@@ -750,7 +750,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                     "clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")):
                 result["neutral_pair"] = data["neutral_pair"]
                 if (inspect_frames is True and data["neutral_pair"] == "blocked"
-                        and data.get("neutral_block") in ("conflict", "hard", "masked", "other")):
+                        and data.get("neutral_block") in ("conflict", "hard", "masked", "other", "missing", "numbers",
+                                                          "joined", "symbol", "mixed", "resource_numbers",
+                                                          "resource_symbol", "resource_mixed")):
                     result["neutral_block"] = data["neutral_block"]
             if (verified and data.get("neutral_caption") in ("clear", "defeat")
                     and "neutral_local_shadow" not in data and "neutral_clear_shadow" not in data

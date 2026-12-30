@@ -23,7 +23,8 @@ JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
 JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
-NEUTRAL_PAIR_BLOCKS = ("conflict", "hard", "masked", "other")
+NEUTRAL_PAIR_BLOCKS = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
+                       "resource_numbers", "resource_symbol", "resource_mixed")
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")

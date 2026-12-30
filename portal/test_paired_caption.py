@@ -49,6 +49,49 @@ class PairedCaptionTests(TestCase):
                     self.assertEqual(self.full.call_count, 2)
                     self.assertIs(self.full.call_args.args[0], self.b)
 
+    def test_boxed_ocr_only_refines_blocked_diagnostics_without_exposing_content(self):
+        def row(text, **box):
+            return dict(text=text, x=0, y=1040, w=80, h=16) | box
+
+        hud = row("CPU", y=240)
+        number = row("ABC123456")
+        long_number = row("12345678", x=460, y=1104)
+        symbol = row("CPU＠", x=190)
+        joined = [row("123"), row("456", x=90)]
+        cases = [
+            ("missing", [hud], Unrecognized("unavailable")),
+            ("missing", [hud, number], Unrecognized("unavailable")),
+            ("numbers", [hud, number], [hud]),
+            ("symbol", [hud, symbol], [hud]),
+            ("joined", [hud, *joined], [hud, *joined]),
+            ("mixed", [hud, number], [hud, symbol]),
+            ("mixed", [hud, symbol, *joined], [hud, symbol, *joined]),
+            ("resource_numbers", [hud, number], [hud, long_number]),
+            ("resource_symbol", [hud, symbol], [hud, symbol]),
+            ("resource_mixed", [hud, number, symbol], [hud, symbol, long_number]),
+            ("mixed", [hud, number, symbol], [hud, symbol, dict(long_number, y=1105)]),
+            ("other", [hud, number], [hud, dict(text="12345678")]),
+            ("other", [hud, number], [hud, long_number, row("チャット")]),
+            ("masked", [hud, row("チャット"), row("123456")], [hud, row("@")]),
+            ("hard", [hud, number], [hud, number, row("購入")]),
+            ("conflict", [hud, number], [hud, number, row("GAME OVER")]),
+        ]
+        for change in (dict(x=-1), dict(x=461), dict(y=1039), dict(y=1105), dict(w=0), dict(h=True)):
+            cases.append(("numbers", [hud, number], [hud, long_number | change]))
+        for block, left, right in cases:
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(block=block, first=first):
+                    self.full.reset_mock()
+                    self.full.side_effect = [first, second]
+                    risk, rejection = {}, {}
+                    image_safety(self.a, caption=True, pair_risk=risk)
+                    self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "masked",
+                                                       "other", "missing", "numbers", "symbol", "joined", "resource"})
+                    self.assertTrue(all(type(v) is bool for v in risk.values()))
+                    self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
+                    self.assertEqual(rejection, {"block": block})
+                    self.assertEqual(self.full.call_count, 2)
+
     def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):
         for labels in (("name", "@", "example.org"), ("パス", "チャット", "ワード"), ("ユーザーID",),
                        ("入力",), ("電話",), ("090-1234-5678",), ("購入",), ("別の端末",), ("再試行",)):

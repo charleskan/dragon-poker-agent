@@ -92,6 +92,50 @@ def _block_source(full, labels, numbers_ok):
     return "other"
 
 
+def _block_rows(full, labels, rows):
+    text = full.replace("@", "")
+    if _protected([dict(text=text)], text):
+        return {}
+    spans = []
+    offset = 0
+    for label, row in zip(labels, rows):
+        spans.append((offset, offset + len(label), row))
+        offset += len(label)
+    if offset != len(full):
+        return {}
+    flags = {}
+    resource = True
+    for match in re.finditer(r"@|\d{6,}", full):
+        hits = [(a, b, row) for a, b, row in spans if a < match.end() and match.start() < b and a < b]
+        if len(hits) == 1 and hits[0][:2] == match.span() and re.fullmatch(r"[0-9]{6,7}", match[0]):
+            continue
+        flags["joined" if len(hits) > 1 else "symbol" if match[0] == "@" else "numbers"] = True
+        for _, _, row in hits:
+            if not {"x", "y", "w", "h"} <= row.keys():
+                return {}
+            x, y, w, h = row["x"], row["y"], row["w"], row["h"]
+            if not (all(type(n) is int for n in (x, y, w, h))
+                    and 0 <= x < x + w <= 540 and 1040 <= y < y + h <= 1120):
+                resource = False
+    return dict(flags, resource=resource)
+
+
+def _other_block(pair, key):
+    kinds = [{k for k in ("numbers", "joined", "symbol") if risk.get(k) is True} for risk in pair]
+    for risk, tags in zip(pair, kinds):
+        if not tags and risk.get("missing") is not True and _veto(risk, key) is not None:
+            return "other"
+    if any(risk.get("missing") is True for risk in pair):
+        return "missing"
+    found = kinds[0] | kinds[1]
+    if not found:
+        return "other"
+    kind = found.pop() if len(found) == 1 else "mixed"
+    if kinds[0] == kinds[1] and "joined" not in kinds[0] and all(risk.get("resource") is True for risk in pair):
+        return "resource_" + kind
+    return kind
+
+
 def _pair_risk(full, labels, protected):
     opposed = re.search(r"撤退|未クリア|not(?:dungeon|quest)?clear", full, re.I)
     clear = not (opposed or _DEFEAT.search(full))
@@ -130,6 +174,7 @@ def paired_veto(image, image2, word, first, rejection):
             image_safety(image2, caption=True, pair_risk=second)
         except Exception:
             second.clear()
+            second["missing"] = True
     if result == "blocked" and rejection is not None:
         pair = first, second
         if any(risk.get(key) is False for risk in pair):
@@ -139,7 +184,7 @@ def paired_veto(image, image2, word, first, rejection):
         elif all(risk.get(key) is True and (risk.get("masked") is True or _veto(risk, key) is None) for risk in pair):
             rejection["block"] = "masked"
         else:
-            rejection["block"] = "other"
+            rejection["block"] = _other_block(pair, key)
     return result
 
 
@@ -147,6 +192,8 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
     def blocked(reason):
         if caption and pair_risk is not None and reason == "fields":
             pair_risk["hard"] = True
+        if caption and pair_risk is not None and reason == "unreadable":
+            pair_risk["missing"] = True
         if rejection is not None:
             rejection["reason"] = reason
             if caption and reason in ("fields", "unreadable"):
@@ -182,6 +229,8 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
         if pair_risk is not None:
             with suppress(Exception):
                 pair_risk.update(_pair_risk(full, labels, protected))
+                if pair_risk.get("blocked") and not pair_risk.get("hard"):
+                    pair_risk.update(_block_rows(full, labels, recognized))
         if rejection is not None:
             reason = _local_reason(full, protected)
             rejection.update(local_safe=reason is None, local_reason=reason)

@@ -426,6 +426,13 @@ class TestReplay(TestCase):
                 self.assertEqual(result["neutral_pair"], label)
                 self.assertEqual(result.get("neutral_block"), "hard" if label == "blocked" else None)
                 self.assertEqual((result["victories"], result["outcome_unknown"]), (0, True))
+            for reason in ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
+                           "resource_numbers", "resource_symbol", "resource_mixed"):
+                request.return_value = row | dict(neutral_pair="blocked", neutral_block=reason)
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["neutral_block"], reason)
+            self.assertNotIn("neutral_block", harness.dorapo_job(key))
+            request.return_value = row | dict(neutral_block="resource_mixed")
+            self.assertNotIn("neutral_block", harness.dorapo_job(key, inspect_frames=True))
             request.return_value = row | dict(neutral_pair="blocked", neutral_block="PRIVATE")
             self.assertNotIn("neutral_block", harness.dorapo_job(key, inspect_frames=True))
             for change in (dict(action="sync"), dict(active=True), dict(count=True), dict(count=2), dict(done=0),

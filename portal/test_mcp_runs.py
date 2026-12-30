@@ -918,13 +918,16 @@ class TestRunTransport(TransactionTestCase):
             self.assertNotIn("neutral_pair_", str(data))
             self.assertNotIn("neutral_block", data)
         blocked = dict(neutral_pair_blocked=1)
-        for reason in ("conflict", "hard", "masked", "other"):
+        for reason in ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
+                       "resource_numbers", "resource_symbol", "resource_mixed"):
             job.detail = dict(detail, usage={"1": blocked | {"neutral_block_" + reason: 1}})
             job.save()
             data = self.call("get_job_log", **args)
             self.assertEqual((data["neutral_pair"], data["neutral_block"]), ("blocked", reason))
+            self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
             self.assertNotIn("neutral_block_", str(data))
-        for metrics in (dict(row, neutral_block_hard=1), dict(blocked, neutral_block_hard=True),
+        for metrics in (dict(row, neutral_block_hard=1), dict(row, neutral_block_resource_mixed=1),
+                        dict(blocked, neutral_block_missing=1, neutral_block_hard=1), dict(blocked, neutral_block_hard=True),
                         dict(blocked, neutral_block_hard=1.0), dict(blocked, neutral_block_PRIVATE=1),
                         dict(blocked, neutral_block_hard=1, neutral_block_PRIVATE=0),
                         dict(blocked, neutral_block_hard=1, neutral_block_masked=1)):
