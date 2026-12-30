@@ -131,6 +131,9 @@ def job(data):
     summary = fields(data, "error status job_id action active result phase count done victories outcome_unknown sent verified worker_version seconds micro_usd usd_per_win scanPartial scanStage scanTimeout activityCount tierCount runnableTierCount")
     if data.get("action") == "run":
         summary.update(fields(data, "id"))
+        if (data.get("active") is False and type(data.get("count")) is int
+                and data["count"] == 1 and data.get("seek_shortage") is True):
+            summary["seek_shortage"] = True
     elif data.get("action") == "sync" and data.get("home_only") is True:
         summary["home_only"] = True
     if data.get("evidence_incomplete") is True:
@@ -453,10 +456,12 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
-def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False):
+def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_shortage=False):
     options = {} if rounds is None else {"rounds": rounds}
     if video_probe:
         options["video_probe"] = True
+    if seek_shortage:
+        options["seek_shortage"] = True
     intent = dict(stage_id=stage_id, nonce=str(nonce), **options)
     path = token_path.parent / f"start-{nonce}.json"
     try:
@@ -475,23 +480,37 @@ def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False):
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. Waits through navigation until battle or a stop. With rounds=1 and auto_recover=false, video_probe=true measures the post-run stream without game input. Repeat identical options and nonce on timeout.")
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false, video_probe=true measures the post-run stream without game input. Repeat identical options and nonce on timeout.")
 async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False,
-                       video_probe: StrictBool = False) -> dict:
+                       video_probe: StrictBool = False, seek_shortage: StrictBool = False) -> dict:
+    if type(seek_shortage) is not bool or (seek_shortage and (
+            type(rounds) is not int or rounds != 1 or auto_recover is not True or video_probe is not False)):
+        return {"error": "invalid_seek_shortage"}
     if type(video_probe) is not bool or (video_probe and (
             type(rounds) is not int or rounds != 1 or auto_recover is not False)):
         return {"error": "invalid_video_probe"}
     if auto_recover and rounds != 1:
         return {"error": "recovery_requires_one_round"}
     options = {"video_probe": True} if video_probe else {}
+    if seek_shortage:
+        options["seek_shortage"] = True
     run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover, **options)
     result = dict(run, nonce=str(nonce))
     if not auto_recover or "job_id" not in run:
         return bounded(result)
-    for _ in range(60):
+    for poll in range(60):
         if run.get("active") is False:
+            if seek_shortage and not poll and run.get("result") == "incomplete":
+                current = await asyncio.to_thread(request, "get_job_log", job_id=run["job_id"])
+                if current.get("job_id") != run["job_id"] or current.get("active") is not False:
+                    return bounded(dict(result, error="shortage_mode_unconfirmed"))
+                run = job(current)
+                result = dict(run, nonce=str(nonce))
             if run.get("result") == "incomplete" and not run.get("victories") and not run.get("outcome_unknown"):
-                receipt = await asyncio.to_thread(dorapo_recover_stp, UUID(run["job_id"]), uuid5(nonce, "stp"), True)
+                if seek_shortage and (run.get("seek_shortage") is not True or run.get("id") != stage_id):
+                    return bounded(dict(result, error="shortage_mode_unconfirmed"))
+                receipt = await asyncio.to_thread(_recover_stp, UUID(run["job_id"]), uuid5(nonce, "stp"), True,
+                                                  require_seek=seek_shortage)
                 result["recovery"] = receipt
                 if receipt.get("job_id"):
                     result = dict(job(await asyncio.to_thread(request, "get_job_log", job_id=receipt["job_id"])),
@@ -507,15 +526,20 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
     return bounded(result)
 
 
-@server.tool(description="Inspect or recover STP after a failed single run on the original phone. The legacy use_stone=true enables one free or single-ticket refill and resume. Retry with the same nonce. No stone spending, purchases or revivals.")
-def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False) -> dict:
+def _recover_stp(job_id, nonce, use_stone, *, require_seek=False):
     try:
         with exclusive():
-            return bounded(stp_tools().recover(_request, token_path.parent, str(job_id), str(nonce), use_stone))
+            options = {"require_seek": True} if require_seek else {}
+            return bounded(stp_tools().recover(_request, token_path.parent, str(job_id), str(nonce), use_stone, **options))
     except BlockingIOError:
         return {"error": "operator_busy"}
     except OSError:
         return {"error": "unavailable"}
+
+
+@server.tool(description="Inspect or recover STP after a failed single run on the original phone. The legacy use_stone=true enables one free or single-ticket refill and resume. Retry with the same nonce. No stone spending, purchases or revivals.")
+def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False) -> dict:
+    return _recover_stp(job_id, nonce, use_stone)
 
 
 @server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")

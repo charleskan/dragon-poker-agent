@@ -767,10 +767,103 @@ class PoolTest(TestCase):
         self.assertNotIn("sameSlot", task.options)
         job, rental = self.claim()
         rental.prepare()
-        self.complete(job, rental, videoProbe=True, videoStats=dict(
+        self.complete(job, rental, videoProbe=True, seekShortage=True, videoStats=dict(
             code=9, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0))
         self.assertNotIn("videoProbe", job.detail)
+        self.assertNotIn("seekShortage", job.detail)
         self.assertNotIn("videoStats", job.detail)
+
+    def test_seek_shortage_pins_one_test_round_and_preserves_mode_after_close(self):
+        grant, nonce = self.video_grant(), uuid4()
+        orders = list(self.cloud.submissions)
+
+        def start(seek=True, **options):
+            return jobs.start_test_run(self.u, self.t.pk, "grass", 1, nonce, grant, seek_shortage=seek, **options)
+
+        task = start()
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        self.assertEqual(start().pk, task.pk)
+        self.assertIs(task.options["seekShortage"], True)
+        self.assertIs(task.detail["seekShortage"], True)
+        self.assertNotIn("videoProbe", task.options)
+        for probe in (False, True):
+            with self.assertRaises(Problem):
+                start(False, video_probe=probe)
+        job, rental = self.claim()
+        self.assertEqual(job.pk, task.pk)
+        self.assertEqual(job.options["slot"], job.options["sameSlot"])
+        self.assertIs(job.options["rentVmos"], False)
+        self.assertIs(job.options["vmosTransfer"], False)
+        with patch("portal.dispatch.Thread"):
+            runner, _ = dispatch._launch(job)
+        runner.updates = Mock()
+        runner.updates.get.return_value = ("end", {}, {}, {})
+        with (patch("portal.jobs.Thread") as thread, patch("portal.jobs.persist"),
+              patch("portal.jobs.close_old_connections"), patch("django.db.connections.close_all")):
+            jobs.execute(job, runner, job.detail)
+        thread.return_value.start.assert_called_once()
+        self.assertIs(runner.seek_shortage, True)
+        self.assertIsNot(getattr(runner, "video_probe", False), True)
+        with (self.settings(TESTING=False), patch("portal.jobs.keep_awake"),
+              patch("portal.jobs.reader_available", return_value=True), patch("portal.cloud_vision.Memory"),
+              patch.object(VMOS, "run", return_value=1) as run):
+            runner.live("grass", 1, "off", uuid4().hex)
+        self.assertIs(run.call_args.args[0].visual_route.screen_log, runner.screen_log)
+        self.assertIs(runner.screen_log.seek_shortage, True)
+        rental.runner.same_slot = runner.same_slot
+        rental.prepare()
+        data = dict(job.detail, seekShortage=False, videoProbe=True, result="incomplete", phase="off")
+        for kind in ("progress", "end"):
+            jobs.persist(job, rental.runner, kind, data, {"state": "leased"}, rental.t.profile)
+            saved = Job.objects.get(pk=job.pk)
+            self.assertIs(saved.detail["seekShortage"], True)
+            self.assertNotIn("videoProbe", saved.detail)
+            self.assertRegex(saved.detail["worker_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(saved.options, {})
+        self.assertEqual(start().pk, task.pk)
+        with self.assertRaises(Problem):
+            start(False)
+        self.assertEqual(self.cloud.submissions, orders)
+
+    def test_seek_shortage_rejects_other_entrances_and_changed_grant_before_start(self):
+        grant = self.video_grant()
+
+        def start(count=1, seek=True, **options):
+            return jobs.start_test_run(self.u, self.t.pk, "grass", count, uuid4(), grant, seek_shortage=seek, **options)
+
+        for args in (dict(seek=1), dict(seek=None), dict(count=2), dict(previous=uuid4()), dict(video_probe=True)):
+            with self.subTest(args=args), self.assertRaises(Problem):
+                start(**args)
+        with patch.object(self.u, "is_superuser", False), self.assertRaises(Problem):
+            start()
+        self.client.force_login(self.u)
+        for key in ("seekShortage", "seek_shortage"):
+            data = launch_data(self.t, "run", confirmed=True, **{key: True})
+            self.assertEqual(send(self.client, url(self.t, "launch"), data).status_code, 400)
+        slot = PoolSlot.objects.get(tenant=self.t)
+        with transaction.atomic():
+            PoolSlot.objects.filter(pk=slot.pk).update(receipt=dict(slot.receipt, verified=False))
+            with self.assertRaises(Problem):
+                start()
+            transaction.set_rollback(True)
+        task = start()
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        job, _ = self.claim()
+        for obj, changes in (
+                (grant, dict(job_ids=[])), (grant, dict(auth_hash="changed")),
+                (grant, dict(expires=timezone.now())), (job, dict(detail=dict(job.detail, seekShortage=False))),
+                (job, dict(detail=dict(job.detail, videoProbe=True))),
+                (job, dict(options=dict(job.options, sameSlot=str(uuid4()))))):
+            with (self.subTest(changes=tuple(changes)), transaction.atomic(),
+                  patch("portal.jobs.Thread") as thread, patch("portal.dispatch.fail_pool") as failed,
+                  patch("portal.jobs.close_old_connections"), patch("django.db.connections.close_all")):
+                type(obj).objects.filter(pk=obj.pk).update(**changes)
+                jobs.execute(job, SimpleNamespace(stop=Mock()), job.detail)
+                thread.return_value.start.assert_not_called()
+                failed.assert_called_once_with(job.pk, job.execution)
+                transaction.set_rollback(True)
 
     def test_scan_recheck_only_uses_confirmed_original_device(self):
         from .models import MCPTestGrant

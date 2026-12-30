@@ -2,9 +2,67 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 from scripts import dorapo_harness as harness
+
+
+class TestSeekShortage(IsolatedAsyncioTestCase):
+    async def test_seeking_requires_explicit_recovery_and_preserves_old_nonce_bindings(self):
+        plain, seek = uuid4(), uuid4()
+        options = dict(rounds=1, auto_recover=True, seek_shortage=True)
+        with (TemporaryDirectory() as folder, patch.object(harness, "token_path", Path(folder) / "test.token"),
+              patch.object(harness, "_request", return_value={"action": "run"}) as send):
+            for change in (dict(rounds=None), dict(rounds=2), dict(rounds=True), dict(auto_recover=False),
+                           dict(auto_recover=1), dict(video_probe=True), dict(seek_shortage=1), dict(seek_shortage="true")):
+                self.assertIn("error", await harness.dorapo_start("grass", seek, **(options | change)))
+            send.assert_not_called()
+            await harness.dorapo_start("grass", plain, rounds=1, auto_recover=True)
+            send.assert_called_once_with("start_test_run", stage_id="grass", nonce=str(plain), rounds=1)
+            for _ in range(2):
+                await harness.dorapo_start("grass", seek, **options)
+                send.assert_called_with("start_test_run", stage_id="grass", nonce=str(seek), rounds=1, seek_shortage=True)
+            for nonce, enabled in ((plain, True), (seek, False)):
+                result = await harness.dorapo_start("grass", nonce, **dict(options, seek_shortage=enabled))
+                self.assertEqual(result["error"], "nonce_options_changed")
+            self.assertEqual(send.call_count, 3)
+
+    async def test_seek_rechecks_the_closed_job_before_using_the_existing_single_refill(self):
+        source, nonce = uuid4(), uuid4()
+        closed = dict(job_id=str(source), action="run", id="grass", count=1, active=False, result="incomplete")
+        confirmed = dict(closed, seek_shortage=True)
+        options = dict(rounds=1, auto_recover=True, seek_shortage=True)
+        with (patch.object(harness, "launch", return_value=closed) as launch, patch.object(harness, "request") as log,
+              patch.object(harness, "exclusive"), patch.object(harness, "stp_tools") as tools,
+              patch.object(harness.asyncio, "sleep")):
+            recover = tools.return_value.recover
+            recover.return_value = {"status": "stopped"}
+            args = (harness._request, harness.token_path.parent, str(source), str(uuid5(nonce, "stp")), True)
+            for response in (closed, dict(confirmed, job_id=str(uuid4())), dict(confirmed, id="other"),
+                             dict(confirmed, active=True), dict(confirmed, seek_shortage=1), dict(confirmed, count=True),
+                             dict(confirmed, action="sync"), {"error": "unavailable"}):
+                log.return_value = response
+                result = await harness.dorapo_start("grass", nonce, **options)
+                self.assertEqual(result["error"], "shortage_mode_unconfirmed")
+            recover.assert_not_called()
+            log.return_value = confirmed
+            for active in (False, True):
+                log.reset_mock()
+                recover.reset_mock()
+                launch.return_value = dict(closed, active=active)
+                result = await harness.dorapo_start("grass", nonce, **options)
+                log.assert_called_once_with("get_job_log", job_id=str(source))
+                recover.assert_called_once_with(*args, require_seek=True)
+                self.assertIs(result["seek_shortage"], True)
+            log.reset_mock()
+            recover.reset_mock()
+            launch.return_value = closed
+            await harness.dorapo_start("grass", nonce, rounds=1, auto_recover=True)
+            log.assert_not_called()
+            recover.assert_called_once_with(*args)
+            recover.reset_mock()
+            harness.dorapo_recover_stp(source, nonce)
+            recover.assert_called_once_with(harness._request, harness.token_path.parent, str(source), str(nonce), False)
 
 
 class TestVideoProbe(IsolatedAsyncioTestCase):

@@ -1,18 +1,88 @@
+import re
+
 import cv2 as cv
 
-from drapo.registration import Unrecognized
+from drapo.linux_ocr import single_line
+from drapo.registration import Unrecognized, clean, recognize
 from drapo.vision_agent import RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
-from .menus import normalize
+from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
 from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next, central_next, next_page_point,
                          result_tap_matches, return_menu_match, taught_next, terminal_tap, verified_return)
 from .sync import Snapshot
+from .transfer_screen import rectangles
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
+
+
+_CREATE = (222, 615, 324, 659)
+_SELECT = (310, 661, 410, 705)
+_DEPART = (41, 1093, 282, 1135)
+_STOP = re.compile(
+    r"不足|足り|足ら|回復|補充|復活|再挑戦|再戦|リトライ|消費|有償|[竜龍]石|使用|交換|購入|同意|許可|承認|確認|"
+    r"よろし|ますか|ですか|決定|実行|はい|いいえ|入力|ログイン|エラー|refill|revive|retry|buy|pay|agree|confirm|"
+    r"insufficient|ok|yes|no|[¥￥$]", re.I)
+
+
+def _inside(box, x, y):
+    left, top, right, bottom = box
+    return left <= x < right and top <= y < bottom
+
+
+def _heading(text):
+    return re.sub(r"[【】「」〔〕()\[\]]", "", clean(text))
+
+
+def _shortage_tap(screen, action, difficulty, pending):
+    x, y = action["x"] // 2, action["y"] // 2
+    if _inside(_CREATE, x, y):
+        box, label, heading = _CREATE, "部屋作成", (150, 190, difficulty)
+    elif _inside(_SELECT, x, y):
+        box, label, heading = _SELECT, "選択", (164, 202, "募集条件")
+    elif _inside(_DEPART, x, y):
+        box, label, heading = _DEPART, "出発する", (108, 142, difficulty)
+    else:
+        return False
+    previous = None
+    if pending and pending.action == "tap":
+        if len(pending.points) != 2:
+            return False
+        previous = round(pending.points[0] * .54), round(pending.points[1] * 1.2)
+        if _inside(box, *previous) or _inside(_DEPART, *previous):
+            return False
+    if box == _SELECT and not (previous and _inside(_CREATE, *previous)):
+        return False
+    if rectangles(screen):
+        return False
+    view = screen.copy()
+    view[:106] = view[1176:] = 0
+    if box == _DEPART:
+        view[202:285] = 0
+    rows = recognize(view)
+    full = "".join(clean(row["text"]) for row in rows)
+    if not full or protected_game(rows) or SESSION_CONFLICT.search(full) or UNSAFE.search(full) or _STOP.search(full):
+        return False
+    left, top, right, bottom = box
+    button = view[top:bottom, left:right]
+    color = ((0, 0, 170), (155, 155, 255)) if box == _DEPART else ((0, 170, 0), (155, 255, 155))
+    if cv.countNonZero(cv.inRange(button, *color)) < 40:
+        return False
+    if box == _SELECT and ("2人以上で冒険" not in full
+                           or cv.countNonZero(cv.inRange(view[258:279, 115:137], *color)) < 40):
+        return False
+    if box == _DEPART and "メンバー募集中" not in full:
+        return False
+    controls = [row for row in rows if _inside(box, row["x"] + row["w"]/2, row["y"] + row["h"]/2)]
+    if len(controls) != 1 or clean(controls[0]["text"]) != label or not .5 <= controls[0]["confidence"] <= 1:
+        return False
+    start, end, expected = heading
+    title = cv.cvtColor(view[start:end, 88:445], cv.COLOR_BGR2GRAY)
+    result = single_line(cv.resize(title, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+    return bool(result and .5 <= result[1] <= 1 and _heading(result[0]) == _heading(expected))
 
 
 class V08Identity(Identity):
@@ -74,6 +144,19 @@ class V08Route(CloudRoute):
     shared_key = "event_run:shared-v1"
     results_key = RESULTS_GOAL
 
+    @property
+    def seek_shortage(self):
+        return getattr(self.screen_log, "seek_shortage", None) is True
+
+    def shortage_input_allowed(self, image, action):
+        if (not self.seek_shortage or type(action) is not dict or set(action) != {"op", "x", "y"}
+                or action["op"] != "tap" or any(type(action[k]) is not int for k in ("x", "y"))):
+            return False
+        try:
+            return _shortage_tap(normalize(image), action, self.quest.difficulty, self.menu_session.pending)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, cv.error):
+            return False
+
     @staticmethod
     def loadout_key(groups):
         return f"loadout:{groups.get('deckGroup')}:{groups.get('spGroup')}:goal-v2"
@@ -120,15 +203,24 @@ class V08Route(CloudRoute):
             deck, sp = groups.get("deckGroup"), groups.get("spGroup")
             cost = ("Check STP in the game." if quest.stp is None else f"Budget at most {quest.stp} STP.")
             hint = DUNGEON_HINT if quest.event and self.menu_session.opening else ""
-            goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
-                    f"{hint}{cost} Main deck group {deck or 'unchanged'}, "
-                    f"SP equipment group {sp or 'unchanged'}. Set requested groups on departure. "
-                    "Mark gestures shared when they apply to all players regardless of deck and SP. "
-                    "Wait during loading. Stop if locked, closed, over budget or short of STP. "
-                    "Never refill STP, spend stones or substitute another stage. "
-                    "If old results are already open, advance only free results to the menu first. "
-                    "Old results never count as entering this battle. Stop on revival or conflicting login. "
-                    "Finish only when the battle is visible. Combat is automatic.")
+            if self.seek_shortage:
+                goal = (f"Check the STP shortage prompt only for {quest.jp!r}, difficulty {quest.difficulty!r}. "
+                        f"{cost} Low STP is expected. Continue ordinary entry even when the balance is low. "
+                        "Only tap the upper 部屋作成 on the exact named preview, 選択 with 2人以上で冒険 already "
+                        "selected in 募集条件, or 出発する in the matching party lobby. Wait through loading. "
+                        "Call stop immediately without input on a shortage or refill message, any confirmation, "
+                        "revival, payment, account conflict, changed target or uncertainty. "
+                        "Never refill, spend other resources, agree, invite anyone or switch stage or difficulty.")
+            else:
+                goal = (f"Enter one battle in {quest.jp!r}, difficulty {quest.difficulty!r}. "
+                        f"{hint}{cost} Main deck group {deck or 'unchanged'}, "
+                        f"SP equipment group {sp or 'unchanged'}. Set requested groups on departure. "
+                        "Mark gestures shared when they apply to all players regardless of deck and SP. "
+                        "Wait during loading. Stop if locked, closed, over budget or short of STP. "
+                        "Never refill STP, spend stones or substitute another stage. "
+                        "If old results are already open, advance only free results to the menu first. "
+                        "Old results never count as entering this battle. Stop on revival or conflicting login. "
+                        "Finish only when the battle is visible. Combat is automatic.")
             phase = "event_run"
             key = self.loadout_key(groups)
         returning = phase == "loss_return" or phase == "results" and self.battle_seen and session.win_confirmed

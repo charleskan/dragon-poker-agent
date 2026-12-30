@@ -430,6 +430,25 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if stop.is_set() or finished() or time.monotonic() >= deadline or seq != menu_step.seq:
             raise NavigationIncomplete("任務已停止或手機操作序號已變更。")
 
+    def verify_shortage_input():
+        def menu_body(image):
+            return cv.resize(image, (108, 240), interpolation=cv.INTER_AREA)[20:]
+
+        verify_menu_input()
+        try:
+            video, captured = latest.last
+            current = _game_frame(video, initial, seq, screen_log)
+            screen_log.remember(current.image, "menu")
+            matches = identity.owns(current.image) and same_menu(menu_body(frame.image), menu_body(current.image))
+            now = time.monotonic()
+            if (matches and not latest.error and frame.captured <= captured <= now
+                    and now - captured <= window.max_age and now - session.frames[-1].at <= MENU_MAX_AGE):
+                verify_menu_input()
+                return
+        except Exception:
+            pass
+        raise NavigationIncomplete("出發畫面已變更或無法核對，沒有操作。")
+
     def neutral_ack_matches(session, first_seq):
         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
         return session.pending and session.pending.action == "tap" and seq == expected.get(session.pending.source)
@@ -1094,8 +1113,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             continue
                     verify_menu_input()
                     action = menu_step.action(decision)
-                    seq = await guarded_input(phone, action, frame,
-                                              before_input=verify_menu_input)
+                    before_input = verify_menu_input
+                    if (runs.limit == 1 and session.phase == "event_run"
+                            and getattr(screen_log, "seek_shortage", False) is True):
+                        try:
+                            allowed = identity.owns(frame.image) and await asyncio.to_thread(
+                                learning.shortage_input_allowed, frame.image, action)
+                        except Exception:
+                            allowed = False
+                        if allowed is not True:
+                            raise NavigationIncomplete("未核對體力或出發操作，沒有操作。")
+                        verify_menu_input()
+                        before_input = verify_shortage_input
+                    seq = await guarded_input(phone, action, frame, before_input=before_input)
                     if session.result_tap == "neutral" and session.central_next:
                         central_proof = (seq, restarts, session.central_next[0], session.review_source, session.vector)
                     if session.neutral_return and session.phase == "loss_return":

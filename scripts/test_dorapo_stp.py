@@ -123,6 +123,31 @@ class TestNamedTiers(TestCase):
         self.assertEqual(self.read.call_count, 2)
         return hits
 
+    def test_seek_requires_the_same_named_ordinary_shortage(self):
+        yes = dict(text="YES", x=380, y=669)
+        rows = [dict(text="スタミナ不足", y=510), dict(text="スタミナがありません", y=580),
+                dict(text="スタミナを回復させますか", y=615), dict(text="NO", x=100, y=669), yes]
+        header = [dict(text=self.stage["level"])]
+        state = dict(sent=[], seek_shortage=True)
+        self.read.side_effect = [rows, rows, header, header]
+        self.assertEqual(stp.choose(self.frame, self.frame, self.stage, self.stages, state), ("shortage", yes))
+        plain = dict(self.stage, level="星空の試練 鬼級")
+        self.read.side_effect = [rows, rows, header, header]
+        self.assertEqual(stp.choose(self.frame, self.frame, plain, [plain], state), ("shortage", yes))
+        self.read.side_effect = [rows]
+        with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+            stp.choose(self.frame, self.frame, plain, self.stages + [plain], state)
+        for reads in ([[]], [[dict(text=self.stage["level"], y=161)]], [[self.a, self.b, self.price]],
+                      [rows[:1] + [dict(text="1日全回復無料残り1回", y=550)] + rows[3:]],
+                      [rows, []], [rows, rows, []], [rows, rows, header, [dict(text=self.stages[0]["level"])]],
+                      [rows, rows, header, header * 2], [rows[:-1], rows, header, header]):
+            self.read.side_effect = reads
+            with self.assertRaises(stp.Halt):
+                stp.choose(self.frame, self.frame, self.stage, self.stages, state)
+        self.read.side_effect = [rows]
+        with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+            stp.choose(self.frame, self.frame, dict(self.stage, level="星空の試練 金★1"), self.stages, state)
+
     def test_same_price_rows_use_the_full_name_and_wider_original_box(self):
         rows = [self.b, self.price, self.a]
         for i, stage in enumerate(self.stages):
@@ -271,6 +296,78 @@ class TestClosedRefill(TestCase):
         last.update(phase="loss_return", decisions=[dict(model="local", action="finish", outcome="proposed",
                                                          called=False, reason="memory_hit")])
         return last
+
+    def test_required_seek_cannot_fall_back_to_ordinary_recovery(self):
+        self.path.write_text(json.dumps(dict(nonce="retry", sent=[])))
+        for change in ({}, dict(seek_shortage=1), dict(seek_shortage=False)):
+            self.original.update(change)
+            result = stp.recover(self.request, self.root, self.source, "retry", True, require_seek=True)
+            self.assertEqual(result["status"], "job_changed")
+        self.phone.assert_not_called()
+
+    def test_seek_does_not_restart_or_repeat_a_refill_while_verifying_departure(self):
+        self.original.update(seek_shortage=True, victories=0, sent=0, done=0, usage_total=dict(battle_ms=0))
+        self.status["recent"] = [self.original]
+        self.scope["stages"][0].update(event=True, title="試練", level="試練【鬼級】")
+        self.path.write_text(json.dumps(dict(nonce="retry", sent=[])))
+        self.balance.side_effect = None
+        self.balance.return_value = self.state["before"]
+        phone = self.phone.return_value
+        phone.capture.return_value = phone.base = self.frame
+        phone.touch.return_value = "task"
+        with (patch.object(stp, "Reader") as reader, patch.object(stp, "SkillReader") as skills,
+              patch.object(stp, "choose", side_effect=[("intro", {}), ("shortage", {}), ("free", {})])):
+            reader.return_value.read.return_value = None
+            skills.return_value.battle_indicators.return_value = {}
+
+            def recover():
+                return stp.recover(self.request, self.root, self.source, "retry", True)
+
+            self.assertEqual(recover()["status"], "invalid_device_proof")
+            self.phone.assert_not_called()
+            self.scope["device_proof"] = dict(salt="a" * 32, digest=stp.device_digest("a" * 32, "original"))
+            self.assertEqual(recover()["status"], "unexpected_transition")
+            phone.touch.assert_not_called()
+            reader.return_value.read.return_value = True
+            result = recover()
+            self.assertEqual(result["status"], "verify_departure")
+            self.assertEqual(result["sent"], ["shortage"])
+            reader.return_value.read.return_value = None
+            for _ in range(2):
+                result = recover()
+                self.assertEqual(result["status"], "verify_departure")
+                self.assertEqual(result["sent"], ["shortage", "free"])
+                self.assertEqual(phone.touch.call_count, 2)
+
+    def test_seek_handoff_requires_fresh_matching_proof_then_reuses_pinned_nonce(self):
+        self.original["victories"] = 0
+        self.status["recent"] = [self.original]
+        state = dict(self.state, seek_shortage=True)
+        state.pop("job_id")
+        result = dict(source_job=self.source)
+        phone = self.phone.return_value
+        args = (phone, self.request, dict(id="level"), result, state, self.path)
+        with patch.object(stp, "Reader") as reader, patch.object(stp, "SkillReader"):
+            reader.return_value.read.return_value = True
+            with self.assertRaisesRegex(stp.Halt, "invalid_device_proof"):
+                stp.handoff(*args)
+            self.scope["device_proof"] = dict(salt="b" * 32, digest=stp.device_digest("b" * 32, "other"))
+            with self.assertRaisesRegex(stp.Halt, "device_changed"):
+                stp.handoff(*args)
+            self.assertNotIn("attaching", state)
+            self.scope["device_proof"]["digest"] = stp.device_digest("b" * 32, "original")
+            request = Mock(side_effect=[self.status, self.scope, {}])
+            with self.assertRaisesRegex(stp.Halt, "resume_unconfirmed"):
+                stp.handoff(phone, request, *args[2:])
+        start = call("start_test_run", stage_id="level", nonce="retry", rounds=1, seek_shortage=True)
+        self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), call("get_test_scope"), start])
+        self.status["recent"] = [dict(self.run, active=True), self.original]
+        for reply, expected in ((dict(self.run, job_id=str(uuid4())), "resume_unconfirmed"),
+                                (self.run, "battle_attached")):
+            request = Mock(side_effect=[self.status, reply])
+            receipt = stp.recover(request, self.root, self.source, "retry", True, require_seek=True)
+            self.assertEqual(receipt["status"], expected)
+            self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
 
     def test_unknown_return_is_not_a_loss_or_a_refill_trigger(self):
         self.loss_menu()

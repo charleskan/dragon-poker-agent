@@ -87,6 +87,118 @@ class OfflineStream:
         return {"seq": frame.seq + 1}
 
 
+class ShortageInput(OfflineStream, SimpleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log.seek_shortage = True
+        self.error = None
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
+        self.memory.recommend.return_value = self.memory.wait_for.return_value = None
+        self.route.shortage_input_allowed = Mock(return_value=True)
+
+    async def get(self, *args):
+        number, image, at = await super().get(*args)
+        self.last = image, at
+        return number, image, at
+
+    async def test_model_checks_device_point_and_uses_current_video_after_ocr(self):
+        def allow(image, action):
+            self.now += 1.5
+            self.last = image.copy(), self.now
+            return True
+
+        self.route.shortage_input_allowed.side_effect = allow
+        with (patch("drapo.vision_agent.recover", side_effect=[tool("tap", 500, 600), tool("stop")]),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream()
+        self.phone.act.assert_called_once()
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=1440))
+        self.route.shortage_input_allowed.assert_called_once_with(self.frame.image, self.phone.act.call_args.args[0])
+
+    async def test_replay_checks_corrected_point_and_never_taps_shortage(self):
+        session = self.route.menu_session
+
+        def request(frame, in_round, deadline):
+            session.phase = "event_run"
+            session.replay = ("entry", "known")
+            session.frames.observe(frame.image, frame.number, frame.captured)
+            return lambda: tool("tap", 500, 600)
+
+        self.route.shortage_input_allowed.return_value = False
+        with (patch.object(self.route, "request", side_effect=request),
+              patch.object(session, "live_tap", return_value=tool("tap", 700, 600)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream()
+        self.route.shortage_input_allowed.assert_called_once_with(self.frame.image, dict(op="tap", x=756, y=1440))
+        self.phone.act.assert_not_called()
+        self.log.failure.assert_called_once_with("menu", "menu_unverified")
+
+    async def test_shortage_appearing_under_device_lock_preserves_live_menu(self):
+        popup = np.full_like(self.frame.image, 180)
+        def change(action, *, frame, before_input):
+            self.last = popup, self.now
+            before_input()
+            self.fail("unexpected input")
+
+        with (patch("drapo.vision_agent.recover", return_value=tool("tap", 500, 600)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream(act=change)
+        self.phone.act.assert_called_once()
+        self.log.remember.assert_called_with(popup, "menu")
+        self.log.failure.assert_called_once_with("menu", "menu_unverified")
+        self.assertFalse(self.events[-1]["sent"])
+
+    async def test_departure_button_change_below_usual_menu_crop_is_rejected(self):
+        changed = self.frame.image.copy()
+        changed[1096:1136, 235:305] = 255
+
+        def change(action, *, frame, before_input):
+            self.assertEqual(action, dict(op="tap", x=540, y=2232))
+            self.last = changed, self.now
+            before_input()
+            self.fail("unexpected input")
+
+        with (patch("drapo.vision_agent.recover", return_value=tool("tap", 500, 930)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream(act=change)
+        self.phone.act.assert_called_once()
+        self.log.remember.assert_called_with(changed, "menu")
+        self.assertFalse(self.events[-1]["sent"])
+
+    async def test_stale_video_cannot_commit(self):
+        def stale(action, *, frame, before_input):
+            self.now += .36
+            before_input()
+            self.fail("unexpected input")
+
+        with (patch("drapo.vision_agent.recover", return_value=tool("tap", 500, 600)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream(act=stale)
+        self.phone.act.assert_called_once()
+        self.assertFalse(self.events[-1]["sent"])
+
+    async def test_role_change_at_commit_cannot_send(self):
+        def change(action, *, frame, before_input):
+            self.identity.owns.return_value = False
+            before_input()
+            self.fail("unexpected input")
+
+        with (patch("drapo.vision_agent.recover", return_value=tool("tap", 500, 600)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream(act=change)
+        self.phone.act.assert_called_once()
+        self.assertFalse(self.events[-1]["sent"])
+
+    async def test_model_swipe_with_unreadable_screen_stops_without_input(self):
+        self.route.shortage_input_allowed.side_effect = ValueError
+        with (patch("drapo.vision_agent.recover", return_value=tool("swipe", 300, 600, 300, 300)),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream()
+        self.assertEqual(self.route.shortage_input_allowed.call_args.args[1]["op"], "swipe")
+        self.phone.act.assert_not_called()
+
+
 class PlayMenus(OfflineStream, SimpleTestCase):
     async def test_duplicate_video_frame_cannot_confirm_a_play(self):
         stop = Event()

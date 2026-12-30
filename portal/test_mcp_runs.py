@@ -1568,14 +1568,52 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn("device_proof", self.call("get_test_scope"))
         self.wake.assert_not_called()
 
-    def test_video_probe_requires_a_new_explicit_single_round_and_binds_the_nonce(self):
+    def verified_test_phone(self):
         slot, retry = self.paused_navigation()
         self.t.pool["paused"] = False
         self.t.device = slot.device = "vmos-" + "d" * 64
         self.t.handover["vmos"]["assigned"] = slot.receipt["assigned"] = slot.device
         self.t.save()
         slot.save()
-        args = dict(stage_id="grass", nonce=str(uuid4()), rounds=1)
+        return dict(stage_id="grass", nonce=str(uuid4()), rounds=1), retry
+
+    def test_seek_shortage_binds_the_nonce_and_only_marks_closed_granted_runs(self):
+        args, retry = self.verified_test_phone()
+        for value in (1, "true", 0, None):
+            self.assertTrue(self.rpc(name="start_test_run", **args, seek_shortage=value).json()["result"]["isError"])
+        self.assertTrue(self.rpc(name="retry_test_run", **retry, seek_shortage=True).json()["result"]["isError"])
+        self.call("start_test_run", stage_id="grass", nonce=args["nonce"], seek_shortage=True, error=True)
+        self.call("start_test_run", **dict(args, rounds=2), seek_shortage=True, error=True)
+        self.call("start_test_run", **args, seek_shortage=True, video_probe=True, error=True)
+        old = dict(args, nonce=str(self.t.jobs.get().request_key))
+        self.assertEqual(self.call("start_test_run", **old), self.call("start_test_run", **old, seek_shortage=False))
+        self.call("start_test_run", **old, seek_shortage=True, error=True)
+        self.wake.assert_not_called()
+        summary = self.call("start_test_run", **args, seek_shortage=True)
+        self.assertEqual(self.call("start_test_run", **args, seek_shortage=True), summary)
+        self.call("start_test_run", **args, error=True)
+        self.call("start_test_run", **args, video_probe=True, error=True)
+        self.wake.assert_called_once()
+        key = summary["job_id"]
+        self.assertNotIn("seek_shortage", self.call("get_job_log", job_id=key))
+        job = Job.objects.get(pk=key)
+        self.assertIs(job.options["seekShortage"], True)
+        self.assertIs(job.detail["seekShortage"], True)
+        job.active, job.options, job.result = False, {}, "incomplete"
+        job.save()
+        self.assertEqual(self.call("start_test_run", **args, seek_shortage=True)["job_id"], key)
+        self.call("start_test_run", **args, seek_shortage=False, error=True)
+        self.assertIs(self.call("get_job_log", job_id=key)["seek_shortage"], True)
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.assertNotIn("seek_shortage", self.rpc("/mcp", read, "get_job_log", job_id=key).text)
+        detail = job.detail
+        for change in (dict(seekShortage=1), dict(videoProbe=True), dict(count=2), dict(retryOf=str(uuid4()))):
+            job.detail = dict(detail, **change)
+            job.save()
+            self.assertNotIn("seek_shortage", self.call("get_job_log", job_id=key))
+
+    def test_video_probe_requires_a_new_explicit_single_round_and_binds_the_nonce(self):
+        args, retry = self.verified_test_phone()
         for invalid in (1, "true", 0, None):
             response = self.rpc(name="start_test_run", **args, video_probe=invalid)
             self.assertTrue(response.json()["result"]["isError"])
@@ -1593,6 +1631,7 @@ class TestRunTransport(TransactionTestCase):
         self.wake.assert_not_called()
         summary = self.call("start_test_run", **args, video_probe=True)
         self.assertEqual(self.call("start_test_run", **args, video_probe=True), summary)
+        self.call("start_test_run", **args, seek_shortage=True, error=True)
         self.call("start_test_run", **args, error=True)
         self.call("start_test_run", **args, video_probe=False, error=True)
         self.wake.assert_called_once()

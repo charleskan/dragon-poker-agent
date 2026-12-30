@@ -239,6 +239,20 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
         return (find("スタミナ不足", 490, 550, source) and find("スタミナがありません", 560, 601, source)
                 and find("スタミナを回復させますか", 598, 637, source))
 
+    def named_header(image):
+        header = cv.resize(image[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
+        hits = sum(norm(r["text"]) == norm(stage["level"]) for r in read(header))
+        return hits == 1 if state.get("seek_shortage") else hits > 0
+
+    if state.get("seek_shortage"):
+        title, level = norm(stage["title"]), norm(stage["level"])
+        require(stage.get("event") and "★" not in stage["level"] and title and level.startswith(title)
+                and level != title and sum(norm(s.get("level") or "") == level for s in stages) == 1,
+                "need_full_stage_name")
+        if not sent:
+            require(ordinary(rows) and matches(frame[125:1070], base[125:1070], .96)
+                    and ordinary(read(base)) and named_header(base), "unrecognized_shortage")
+
     if retreat:
         require(ranked and prefix.startswith(stage["title"]) and ordinary(read(base)), "stage_changed")
 
@@ -247,9 +261,7 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
             header = [norm(r["text"]) for r in read(frame[150:225, 88:445])]
             require(norm(stage["title"]) in header, "stage_changed")
         else:
-            header = cv.resize(frame[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
-            require(any(norm(r["text"]) == norm(stage["level"]) for r in read(header)),
-                    "stage_changed")
+            require(named_header(frame), "stage_changed")
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
                 "unrecognized_shortage")
@@ -522,7 +534,8 @@ def check(call, job_id, stage_id):
 
 
 def attach(call, result, state, path):
-    resumed = call("start_test_run", stage_id=state["stage"], nonce=state["nonce"], rounds=1)
+    options = {"seek_shortage": True} if state.get("seek_shortage") else {}
+    resumed = call("start_test_run", stage_id=state["stage"], nonce=state["nonce"], rounds=1, **options)
     require(resumed.get("job_id") and resumed.get("id") == state["stage"]
             and resumed["job_id"] != result["source_job"]
             and result.get("candidate", resumed["job_id"]) == resumed["job_id"], "resume_unconfirmed")
@@ -545,7 +558,12 @@ def handoff(phone, call, stage, result, state, path):
         frame = phone.capture()
         hud = skills.battle_indicators(frame)
         if reader.read(frame) or (hud.get("sp_label", 0) >= .90 and hud.get("cpu_seats", 0) >= 2):
+            require(not state.get("seek_shortage") or state["sent"][-1] != "shortage", "verify_departure")
             check(call, result["source_job"], stage["id"])
+            if state.get("seek_shortage"):
+                scope = call("get_test_scope")
+                require(scope.get("original_device_available") is True and _matches_proof(scope, state["device"]),
+                        "device_changed")
             state["attaching"] = True
             save(path, state)
             return attach(call, result, state, path)
@@ -714,6 +732,8 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
                "tier": ("intro", "shortage"),
                "intro": ("shortage",), "shortage": ("free", "ticket")}
     require(step in allowed.get(previous, ()), "unexpected_transition")
+    if state.get("seek_shortage") and previous is None:
+        require(step == "shortage", "unexpected_transition")
     require(use_stone, "inspect_only")
     if step == "shortage":
         state["before"] = result["before"] = current
@@ -736,12 +756,13 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     save(path, state)
 
 
-def recover(call, directory, job_id, nonce, use_stone):
+def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
     path = directory / f"stp-{job_id}.json"
     result = dict(source_job=job_id, nonce=nonce)
     try:
         state = json.loads(path.read_text()) if path.exists() else dict(nonce=nonce, sent=[])
         require(state["nonce"] == nonce, "use_original_nonce")
+        require(not require_seek or not state["sent"] or state.get("seek_shortage") is True, "job_changed")
         result.update({k: state[k] for k in ("before", "after", "sent", "job_id", "tickets_before") if k in state})
         if "job_id" in result:
             return outcome(call, result, state, path)
@@ -755,6 +776,13 @@ def recover(call, directory, job_id, nonce, use_stone):
                 require(use_stone and recent[0]["active"], "resume_unconfirmed")
                 return attach(call, result, state, path)
         job = call("get_job_log", job_id=job_id)
+        seek = job.get("seek_shortage") is True
+        require(not require_seek or seek, "job_changed")
+        if seek:
+            require(job.get("job_id") == job_id, "job_changed")
+            if not state["sent"]:
+                state["seek_shortage"] = True
+        require(state.get("seek_shortage", False) is seek, "job_changed")
         require(job.get("action") == "run" and job.get("count") == 1 and job.get("incidents"), "not_single_run")
         require(not job.get("outcome_unknown") and job.get("sent") == 0 and job.get("done") == 0
                 and job.get("usage_total", {}).get("battle_ms") == 0
@@ -764,6 +792,8 @@ def recover(call, directory, job_id, nonce, use_stone):
         scope = call("get_test_scope")
         require(scope.get("all_stages") and scope.get("sync_role") and scope.get("original_device_available"),
                 "original_device_unavailable")
+        if seek:
+            require("device_proof" in scope, "invalid_device_proof")
         stages = [s for s in scope["stages"] if s["id"] == job["id"] and not s.get("expired") and not s.get("unlock")]
         require(len(stages) == 1 and stages[0]["stp"] > 0, "stage_unavailable")
         stage = stages[0]
