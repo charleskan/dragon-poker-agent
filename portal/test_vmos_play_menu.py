@@ -378,8 +378,9 @@ class PlayMenus(OfflineStream, SimpleTestCase):
               patch("portal.settlement.neutral_tap_matches", return_value=True),
               patch("portal.vmos_route.next_page_point", return_value=point),
               patch("portal.settlement.next_page_point", return_value=live or point),
-              patch("drapo.vision_agent.recover", side_effect=actions)):
+              patch("drapo.vision_agent.recover", side_effect=actions) as model):
             self.menu_check = check
+            self.neutral_model = model
             return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance, reopen=reopen)
 
     def central_teacher(self):
@@ -530,11 +531,15 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.log.counts, self.log.trace_selection = {}, False
         request, get = self.route.request, self.get
         captured = None
+        injected = False
 
         def slow_request(*args):
-            nonlocal captured
+            nonlocal captured, injected
             proposal = request(*args)
-            if proposal and self.route.menu_session.neutral_return and self.phone.act.call_count == 3:
+            session = self.route.menu_session
+            if (not injected and proposal and session.neutral_return and session.review_source == "local"
+                    and session.learned and session.learned.choice == "tap" and self.phone.act.call_count == 3):
+                injected = True
                 captured = self.now
                 self.now += 1.23
             return proposal
@@ -587,6 +592,9 @@ class PlayMenus(OfflineStream, SimpleTestCase):
                     await self.delayed_followup(failure)
                 self.assertEqual(self.phone.act.call_count, 3)
                 self.assertNotIn("nav_next_rechecked", self.log.counts)
+                if failure == "reconnect":
+                    self.assertEqual([e["reconnect"] for e in self.events if "reconnect" in e], [1])
+                    self.assertEqual(self.neutral_model.call_count, 3)
 
     async def test_neutral_stops_on_repeated_wait_without_resending(self):
         with self.assertRaisesRegex(NavigationIncomplete, "沒有進展"):
