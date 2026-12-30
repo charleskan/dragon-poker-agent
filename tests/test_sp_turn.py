@@ -64,6 +64,28 @@ class SkillFlow(IsolatedAsyncioTestCase):
         self.assertEqual(self.turn.info['pick']['slot'],2)
         self.assertEqual([call.kwargs['frame'].seq for call in self.phone.act.call_args_list],[10,11])
 
+    async def test_live_sp_rechecks_each_tap_after_authorization(self):
+        self.phone.live_guard = Event()
+
+        def act(action, *, frame, before_input):
+            with patch("drapo.sp_turn.time") as clock:
+                clock.monotonic.return_value = self.turn.at + (.30 if frame.seq == stale else .01)
+                before_input()
+            return {"seq": frame.seq + 1}
+
+        self.phone.act.side_effect = act
+        for stale in (10, 11, None):
+            self.phone.act.reset_mock()
+            if stale is None:
+                self.assertTrue(await self.attempt())
+                self.assertEqual(self.turn.taps, 2)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "expired before input"):
+                    await self.attempt()
+                self.assertEqual(self.turn.taps, stale - 10)
+                self.assertEqual(self.turn.frame.seq, stale)
+                self.assertEqual(self.phone.act.call_count, stale - 9)
+
     async def test_no_new_hand_no_dispatch(self):
         self.new_hand=None
         self.assertFalse(await self.attempt())

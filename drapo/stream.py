@@ -8,7 +8,7 @@ import cv2 as cv
 
 from .device import Frame, PACKAGE
 from .window import FrameWindow
-from .agent_input import Proposal
+from .agent_input import Proposal, live_guarded
 
 
 def presentation(video):
@@ -435,6 +435,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     def verify_menu_input():
         if stop.is_set() or finished() or time.monotonic() >= deadline or seq != menu_step.seq:
             raise NavigationIncomplete("任務已停止或手機操作序號已變更。")
+
+    def verify_live_menu_input():
+        video, captured = latest.last
+        if time.monotonic() - frame.captured > window.max_age:
+            current = _game_frame(video, initial, seq, screen_log)
+            if not same_menu(menu_pixels(frame.image), menu_pixels(current.image)):
+                raise NavigationIncomplete("選單已變更，沒有操作。")
+        now = time.monotonic()
+        if (latest.error or not session.frames or not frame.captured <= captured <= now
+                or now - captured > window.max_age or not 0 <= now - session.frames[-1].at <= MENU_MAX_AGE):
+            raise NavigationIncomplete("選單畫面已過期，沒有操作。")
+        verify_menu_input()
 
     def verify_shortage_input():
         def menu_body(image):
@@ -1135,7 +1147,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             continue
                     verify_menu_input()
                     action = menu_step.action(decision)
-                    before_input = verify_menu_input
+                    before_input = verify_live_menu_input if live_guarded(phone) else verify_menu_input
                     if (runs.limit == 1 and session.phase == "event_run"
                             and getattr(screen_log, "seek_shortage", False) is True):
                         try:
@@ -1372,6 +1384,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if page and runs.steps and not route.open_for(page[0]):
                     fail('quest_closed')
                     break
+                sp_end = None
                 if (strategy.rules and situation and runs.started
                         and count+3<=args.limit and gate.since is not None and
                         remaining is not None and remaining>=5 and
@@ -1388,6 +1401,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         seq=frame.seq
                         count+=turn.taps
                         if turn.taps:
+                            sp_end = end
                             window.reset(time.monotonic())
                             sp_lock_until=gate.since+10.
                             last_progress=time.monotonic()
@@ -1404,7 +1418,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     args.snapshot(page[0],frame.image)
                 if first_board:
                     first_board.row.pop("first_sent", None)
-                seq=await guarded_input(phone,info['action'],frame)
+                def verify_action():
+                    now = time.monotonic()
+                    late = too_late(now) if sp_end is None else (
+                        now >= sp_end or now - last_frame > .35 or stop.is_set())
+                    if late or finished():
+                        raise RuntimeError("Live action expired before input")
+
+                seq=await guarded_input(phone,info['action'],frame,
+                                        before_input=verify_action if live_guarded(phone) else None)
                 if first_board:
                     first_board.acknowledged(board)
                     first_board = None
@@ -1462,6 +1484,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
 async def run_live(phone, args, stop):
     stop=SessionGuard(stop,args.seconds+180)
+    if hasattr(args, "live_source") and (args.launch or args.live_source is None):
+        raise RuntimeError("Invalid or consumed live video source")
     if args.launch:
         await asyncio.sleep(6)
         cold=getattr(args,'network_check',False) or getattr(args,'manage',False)
@@ -1485,6 +1509,12 @@ async def run_live(phone, args, stop):
     if initial.package!=PACKAGE:
         raise RuntimeError('Start Dragon Poker before live view')
     if stop.is_set():return 0
+    if hasattr(args, "live_source"):
+        if args.identity.owns(initial.image) is not True:
+            raise RuntimeError("Live video requires the registered character")
+        source, args.live_source = args.live_source, None
+        async with source as latest:
+            return await process(phone, latest, initial, args, stop, reopen=None)
     async with AsyncExitStack() as stack:
         async def reopen():
             await stack.aclose()

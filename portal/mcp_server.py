@@ -26,7 +26,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for, matches_home_request, matches_shortage_request, matches_video_request
+from .jobs import RECOVERY_STATUS, catalogue_for, matches_home_request
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -636,18 +636,20 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _matches_run_modes(job, video_probe=False, seek_shortage=False):
-    return matches_video_request(job, video_probe) and matches_shortage_request(job, seek_shortage)
+def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=False):
+    return (jobs.matches_video_request(job, video_probe) and jobs.matches_shortage_request(job, seek_shortage)
+            and jobs.matches_live_request(job, live_video))
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
-           home_only=False, video_probe=False, seek_shortage=False):
+           home_only=False, video_probe=False, seek_shortage=False, live_video=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
-    if type(video_probe) is not bool or type(seek_shortage) is not bool or video_probe and seek_shortage:
+    modes = video_probe, seek_shortage, live_video
+    if any(type(mode) is not bool for mode in modes) or sum(modes) > 1:
         raise HTTPException(400, "Invalid test run options")
-    if (video_probe or seek_shortage) and (
+    if any(modes) and (
             action != "run" or previous is not None or type(rounds) is not int or rounds != 1
             or grant.tenant.provider != "vmos" or not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
         raise HTTPException(403, "This option requires one new test round on the granted phone")
@@ -674,7 +676,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
                                          or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
                                         or prior.detail.get("retryOf") != origin
-                                        or not _matches_run_modes(prior, video_probe, seek_shortage))):
+                                        or not _matches_run_modes(prior, *modes))):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -690,8 +692,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous,
-                                  video_probe=video_probe, **({"seek_shortage": True} if seek_shortage else {}))
-        if not _matches_run_modes(job, video_probe, seek_shortage):
+                                  video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
+        if not _matches_run_modes(job, *modes):
             raise HTTPException(409, "Test run options mismatch")
     elif home_only:
         job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True)
@@ -1007,10 +1009,10 @@ def tools(*, test=False):
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None,
-                  video_probe: bool = False, seek_shortage: bool = False):
+                  video_probe: bool = False, seek_shortage: bool = False, live_video: bool = False):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
             return _mutate(request, _start, stage_id, nonce, "run", None, rounds,
-                           video_probe=video_probe, seek_shortage=seek_shortage)
+                           video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
 
         @service.post("/runs/{job_id}/retry/{nonce}", operation_id="retry_test_run")
         def retry_run(request: Request, job_id: UUID, nonce: UUID, stage_id: str):
@@ -1134,12 +1136,17 @@ def tools(*, test=False):
             if (test and job.action == "run" and not job.active and _matches_run_modes(job, seek_shortage=True)
                     and job.tenant.provider == "vmos"):
                 result["seek_shortage"] = True
-            if (closed_run and not metadata_only and result.get("count") == 1
-                    and _matches_run_modes(job, video_probe=True) and job.tenant.provider == "vmos"):
-                from .vmos_runtime import valid_video_stats
-                stats = job.detail.get("videoStats")
-                if valid_video_stats(stats):
-                    result["video_stats"] = stats
+            if closed_run and not metadata_only and result.get("count") == 1 and job.tenant.provider == "vmos":
+                if _matches_run_modes(job, video_probe=True):
+                    from .vmos_runtime import valid_video_stats
+                    stats = job.detail.get("videoStats")
+                    if valid_video_stats(stats):
+                        result["video_stats"] = stats
+                elif _matches_run_modes(job, live_video=True):
+                    from .vmos_runtime import valid_live_video_stats
+                    stats = job.detail.get("liveVideoStats")
+                    if valid_live_video_stats(stats):
+                        result["live_video_stats"] = stats
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
                 if result.get("count") == 1:
                     result.update(_counts(usage.get("1"), ("neutral_request_ms", "neutral_frame_ms")))
@@ -1245,7 +1252,7 @@ class _DrapoMCP(FastApiMCP):
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers",
-                                    "inspect_template", "video_probe", "seek_shortage", "evidence",
+                                    "inspect_template", "video_probe", "seek_shortage", "live_video", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
             expected.add("device_proof")
@@ -1263,7 +1270,7 @@ class _DrapoMCP(FastApiMCP):
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
             elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template",
-                         "video_probe", "seek_shortage"):
+                         "video_probe", "seek_shortage", "live_video"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

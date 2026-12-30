@@ -758,6 +758,45 @@ class PoolTest(TestCase):
             start(False)
         self.assertEqual(self.cloud.submissions, orders)
 
+    def test_live_video_rechecks_the_pinned_grant_and_worker_deadline(self):
+        grant, nonce = self.video_grant(), uuid4()
+        self.enterContext(patch("portal.jobs.close_old_connections"))
+        for opts in (dict(previous=uuid4()), dict(video_probe=True), dict(seek_shortage=True)):
+            with self.subTest(opts=opts), self.assertRaises(Problem):
+                jobs.start_test_run(self.u, self.t.pk, "grass", 1, nonce, grant, live_video=True, **opts)
+        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, nonce, grant, live_video=True)
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        job, rental = self.claim()
+        self.assertEqual((job.pk, job.options["slot"]), (task.pk, task.options["sameSlot"]))
+        self.assertFalse(job.options["rentVmos"] or job.options["vmosTransfer"])
+        self.assertRegex(job.options["grantBinding"], r"^[0-9a-f]{64}$")
+        with patch("portal.dispatch.Thread"), patch("portal.jobs.Runner", return_value=rental.runner):
+            runner, _ = dispatch._launch(job, worker_until=time.monotonic()+600)
+        rental.prepare()
+        runner.updates = Mock()
+        runner.updates.get.return_value = ("end", {}, {}, {})
+        with patch("portal.jobs.Thread"), patch("portal.jobs.persist"), patch("django.db.connections.close_all"):
+            jobs.execute(job, runner, job.detail)
+        self.assertIs(runner.live_video, True)
+        self.assertIs(runner.live_video_allowed(288), True)
+        self.assertIs(runner.live_video_allowed(610), False)
+        for obj, change in ((grant, dict(job_ids=[])), (grant, dict(digest="e"*64)),
+                            (job, dict(options=dict(job.options, sameSlot=str(uuid4())))),
+                            (job, dict(detail=dict(job.detail, seekShortage=True))),
+                            (job, dict(detail=dict(job.detail, retryOf=str(uuid4())))),
+                            (job, dict(detail=dict(job.detail, liveVideo=False)))):
+            with self.subTest(change=tuple(change)), transaction.atomic():
+                type(obj).objects.filter(pk=obj.pk).update(**change)
+                self.assertIs(runner.live_video_allowed(288), False)
+                transaction.set_rollback(True)
+        stats = dict(code=0, fresh=2, late=0, span_ms=190, pts_span_ms=180, gap_ms=190, lag_ms=10, first_ms=50)
+        self.complete(job, rental, liveVideoStats=stats)
+        self.assertEqual(job.detail["liveVideoStats"], stats)
+        self.assertIs(job.detail["liveVideo"], True)
+        self.assertNotIn("grantBinding", job.detail)
+        self.assertIs(runner.live_video_allowed(0), False)
+
     def test_video_probe_rejects_retries_and_unverified_or_expired_slots(self):
         grant = self.video_grant()
 
@@ -783,11 +822,13 @@ class PoolTest(TestCase):
         self.assertNotIn("sameSlot", task.options)
         job, rental = self.claim()
         rental.prepare()
-        self.complete(job, rental, videoProbe=True, seekShortage=True, videoStats=dict(
-            code=9, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0))
+        stats = dict(code=9, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0)
+        self.complete(job, rental, videoProbe=True, seekShortage=True, videoStats=stats, liveVideo=True, liveVideoStats=stats)
         self.assertNotIn("videoProbe", job.detail)
         self.assertNotIn("seekShortage", job.detail)
         self.assertNotIn("videoStats", job.detail)
+        self.assertNotIn("liveVideo", job.detail)
+        self.assertNotIn("liveVideoStats", job.detail)
 
     def test_seek_shortage_pins_one_test_round_and_preserves_mode_after_close(self):
         grant, nonce = self.video_grant(), uuid4()

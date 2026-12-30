@@ -60,17 +60,36 @@ class Menu:
         return button_action(self.targets[choice])
 
 
+class _InputVeto(Exception):
+    pass
+
+
+def live_guarded(phone):
+    return getattr(phone, "__dict__", {}).get("live_guard") is not None
+
+
 def dispatched(phone, frame, action, trace, veto):
     trace.add("dispatch", action=action, sequence=frame.seq, size=[frame.width, frame.height])
     reason = veto()
     if reason:
         trace.close(reason)
         return None
+
+    def before_input():
+        if reason := veto():
+            raise _InputVeto(reason)
+
     try:
-        reply = phone.act(action, frame=frame)
+        if live_guarded(phone):
+            reply = phone.act(action, frame=frame, before_input=before_input)
+        else:
+            reply = phone.act(action, frame=frame)
         seq = reply.get("seq") if isinstance(reply, dict) else None
         if type(seq) is not int or seq <= frame.seq:
             raise RuntimeError("Unconfirmed device input")
+    except _InputVeto as exc:
+        trace.close(exc.args[0])
+        return None
     except Exception:
         trace.close("ack_unknown")
         raise

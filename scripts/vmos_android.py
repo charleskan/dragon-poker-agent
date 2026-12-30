@@ -38,6 +38,24 @@ class V08(Android):
 
     deadline = None
     screen_log = None
+    live_guard = None
+
+    def act(self, action, *, frame=None, before_input=None):
+        guard = self.live_guard
+        if guard is None:
+            return super().act(action, frame=frame, before_input=before_input)
+        if action.get("op") not in ("tap", "swipe", "back"):
+            raise RuntimeError("Unsupported live video input")
+
+        def verify():
+            if guard.authorize() is not True:
+                raise RuntimeError("Live video input not authorized")
+            if before_input is not None:
+                before_input()
+            if guard.is_set() or guard.ended.is_set():
+                raise RuntimeError("Live video ended")
+
+        return super().act(action, frame=frame, before_input=verify)
 
     def foreground(self):
         package = super().foreground()

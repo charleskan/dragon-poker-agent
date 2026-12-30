@@ -456,12 +456,14 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
-def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_shortage=False):
+def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_shortage=False, live_video=False):
     options = {} if rounds is None else {"rounds": rounds}
     if video_probe:
         options["video_probe"] = True
     if seek_shortage:
         options["seek_shortage"] = True
+    if live_video:
+        options["live_video"] = True
     intent = dict(stage_id=stage_id, nonce=str(nonce), **options)
     path = token_path.parent / f"start-{nonce}.json"
     try:
@@ -480,9 +482,13 @@ def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_sho
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false, video_probe=true measures the post-run stream without game input. Repeat identical options and nonce on timeout.")
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false, choose either video_probe=true to measure the post-run stream without game input or live_video=true to use the stream during play. Repeat identical options and nonce on timeout.")
 async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False,
-                       video_probe: StrictBool = False, seek_shortage: StrictBool = False) -> dict:
+                       video_probe: StrictBool = False, seek_shortage: StrictBool = False, live_video: StrictBool = False) -> dict:
+    if type(live_video) is not bool or (live_video and (
+            type(rounds) is not int or rounds != 1 or auto_recover is not False
+            or video_probe is not False or seek_shortage is not False)):
+        return {"error": "invalid_live_video"}
     if type(seek_shortage) is not bool or (seek_shortage and (
             type(rounds) is not int or rounds != 1 or auto_recover is not True or video_probe is not False)):
         return {"error": "invalid_seek_shortage"}
@@ -494,6 +500,8 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
     options = {"video_probe": True} if video_probe else {}
     if seek_shortage:
         options["seek_shortage"] = True
+    if live_video:
+        options["live_video"] = True
     run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover, **options)
     result = dict(run, nonce=str(nonce))
     if not auto_recover or "job_id" not in run:
@@ -715,13 +723,18 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
-            stats = data.get("video_stats")
-            limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=210000, pts_span_ms=215000,
-                          gap_ms=5000, lag_ms=210000, first_ms=8000)
-            if (inspect_frames is True and type(stats) is dict and stats.keys() == limits.keys()
+            live = "live_video_stats" in data
+            key = "live_video_stats" if live else "video_stats"
+            stats = data.get(key)
+            span = 630000 if live else 210000
+            limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=span, pts_span_ms=span+5000,
+                          gap_ms=5000, lag_ms=span, first_ms=8000)
+            if (inspect_frames is True and not (live and ("video_stats" in data or "seek_shortage" in data))
+                    and type(stats) is dict and stats.keys() == limits.keys()
                     and all(type(v) is int and 0 <= v <= limits[k] for k, v in stats.items())
-                    and (stats["code"] != 0 or stats["fresh"] >= 2 and min(stats["span_ms"], stats["pts_span_ms"]) > 180000)):
-                result["video_stats"] = stats
+                    and (stats["code"] != 0 or stats["fresh"] >= 2
+                         and min(stats["span_ms"], stats["pts_span_ms"]) > (0 if live else 180000))):
+                result[key] = stats
             if data.get("neutral_return_reconnect") is True:
                 result["neutral_return_reconnect"] = True
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)

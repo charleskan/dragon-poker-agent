@@ -1,11 +1,18 @@
+import asyncio
 from collections import deque
 from contextlib import contextmanager
 from fractions import Fraction
+from queue import Empty, Queue
 import struct
+from threading import Event
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
+import numpy as np
+
+from drapo.stream import Latest, VideoLost, presentation
+from drapo.window import FrameWindow
 from scripts import vmos_video as video
 
 
@@ -17,7 +24,7 @@ def packet(flags, data=b"frame"):
     return struct.pack(">QI", flags, len(data)) + data
 
 
-class VideoTests(TestCase):
+class VideoFixture:
     def setUp(self):
         self.now = 0
         self.events = deque()
@@ -63,12 +70,14 @@ class VideoTests(TestCase):
         phone = SimpleNamespace(deadline=self.phone_limit / 1_000_000)
         return video.observe_video(phone, SimpleNamespace(is_set=guard or (lambda: self.now >= self.cancel)))
 
-    def full_stream(self):
+    def full_stream(self, count=210):
         self.events.append((0, META + packet(1 << 63, b"S") + packet(1 << 63, b"P")))
-        for i in range(210):
+        for i in range(count):
             key = 1 << 62 if i == 0 else 0
             self.events.append((100_000 + i * 1_000_000, packet(key | (BASE + i * 1_000_000))))
 
+
+class VideoTests(VideoFixture, TestCase):
     def test_complete_observation_uses_original_pts_and_never_counts_config(self):
         self.full_stream()
         self.assertEqual(self.observe(), dict(code=0, fresh=210, late=0, span_ms=209000, pts_span_ms=209000,
@@ -174,3 +183,115 @@ class VideoTests(TestCase):
         for exc, code in ((video.VideoClosedError, 9), (OSError, 8)):
             with self.subTest(exc=exc), patch.object(video, "video_channel", side_effect=exc):
                 self.assertEqual(self.observe()["code"], code)
+
+
+class LiveVideoTests(VideoFixture, IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.feed = Queue()
+        self.drained = Event()
+        self.stop = Event()
+        self.guard = SimpleNamespace(deadline=300., is_set=self.stop.is_set, ended=Event())
+        self.phone = SimpleNamespace(deadline=325.)
+        self.stats = dict(code=8, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0)
+
+    def recv(self, size):
+        if not self.events:
+            self.drained.set()
+            try:
+                self.events.append(self.feed.get(timeout=self.timeout / 1_000_000))
+            except Empty:
+                raise TimeoutError from None
+        return super().recv(size)
+
+    def live(self, warm=False):
+        if warm:
+            self.events.extend(((0, META + packet(BASE)), (400_000, packet(BASE + 400_000))))
+        return video.live_video(self.phone, self.guard, self.stats)
+
+    async def test_slow_consumer_gets_latest_on_one_channel_beyond_probe_limit(self):
+        self.full_stream(213)
+        async with self.live() as latest:
+            self.assertIsInstance(latest, Latest)
+            self.assertTrue(await asyncio.to_thread(self.drained.wait, 2))
+            _, frame, at = await latest.get(0, 1)
+            self.assertEqual((frame.pts, frame.time_base), (BASE + 212_000_000, Fraction(1, 1_000_000)))
+            self.assertAlmostEqual(at, 212.1)
+            self.assertEqual((self.opened, self.closed), (1, 0))
+            self.assertFalse(self.guard.ended.is_set())
+        self.assertEqual((self.opened, self.closed), (1, 1))
+        self.assertTrue(self.guard.ended.is_set())
+        self.assertEqual(self.stats, dict(code=0, fresh=213, late=0, span_ms=212000, pts_span_ms=212000,
+                                          gap_ms=1000, lag_ms=0, first_ms=100))
+
+    async def test_delayed_frame_keeps_pre_ack_capture_time(self):
+        self.events.append((0, META + packet(BASE)))
+        async with self.live() as latest:
+            self.assertTrue(await asyncio.to_thread(self.drained.wait, 2))
+            with self.assertRaises(asyncio.TimeoutError):
+                await latest.get(0, .02)
+            self.feed.put((400_000, packet(BASE + 400_000)))
+            number, _, _ = await latest.get(0, 1)
+            window = FrameWindow()
+            window.reset(.6)
+            image = np.zeros((1200, 540, 3), dtype=np.uint8)
+            for received, pts, accepted in ((700_000, 500_000, False), (800_000, 800_000, True)):
+                self.feed.put((received, packet(BASE + pts)))
+                number, frame, at = await latest.get(number, 1)
+                self.assertEqual(frame.pts, BASE + pts)
+                self.assertAlmostEqual(at, pts / 1_000_000)
+                self.assertEqual(window.push(image, at=at, received=received / 1_000_000, number=number,
+                                             sequence=1, cue="play", pts=presentation(frame)), accepted)
+
+    async def test_latest_expires_while_consumer_is_busy_and_recovers(self):
+        async with self.live(warm=True) as latest:
+            number, _, _ = await latest.get(0, 1)
+            self.now = 720_000
+            self.assertEqual((await latest.get(0, 1))[0], number)
+            self.now = 720_001
+            with self.assertRaises(asyncio.TimeoutError):
+                await latest.get(0, .02)
+            self.feed.put((800_000, packet(BASE + 800_000)))
+            self.assertEqual((await latest.get(number, 1))[1].pts, BASE + 800_000)
+
+    async def test_eof_invalidates_even_a_fresh_last_frame_and_never_reopens(self):
+        async with self.live(warm=True) as latest:
+            await latest.get(0, 1)
+            self.feed.put((self.now, b""))
+            self.assertTrue(await asyncio.to_thread(self.guard.ended.wait, 2))
+            with self.assertRaises(VideoLost):
+                await latest.get(0, 1)
+        self.assertEqual((self.stats["code"], self.opened, self.closed), (3, 1, 1))
+
+    async def test_stop_interrupts_idle_channel(self):
+        async with self.live() as latest:
+            self.stop.set()
+            with self.assertRaises(VideoLost):
+                await latest.get(0, 1)
+        self.assertTrue(self.guard.ended.is_set())
+        self.assertEqual((self.stats["code"], self.opened, self.closed), (1, 1, 1))
+
+    async def test_absolute_guard_deadline_invalidates_a_fresh_frame(self):
+        self.guard.deadline = .5
+        async with self.live(warm=True) as latest:
+            await latest.get(0, 1)
+            self.now = 500_000
+            with self.assertRaises(VideoLost):
+                await latest.get(0, 1)
+        self.assertEqual((self.stats["code"], self.opened, self.closed), (2, 1, 1))
+
+    async def test_expired_guard_prevents_start(self):
+        self.now = 300_000_000
+        with self.assertRaises(VideoLost):
+            async with self.live():
+                self.fail("Expired guard opened a video channel")
+        self.assertEqual((self.stats["code"], self.opened, self.closed), (2, 0, 0))
+
+    async def test_unknown_cleanup_overrides_normal_exit(self):
+        self.cleanup_error = True
+        with self.assertRaises(RuntimeError) as failure:
+            async with self.live(warm=True) as latest:
+                await latest.get(0, 1)
+        self.assertIs(type(failure.exception), RuntimeError)
+        self.assertTrue(self.guard.ended.is_set())
+        self.assertEqual((self.stats["code"], self.opened, self.closed), (8, 1, 1))

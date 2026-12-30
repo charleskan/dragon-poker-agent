@@ -3,6 +3,7 @@ import time
 
 from .device import Frame
 from .runtime import analyze
+from .agent_input import live_guarded
 from .stream import guarded_input, refresh_hand
 from .vision import Board
 
@@ -44,7 +45,12 @@ async def apply_sp(turn,kind,trigger,*,phone,latest,skills,reader,event,end,stop
                 and (skills.ticks(turn.frame.image,turn.board) or 0)>=minimum)
 
     async def tap(step,action):
-        seq=await guarded_input(phone,action,turn.frame)
+        def verify_tap():
+            if not ready(5 if step == 'open' else 4):
+                raise RuntimeError("Live SP action expired before input")
+
+        seq=await guarded_input(phone,action,turn.frame,
+                                before_input=verify_tap if live_guarded(phone) else None)
         turn.taps+=1
         turn.frame=replace(turn.frame,seq=seq)
         event(device=phone.name,sp=step,sent=True,action=action,hand=turn.info['hand'],

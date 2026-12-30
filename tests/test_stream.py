@@ -6,11 +6,11 @@ from threading import Event
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import AsyncMock,Mock,patch
+from unittest.mock import AsyncMock,MagicMock,Mock,patch
 import numpy as np
 
 from drapo.device import Frame, PACKAGE
-from drapo.stream import Latest,process,as_frame,VideoLost,SessionGuard,refresh_hand,within_turn,_FirstBoard
+from drapo.stream import Latest,process,as_frame,VideoLost,SessionGuard,refresh_hand,within_turn,_FirstBoard,run_live
 from drapo.vision import Board
 
 BLACK=np.zeros((1136,640,3),np.uint8)
@@ -20,6 +20,29 @@ OTHER=Board((5,6,7),(3,7,10,13),737,.97)
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
+    async def test_live_source_checks_identity_and_never_reopens_or_falls_back(self):
+        phone, source = Mock(), MagicMock()
+        phone.observe.return_value = FIRST
+        args = SimpleNamespace(seconds=630, launch=False, identity=Mock(), live_source=source)
+        with patch("drapo.stream.connect") as connect, patch("drapo.stream.process", new_callable=AsyncMock) as play:
+            args.identity.owns.return_value = False
+            with self.assertRaises(RuntimeError):
+                await run_live(phone, args, Event())
+            source.__aenter__.assert_not_awaited()
+            args.identity.owns.return_value = True
+            play.side_effect = VideoLost()
+            with self.assertRaises(VideoLost):
+                await run_live(phone, args, Event())
+            self.assertIsNone(args.live_source)
+            source.__aenter__.assert_awaited_once()
+            source.__aexit__.assert_awaited_once()
+            self.assertIs(play.await_args.args[1], source.__aenter__.return_value)
+            self.assertIsNone(play.await_args.kwargs["reopen"])
+            with self.assertRaises(RuntimeError):
+                await run_live(phone, args, Event())
+            play.assert_awaited_once()
+            connect.assert_not_called()
+
     def test_late_foreground_needs_verified_timer_margin(self):
         self.assertTrue(within_turn(3.12,3.23,4))
         for bars in (None,0,1,2,3):
@@ -236,6 +259,40 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
     async def test_confirm_latest_and_use_sequence(self):
         self.assertEqual(await self.exercise([BOARD]*3),3)
         self.phone.act.assert_called_once_with(BOARD.swipe(2,1080,2400),frame=FIRST)
+
+    async def test_live_card_rechecks_age_after_successful_authorization(self):
+        for delay in (.01, .36):
+            phone = Mock(path="/devices/mock", live_guard=Event(), sequence=FIRST.seq)
+            phone.call.return_value = {"data": {"foreground": True}}
+            source = FakeSource()
+            source.now = 10.
+
+            async def get(last, timeout):
+                source.number += 1
+                source.now += .1
+                return source.number, object(), source.now
+
+            def act(action, *, frame, before_input):
+                source.now += delay
+                before_input()
+                phone.sequence += 1
+                return {"seq": phone.sequence}
+
+            source.get = get
+            phone.act.side_effect = act
+            args = SimpleNamespace(route=Path("tests/no_route"), seconds=2, limit=1, idle=2,
+                                   team="mixed", execute=True, report=Mock())
+            reader = Mock(detail={"marker": .92})
+            reader.read.return_value = BOARD
+            with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
+                  patch("drapo.stream.as_frame", return_value=FIRST), patch("drapo.vision.Reader", return_value=reader)):
+                if delay > .35:
+                    with self.assertRaisesRegex(RuntimeError, "expired before input"):
+                        await process(phone, source, FIRST, args, Event())
+                else:
+                    await process(phone, source, FIRST, args, Event())
+            phone.act.assert_called_once()
+            self.assertEqual(phone.sequence, FIRST.seq + int(delay < .35))
 
     async def play_sequence(self, *samples):
         from drapo.semantic import Router

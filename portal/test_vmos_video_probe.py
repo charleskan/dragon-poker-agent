@@ -7,9 +7,11 @@ from uuid import uuid4
 from django.test import SimpleTestCase
 
 from drapo.device import PACKAGE
+from drapo.registration import Unrecognized
+from scripts.vmos_android import V08
 from .provision import SetupError
 from .screen_log import ScreenLog
-from .vmos_runtime import VIDEO_SECONDS, VMOS, valid_video_stats
+from .vmos_runtime import VIDEO_SECONDS, VMOS, _LiveGuard, valid_live_video_stats, valid_video_stats
 
 
 class VideoProbeTests(SimpleTestCase):
@@ -29,7 +31,7 @@ class VideoProbeTests(SimpleTestCase):
         self.vm = VMOS(SimpleNamespace(device="original", pool={"bound": True}), self.runner)
         self.rental = SimpleNamespace(update=Mock(), just_restored=False, lease=dict(verified=True, assigned="original"))
         self.phone = Mock(deadline=monotonic()+1200, screen_log=log)
-        self.phone.foreground.return_value = PACKAGE
+        self.phone.foreground = Mock(return_value=PACKAGE)
         identity = Mock()
         identity.owns.return_value = True
         self.args = SimpleNamespace(quest="stage", runs=1, quest_entry=SimpleNamespace(event=True), identity=identity,
@@ -39,10 +41,133 @@ class VideoProbeTests(SimpleTestCase):
         self.enterContext(patch("portal.game_memory.game_version"))
         self.enterContext(patch("portal.vmos_update.check_prompt"))
         self.observe = Mock(return_value=self.stats)
-        self.enterContext(patch.dict("sys.modules", {"scripts.vmos_video": SimpleNamespace(observe_video=self.observe)}))
+        self.source = Mock()
+        video = SimpleNamespace(observe_video=self.observe, live_video=self.source)
+        self.enterContext(patch.dict("sys.modules", {"scripts.vmos_video": video}))
 
     def session(self):
         return self.vm.session(self.phone, self.rental, self.args, None, self.runner.stop)
+
+    def enable_live(self):
+        self.runner.video_probe = False
+        self.runner.live_video = True
+        self.runner.live_video_allowed = Mock(return_value=True)
+        self.runner.same_slot = str(uuid4())
+        self.runner.worker_until = monotonic()+1200
+        self.log.round = "0"
+        self.data.clear()
+        self.data.update(id="stage", count=1, done=0, sent=0, verified=0, phase="check")
+
+        async def live(phone, args, stop):
+            self.assertIs(args.live_source, self.source.return_value)
+            args.live_source = None
+            original, guard, stats = self.source.call_args.args
+            self.assertIs(original, self.phone)
+            self.assertIs(phone.live_guard, guard)
+            stats.update(self.stats)
+            return 1
+
+        self.live.side_effect = live
+
+    def test_live_video_requires_the_authorized_original_single_run(self):
+        self.enable_live()
+        for obj, field, value in (
+                (self.runner, "same_slot", None), (self.runner, "leg_count", 2), (self.runner, "round_offset", 1),
+                (self.runner, "worker_until", monotonic()+60), (self.runner, "execution", "other"),
+                (self.log, "trace_selection", False), (self.rental, "just_restored", True),
+                (self.rental, "lease", dict(verified=True, assigned="other")),
+                (self.phone, "foreground", Mock(return_value="other")),
+                (self.runner, "live_video_allowed", Mock(return_value=False))):
+            with self.subTest(field=field), patch.object(obj, field, value), self.assertRaises(Unrecognized):
+                self.session()
+        for change in (dict(sent=False), dict(count=True), dict(done=1), dict(verified=1)):
+            with patch.dict(self.data, change), self.assertRaises(Unrecognized):
+                self.session()
+        self.live.assert_not_awaited()
+        self.source.assert_not_called()
+        self.phone.act.assert_not_called()
+        self.assertNotIn("liveVideoStats", self.data)
+        self.runner.live_video_allowed.reset_mock()
+        self.assertEqual(self.session(), 1)
+        self.source.assert_called_once()
+        self.live.assert_awaited_once()
+        self.observe.assert_not_called()
+        self.assertEqual(self.data["liveVideoStats"], self.stats)
+        self.assertIsNot(self.data["liveVideoStats"], self.stats)
+        self.assertEqual(self.runner.live_video_allowed.call_args_list[0].args, (655,))
+        self.assertTrue(self.phone.live_guard.ended.is_set())
+
+    def test_live_identity_or_clean_start_failure_does_not_quarantine(self):
+        self.enable_live()
+        self.live.side_effect = RuntimeError
+        with self.assertRaises(Unrecognized):
+            self.session()
+        self.assertNotIn("liveVideoStats", self.data)
+        del self.args.live_source
+
+        async def closed(phone, args, stop):
+            args.live_source = None
+            self.source.call_args.args[2]["code"] = 9
+            raise RuntimeError
+
+        self.live.side_effect = closed
+        with self.assertRaises(Unrecognized):
+            self.session()
+        self.assertEqual(self.data["liveVideoStats"]["code"], 9)
+        self.assertFalse(getattr(self.runner, "pool_conflict", False))
+
+    def test_live_completed_round_keeps_result_after_confirmed_cleanup(self):
+        self.enable_live()
+        self.stats["code"] = 9
+        self.assertEqual(self.session(), 1)
+        self.assertEqual(self.data["liveVideoStats"]["code"], 9)
+
+    def test_live_unconfirmed_cleanup_quarantines(self):
+        self.enable_live()
+        self.stats["code"] = 8
+        with self.assertRaises(SetupError):
+            self.session()
+        self.assertIs(self.runner.pool_conflict, True)
+        self.assertIs(self.runner.pool_closed, False)
+
+    def test_live_stats_allow_longer_sessions_but_never_zero_span_success(self):
+        limit = dict(self.stats, fresh=2, span_ms=630000, pts_span_ms=635000, lag_ms=630000)
+        self.assertTrue(valid_live_video_stats(limit))
+        for change in (dict(fresh=True), dict(fresh=1), dict(span_ms=0), dict(pts_span_ms=0),
+                       dict(span_ms=630001), dict(pts_span_ms=635001), dict(lag_ms=630001), dict(extra=1)):
+            self.assertFalse(valid_live_video_stats(limit | change))
+
+    def test_live_inputs_reauthorize_inside_commit_and_stop_after_revocation(self):
+        phone = V08("offline", "fixture")
+        phone.pin, phone.foreground, phone.cmd = Mock(), Mock(return_value=PACKAGE), Mock()
+        phone.sequence = 1
+        frame = SimpleNamespace(package=PACKAGE, seq=1)
+        self.runner.live_video_allowed = allowed = Mock(side_effect=[True, False])
+        phone.live_guard = _LiveGuard(self.runner, 630)
+        with self.assertRaises(RuntimeError):
+            phone.act(dict(op="open_app", package=PACKAGE))
+        before = Mock()
+        tap = dict(op="tap", x=120, y=240)
+        self.assertEqual(phone.act(tap, frame=frame, before_input=before), {"seq": 2})
+        frame.seq = 2
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                phone.act(tap, frame=frame)
+        self.assertEqual(allowed.call_count, 2)
+        before.assert_called_once_with()
+        self.runner.live_video_allowed = Mock(return_value=True)
+        phone.live_guard = _LiveGuard(self.runner, 630)
+
+        def expire():
+            self.runner.live_video_allowed.assert_called_once()
+            raise RuntimeError("expired decision")
+
+        with self.assertRaisesRegex(RuntimeError, "expired decision"):
+            phone.act(tap, frame=frame, before_input=expire)
+        with self.assertRaises(RuntimeError):
+            phone.act(tap, frame=frame, before_input=phone.live_guard.ended.set)
+        self.assertEqual(phone.sequence, 2)
+        phone.cmd.assert_called_once_with("shell", "input", "tap", 120, 240)
 
     def test_after_original_stream_only_same_phone_and_no_image_input_or_log_change(self):
         calls = []

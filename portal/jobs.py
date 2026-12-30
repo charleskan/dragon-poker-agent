@@ -37,6 +37,7 @@ from .vmos_access import can_link, lease_current
 registry = {}
 gate = Lock()
 closing = False
+SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo")
 
 RECOVERY_STATUS = {
     "checking": "已遮去其他區域，正請 Codex 判讀提示",
@@ -707,13 +708,19 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("operatorReceipt", None)
     data.pop("recheckHome", None)
-    data.pop("videoProbe", None)
-    data.pop("seekShortage", None)
+    data.pop("grantBinding", None)
+    for key in SINGLE_RUN_MODES:
+        data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
         if not matches_video_request(job, True) or not valid_video_stats(data["videoStats"]):
             data.pop("videoStats")
-    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "videoProbe", "seekShortage"):
+    if "liveVideoStats" in data:
+        from .vmos_runtime import valid_live_video_stats
+        if (getattr(runner, "live_video", None) is not True or not _live_runner(job, runner)
+                or not valid_live_video_stats(data["liveVideoStats"])):
+            data.pop("liveVideoStats")
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", *SINGLE_RUN_MODES):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -798,6 +805,8 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
+    if "liveVideo" in detail or "liveVideoStats" in detail:
+        detail = {k: v for k, v in detail.items() if k not in ("liveVideo", "liveVideoStats")}
     final = kind == "end"
     with transaction.atomic():
         rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True)
@@ -902,12 +911,35 @@ def _video_probe_allowed(job, seconds, worker_until):
     return _single_run_allowed(job, seconds, detail__videoProbe=True, detail__count=1, detail__id=job.detail["id"])
 
 
+def _live_runner(job, runner):
+    return (job.active and job.execution and matches_live_request(job, True)
+            and getattr(runner, "same_slot", None) == job.options["sameSlot"] == job.options.get("slot")
+            and getattr(runner, "job_id", None) == job.pk and getattr(runner, "execution", None) == job.execution)
+
+
+def _live_video_allowed(job, runner, seconds, *, initial=False):
+    from time import monotonic
+
+    try:
+        until = getattr(runner, "worker_until", None)
+        if (type(seconds) is not int or seconds < 0 or type(until) not in (float, int) or not monotonic() + seconds < until
+                or not _live_runner(job, runner)):
+            return False
+        if initial:
+            return _single_run_allowed(job, seconds, detail=job.detail)
+        return _single_run_allowed(job, seconds, detail__liveVideo=True, detail__count=1, detail__id=job.detail["id"])
+    except Exception:
+        return False
+    finally:
+        close_old_connections()
+
+
 def _grant_binding(grant, user, nonce, mode, stage, slot):
     from hmac import digest
     from re import fullmatch
 
     if (not grant or grant.user_id != user.pk or not grant.tenant_id or not isinstance(nonce, UUID)
-            or mode not in ("videoProbe", "seekShortage") or not user.has_usable_password()
+            or mode not in SINGLE_RUN_MODES or not user.has_usable_password()
             or not all(type(v) is str and v for v in (stage, slot, user.password))
             or not all(type(v) is str and fullmatch("[0-9a-f]{64}", v) for v in (grant.auth_hash, grant.digest))):
         return None
@@ -919,16 +951,19 @@ def _grant_binding(grant, user, nonce, mode, stage, slot):
 def _single_run_allowed(job, seconds, **checks):
     from django.utils.crypto import constant_time_compare
 
-    current = (Job.objects.select_related("actor__mcptestgrant", "tenant__poolslot")
-               .defer("detail", "tenant__profile", "tenant__activities")
-               .filter(pk=job.pk, actor_id=job.actor_id, tenant_id=job.tenant_id, active=True, action="run",
-                       execution=job.execution, result="running", stop="", command="", options=job.options, **checks).first())
+    rows = (Job.objects.select_related("actor__mcptestgrant", "tenant__poolslot")
+            .defer("detail", "tenant__profile", "tenant__activities")
+            .filter(pk=job.pk, actor_id=job.actor_id, tenant_id=job.tenant_id, active=True, action="run",
+                    execution=job.execution, result="running", stop="", command="", options=job.options, **checks))
+    if job.options.get("liveVideo") is True:
+        rows = rows.exclude(detail__has_any_keys=["videoProbe", "seekShortage", "retryOf"])
+    current = rows.first()
     if not current:
         return False
     t, user, opts = current.tenant, current.actor, current.options
     grant = getattr(user, "mcptestgrant", None)
     slot = getattr(t, "poolslot", None)
-    modes = [key for key in ("videoProbe", "seekShortage") if key in opts]
+    modes = [key for key in SINGLE_RUN_MODES if key in opts]
     if len(modes) != 1 or opts[modes[0]] is not True or type(opts.get("grantBinding")) is not str:
         return False
     binding = _grant_binding(grant, user, current.request_key, modes[0], job.detail.get("id"), opts.get("sameSlot"))
@@ -976,12 +1011,20 @@ def execute(job, runner, choice):
 
     worker = Thread(target=play, name="Drapo handset")
     try:
-        if "seekShortage" in job.detail or "seekShortage" in job.options:
-            if not (pinned_run and matches_shortage_request(job, True) and job.execution and job.active
-                    and choice["id"] == job.detail["id"] and job.detail.get("sent") == job.detail.get("verified") == 0
-                    and _single_run_allowed(job, 0, detail=job.detail)):
-                raise RuntimeError("Invalid shortage request")
-            runner.seek_shortage = True
+        if not valid_run_modes(job):
+            raise RuntimeError("Invalid run mode")
+        if "seekShortage" in job.options or "liveVideo" in job.options:
+            live = "liveVideo" in job.options
+            if not (pinned_run and job.execution and job.active and choice["id"] == job.detail["id"]
+                    and job.detail.get("sent") == job.detail.get("verified") == 0
+                    and (_live_video_allowed(job, runner, 0, initial=True) if live else
+                         _single_run_allowed(job, 0, detail=job.detail))):
+                raise RuntimeError("Invalid single run request")
+            if live:
+                runner.live_video = True
+                runner.live_video_allowed = lambda seconds: _live_video_allowed(job, runner, seconds)
+            else:
+                runner.seek_shortage = True
         worker.start()
         while True:
             kind, data, device, profile = runner.updates.get()
@@ -1073,13 +1116,13 @@ def _single_run_slot(slot, t):
     return slot.sku == SKU and fullmatch(r"vmos-[0-9a-f]{64}", slot.device or "") and _closed_assignment(slot, t)
 
 
-def _matches_single_request(job, enabled, key, other):
+def _matches_single_request(job, enabled, key):
     if type(enabled) is not bool or type(job.detail) is not dict or type(job.options) is not dict:
         return False
     if not enabled:
         return all(data.get(key, False) is False for data in (job.detail, job.options))
     if (job.action != "run" or job.detail.get(key) is not True or "retryOf" in job.detail
-            or other in job.detail or other in job.options
+            or any(k in job.detail or k in job.options for k in SINGLE_RUN_MODES if k != key)
             or type(job.detail.get("count")) is not int or job.detail["count"] != 1):
         return False
     if not job.active and not job.options:
@@ -1089,21 +1132,34 @@ def _matches_single_request(job, enabled, key, other):
 
 
 def matches_video_request(job, video_probe):
-    return _matches_single_request(job, video_probe, "videoProbe", "seekShortage")
+    return _matches_single_request(job, video_probe, "videoProbe")
 
 
 def matches_shortage_request(job, seek_shortage):
-    return _matches_single_request(job, seek_shortage, "seekShortage", "videoProbe")
+    return _matches_single_request(job, seek_shortage, "seekShortage")
 
 
-def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, video_probe=False, seek_shortage=False):
+def matches_live_request(job, live_video):
+    return _matches_single_request(job, live_video, "liveVideo")
+
+
+def valid_run_modes(job):
+    modes = [key for key in SINGLE_RUN_MODES if key in job.options or key in job.detail]
+    if not modes:
+        return "grantBinding" not in job.options
+    return (len(modes) == 1 and _matches_single_request(job, True, modes[0])
+            and type(job.options.get("grantBinding")) is str)
+
+
+def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, video_probe=False, seek_shortage=False,
+                   live_video=False):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
             or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous,
-                   video_probe=video_probe, seek_shortage=seek_shortage)
+                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
 
 
 def operator_receipt_valid(t, previous, receipt, current=None):
@@ -1157,13 +1213,14 @@ def matches_home_request(job, home_only, origin):
 
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
-            video_probe=False, seek_shortage=False):
+            video_probe=False, seek_shortage=False, live_video=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
-    pinned_run = video_probe or seek_shortage
-    if type(video_probe) is not bool or type(seek_shortage) is not bool or video_probe and seek_shortage:
+    flags = video_probe, seek_shortage, live_video
+    if any(type(flag) is not bool for flag in flags) or sum(flags) > 1:
         raise Problem("只可指定一種單局測試模式。", 403)
+    pinned_run = any(flags)
     if pinned_run and (
             not settings.CLOUD or not grant or not grant.pool_grant or not request.user.is_superuser
             or grant.user_id != request.user.pk
@@ -1264,6 +1321,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer) or
                         not matches_video_request(previous, video_probe) or
                         not matches_shortage_request(previous, seek_shortage) or
+                        not matches_live_request(previous, live_video) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("requestedAction", previous.action) != action):
@@ -1401,7 +1459,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
             if pinned_run:
                 from django.utils.crypto import constant_time_compare
 
-                mode = "videoProbe" if video_probe else "seekShortage"
+                mode = SINGLE_RUN_MODES[flags.index(True)]
                 binding = _grant_binding(grant, request.user, key, mode, choice["id"], str(recovery.pk))
                 if not binding or not constant_time_compare(grant.auth_hash, request.user.get_session_auth_hash()):
                     raise Problem("測試授權已變更，未啟動手機。", 403)

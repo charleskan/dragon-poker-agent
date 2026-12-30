@@ -320,6 +320,45 @@ class TurnTests(AgentFixture, IsolatedAsyncioTestCase):
         self.assertTrue(self.last()["verified"])
         self.assertEqual(review([self.folder])[0]["verified"], 1)
         self.phone.act.assert_called_once()
+        self.assertNotIn("before_input", self.phone.act.call_args.kwargs)
+
+    async def live_turn(self, delay, elapsed=0):
+        def act(action, *, frame, before_input):
+            self.time += delay
+            before_input()
+            self.phone.inputs.append(action)
+            return {"seq": frame.seq + 1}
+
+        self.phone.live_guard = object()
+        self.phone.act.side_effect = act
+        await self.start()
+        await self.tick()
+        await self.tick()
+        self.agent_turn.began -= elapsed
+        self.skills.ticks.return_value = 3
+        result = await self.tick()
+        self.phone.act.assert_called_once()
+        return result
+
+    async def test_live_authorization_can_expire_the_source_frame_without_ack(self):
+        self.assertIsNone(await self.live_turn(.281))
+        self.assertFalse(self.phone.inputs)
+        self.assertFalse(self.gate.locked)
+        self.assertFalse(self.last()["acknowledged"])
+        self.assertEqual(self.last()["outcome"], "expired")
+
+    async def test_live_authorization_can_exhaust_turn_time_on_a_fresh_frame(self):
+        self.assertIsNone(await self.live_turn(.1, elapsed=1.6))
+        self.assertFalse(self.phone.inputs)
+        self.assertFalse(self.last()["acknowledged"])
+        self.assertEqual(self.last()["outcome"], "expired")
+
+    async def test_live_authorization_within_both_limits_sends_once(self):
+        seq, board, slot, _ = await self.live_turn(.1)
+        self.assertEqual((seq, slot), (2, 3))
+        self.assertEqual(self.phone.inputs, [board.swipe(3, 1080, 2400)])
+        self.assertTrue(self.last()["acknowledged"])
+        self.agent_turn.result(True)
 
     async def test_late_answer_logged_without_input(self):
         await self.start()

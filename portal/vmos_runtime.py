@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+from threading import Event
 import time
 from zoneinfo import ZoneInfo
 
@@ -29,12 +30,42 @@ FAILED = "未能核對 VMOS 租期、裝置或連線，已停止。請在 VMOSCl
 VIDEO_SECONDS = 288
 
 
-def valid_video_stats(data):
-    limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=210000, pts_span_ms=215000,
-                  gap_ms=5000, lag_ms=210000, first_ms=8000)
+def _valid_stats(data, limit, minimum):
+    limits = dict(code=9, fresh=2**31-1, late=2**31-1, span_ms=limit, pts_span_ms=limit+5000,
+                  gap_ms=5000, lag_ms=limit, first_ms=8000)
     return (type(data) is dict and data.keys() == limits.keys()
             and all(type(v) is int and 0 <= v <= limits[k] for k, v in data.items())
-            and (data["code"] != 0 or data["fresh"] >= 2 and min(data["span_ms"], data["pts_span_ms"]) > 180000))
+            and (data["code"] != 0 or data["fresh"] >= 2 and min(data["span_ms"], data["pts_span_ms"]) > minimum))
+
+
+def valid_video_stats(data):
+    return _valid_stats(data, 210000, 180000)
+
+
+def valid_live_video_stats(data):
+    return _valid_stats(data, 630000, 0)
+
+
+class _LiveGuard:
+    def __init__(self, runner, seconds):
+        self.runner = runner
+        self.timer = SessionGuard(runner.stop, seconds)
+        self.deadline = self.timer.begin + seconds
+        self.ended = Event()
+        self.revoked = False
+
+    def is_set(self):
+        return self.revoked or self.timer.is_set() or self.runner.finish.is_set()
+
+    def authorize(self):
+        if self.is_set() or self.ended.is_set():
+            return False
+        try:
+            seconds = math.ceil(self.deadline - time.monotonic()) + 25
+            self.revoked = self.runner.live_video_allowed(seconds) is not True
+        except Exception:
+            self.revoked = True
+        return not self.is_set() and not self.ended.is_set()
 
 
 class _VideoGuard:
@@ -587,6 +618,39 @@ class VMOS:
         finally:
             phone.deadline, phone.screen_log = deadline, screen_log
 
+    def _run_video(self, phone, args):
+        from scripts.vmos_video import live_video
+        from .menu_session import NavigationIncomplete
+
+        runner = self.runner
+        guard = _LiveGuard(runner, args.seconds)
+        if (guard.deadline + 25 > min(args.vmos_until, runner.worker_until) or not guard.authorize()):
+            raise NavigationIncomplete("串流授權或時間不足，未開始操作。")
+        stats = dict(code=8, fresh=0, late=0, span_ms=0, pts_span_ms=0, gap_ms=0, lag_ms=0, first_ms=0)
+        args.live_source = live_video(phone, guard, stats)
+        phone.live_guard = guard
+        try:
+            completed = asyncio.run(run_live(phone, args, guard))
+        except Unrecognized:
+            raise
+        except Exception:
+            if args.live_source is not None:
+                raise NavigationIncomplete("未能核對原角色，沒有操作。") from None
+            if stats.get("code") == 9:
+                raise NavigationIncomplete("串流未能正常運作，已確認關閉。") from None
+            raise Unrecognized("串流已中斷，未再次操作。") from None
+        finally:
+            guard.ended.set()
+            if args.live_source is None:
+                valid = valid_live_video_stats(stats)
+                if valid:
+                    runner.current["liveVideoStats"] = stats.copy()
+                if not valid or stats["code"] == 8:
+                    runner.pool_conflict = True
+                    runner.pool_closed = False
+                    raise SetupError(FAILED)
+        return completed
+
     def prepare_image(self, rental):
         from . import master, pool
         from .vmos_update import installed_version
@@ -699,6 +763,21 @@ class VMOS:
         rental.update()
         resume = getattr(runner, "recheck_transfer", None) is not None
         home = getattr(runner, "recheck_home", False) is True
+        live = getattr(runner, "live_video", False) is True
+        if live:
+            data, log = runner.current, getattr(args, "screen_log", None)
+            if (inspect or resume or home or not self.t.pool or runner.action != "run" or not getattr(runner, "same_slot", None)
+                    or rental.just_restored or rental.lease.get("verified") is not True
+                    or rental.lease.get("assigned") != self.t.device or runner.round_offset
+                    or runner.leg_count != 1 or args.runs != 1 or getattr(runner, "video_probe", False)
+                    or getattr(runner, "seek_shortage", False) or getattr(runner, "operator_receipt", None) is not None
+                    or runner.router.counts.get("agentInputs") or not log or log is not runner.screen_log
+                    or log.trace_selection is not True or log.job_id != runner.job_id or log.execution != runner.execution
+                    or args.visual_route.identity is not args.identity or type(data) is not dict or data.get("id") != args.quest
+                    or any(type(data.get(k)) is not int or data[k] != n
+                           for k, n in (("count", 1), ("done", 0), ("sent", 0), ("verified", 0)))
+                    or "liveVideoStats" in data or hasattr(args, "live_source")):
+                raise Unrecognized("串流只限本人原機首次單局。")
         if home:
             require(isinstance(phone, _HomeReader) and resume and runner.action == "sync" and self.t.pool and inspect
                     and rental.lease.get("verified", False) is False)
@@ -715,6 +794,8 @@ class VMOS:
         runner.set_device("attached")
         runner.update("已接上 VMOS 香港 V08，正在核對遊戲。", phase="login")
         if phone.foreground() != PACKAGE:
+            if live:
+                raise Unrecognized("遊戲不在前景，未啟動串流。")
             require(not resume)
             phone.act(dict(op="open_app", package=PACKAGE))
             if stop.wait(7):
@@ -759,6 +840,8 @@ class VMOS:
             return asyncio.run(inspect(phone, args, stop))
 
         args.launch = False
+        if live:
+            return self._run_video(phone, args)
         completed = asyncio.run(run_live(phone, args, stop))
         if getattr(runner, "video_probe", False) is True and type(completed) is int and completed == 1:
             self._video_probe(phone, rental, args)

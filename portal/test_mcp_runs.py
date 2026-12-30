@@ -1717,6 +1717,54 @@ class TestRunTransport(TransactionTestCase):
         self.assertTrue(PoolSlot.objects.filter(pk=slot.pk, state="quarantined", tenant=None, job=None).exists())
         self.wake.assert_not_called()
 
+    def test_live_video_binds_one_new_round_and_exposes_only_closed_inspected_stats(self):
+        args, retry = self.verified_test_phone()
+        start = dict(args, live_video=True)
+        self.assertTrue(self.rpc(name="retry_test_run", **retry, live_video=True).json()["result"]["isError"])
+        for value in (1, "true", None):
+            self.assertTrue(self.rpc(name="start_test_run", **args, live_video=value).json()["result"]["isError"])
+        for change in (dict(rounds=2), dict(video_probe=True), dict(seek_shortage=True)):
+            self.call("start_test_run", **dict(start, **change), error=True)
+        self.call("start_test_run", stage_id="grass", nonce=args["nonce"], live_video=True, error=True)
+        self.wake.assert_not_called()
+        summary = self.call("start_test_run", **start)
+        self.assertEqual(self.call("start_test_run", **start), summary)
+        for change in ({}, dict(video_probe=True), dict(seek_shortage=True)):
+            self.call("start_test_run", **args, **change, error=True)
+        self.wake.assert_called_once()
+        key = summary["job_id"]
+        inspect = dict(job_id=key, inspect_frames=True)
+        job = Job.objects.get(pk=key)
+        self.assertIs(job.options["liveVideo"], True)
+        self.assertIs(job.detail["liveVideo"], True)
+        stats = dict(code=0, fresh=2, late=0, span_ms=190, pts_span_ms=180, gap_ms=190, lag_ms=10, first_ms=50)
+        job.detail = detail = dict(job.detail, liveVideoStats=stats)
+        job.save()
+        self.assertNotIn("live_video_stats", self.call("get_job_log", **inspect))
+        job.active, job.options, job.result = False, {}, "success"
+        job.save()
+        self.assertEqual(self.call("start_test_run", **start)["job_id"], key)
+        self.call("start_test_run", **args, error=True)
+        self.assertNotIn("live_video_stats", self.call("get_job_log", job_id=key))
+        self.assertNotIn("live_video_stats", self.call("get_job_log", **inspect, metadata_only=True))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.assertNotIn("live_video_stats", self.rpc("/mcp", read, "get_job_log", **inspect).text)
+        result = self.call("get_job_log", **inspect)
+        self.assertEqual(result["live_video_stats"], stats)
+        self.assertTrue({"liveVideoStats", "grantBinding", "video_stats"}.isdisjoint(result))
+        long_run = dict(stats, fresh=1100, span_ms=209000, pts_span_ms=208990)
+        job.detail = dict(detail, liveVideoStats=long_run)
+        job.save()
+        self.assertEqual(self.call("get_job_log", **inspect)["live_video_stats"], long_run)
+        for change in (dict(liveVideo=1), dict(count=2), dict(videoProbe=True), dict(seekShortage=True),
+                       dict(retryOf=str(uuid4())), dict(liveVideoStats=dict(stats, fresh=1)),
+                       dict(liveVideoStats=dict(stats, pts_span_ms=0)),
+                       dict(liveVideoStats=dict(stats, fresh=True)), dict(liveVideoStats=dict(stats, extra="PRIVATE"))):
+            with self.subTest(change=change):
+                job.detail = dict(detail, **change)
+                job.save()
+                self.assertNotIn("live_video_stats", self.call("get_job_log", **inspect))
+
     def test_seek_shortage_binds_the_nonce_and_only_marks_closed_granted_runs(self):
         args, retry = self.verified_test_phone()
         for value in (1, "true", 0, None):

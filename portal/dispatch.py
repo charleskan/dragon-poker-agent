@@ -268,9 +268,11 @@ def stop(job_id, how):
 
 
 def _can_start(job):
+    from .jobs import valid_run_modes
+
     t = job.tenant
     if (job.stop or t.removing or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
-            or t.revision != job.options.get("revision")):
+            or t.revision != job.options.get("revision") or not valid_run_modes(job)):
         return False
     if t.pool:
         if not t.pool.get("automatic"):
@@ -369,7 +371,7 @@ def _launch(job, *, worker_until=None):
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
         runner.execution = job.execution
-        if opts.get("videoProbe") is True:
+        if opts.get("videoProbe") is True or opts.get("liveVideo") is True:
             runner.worker_until = worker_until
         runner.same_slot = opts.get("sameSlot")
         runner.recheck_transfer = opts.get("recheckTransfer")
@@ -515,7 +517,8 @@ def serve(execution, shutdown, *, pause=1):
             for job in pending:
                 if shutdown.is_set():
                     break
-                entry = _launch(job, worker_until=until) if job.options.get("videoProbe") is True else _launch(job)
+                timed = job.options.get("videoProbe") is True or job.options.get("liveVideo") is True
+                entry = _launch(job, worker_until=until) if timed else _launch(job)
                 if entry:
                     active[job.pk] = entry
             if active:
