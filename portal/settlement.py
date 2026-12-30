@@ -1,4 +1,5 @@
 from hashlib import sha256
+import re
 
 import cv2 as cv
 from django.utils import timezone
@@ -98,20 +99,29 @@ def alternate_next(memory, image):
     candidates = ((edge, key[3]) for key, edge in memory.edges.items()
                   if key[2] == "tap" and key not in memory.borrowed
                   and memory._active_edge(RESULTS_GOAL, key, now) and not memory.history[key].streak)
-    return next_consensus(*result_buttons(image, candidates))
+    match, _ = next_consensus(*result_buttons(image, candidates))
+    return match
 
 
 def next_consensus(matches, shared):
     from .vmos_panels import BOXES
 
-    if not shared or any(edge["target"] != "次へ" or dest != "menu" for edge, _, dest in matches):
-        return
+    if not shared:
+        return None, "ambiguous"
+    labels = {edge["target"] for edge, _, _ in matches}
+    if labels - {"次へ", ""}:
+        return None, "other_label"
+    if "" in labels:
+        return None, "blank_label"
+    if any(dest != "menu" and not re.fullmatch(r"#[0-9a-f]{23}", dest) for _, _, dest in matches):
+        return None, "other_destination"
     _, top, _, height = BOXES["results"][1]
-    for edge, point, _ in matches:
-        if point in shared and top <= point[1]*1.2 < top + height:
+    for edge, point, dest in matches:
+        if dest == "menu" and point in shared and top <= point[1]*1.2 < top + height:
             left, _, right, _ = bounds(edge, point)
             if right - left <= 500:
-                return edge, point
+                return (edge, point), None
+    return None, "geometry"
 
 
 def alternate_tap_matches(session, before, current, decision):

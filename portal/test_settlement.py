@@ -201,6 +201,9 @@ class SettlementReplay(TestCase):
         route.identity = SimpleNamespace(owns=lambda image: image is self.unknown)
         next_tap = replace(self.tap, points=(735, 940), target="次へ", win_box=(), target_box=(610, 919, 860, 960))
         key = (route.memory._scopes(route.results_key)[0], "example", "tap", "menu")
+        intermediate = (*key[:3], "#" + "a"*23)
+        route.memory._store_edge(intermediate, describe(next_tap, self.unknown))
+        route.memory._record(intermediate, b"", None)
         route.memory._store_edge(key, describe(next_tap, self.unknown))
         route.memory._record(key, b"", None)
         refs = [feature(crop(self.unknown, box)) for box in BOXES["results"]]
@@ -208,6 +211,19 @@ class SettlementReplay(TestCase):
         self.enterContext(patch("portal.vmos_panels.patterns", return_value={"results": refs}))
         self.enterContext(patch.object(route.memory, "recommend", return_value=None))
         return route, key, next_tap
+
+    def test_intermediate_next_cannot_supply_the_anchor_or_change_the_shared_points(self):
+        from .settlement import next_consensus
+        route, key, tap = self.alternate_fixture()
+        edge = route.memory.edges[key]
+        via = (edge, (740, 940), "#" + "a"*23)
+        direct = (edge, tap.points, "menu")
+        self.assertIsNone(next_consensus([via], {via[1]})[0])
+        self.assertIsNone(next_consensus([via, direct], {via[1]})[0])
+        self.assertIsNone(next_consensus([via, (edge, (735, 800), "menu")], {via[1], (735, 800)})[0])
+        for dest in ("#" + "A"*23, "#" + "a"*22, "#" + "a"*24, "battle"):
+            self.assertEqual(next_consensus([direct, (edge, tap.points, dest)], {tap.points}),
+                             (None, "other_destination"))
 
     def test_same_free_next_can_move_but_never_proves_a_win(self):
         from .settlement import alternate_next
@@ -234,6 +250,7 @@ class SettlementReplay(TestCase):
         self.assertFalse(session.neutral_return)
 
     def test_alternate_next_refuses_wrong_control_stale_frame_and_unverified_memory(self):
+        from django.utils import timezone
         from .settlement import alternate_next
         route, key, tap = self.alternate_fixture()
         session, memory = route.menu_session, route.memory
@@ -257,6 +274,9 @@ class SettlementReplay(TestCase):
         memory.borrowed[key] = 1
         self.assertIsNone(alternate_next(memory, self.unknown))
         memory.borrowed.clear()
+        memory.history[key].expires_at = timezone.now()
+        self.assertIsNone(alternate_next(memory, self.unknown))
+        memory.history[key].expires_at = None
         for label, dest in (("再挑戦", "menu"), ("次へ", "battle")):
             other = (key[0], "conflict", "tap", dest)
             memory._store_edge(other, dict(memory.edges[key], target=label))

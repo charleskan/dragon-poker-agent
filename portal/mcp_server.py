@@ -853,6 +853,9 @@ def tools(*, test=False):
                 labels = _counts(usage.get("1"), ("neutral_caption_" + name for name in NEUTRAL_CAPTIONS))
                 if len(labels) == 1 and next(iter(labels.values())) == 1:
                     result["neutral_caption"] = next(iter(labels)).removeprefix("neutral_caption_")
+                    gap = usage["1"].get("neutral_review_gap")
+                    if type(gap) is int and gap in (0, 1):
+                        result["neutral_review_gap"] = bool(gap)
             if closed_run and (caption := _captions(jobs).only("decisions").first()):
                 result["caption_id"] = caption.pk
                 result["caption_gap"] = caption.decisions == [{"gap": True}]

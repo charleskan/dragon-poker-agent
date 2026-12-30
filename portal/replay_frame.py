@@ -17,23 +17,6 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
-def _alternate_rejection(matches, shared):
-    import re
-    from .settlement import next_consensus
-
-    labels = {edge["target"] for edge, _, _ in matches}
-    if labels - {"次へ", ""}:
-        return "other_label"
-    if "" in labels:
-        return "blank_label"
-    others = {dest for _, _, dest in matches if dest != "menu"}
-    if any(not re.fullmatch(r"#[0-9a-f]{23}", dest) for dest in others):
-        return "other_destination"
-    if others and next_consensus([m for m in matches if m[2] == "menu"], shared):
-        return "intermediate_only"
-    return "geometry"
-
-
 def _current_button(tenant, image):
     from types import SimpleNamespace
     from .game_memory import game_version, hints_enabled
@@ -63,12 +46,12 @@ def _current_button(tenant, image):
         return "ambiguous", False, None
     destinations = {dest for info, point, dest in matches if point in shared and info["target"] == "次へ"}
     status = "next_menu" if "menu" in destinations else "next" if destinations else "other"
-    enabled = hints_enabled()
-    consensus = enabled and bool(next_consensus(matches, shared))
-    reason = None
-    if status == "next_menu" and not consensus:
-        reason = _alternate_rejection(matches, shared) if enabled else "disabled"
-    return status, consensus, reason
+    if status != "next_menu":
+        return status, False, None
+    if not hints_enabled():
+        return status, False, "disabled"
+    match, reason = next_consensus(matches, shared)
+    return status, bool(match), reason
 
 
 def replay_outcome(raw, tenant):

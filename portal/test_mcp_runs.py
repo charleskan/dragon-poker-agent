@@ -370,7 +370,7 @@ class TestRunTransport(TransactionTestCase):
         self.assertIsNone(group["usd_per_win"])
 
     def test_caption_is_isolated_from_normal_history_and_replay(self):
-        usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1}}
+        usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1, "neutral_review_gap": 0}}
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass", "usage": usage})
         self.grant.job_ids = [str(job.pk)]
         self.grant.save()
@@ -380,14 +380,20 @@ class TestRunTransport(TransactionTestCase):
         active = self.call("get_job_log", inspect_frames=True, **args)
         self.assertNotIn("caption_id", active)
         self.assertNotIn("neutral_caption", active)
+        self.assertNotIn("neutral_review_gap", active)
         self.call("get_job_screenshot", error=True, **ref)
         job.active = False
         job.save()
         normal = self.call("get_job_log", **args)
         self.assertNotIn("caption_id", normal)
         self.assertNotIn("neutral_caption", normal)
+        self.assertNotIn("neutral_review_gap", normal)
         data = self.call("get_job_log", inspect_frames=True, **args)
         self.assertEqual(data["neutral_caption"], "clear")
+        self.assertIs(data["neutral_review_gap"], False)
+        usage["1"]["neutral_review_gap"] = 1
+        job.save()
+        self.assertIs(self.call("get_job_log", inspect_frames=True, **args)["neutral_review_gap"], True)
         usage["1"]["neutral_caption_defeat"] = 1
         job.save()
         self.assertNotIn("neutral_caption", self.call("get_job_log", inspect_frames=True, **args))
@@ -481,7 +487,7 @@ class TestRunTransport(TransactionTestCase):
             with patch("portal.settlement.bounds", return_value=(610, 919, 860, 960)):
                 self.assertEqual(_current_button(self.t, image), ("next_menu", True, None))
                 add(self.t, "4", "f", "次へ", "#" + "a"*23)
-                self.assertEqual(_current_button(self.t, image), ("next_menu", False, "intermediate_only"))
+                self.assertEqual(_current_button(self.t, image), ("next_menu", True, None))
                 match.return_value = (735, 800), ""
                 self.assertEqual(_current_button(self.t, image), ("next_menu", False, "geometry"))
                 match.return_value = (735, 940), ""
@@ -510,13 +516,13 @@ class TestRunTransport(TransactionTestCase):
             for score, direction, verdict, seen, consensus in ((.8, "angled", "defeat", False, True),
                                                                (.8, "angled", "defeat", False, False),
                                                                (.7, "flat", "unknown", True, False)):
-                button.return_value = ("next_menu", consensus, None if consensus else "intermediate_only")
+                button.return_value = ("next_menu", consensus, None if consensus else "geometry")
                 candidates.return_value = [(.7, flat), (score, angled)]
                 row = replay_outcome(raw, self.t)
                 self.assertTrue(row["rewards"]["panel"])
                 self.assertIs(row["results_seen"], seen)
                 self.assertIs(row["alternate_next_current_only"], consensus and not seen)
-                self.assertEqual(row.get("alternate_next_rejection"), None if seen or consensus else "intermediate_only")
+                self.assertEqual(row.get("alternate_next_rejection"), None if seen or consensus else "geometry")
                 self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
                                  (direction, score, verdict))
             self.assertEqual(read.call_count, 12)

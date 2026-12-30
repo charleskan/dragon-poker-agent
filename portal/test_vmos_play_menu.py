@@ -318,7 +318,14 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(await self.interrupted_result(tool("victory"), "done"), ["results", "results"])
 
     async def test_reconnect_discards_old_results_tap(self):
-        self.assertEqual(await self.interrupted_result(tool("tap", 200, 300), "pending"), ["results", "results"])
+        self.log.trace_selection = True
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
+        tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
+                               target_box=(380, 910, 620, 960))
+        self.assertEqual(await self.interrupted_result(tap, "pending"), ["results", "results"])
+        self.log.caption_at_review.assert_called()
+        self.log.seal_caption.assert_not_called()
 
     async def test_rejected_return_does_not_credit_victory_or_allow_another_tap(self):
         answers = [tool("finish"), win_tap(), tool("victory"), win_tap()]
@@ -363,7 +370,8 @@ class PlayMenus(OfflineStream, SimpleTestCase):
     async def test_neutral_reuses_one_local_next_and_verifies_return_without_a_win(self):
         self.log.trace_selection = True
         self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1), 1)
-        self.assertEqual(sum(c.kwargs.get("review_epoch") is not None for c in self.log.observe_clear.call_args_list), 1)
+        self.log.seal_caption.assert_called_once()
+        self.assertIs(self.log.seal_caption.call_args.args[0], self.log.caption_at_review.return_value)
         self.assertEqual(self.phone.act.call_count, 4)
         self.assertEqual(self.phone.act.call_args_list[-2].args, self.phone.act.call_args_list[-1].args)
         self.memory.count.assert_any_call("neutral_next_sent")

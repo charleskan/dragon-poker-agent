@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, AsyncExitStack
+from contextlib import asynccontextmanager, AsyncExitStack, suppress
 import time
 import secrets
 
@@ -375,9 +375,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     clear_probe = (getattr(screen_log, 'observe_clear', None) if navigating
                    and getattr(screen_log, 'trace_selection', False) is True else None)
 
-    def observe_clear(at, image=None, *, played=False, review_epoch=None):
+    def observe_clear(at, image=None, *, played=False):
         try:
-            clear_probe(at, image, played=played, epoch=window.epoch, review_epoch=review_epoch)
+            clear_probe(at, image, played=played, epoch=window.epoch)
         except Exception:
             pass
 
@@ -427,6 +427,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     def discard_menu(reason):
         nonlocal menu_step, discarded_request, discarded_result, discarded_hand
         nav_count(reason, menu_step)
+        menu_step.review_caption = None
         session = learning.menu_session
         discarded_result = None
         discarded_hand = False
@@ -850,7 +851,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
                         menu_step = MenuStep(seq, request)
-                        menu_step.review_epoch = window.epoch
+                        menu_step.review_caption = None
+                        if clear_probe and runs.started == runs.limit == 1 and session.phase == "results":
+                            with suppress(Exception):
+                                if identity.owns(frame.image):
+                                    menu_step.review_epoch = window.epoch
+                                    menu_step.review_caption = screen_log.caption_at_review(window.epoch)
                         menu_step.check_menu = bool(check_menu)
                     continue
                 if not menu_step.task.done():
@@ -987,9 +993,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     action = menu_step.action(decision)
                     seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
-                    if (clear_probe and runs.started == runs.limit == 1 and session.phase == "results"
+                    if (menu_step.review_caption is not None and session.phase == "results"
                             and decision.choice == "tap" and session.result_tap == "neutral"):
-                        observe_clear(at, review_epoch=menu_step.review_epoch)
+                        with suppress(Exception):
+                            if identity.owns(frame.image):
+                                screen_log.seal_caption(menu_step.review_caption, menu_step.review_epoch != window.epoch)
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
                         if session.phase == "loss_return":

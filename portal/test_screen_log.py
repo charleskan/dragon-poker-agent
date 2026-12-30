@@ -236,24 +236,29 @@ class ScreenLogTests(TestCase):
                 (1, 1, ("clear", "clear"), "clear"),
                 (1, 1, ("clear", "defeat"), "unknown"),
                 (2, 2, None, "gap_before_review"),
-                (1, 2, None, "gap_after_review")):
+                (1, 2, ("defeat", "defeat"), "defeat")):
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = True
             log.start_round(1)
             with (self.subTest(status=status), self.assertNumQueries(0),
-                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_candidate", side_effect=[[(1., band)], [(2., band.copy())]]),
                   patch("portal.vmos_panels.caption_views", return_value=views) as read):
                 log.observe_clear(1, played=True, epoch=1)
                 log.observe_clear(2, self.public, epoch=1)
-                log.observe_clear(3, review_epoch=review, epoch=ack)
+                snapshot = log.caption_at_review(review)
+                log.observe_clear(3, self.public, epoch=ack)
+                log.seal_caption(snapshot, ack != review)
                 log.observe_clear(None)
                 log.remember(None)
                 log.failed = True
-                log.observe_clear(4, review_epoch=3, epoch=3)
+                log.seal_caption("no_candidate", False)
                 read.assert_not_called()
                 log.flush_selections()
                 log.flush_selections()
                 self.assertEqual(read.call_count, int(views is not None))
+                if views is not None:
+                    self.assertIs(read.call_args.args[0], band)
+                self.assertEqual(log.snapshot()["1"]["neutral_review_gap"], int(ack != review))
                 self.assertEqual(log.snapshot()["1"]["neutral_caption_" + status], 1)
 
     def test_neutral_caption_tracks_the_latest_window_after_a_gap(self):
@@ -279,7 +284,7 @@ class ScreenLogTests(TestCase):
                 elif reset in ("hand", "played"):
                     log.observe_clear(3, played=reset == "played", epoch=2)
                 log.observe_clear(4, self.public, epoch=2)
-                log.observe_clear(5, review_epoch=2, epoch=2)
+                log.seal_caption(log.caption_at_review(2), False)
                 read.assert_not_called()
                 log.failed = True
                 log.flush_selections()

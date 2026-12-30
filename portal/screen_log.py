@@ -251,21 +251,23 @@ class ScreenLog:
         row["battle_ms"] = row.get("battle_ms", 0) + ms
         row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
 
-    def observe_clear(self, at, image=None, *, played=False, epoch=None, review_epoch=None):
+    def caption_at_review(self, epoch):
         if self.trace_selection is not True or self.round != "1":
             return
-        if review_epoch is not None:
-            if self._neutral_caption is None:
-                if not self._caption_open:
-                    self._neutral_caption = "no_play"
-                elif self._caption_epoch is None:
-                    self._neutral_caption = "no_candidate"
-                elif epoch != review_epoch:
-                    self._neutral_caption = "gap_after_review"
-                elif self._caption is None or self._caption_epoch != review_epoch:
-                    self._neutral_caption = "gap_before_review"
-                else:
-                    self._neutral_caption = self._caption[2]
+        if not self._caption_open:
+            return "no_play"
+        if self._caption_epoch is None:
+            return "no_candidate"
+        if self._caption is None or self._caption_epoch != epoch:
+            return "gap_before_review"
+        return self._caption[2]
+
+    def seal_caption(self, band, gap):
+        if self.trace_selection is True and self.round == "1" and self._neutral_caption is None and band is not None:
+            self._neutral_caption = band, gap
+
+    def observe_clear(self, at, image=None, *, played=False, epoch=None):
+        if self.trace_selection is not True or self.round != "1":
             return
         if image is None and at is not None and not played:
             self._caption = None
@@ -357,8 +359,9 @@ class ScreenLog:
         try:
             self._flush_selections()
         finally:
-            band, self._neutral_caption = self._neutral_caption, None
-            if band is not None and self.trace_selection is True and self.round == "1":
+            sealed, self._neutral_caption = self._neutral_caption, None
+            if sealed is not None and self.trace_selection is True and self.round == "1":
+                band, gap = sealed
                 if isinstance(band, str):
                     status = band
                 else:
@@ -368,7 +371,7 @@ class ScreenLog:
                         status = a if a == b and a in ("clear", "defeat") else "unknown"
                     except Exception:
                         status = "unknown"
-                self.usage.setdefault("1", {})["neutral_caption_" + status] = 1
+                self.usage.setdefault("1", {}).update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
 
     def _flush_selections(self):
         pending, self._pending_selections = self._pending_selections, ()
