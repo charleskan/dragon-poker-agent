@@ -331,7 +331,7 @@ class TransferCompletion(TestCase):
         image, rows, line = self.framed_label("[K]")
         label = rows[-1]
         self.band.side_effect = lambda cmd, **kwargs: tsv(CORE if cmd[-2] == "8" else TOKEN)
-        for word in ("O", "K", "[k]", "[K]"):
+        for word in ("O", "K", "[k]", "[K]", "OK", "[]"):
             with self.subTest(word=word):
                 rows[-1] = dict(label, text=word)
                 self.band.reset_mock()
@@ -340,7 +340,7 @@ class TransferCompletion(TestCase):
                 transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
                 transfer.resume_complete()
                 transfer.visit.tap.assert_called_once_with(frame, (267, 620))
-                self.assertEqual(self.band.call_count, 2)
+                self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
                 self.assertFalse(transfer.visit.runner.current)
         for end in (307, 318):
             with self.subTest(end=end):
@@ -373,9 +373,47 @@ class TransferCompletion(TestCase):
                 with patch("drapo.registration.text_lines", return_value=rows[:-1] + [dict(label, text=raw)]):
                     check, = self.refused(image, "button_text")
                 self.assertTrue(check["frame_ascii"] and check["frame_rim"] and check["frame_opposed"])
-        self.band.side_effect = [tsv(TOKEN), tsv(("0K", *TOKEN[1:]))]
+        self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv(("0K", *TOKEN[1:])), tsv(CORE)]
         _, second = self.refused(image, "band_conflict", captures=2)
         self.assertFalse(second["band_ok"])
+        self.assertTrue(second["button_ok"])
+        line.assert_not_called()
+
+    def test_weak_decorated_fragment_needs_two_matching_rim_proofs(self):
+        image, rows, line = self.framed_label("[A]")
+        label = rows[-1]
+        reads = [tsv(TOKEN), tsv(CORE)]
+        for confidence, word in ((0, "OK"), (.499, "[K]")):
+            with self.subTest(confidence=confidence):
+                rows[-1] = dict(label, confidence=confidence)
+                other = rows[:-1] + [dict(label, text=word)]
+                self.band.reset_mock()
+                self.band.side_effect = reads * 2
+                transfer = self.resume()
+                frame = Mock(image=image)
+                transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
+                with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
+                    transfer.resume_complete()
+                self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+                transfer.visit.tap.assert_called_once_with(frame, (267, 620))
+        rows[-1] = dict(label, confidence=.25)
+        with patch("portal.vmos_transfer.recognize", return_value=rows[:-1] + [dict(rows[-1], w=79)]):
+            self.band.side_effect = reads
+            check, = self.refused(image, "button_text")
+            self.assertFalse(check["frame_rim"])
+            self.assertNotIn("button_single", check)
+        for change in (dict(confidence=.5), dict(confidence=-1), dict(text="A"), dict(text="[AK]"),
+                       dict(text="[X]"), dict(text="[Y]"), dict(text="[N]"), dict(text="[A$]"),
+                       dict(text="[A1]"), dict(text="[A→]")):
+            with self.subTest(change=change):
+                other = rows[:-1] + [dict(rows[-1], **change)]
+                self.band.side_effect = reads * 2
+                with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
+                    first, second = self.refused(image, "button_text", captures=2)
+                self.assertTrue(first["frame_rim"] and first["button_ok"] and first["band_ok"])
+                self.assertTrue(second["frame_opposed"])
+        self.band.side_effect = reads + [tsv(TOKEN), tsv(("0K", *CORE[1:]))]
+        self.refused(image, "button_read", captures=2)
         line.assert_not_called()
 
     def test_layout_through_the_rim_needs_independent_row_and_core_reads(self):
@@ -427,7 +465,7 @@ class TransferCompletion(TestCase):
         _, second = self.refused(image, "panel_mismatch", captures=2)
         self.assertFalse(second["pair"])
         self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv(TOKEN)]
-        with patch("portal.vmos_transfer.recognize", side_effect=[rows, rows[:-1] + [dict(rows[-1], text="OK")]]):
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows, rows[:-1] + [dict(rows[-1], text="OK", w=79)]]):
             self.refused(image, "panel_mismatch", captures=2)
         self.band.side_effect = [tsv(TOKEN), subprocess.TimeoutExpired("ocr", 1.8)]
         self.refused(image, "ocr_timeout")
@@ -737,3 +775,55 @@ class TransferCompletion(TestCase):
         transfer.run()
         self.assertIs(visit.phone.screen_log, visit.runner.screen_log)
         self.assertEqual(checkpoints, ["transfer_sent", "filled", "transfer_ack_sent", "result", "transfer_confirmed"])
+
+    def test_missing_phrase_requires_a_new_uninterrupted_pair(self):
+        image, rows, _ = self.completed_screen()
+        missing = [dict(rows[0], text="ユーザー情報の")]
+        transfer = self.resume()
+        visit = transfer.visit
+        frames = [Mock(image=image) for _ in range(4)]
+        visit.capture.side_effect = frames
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows, missing, rows, rows]):
+            transfer.resume_complete()
+        self.assertEqual([c.args for c in visit.pause.call_args_list], [(.8,)] * 3)
+        visit.check_frame.assert_called_once_with(frames[-1])
+        visit.tap.assert_called_once_with(frames[-1], (267, 620))
+        self.assertTrue(visit.rental.lease["transfer_confirmed"])
+        visit.rental.receive.assert_not_called()
+        self.assertFalse(visit.runner.current)
+
+    def test_missing_phrase_never_carries_over_to_another_unknown_or_conflict(self):
+        image, rows, _ = self.completed_screen()
+        missing = [dict(rows[0], text="ユーザー情報の")]
+        other = [dict(rows[0], text="機種変更完了。")]
+        for final in ([], other):
+            with self.subTest(final=final), patch("portal.vmos_transfer.recognize",
+                                                 side_effect=[rows, missing, rows, final]):
+                checks = self.refused(image, "pair_mismatch", captures=4)
+                self.assertEqual(len(checks), 2 if final else 1)
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows, missing, [dict(rows[0], text="購入")]]):
+            self.assertEqual(self.refused(image, "danger", captures=3), [])
+
+    def test_missing_phrase_does_not_extend_the_observation_deadline(self):
+        image, rows, _ = self.completed_screen()
+        missing = [dict(rows[0], text="ユーザー情報の")]
+        with patch("portal.vmos_transfer.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 22, 44, 66]
+            with patch("portal.vmos_transfer.recognize", side_effect=[rows, missing, rows]):
+                checks = self.refused(image, "pair_mismatch", captures=3)
+        self.assertEqual(len(checks), 1)
+
+    def test_deadline_during_last_precheck_stops_before_intent(self):
+        image, _, _ = self.completed_screen()
+        transfer = self.resume()
+        visit = transfer.visit
+        visit.capture.return_value = Mock(image=image)
+        with patch("portal.vmos_transfer.time") as clock:
+            clock.monotonic.return_value = 0
+            visit.check_frame.side_effect = lambda _: setattr(clock.monotonic, "return_value", 65)
+            with self.assertRaises(Unrecognized):
+                transfer.resume_complete()
+        self.assertEqual(visit.capture.call_count, 2)
+        self.assertFalse(visit.runner.current["transfer_checks"][-1]["fresh"])
+        visit.tap.assert_not_called()
+        self.assertNotIn("transfer_ack_sent", visit.rental.lease)

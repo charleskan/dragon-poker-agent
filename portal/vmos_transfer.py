@@ -114,6 +114,7 @@ class Transfer:
             frame = self.visit.capture()
             if probe is not None:
                 probe.pop("reason", None)
+                probe.pop("missing_phrase", None)
                 checks = probe.pop("checks", None)
                 if type(checks) is dict and checks:
                     probe["previous_checks"] = checks
@@ -129,6 +130,9 @@ class Transfer:
                 log.known()
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
+            if probe is not None and page == UNKNOWN and probe.get("missing_phrase") is True:
+                last = None
+                probe.pop("previous_checks", None)
             if probe is not None and last and not page.matches(last):
                 probe["pair"] = False
                 probe["reason"] = ("panel_mismatch" if page.kind == "complete"
@@ -147,6 +151,7 @@ class Transfer:
                 if last and page.matches(last):
                     if probe is not None:
                         probe["pair"] = True
+                        probe["until"] = until
                     return frame, page
                 last = page
             else:
@@ -170,6 +175,8 @@ class Transfer:
                 raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
             try:
                 visit.check_frame(frame)
+                if time.monotonic() >= probe["until"]:
+                    raise Unrecognized("未能核對遊戲引繼頁，請在 VMOSCloud 查看原機。")
             except Unrecognized:
                 probe["fresh"] = False
                 raise

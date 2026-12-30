@@ -495,10 +495,11 @@ def frame_button(band, bounds, glyphs, checks):
     checks["frame_print"] = bool(letters) and checks["frame_ascii"] and all(c.isalpha() or c in PANEL_MARKS for c in word)
     checks["frame_control"] = checks["frame_danger"]
     known = plain == "OK" or plain in BRACKET_OK or decoration
-    fragment = checks["frame_print"] and letters.upper() in ("O", "K")
+    fragment = checks["frame_print"] and len(letters) == 1 and (
+        letters.upper() in ("O", "K") or checks["frame_layout"] and 0 <= r["confidence"] < .5)
     layout = checks["frame_layout"] and "".join(c for c in word if c not in PANEL_LAYOUT) in ("", "O", "K", "OK")
     checks["frame_opposed"] = checks["frame_control"] or not (known or fragment or layout)
-    checks["frame_conflict"] = checks["frame_opposed"] or not (known or fragment and checks.get("frame_rim", False))
+    checks["frame_conflict"] = checks["frame_opposed"] or not (known or checks.get("frame_rim", False))
     return checks["frame_button"] and checks["frame_covers"] and not checks["frame_conflict"]
 
 
@@ -560,7 +561,7 @@ def panel_text(panel, box, band, glyphs, same_ok, checks):
 
 def completed_dialog(image, labels, rows, phrase, probe=None):
     observed = [r for r in rows if 150 <= r["y"] + r["h"] // 2 < 987]
-    words = [r["text"] for r in observed]
+    words = [r["text"] for r in (observed if phrase else rows)]
     text = "".join(words)
     if DENIED.search(text):
         return reject(probe, "denied")
@@ -577,11 +578,17 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         isolated = any(s in ("?", "？") for s in words) and len(re.findall(r"[?？]", text)) == 1
         return reject(probe, "isolated_question" if isolated else "confirm")
     if not phrase:
-        if any(MENU_UNSAFE.search(r["text"]) for r in rows):
+        if any(MENU_UNSAFE.search(word) for word in words):
             return reject(probe, "danger")
-        return UNKNOWN
+        if (probe is None or not any(r["text"].strip() for r in observed)
+                or any(panel_control(word) or word.upper() != "OK" and SUBMIT.fullmatch(word) for word in words)):
+            return UNKNOWN
     boxes = [(x, y, w, h) for x, y, w, h in red_boxes(image)
              if 51 <= w <= 190 and 18 <= h <= 90 and 422 < y < 987]
+    if not phrase:
+        if len(boxes) == 1 and sum(word.upper() == "OK" for word in words) <= 1:
+            probe["missing_phrase"] = True
+        return UNKNOWN
     if len(boxes) != 1:
         return reject(probe, "button_count", UNKNOWN)
     x, y, w, h = boxes[0]
@@ -622,15 +629,11 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         if panel:
             location = check_button_row(image, panel, boxes[0], bounds, glyphs, checks)
             proof = ()
-            if (reason == "button_text" and checks.get("frame_rim") and checks["frame_button"]
-                    and checks["frame_covers"]):
+            if not shape and checks.get("frame_rim") and checks["frame_button"] and checks["frame_covers"]:
                 word = check_button_word(image, face, glyphs, checks)
-                if not checks["frame_opposed"]:
-                    if not location or not word:
-                        return reject(probe, "band_conflict" if not location else "button_read")
-                    checks.update(frame_conflict=False, text=True)
-                    proof = (word,)
-                    reason = None
+                proof = (word,)
+                if not reason and location and not word:
+                    return reject(probe, "button_read")
             if reason or not location:
                 return reject(probe, reason or "band_conflict")
             return Page("complete", (x, y), completion=phrase, completion_box=boxes[0],
