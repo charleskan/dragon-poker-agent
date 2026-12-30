@@ -434,6 +434,7 @@ class TestRunTransport(TransactionTestCase):
                 self.assertEqual(reward, dict(panel=False, complete=False))
                 self.assertEqual(data["outcome"].pop("button_current_only"), "unavailable")
                 self.assertIs(data["outcome"].pop("results_seen"), False)
+                self.assertIs(data["outcome"].pop("alternate_next_current_only"), False)
                 self.assertEqual(data["outcome"].pop("caption_direction"), "none")
                 self.assertEqual(data, dict(outcome=dict(gray=gray, contrast=contrast, angled_gray=angled_gray,
                                                         angled_contrast=angled_contrast, verdict=verdict)))
@@ -462,21 +463,25 @@ class TestRunTransport(TransactionTestCase):
 
         with patch("portal.vmos_route.V08Identity") as identity, patch(
                 "portal.visual_memory.Memory._scopes", return_value=("g:test", "private")), patch(
-                "portal.replay_frame.match_target", return_value=((250, 900), "")) as match:
+                "portal.settlement.match_target", return_value=((250, 900), "")) as match:
             identity.return_value.owns.return_value = False
-            self.assertEqual(_current_button(self.t, image), "unavailable")
+            self.assertEqual(_current_button(self.t, image), ("unavailable", False))
             identity.return_value.owns.return_value = True
             add(self.other, "4", "a", "次へ", "menu")
             add(self.t, "3", "b", "次へ", "menu")
-            self.assertEqual(_current_button(self.t, image), "missing")
+            self.assertEqual(_current_button(self.t, image), ("missing", False))
             match.assert_not_called()
             add(self.t, "4", "c", "次へ", "#other")
             add(self.t, "4", "d", "other", "menu")
-            self.assertEqual(_current_button(self.t, image), "next")
+            self.assertEqual(_current_button(self.t, image), ("next", False))
             add(self.t, "4", "e", "次へ", "menu")
-            self.assertEqual(_current_button(self.t, image), "next_menu")
+            self.assertEqual(_current_button(self.t, image), ("next_menu", False))
+            self.t.transitions.exclude(cue="e").delete()
+            match.return_value = (735, 940), ""
+            with patch("portal.settlement.bounds", return_value=(610, 919, 860, 960)):
+                self.assertEqual(_current_button(self.t, image), ("next_menu", True))
             match.return_value = None, "ambiguous"
-            self.assertEqual(_current_button(self.t, image), "ambiguous")
+            self.assertEqual(_current_button(self.t, image), ("ambiguous", False))
 
     def test_replay_scores_one_caption_and_checks_the_full_result_panel(self):
         import cv2 as cv
@@ -488,7 +493,7 @@ class TestRunTransport(TransactionTestCase):
         with (patch("portal.vmos_panels.caption_candidate") as candidates,
               patch("portal.vmos_panels.same", side_effect=[True, True, True, False, True, True, True, True, True]),
               patch("portal.vmos_panels._reward_deltas", return_value=None),
-              patch("portal.replay_frame._current_button", return_value="next_menu"),
+              patch("portal.replay_frame._current_button", return_value=("next_menu", True)),
               patch("drapo.linux_ocr.single_line") as read):
             read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 2
             for score, direction, verdict, seen in ((.8, "angled", "defeat", False), (.7, "flat", "unknown", True)):
@@ -496,6 +501,7 @@ class TestRunTransport(TransactionTestCase):
                 row = replay_outcome(raw, self.t)
                 self.assertTrue(row["rewards"]["panel"])
                 self.assertIs(row["results_seen"], seen)
+                self.assertIs(row["alternate_next_current_only"], not seen)
                 self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
                                  (direction, score, verdict))
             self.assertEqual(read.call_count, 8)

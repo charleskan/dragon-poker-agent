@@ -430,7 +430,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         session = learning.menu_session
         discarded_result = None
         discarded_hand = False
-        if session.phase == 'results' and session.review_source == 'model':
+        if session.phase == 'results' and session.review_source == 'model' and session.alternate_next is None:
             discarded_result = (menu_step, session, runs.started)
         discarded_request = menu_step.discard()
         menu_step = None
@@ -605,7 +605,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if board:
                     discarded_hand = True
                     learning.recheck_return = False
-                    observer.end_hud(learning.memory, "hands", battle=runs.in_battle)
+                    observer.end_hud(learning.memory, "hands", battle=runs.in_battle or entry_session is not None)
                     observer = ScreenObserver()
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
@@ -905,6 +905,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                 and runs.started == runs.finished + 1):
                         confirm_return_menu(learning.memory, session)
                     learning.recheck_return = False
+                alternate_next = session.alternate_next is not None and proposal.choice == "tap"
+                if alternate_next and (not identity or not identity.owns(frame.image)):
+                    raise NavigationIncomplete("未能核對結算角色，沒有操作。")
                 decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
@@ -1005,7 +1008,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name, navigation=decision.choice, sent=True, **unknown)
                 menu_step = None
                 window.reset(time.monotonic())
-                if session.neutral_return and session.phase == "results" and identity and identity.owns(frame.image):
+                if (session.neutral_return and session.phase == "results" and not alternate_next
+                        and identity and identity.owns(frame.image)):
                     session.neutral_epoch = -1
                 gate.previous = gate.last_y = None
                 continue

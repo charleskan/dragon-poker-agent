@@ -168,6 +168,33 @@ class TierRule(TestCase):
             self.assertNotIn("stability", result)
         self.assertNotIn("stability", compare(raw, rule={}))
 
+    def test_named_geometry_is_retrospective_and_requires_a_unique_pair(self):
+        data = [dict(jp="Event", level=f"A【{name}】", cost=i+8, row=i, until=None)
+                for i, name in enumerate(("上級", "鬼級"))]
+        events = {event_key(d, vmos=True): d for d in data}
+        tenant = self.grant.tenant
+        tenant.activities = dict(events=events, keys=list(events), build="42")
+        source, target = event_quests(tenant.activities, vmos=True)
+        ref = self.refs[0]
+        ref.job.detail["id"] = source.key
+        def compare():
+            return compare_tiers(tenant, target, ref.screenshot, ref.created, reference=ref,
+                                 sample=ref.screenshot, tap=ref.decisions[0])["comparison"]
+
+        first = dict(x=60, y=140, w=250, h=24, text="A【上級】")
+        other = dict(first, y=290, text="A【鬼級】")
+        rows = [first, dict(first, y=200, text="STP最大8消費"), other, dict(other, y=350, text="STP9消費")]
+        self.ocr.return_value = rows
+        result = compare()
+        self.assertTrue(result["geometry_only"] and result["source_inside"] and result["target_inside"])
+        self.assertEqual((result["candidates"], result["paired"], self.ocr.call_count), (1, 2, 2))
+        for bad in (rows + [other], rows[:-1], rows + [dict(first, y=480, text="STP9消費")],
+                    [*rows[:2], dict(other, text="B【鬼級】"), rows[3]]):
+            self.ocr.return_value = bad
+            self.assertEqual(compare()["candidates"], 0)
+        data[1]["cost"] = 8
+        self.assertEqual(compare()["unknown"], "catalogue")
+
     def test_conflicting_replays_cannot_be_ranked_by_similarity(self):
         ref = self.refs[1]
         ref.decisions[0]["x"] += 1

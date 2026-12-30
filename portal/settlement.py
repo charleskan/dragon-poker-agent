@@ -4,7 +4,7 @@ import cv2 as cv
 from django.utils import timezone
 
 from drapo.vision_agent import RecoveryDecision
-from .targets import bounds, contains, describe, locate
+from .targets import bounds, common_taps, contains, describe, locate, match_target
 from .visual_memory import similar
 
 RETURN_GOAL = "results:return-v2"
@@ -74,6 +74,63 @@ def result_tap_matches(session, gray, points):
     return False
 
 
+def result_buttons(image, candidates):
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+    matches = []
+    for edge, destination in candidates:
+        if not edge.get("template"):
+            continue
+        point, reason = match_target(gray, edge)
+        if reason == "ambiguous":
+            return None, set()
+        if point:
+            matches.append((edge, point, destination))
+    return matches, common_taps([(edge, p) for edge, p, _ in matches])
+
+
+def alternate_next(memory, image):
+    from .game_memory import hints_enabled
+    from .menu_session import RESULTS_GOAL
+
+    if not hints_enabled() or not memory.version or not memory.signature:
+        return
+    now = timezone.now()
+    candidates = ((edge, key[3]) for key, edge in memory.edges.items()
+                  if key[2] == "tap" and key not in memory.borrowed
+                  and memory._active_edge(RESULTS_GOAL, key, now) and not memory.history[key].streak)
+    return next_consensus(*result_buttons(image, candidates))
+
+
+def next_consensus(matches, shared):
+    from .vmos_panels import BOXES
+
+    if not shared or any(edge["target"] != "次へ" or dest != "menu" for edge, _, dest in matches):
+        return
+    _, top, _, height = BOXES["results"][1]
+    for edge, point, _ in matches:
+        if point in shared and top <= point[1]*1.2 < top + height:
+            left, _, right, _ = bounds(edge, point)
+            if right - left <= 500:
+                return edge, point
+
+
+def alternate_tap_matches(session, before, current, decision):
+    from .vmos_observer import same_menu
+    from .vmos_panels import BOXES, reward_panel, seen
+
+    edge, point = session.alternate_next
+    left, top, right, bottom = decision.target_box
+    _, y, _, height = BOXES["results"][1]
+    if (not contains(decision.target_box, point) or not contains(bounds(edge, point), decision.points)
+            or right - left > 500 or top*1.2 < y - height or bottom*1.2 > y + 2*height
+            or not y <= decision.points[1]*1.2 < y + height
+            or not same_menu(before[120:1176], current[120:1176])
+            or not reward_panel(current) or seen(current, "results")):
+        return False
+    match = alternate_next(session.memory, current)
+    return bool(match and match[0] is edge and match[1] == point and model_button_matches(before, current, decision))
+
+
 def neutral_tap_matches(before, current, decision):
     from .vmos_panels import BOXES, seen
 
@@ -83,6 +140,10 @@ def neutral_tap_matches(before, current, decision):
         return False
     if not seen(before, "results") or not seen(current, "results"):
         return False
+    return model_button_matches(before, current, decision)
+
+
+def model_button_matches(before, current, decision):
     button = describe(decision, before)
     return bool(button.get("template") and all(
         locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), button) == decision.points for image in (before, current)))

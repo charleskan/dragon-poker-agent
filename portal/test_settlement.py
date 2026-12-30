@@ -192,3 +192,74 @@ class SettlementReplay(TestCase):
             duplicate = followup.copy()
             duplicate[300:360, 205:335] = before[1092:1152, 205:335]
             self.assertFalse(same_next_page(session, duplicate))
+
+    def alternate_fixture(self):
+        from .targets import describe
+        from .vmos_panels import BOXES, crop, feature
+        self.tenant.signature = b"role"
+        route = self.route()
+        route.identity = SimpleNamespace(owns=lambda image: image is self.unknown)
+        next_tap = replace(self.tap, points=(735, 940), target="次へ", win_box=(), target_box=(610, 919, 860, 960))
+        key = (route.memory._scopes(route.results_key)[0], "example", "tap", "menu")
+        route.memory._store_edge(key, describe(next_tap, self.unknown))
+        route.memory._record(key, b"", None)
+        refs = [feature(crop(self.unknown, box)) for box in BOXES["results"]]
+        refs[1] = feature(np.zeros_like(crop(self.menu, BOXES["results"][1])))
+        self.enterContext(patch("portal.vmos_panels.patterns", return_value={"results": refs}))
+        self.enterContext(patch.object(route.memory, "recommend", return_value=None))
+        return route, key, next_tap
+
+    def test_same_free_next_can_move_but_never_proves_a_win(self):
+        from .settlement import alternate_next
+        route, key, tap = self.alternate_fixture()
+        session = route.menu_session
+        old = self.unknown.copy()
+        old[1103:1152, 194:329] = old[1103:1152, 329:464]
+        self.assertIsNone(alternate_next(route.memory, old))
+        old[1103:1152, 329:464] = 0
+        self.assertLess(alternate_next(route.memory, old)[1][0], tap.points[0])
+        with patch("drapo.vision_agent.recover", return_value=tap) as model:
+            self.assertEqual(self.read(route, self.unknown, 1), tap)
+        self.assertIn("separate retry", model.call_args.kwargs["goal"])
+        self.assertIs(session.alternate_next[0], route.memory.edges[key])
+        self.assertEqual(session.live_tap(tap, self.unknown), tap)
+        self.assertIsNone(session.live_tap(tap, old))
+        self.assertEqual(session.live_tap(tap, self.unknown), tap)
+        session.acknowledge(tap)
+        self.assertTrue(session.neutral_return)
+        self.assertFalse(session.win_confirmed)
+        self.assertIsNone(session.pending.replay)
+        self.assertIsNone(session.alternate_next)
+        session.progress()
+        self.assertFalse(session.neutral_return)
+
+    def test_alternate_next_refuses_wrong_control_stale_frame_and_unverified_memory(self):
+        from .settlement import alternate_next
+        route, key, tap = self.alternate_fixture()
+        session, memory = route.menu_session, route.memory
+        with patch("drapo.vision_agent.recover", return_value=tap):
+            self.assertEqual(self.read(route, self.unknown, 1), tap)
+        for wrong in (replace(tap, target="もう一度遊ぶ"), replace(tap, win_box=self.tap.win_box)):
+            self.assertEqual(session.accept(wrong).choice, "stop")
+        for wrong in (replace(tap, points=(250, 940), target_box=(120, 919, 380, 960)),
+                      replace(tap, target_box=(110, 919, 860, 960))):
+            self.assertIsNone(session.live_tap(session.accept(wrong), self.unknown))
+            self.assertEqual(session.live_tap(session.accept(tap), self.unknown), tap)
+        hidden = self.unknown.copy()
+        hidden[1110:1140, 355:421] = 0
+        self.assertIsNone(session.live_tap(tap, hidden))
+        self.assertEqual(session.live_tap(tap, self.unknown), tap)
+        session.clock = lambda: 100.
+        self.assertIsNone(session.live_tap(tap, self.unknown))
+        memory.history[key].streak = 1
+        self.assertIsNone(alternate_next(memory, self.unknown))
+        memory.history[key].streak = 0
+        memory.borrowed[key] = 1
+        self.assertIsNone(alternate_next(memory, self.unknown))
+        memory.borrowed.clear()
+        for label, dest in (("再挑戦", "menu"), ("次へ", "battle")):
+            other = (key[0], "conflict", "tap", dest)
+            memory._store_edge(other, dict(memory.edges[key], target=label))
+            memory._record(other, b"", None)
+            self.assertIsNone(alternate_next(memory, self.unknown))
+            del memory.edges[other]

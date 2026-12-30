@@ -626,8 +626,9 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 or any(row.get(key) not in ("clear", "defeat", "unknown") for key in keys.split())):
             return {"error": "outcome_unavailable"}
         summary = fields(row, keys + " elapsed_ms")
-        if type(row.get("results_seen")) is bool:
-            summary["results_seen"] = row["results_seen"]
+        for name in ("results_seen", "alternate_next_current_only"):
+            if type(row.get(name)) is bool:
+                summary[name] = row[name]
         if row.get("caption_direction") == "none":
             summary["caption_direction"] = "none"
         elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)
@@ -651,6 +652,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
         if not isinstance(row, dict):
             return {"error": "comparison_unavailable"}
         keys = ("elapsed_ms stars costs candidates historical_version_verified historical_expiry_verified "
+                "geometry_only labels paired reference_labels reference_costs reference_paired "
                 "source_available current_reference "
                 "posthoc reference_complete_before "
                 "source_inside target_inside")

@@ -95,6 +95,73 @@ def _catalogue(tenant, quest):
     return tiers, names, ranks
 
 
+def _named_geometry(quest, tiers, identity, raw, reference, sample, tap, stats):
+    from drapo.linux_ocr import read
+    from drapo.registration import clean
+    from .targets import contains
+
+    stats["geometry_only"] = True
+    names = {q.key: clean(q.difficulty) for q in tiers}
+    series = {name.partition("【")[0] for name in names.values()}
+    if (len(tiers) < 2 or len(series) != 1 or len(set(names.values())) != len(tiers)
+            or not all(re.fullmatch(r"[^【】]+【[^【】]+】", name) for name in names.values())
+            or not all(q.stp for q in tiers) or len({q.stp for q in tiers}) != len(tiers)):
+        return "catalogue"
+    source = reference.job.detail.get("id") if reference else None
+    if reference and (source not in names or source == quest.key or tap["source"] != "model"):
+        return "stage"
+
+    def page(data, prefix):
+        frame = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
+        if frame is None or frame.shape != (1200, 540, 3) or not identity.owns(frame):
+            return "role"
+        crop = frame[185:1098, 252:]
+        labels, costs = [], []
+        for row in read(cv.imencode(".png", crop)[1].tobytes()):
+            text = clean(row["text"])
+            y = 185 + row["y"] * len(crop) / 1200
+            if text in names.values():
+                x = 252 + row["x"] * crop.shape[1] / 540
+                labels.append((text, (x, y, x + row["w"] * crop.shape[1] / 540, y + row["h"] * len(crop) / 1200)))
+            elif match := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text):
+                costs.append((int(match[1]), y))
+        found = {}
+        for q in tiers:
+            boxes = [box for text, box in labels if text == names[q.key]]
+            if len(boxes) != 1:
+                continue
+            prices = [n for n, top in costs if 35 < top - boxes[0][1] < 66]
+            if prices == [q.stp] and sum(n == q.stp for n, _ in costs) == 1:
+                found[q.key] = boxes[0]
+        for name, items in (("labels", labels), ("costs", costs), ("paired", found)):
+            stats[prefix + name] = len(items)
+        return found
+
+    current = page(raw, "")
+    if isinstance(current, str):
+        return current
+    if quest.key not in current:
+        return "row_mismatch"
+    if not reference:
+        return "reference_required"
+    if source not in current:
+        return "row_mismatch"
+    earlier = page(sample, "reference_")
+    if isinstance(earlier, str):
+        return "reference_" + earlier
+    if not {source, quest.key} <= earlier.keys():
+        return "row_mismatch"
+    x, y = tap["x"], tap["y"]
+    stats["source_inside"] = [k for k, box in earlier.items() if contains(box, (x, y))] == [source]
+    if not stats["source_inside"]:
+        return "source_point"
+    point = x, y - earlier[source][1] + current[quest.key][1]
+    stats["target_inside"] = [k for k, box in current.items() if contains(box, point)] == [quest.key]
+    if not stats["target_inside"]:
+        return "target_point"
+    stats["candidates"] = 1
+
+
 def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, tap=None,
                   rule=None, deadline=float("inf"), followup=None):
     from .vmos_route import V08Identity
@@ -118,6 +185,8 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
         return finish("role")
     try:
         identity = V08Identity(tenant.signature)
+        if rule is None and "★" not in quest.difficulty:
+            return finish(_named_geometry(quest, tiers, identity, raw, reference, sample, tap, stats))
         current = _tier_page(raw, identity, tiers, ranks, deadline)
         if isinstance(current, str):
             return finish(current)

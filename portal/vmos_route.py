@@ -8,11 +8,11 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import (RETURN_GOAL, RETURN_MENU, result_tap_matches, return_menu_match, same_next_page,
+from .settlement import (RETURN_GOAL, RETURN_MENU, alternate_next, result_tap_matches, return_menu_match, same_next_page,
                          terminal_tap, verified_return)
 from .sync import Snapshot
 from .vmos_hud import read_stats
-from .vmos_panels import fraction, header_image, name_strip
+from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
 
 
 class V08Identity(Identity):
@@ -150,6 +150,20 @@ class V08Route(CloudRoute):
         if step.choice != "wait":
             if phase == "results":
                 session.hint = ""
+                screen = session.frames[-1].image
+                if self.battle_seen and not session.win_confirmed and reward_panel(screen) and not seen(screen, "results"):
+                    if session.learned:
+                        session._handoff(frame.image)
+                    session.learned = session.replay = None
+                    session.alternate_next = ()
+                    if not session.pending and self.identity and self.identity.owns(frame.image):
+                        session.alternate_next = alternate_next(self.memory, screen) or ()
+                    if session.alternate_next:
+                        session.goal = ("Outcome unknown. Only on a rewards page with a separate retry button, "
+                                        "tap the unique free 次へ using its exact target and tight target_box. "
+                                        "Never tap retry, revive, spend or select anything else. "
+                                        "Do not report a win or defeat. Stop on ambiguity.")
+                    return session.recovery()
                 if session.win_confirmed:
                     session.goal += " Victory evidence already confirmed this round. Verify return to a usable menu."
             if self.recheck_return:

@@ -19,37 +19,34 @@ from .vmos_route import V08Route
 
 def _current_button(tenant, image):
     from types import SimpleNamespace
-    from .game_memory import game_version
+    from .game_memory import game_version, hints_enabled
+    from .settlement import next_consensus, result_buttons
     from .vmos_route import V08Identity
 
     version = game_version(tenant)
     if (tenant.provider != "vmos" or not tenant.enabled or tenant.removing or not version
             or not tenant.signature or not V08Identity(tenant.signature).owns(image)):
-        return "unavailable"
+        return "unavailable", False
     context = SimpleNamespace(version=version, signature=tenant.signature, quest=None, game=True)
     scopes = Memory._scopes(context, V08Route.results_key)
     rows = VisualTransition.active(tenant, version=version).filter(
         scope__in=scopes, action="tap", consecutive_failures=0, knowledge__isnull=False)
-    gray = cv.cvtColor(menu_image(image), cv.COLOR_BGR2GRAY)
-    matches = []
+    candidates = []
     for row in rows.select_related("knowledge"):
         edge = row.knowledge
         if not edge.template:
             continue
         info = dict(template=bytes(edge.template), variation=bytes(edge.variation or b""),
                     target=edge.target, offset=edge.offset, bound=edge.bound)
-        point, reason = match_target(gray, info)
-        if reason == "ambiguous":
-            return "ambiguous"
-        if point:
-            matches.append((info, point, row.successor))
-    if not matches:
-        return "missing"
-    shared = common_taps([(info, point) for info, point, _ in matches])
+        candidates.append((info, row.successor))
+    matches, shared = result_buttons(menu_image(image), candidates)
+    if matches == []:
+        return "missing", False
     if not shared:
-        return "ambiguous"
+        return "ambiguous", False
     destinations = {dest for info, point, dest in matches if point in shared and info["target"] == "次へ"}
-    return "next_menu" if "menu" in destinations else "next" if destinations else "other"
+    status = "next_menu" if "menu" in destinations else "next" if destinations else "other"
+    return status, hints_enabled() and bool(next_consensus(matches, shared))
 
 
 def replay_outcome(raw, tenant):
@@ -79,12 +76,14 @@ def replay_outcome(raw, tenant):
     began = monotonic()
     rewards = reward_evidence(color)
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))
+    single = seen(color, "results")
     try:
-        button = _current_button(tenant, color) if rewards["panel"] else "unavailable"
+        button, consensus = _current_button(tenant, color) if rewards["panel"] else ("unavailable", False)
     except Exception:
-        button = "unavailable"
+        button, consensus = "unavailable", False
     return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],
-                verdict=verdict, rewards=rewards, results_seen=seen(color, "results"), button_current_only=button, **caption,
+                verdict=verdict, rewards=rewards, results_seen=single, button_current_only=button,
+                alternate_next_current_only=consensus and not single, **caption,
                 elapsed_ms=round(1000*(monotonic()-start)))
 
 

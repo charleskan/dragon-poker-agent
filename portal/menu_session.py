@@ -170,6 +170,7 @@ class MenuSession:
     def discard_frames(self, *, preserve_wait=False):
         self.frames.clear()
         self.neutral_epoch = None
+        self.alternate_next = None
         self.tier_rule = None
         self.predicted = None
         self.replay_variation = None
@@ -320,6 +321,7 @@ class MenuSession:
             self.review_source = "model"
         self.frames.observe(safe, seq, at)
         self.goal, self.phase = goal, phase
+        self.alternate_next = None
         self.last_action = previous_action
         self.memory = memory
         self.shared_key = shared_key
@@ -619,6 +621,10 @@ class MenuSession:
     def accept(self, decision):
         if self.phase == "results":
             self.result_tap = False
+            if self.alternate_next is not None and decision.choice not in ("wait", "stop", "screenshot", "rescan"):
+                if (not self.alternate_next or decision.choice != "tap" or decision.win_box or self.pending
+                        or self.review_source != "model" or self.replay or self.win_confirmed):
+                    return RecoveryDecision("stop", None, None, None)
             if decision.choice == "tap":
                 win, gain = getattr(decision, "win_box", ()), getattr(decision, "gain_box", ())
                 if win or gain:
@@ -776,9 +782,11 @@ class MenuSession:
             if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
                 return None
             if self.replay is None:
-                from .settlement import model_tap_matches, neutral_tap_matches
+                from .settlement import alternate_tap_matches, model_tap_matches, neutral_tap_matches
                 before, safe = self.frames[-1].image, menu_image(normalize(image))
                 if self.result_tap == "neutral":
+                    if self.alternate_next:
+                        return decision if alternate_tap_matches(self, before, safe, decision) else None
                     return decision if neutral_tap_matches(before, safe, decision) else None
                 if same_menu(before, safe) or model_tap_matches(before, safe, decision, self.win_confirmed):
                     return decision

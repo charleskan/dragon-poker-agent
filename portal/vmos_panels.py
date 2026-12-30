@@ -205,10 +205,14 @@ def grass_rewards(im):
     return seen(im, "results") and _reward_deltas(im) == (9, 225)
 
 
-def reward_evidence(im):
+def reward_panel(im):
     boxes = BOXES["results"]
     refs = patterns()["results"]
-    panel = len(refs) == len(boxes) and all(same(feature(crop(im, boxes[i])), refs[i]) for i in (0, 2))
+    return len(refs) == len(boxes) and all(same(feature(crop(im, boxes[i])), refs[i]) for i in (0, 2))
+
+
+def reward_evidence(im):
+    panel = reward_panel(im)
     result = dict(panel=panel, complete=False)
     if not panel:
         return result

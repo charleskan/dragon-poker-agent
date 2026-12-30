@@ -295,6 +295,15 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(await self.interrupted_result(tool("defeat"), "done"), ["results", "loss_return"])
         self.assertEqual(self.log.counts["nav_discard_reconnect_done"], 1)
 
+    async def test_reconnect_discards_defeat_proposed_on_multiple_controls(self):
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
+        with (patch("portal.vmos_route.reward_panel", return_value=True),
+              patch("portal.vmos_route.seen", return_value=False),
+              patch("portal.vmos_route.alternate_next", return_value=())):
+            self.assertEqual(await self.interrupted_result(tool("defeat"), "done"), ["results", "results"])
+        self.assertFalse(any("defeat" in event for event in self.events))
+
     async def test_discarded_defeat_conflicts_with_a_new_hand(self):
         self.assertEqual(await self.interrupted_result(tool("defeat"), "board"), ["results"])
         self.assertFalse(any("defeat" in event for event in self.events))
@@ -369,6 +378,16 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.phone.act.call_count, 4)
         self.assertEqual(self.events[-1]["completed"], 0)
         self.assertTrue(any(e.get("outcome_unknown") for e in self.events))
+
+    async def test_alternate_next_cannot_arm_a_second_tap(self):
+        with (patch("portal.vmos_route.reward_panel", return_value=True),
+              patch("portal.vmos_route.seen", return_value=False),
+              patch("portal.vmos_route.alternate_next", return_value=({}, (500, 935))),
+              patch("portal.settlement.alternate_tap_matches", return_value=True)):
+            self.assertEqual(await self.neutral_play(True, tool("finish")), 1)
+        self.assertEqual(self.phone.act.call_count, 3)
+        self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+        self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
 
     async def test_neutral_never_sends_a_model_followup(self):
         with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
