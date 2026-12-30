@@ -72,14 +72,14 @@ class TierPrefixTest(SimpleTestCase):
             prefix = self.observe(first, step, self.second, self.tier)
             self.assertEqual(prefix.switch, switch.edge["template"])
             with patch("portal.tier_prefix.match_target", wraps=match_target) as match:
-                self.assertEqual(match_return(prefix, self.lobby), "matched")
+                self.assertEqual(match_return(prefix, self.lobby), "matched_switch")
                 match.assert_called_once()
         for invalid in (replace(switch, origin=None), replace(switch, source="loadout"),
                         replace(switch, vector=self.second.vector), replace(switch, tap_ack=(6, switch.edge)),
                         replace(switch, tap_ack=(7, dict(switch.edge, template=b""))),
                         self.tap("$deck", 7, self.listing)):
             prefix = self.observe(first, invalid, self.second, self.tier)
-            self.assertNotEqual(match_return(prefix, self.lobby), "matched")
+            self.assertNotIn(match_return(prefix, self.lobby), ("matched", "matched_switch"))
 
     def test_replay_resolves_the_actual_entry_and_bound_event(self):
         event = dict(self.second.edge, bound=binding("$event", self.quest), example=digest(self.quest.jp))

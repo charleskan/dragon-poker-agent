@@ -9,7 +9,7 @@ from .targets import binding, digest, match_target
 
 
 _FAILURES = ("missing", "sequence", "entrance", "event", "template")
-RETURN_MATCHES = (*_FAILURES, "changed", "ambiguous", "matched")
+RETURN_MATCHES = (*_FAILURES, "changed", "ambiguous", "matched", "matched_switch")
 
 
 @dataclass(frozen=True, repr=False)
@@ -99,5 +99,5 @@ def match_return(prefix, image):
     except (AttributeError, KeyError, TypeError, ValueError, cv.error):
         return "template"
     if point:
-        return "matched"
+        return "matched_switch" if prefix.switch else "matched"
     return "ambiguous" if reason == "ambiguous" else "changed"

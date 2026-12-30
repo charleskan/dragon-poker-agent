@@ -761,7 +761,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 counters = [k for k in row if k.startswith("tier_counter_")]
                 if (len(entries) == len(counters) == 1
                         and entries[0].removeprefix("tier_return_") in (
-                            "missing", "sequence", "entrance", "event", "template", "changed", "ambiguous", "matched")
+                            "missing", "sequence", "entrance", "event", "template", "changed", "ambiguous",
+                            "matched", "matched_switch")
                         and counters[0].removeprefix("tier_counter_") in (
                             "readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
                         and all(type(row[k]) is int and row[k] == 1 for k in (entries[0], counters[0]))):

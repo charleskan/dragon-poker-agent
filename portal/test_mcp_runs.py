@@ -1080,7 +1080,8 @@ class TestRunTransport(TransactionTestCase):
         job.active = False
         job.save()
         self.assertNotIn("tier_counter_", str(self.call("get_job_log", job_id=str(job.pk))))
-        for metrics in (pair, dict(tier_return_ambiguous=1, tier_counter_no_glyph=1)):
+        for metrics in (pair, dict(tier_return_matched_switch=1, tier_counter_readable=1),
+                        dict(tier_return_ambiguous=1, tier_counter_no_glyph=1)):
             job.detail = dict(detail, usage={"1": metrics})
             job.save()
             data = self.call("get_job_log", **args)
@@ -1093,7 +1094,8 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(data["usage"]["1"], pair)
         self.assertIs(data["neutral_return_reconnect"], True)
         invalid = (dict(tier_return_matched=1), dict(pair, tier_return_matched=True), dict(pair, tier_counter_readable=1.0),
-                   dict(pair, tier_counter_conflict=1), dict(pair, tier_return_PRIVATE=1))
+                   dict(pair, tier_counter_conflict=1), dict(pair, tier_return_PRIVATE=1),
+                   dict(pair, tier_return_matched_switch=1))
         for change in (dict(verified=1), dict(outcome_unknown=False), dict(count=2), dict(routes={"agentInputs": 1}),
                        *(dict(usage={"1": row}) for row in invalid)):
             job.detail = detail | change

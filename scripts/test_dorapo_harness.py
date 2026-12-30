@@ -447,7 +447,11 @@ class TestReplay(TestCase):
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual(result["rounds"]["1"], pair | {"micro_usd": 0})
             self.assertTrue(pair.keys().isdisjoint(result["usage"]))
+            switched = dict(tier_return_matched_switch=1, tier_counter_readable=1)
+            request.return_value = data | dict(usage={"1": switched})
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], switched | {"micro_usd": 0})
             invalid = (dict(tier_counter_readable=1), dict(pair, tier_return_matched=True),
+                       dict(pair, tier_return_matched_switch=1),
                        dict(pair, tier_counter_readable=1.0), dict(pair, tier_counter_conflict=1),
                        dict(tier_return_PRIVATE=1, tier_counter_readable=1))
             for change in (dict(active=True), dict(verified=1), dict(count=2), dict(outcome_unknown=False),
