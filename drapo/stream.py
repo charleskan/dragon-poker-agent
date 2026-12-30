@@ -375,9 +375,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     clear_probe = (getattr(screen_log, 'observe_clear', None) if navigating
                    and getattr(screen_log, 'trace_selection', False) is True else None)
 
-    def observe_clear(at, image=None, *, played=False):
+    def observe_clear(at, image=None, *, played=False, review_epoch=None):
         try:
-            clear_probe(at, image, played=played)
+            clear_probe(at, image, played=played, epoch=window.epoch, review_epoch=review_epoch)
         except Exception:
             pass
 
@@ -842,7 +842,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         continue
                     discarded_request = None
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
-                                                 battle=in_round, hud=battle_indicators if entry_session is None else None):
+                                                 battle=in_round, hud=battle_indicators):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     if screen_log is not None and in_round:
@@ -850,6 +850,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
                         menu_step = MenuStep(seq, request)
+                        menu_step.review_epoch = window.epoch
                         menu_step.check_menu = bool(check_menu)
                     continue
                 if not menu_step.task.done():
@@ -983,6 +984,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     action = menu_step.action(decision)
                     seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
+                    if (clear_probe and runs.started == runs.limit == 1 and session.phase == "results"
+                            and decision.choice == "tap" and session.result_tap == "neutral"):
+                        observe_clear(at, review_epoch=menu_step.review_epoch)
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
                         if session.phase == "loss_return":

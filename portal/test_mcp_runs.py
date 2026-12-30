@@ -370,18 +370,27 @@ class TestRunTransport(TransactionTestCase):
         self.assertIsNone(group["usd_per_win"])
 
     def test_caption_is_isolated_from_normal_history_and_replay(self):
-        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass"})
+        usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1}}
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass", "usage": usage})
         self.grant.job_ids = [str(job.pk)]
         self.grant.save()
         row = job.screen_incidents.create(phase="caption", screenshot=b"\xff\xd8\xffTEST\xff\xd9", decisions=[{"gap": True}])
         args = dict(job_id=str(job.pk))
         ref = dict(args, incident_id=row.pk)
-        self.assertNotIn("caption_id", self.call("get_job_log", inspect_frames=True, **args))
+        active = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertNotIn("caption_id", active)
+        self.assertNotIn("neutral_caption", active)
         self.call("get_job_screenshot", error=True, **ref)
         job.active = False
         job.save()
-        self.assertNotIn("caption_id", self.call("get_job_log", **args))
+        normal = self.call("get_job_log", **args)
+        self.assertNotIn("caption_id", normal)
+        self.assertNotIn("neutral_caption", normal)
         data = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertEqual(data["neutral_caption"], "clear")
+        usage["1"]["neutral_caption_defeat"] = 1
+        job.save()
+        self.assertNotIn("neutral_caption", self.call("get_job_log", inspect_frames=True, **args))
         self.assertEqual((data["caption_id"], data["caption_gap"], data["incidents"]), (row.pk, True, []))
         self.assertEqual(self.rpc(name="get_job_screenshot", **ref).json()["result"]["content"][0]["type"], "image")
         self.call("replay_test_frame", inspect_outcome=True, error=True, **ref)

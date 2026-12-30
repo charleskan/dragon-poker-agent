@@ -30,7 +30,7 @@ from .models import Job, ScreenIncident
 from .pool import pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -849,6 +849,10 @@ def tools(*, test=False):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
+            if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
+                labels = _counts(usage.get("1"), ("neutral_caption_" + name for name in NEUTRAL_CAPTIONS))
+                if len(labels) == 1 and next(iter(labels.values())) == 1:
+                    result["neutral_caption"] = next(iter(labels)).removeprefix("neutral_caption_")
             if closed_run and (caption := _captions(jobs).only("decisions").first()):
                 result["caption_id"] = caption.pk
                 result["caption_gap"] = caption.decisions == [{"gap": True}]

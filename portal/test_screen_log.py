@@ -230,6 +230,32 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.decisions), ("caption", [{"gap": True}]))
         self.assertEqual(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED).shape, (50, 444))
 
+    def test_neutral_caption_seals_once_and_reads_only_at_exit(self):
+        band = np.zeros((50, 444), np.uint8)
+        for review, ack, views, status in (
+                (1, 1, ("clear", "clear"), "clear"),
+                (1, 1, ("clear", "defeat"), "unknown"),
+                (2, 2, None, "gap_before_review"),
+                (1, 2, None, "gap_after_review")):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = True
+            log.start_round(1)
+            with (self.subTest(status=status), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=views) as read):
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                log.observe_clear(3, review_epoch=review, epoch=ack)
+                log.observe_clear(None)
+                log.remember(None)
+                log.failed = True
+                log.observe_clear(4, review_epoch=3, epoch=3)
+                read.assert_not_called()
+                log.flush_selections()
+                log.flush_selections()
+                self.assertEqual(read.call_count, int(views is not None))
+                self.assertEqual(log.snapshot()["1"]["neutral_caption_" + status], 1)
+
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,

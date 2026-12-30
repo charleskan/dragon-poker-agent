@@ -498,6 +498,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
+        if data.get("neutral_caption") in ("clear", "defeat", "unknown", "no_play", "no_candidate",
+                                           "gap_before_review", "gap_after_review"):
+            result["neutral_caption"] = data["neutral_caption"]
         if type(data.get("caption_id")) is int and type(data.get("caption_gap")) is bool:
             result.update(caption_id=data["caption_id"], caption_gap=data["caption_gap"])
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]

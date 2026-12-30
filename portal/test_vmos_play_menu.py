@@ -322,7 +322,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def neutral_play(self, followup, *answers):
+    async def neutral_play(self, followup, *answers, runs=2):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
@@ -341,7 +341,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
               patch("portal.vmos_route.same_next_page", return_value=followup),
               patch("portal.settlement.same_next_page", return_value=followup),
               patch("drapo.vision_agent.recover", side_effect=actions)):
-            return await self.run_stream(runs=2, reader=reader, limit=8, act=self.advance)
+            return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance)
 
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
         self.assertEqual(await self.neutral_play(False, tool("finish")), 1)
@@ -352,7 +352,9 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.memory.learn.call_args.args[3], "battle")
 
     async def test_neutral_reuses_one_local_next_and_verifies_return_without_a_win(self):
-        self.assertEqual(await self.neutral_play(True, tool("finish")), 1)
+        self.log.trace_selection = True
+        self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1), 1)
+        self.assertEqual(sum(c.kwargs.get("review_epoch") is not None for c in self.log.observe_clear.call_args_list), 1)
         self.assertEqual(self.phone.act.call_count, 4)
         self.assertEqual(self.phone.act.call_args_list[-2].args, self.phone.act.call_args_list[-1].args)
         self.memory.count.assert_any_call("neutral_next_sent")

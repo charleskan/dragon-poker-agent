@@ -17,6 +17,7 @@ MAX_IMAGES = 32
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 MAX_REUSE = 128
+NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
@@ -189,6 +190,7 @@ class ScreenLog:
         self._clear_hit = False
         self._caption = None
         self._caption_open = False
+        self._neutral_caption = None
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -248,8 +250,23 @@ class ScreenLog:
         row["battle_ms"] = row.get("battle_ms", 0) + ms
         row["local_observe_ms"] = row.get("local_observe_ms", 0) + (ms if local else 0)
 
-    def observe_clear(self, at, image=None, *, played=False):
+    def observe_clear(self, at, image=None, *, played=False, epoch=None, review_epoch=None):
         if self.trace_selection is not True or self.round != "1":
+            return
+        if review_epoch is not None:
+            if self._neutral_caption is None:
+                if not self._caption_open:
+                    self._neutral_caption = "no_play"
+                elif self._clear_gap:
+                    self._neutral_caption = "gap_before_review"
+                elif epoch != review_epoch:
+                    self._neutral_caption = "gap_after_review"
+                elif self._caption is None:
+                    self._neutral_caption = "no_candidate"
+                elif self._caption_epoch != review_epoch:
+                    self._neutral_caption = "gap_before_review"
+                else:
+                    self._neutral_caption = self._caption[2]
             return
         if image is None and at is not None and not played:
             self._caption = None
@@ -285,6 +302,7 @@ class ScreenLog:
             for score, band in caption_candidate(image):
                 if self._caption is None or score > self._caption[0]:
                     self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
+                    self._caption_epoch = epoch
         if self._clear_gap:
             row["clear_gap_samples"] = row.get("clear_gap_samples", 0) + 1
             row["clear_gap_hits"] = row.get("clear_gap_hits", 0) + int(hit)
@@ -335,6 +353,23 @@ class ScreenLog:
         self._pending_selections = pending
 
     def flush_selections(self):
+        try:
+            self._flush_selections()
+        finally:
+            band, self._neutral_caption = self._neutral_caption, None
+            if band is not None and self.trace_selection is True and self.round == "1":
+                if isinstance(band, str):
+                    status = band
+                else:
+                    try:
+                        from .vmos_panels import caption_views
+                        a, b = caption_views(band)
+                        status = a if a == b and a in ("clear", "defeat") else "unknown"
+                    except Exception:
+                        status = "unknown"
+                self.usage.setdefault("1", {})["neutral_caption_" + status] = 1
+
+    def _flush_selections(self):
         pending, self._pending_selections = self._pending_selections, ()
         caption, self._caption = self._caption, None
         if self.round != "1" or self.trace_selection is not True:

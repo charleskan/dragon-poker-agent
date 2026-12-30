@@ -260,6 +260,29 @@ class PredictionObserver(SimpleTestCase):
 
 
 class AnimatedNavigation(OfflineStream, SimpleTestCase):
+    async def test_strong_hud_after_entry_finish_yields_to_first_hand_without_results_call(self):
+        reader = Mock(detail={})
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        entered = None
+
+        def read(_):
+            nonlocal entered
+            if entered is None and self.events and self.events[-1].get("entered_battle"):
+                entered = self.now
+            playing = entered is not None and self.now - entered >= 17
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        reader.read.side_effect = read
+        self.frame.image[:] = 100
+        with (patch("drapo.skills.SkillReader.battle_indicators", return_value={"sp_label": .9937, "cpu_seats": 4}),
+              patch("drapo.vision_agent.recover", side_effect=[tool("finish")]) as model):
+            await self.run_stream(reader=reader)
+        self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run"])
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("hud_")],
+                         ["hud_waits", "hud_hands"])
+        self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["swipe"])
+
     async def test_first_hand_preempts_a_passive_entry_wait_without_model_finish(self):
         self.memory.recommend.return_value = self.memory.wait_for.return_value = None
         self.memory.predict.return_value = None
