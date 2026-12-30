@@ -235,6 +235,33 @@ def quarantine(job):
         detach(t)
 
 
+@sensitive_variables("device_proof")
+def reattach_slot(t, user, job, device_proof):
+    from re import fullmatch
+    from django.utils.crypto import constant_time_compare
+    from .vmos import device_digest
+
+    if type(device_proof) is not str or not fullmatch(r"[0-9a-f]{64}", device_proof):
+        return
+    slots = list(PoolSlot.objects.select_for_update().filter(
+        sponsor=user, owner=None, state="quarantined", tenant=None, job=None,
+        updated__range=(job.created, job.updated))[:2])
+    if len(slots) != 1:
+        return
+    slot = slots[0]
+    prefix = slot.pk.hex[:6]
+    trail = list(Audit.objects.filter(tenant=t, at__gte=job.created).order_by("pk")[:3])
+    if (len(trail) != 2 or any(entry.who != user.username for entry in trail)
+            or not trail[0].at <= trail[1].at <= slot.updated
+            or trail[0].event != "MCP 測試刷關" or trail[1].event != "接續原機，禁止新租及還原"
+            or trail[1].note != prefix or PoolSlot.objects.filter(pk__startswith=prefix).exclude(pk=slot.pk).exists()
+            or not slot.expires or slot.expires <= timezone.now() + timedelta(seconds=DRAIN)
+            or not fullmatch(r"vmos-[0-9a-f]{64}", slot.device or "")
+            or not constant_time_compare(device_proof, device_digest(job.pk.hex, slot.device))):
+        return
+    return slot
+
+
 def retry_slot(t, user, *, lock=False):
     if not (operator(t, user) and t.pool.get("automatic") and t.pool.get("saved")
             and t.pool.get("paused") and not t.pool["bound"] and not t.device

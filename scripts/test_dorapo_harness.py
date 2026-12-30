@@ -1,7 +1,8 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4, uuid5
 
 from scripts import dorapo_harness as harness
@@ -63,6 +64,80 @@ class TestSeekShortage(IsolatedAsyncioTestCase):
             recover.reset_mock()
             harness.dorapo_recover_stp(source, nonce)
             recover.assert_called_once_with(harness._request, harness.token_path.parent, str(source), str(nonce), False)
+
+
+class TestReattach(TestCase):
+    def setUp(self):
+        self.target, self.source = uuid4(), uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(harness, "token_path", root / "test.token"))
+        self.send = self.enterContext(patch.object(harness, "_request"))
+        self.path = root / f"stp-{self.source}.json"
+        self.state = dict(device="vmos-" + "a" * 64, stage="grass", sent=["tier"], nonce=str(uuid4()), cost=10)
+        self.path.write_text(json.dumps(self.state))
+        run = dict(action="run", count=1, done=0, active=False, id="grass")
+        self.target_row = dict(run, job_id=str(self.target), result="error", phase="paused", evidence_incomplete=True)
+        self.source_row = dict(run, job_id=str(self.source), result="incomplete", phase="off")
+        self.status = dict(recent=[self.target_row, self.source_row], blockers=["management_paused", "dispatch_consent_changed"])
+        self.target_log = dict(self.target_row, seek_shortage=True, sent=0, verified=0)
+        self.source_log = dict(self.source_row, sent=0, victories=0)
+
+    def attempt(self, *, status=None, target=None, source=None, response=None):
+        self.send.reset_mock()
+        self.send.side_effect = [status or self.status, target or self.target_log, source or self.source_log,
+                                 response or self.target_row]
+        return harness.dorapo_resolve_interrupted(self.target, "reattach", self.source)
+
+    def test_only_send_proof_of_the_original_tier_receipt_bound_to_the_interrupted_run(self):
+        from portal.vmos import device_digest
+        proof = device_digest(self.target.hex, self.state["device"])
+        with patch.object(harness, "exclusive") as lock:
+            result = self.attempt(response=dict(self.target_row, device_proof=proof, device=self.state["device"]))
+        lock.assert_called_once_with()
+        self.assertEqual(self.send.call_args_list, [
+            call("get_test_diagnostics"), call("get_job_log", job_id=str(self.target)),
+            call("get_job_log", job_id=str(self.source)),
+            call("resolve_interrupted_test_run", job_id=str(self.target), step="reattach", device_proof=proof)])
+        self.assertEqual(result, self.target_row)
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.assertEqual(self.attempt(response={"error": proof}), {"error": "reattach_unconfirmed"})
+
+    def test_reject_unmatched_history_or_unsettled_receipt_before_resolving(self):
+        def reject(**changes):
+            self.assertIn("error", self.attempt(**changes))
+            self.assertTrue(all(c.args[0] in ("get_test_diagnostics", "get_job_log") for c in self.send.call_args_list))
+
+        for changes in (dict(recent=[self.source_row, self.target_row]), dict(recent=[self.target_row]),
+                        dict(recent=[self.target_row, dict(self.source_row, id="other")]),
+                        dict(blockers=[]), dict(blockers=["management_paused", "account_busy"])):
+            reject(status=self.status | changes)
+        for changes in (dict(active=True), dict(count=True), dict(result="incomplete"), dict(phase="off"),
+                        dict(job_id=str(uuid4())), dict(seek_shortage=False), dict(verified=1)):
+            reject(target=self.target_log | changes)
+        for changes in (dict(id="other"), dict(count=2), dict(action="sync"), dict(active=True), dict(sent=1)):
+            reject(source=self.source_log | changes)
+        for changes in (dict(stage="other"), dict(sent=[]), dict(sent=["tier", "intro"]), dict(device="vmos-raw"),
+                        dict(task="pending"), dict(uncertain=True), dict(attaching=True), dict(job_id=str(uuid4())),
+                        dict(cost=True), dict(nonce="bad")):
+            self.path.write_text(json.dumps(self.state | changes))
+            reject()
+        self.path.unlink()
+        reject()
+        alternate = self.path.with_suffix(".bak")
+        alternate.write_text(json.dumps(self.state))
+        self.path.symlink_to(alternate)
+        reject()
+
+    def test_previous_job_is_required_only_for_reattach(self):
+        resolve = harness.dorapo_resolve_interrupted
+        for step, source in (("reattach", None), ("reattach", self.target), ("reattach", str(self.source)),
+                             ("close", self.source), ("resume", self.source)):
+            self.assertIn("error", resolve(self.target, step, source))
+        self.send.assert_not_called()
+        self.send.return_value = self.target_row
+        for step in ("close", "resume"):
+            resolve(self.target, step)
+            self.send.assert_called_with("resolve_interrupted_test_run", job_id=str(self.target), step=step)
 
 
 class TestVideoProbe(IsolatedAsyncioTestCase):

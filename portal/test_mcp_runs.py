@@ -5,6 +5,7 @@ import json
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.db import transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from fastapi.testclient import TestClient
@@ -1576,6 +1577,112 @@ class TestRunTransport(TransactionTestCase):
         self.t.save()
         slot.save()
         return dict(stage_id="grass", nonce=str(uuid4()), rounds=1), retry
+
+    def interrupted_seek(self):
+        from . import dispatch
+        from .vmos import device_digest
+
+        args, _ = self.verified_test_phone()
+        self.grant.sync_role = True
+        self.grant.save()
+        key = self.call("start_test_run", **args, seek_shortage=True)["job_id"]
+        self.grant.refresh_from_db()
+        self.wake.reset_mock()
+        with transaction.atomic(), patch("portal.cloud_vision.prepare"), patch("portal.pool._can_transfer", return_value=True):
+            row = dispatch.lock()
+            row.execution = "worker"
+            row.save()
+            job, = dispatch._claim(row.execution, 1)
+        self.assertEqual(str(job.pk), key)
+        self.assertEqual(job.options["sameSlot"], job.options["slot"])
+        self.assertFalse(job.options["vmosTransfer"] or job.options["rentVmos"])
+        self.assertRegex(job.options["grantBinding"], r"^[0-9a-f]{64}$")
+        with patch("portal.dispatch.Thread") as thread, patch.object(dispatch, "fail_pool", wraps=dispatch.fail_pool) as fail:
+            thread.return_value.start.side_effect = RuntimeError("worker startup failed")
+            self.assertIsNone(dispatch._launch(job))
+            thread.return_value.start.assert_called_once_with()
+            fail.assert_called_once_with(job.pk, row.execution)
+        row.execution = ""
+        row.save()
+        job.refresh_from_db()
+        self.t.refresh_from_db()
+        slot = PoolSlot.objects.get(state="quarantined")
+        self.assertEqual((job.active, job.options, job.result, job.detail["phase"]), (False, {}, "error", "paused"))
+        self.assertTrue(self.t.pool["paused"])
+        self.assertIsNone(self.t.device)
+        proof = device_digest(job.pk.hex, slot.device)
+        return job, slot, row, dict(job_id=key, step="reattach", device_proof=proof)
+
+    def test_reattach_only_restores_the_same_phone_and_preserves_failure_evidence(self):
+        job, slot, row, args = self.interrupted_seek()
+        tool = "resolve_interrupted_test_run"
+        original = list(Job.objects.values())
+        receipt = slot.receipt
+        with patch("portal.pool.allocate", side_effect=AssertionError):
+            result = self.call(tool, **args)
+            self.call(tool, **args, error=True)
+        self.assertEqual((result["job_id"], result["result"], result["evidence_incomplete"]), (str(job.pk), "error", True))
+        self.assertNotIn(args["device_proof"], str(result))
+        self.assertNotIn(slot.device, str(result))
+        self.assertEqual(list(Job.objects.values()), original)
+        slot.refresh_from_db()
+        self.t.refresh_from_db()
+        row.refresh_from_db()
+        self.assertEqual((slot.tenant_id, slot.job_id, slot.state, slot.receipt), (self.t.pk, None, "idle", receipt))
+        self.assertEqual((self.t.device, self.t.handover["vmos"]), (slot.device, receipt))
+        self.assertFalse(self.t.pool["paused"])
+        self.assertFalse(row.execution)
+        self.assertEqual(PoolSlot.objects.count(), 1)
+        self.assertEqual(list(Audit.objects.filter(tenant=self.t, at__gt=job.updated).values_list("event", flat=True)),
+                         ["回掛已核對原機"])
+        self.assertFalse(Audit.objects.filter(note__contains=args["device_proof"]).exists())
+        self.wake.assert_not_called()
+
+    def test_reattach_rejects_invalid_proofs_and_ambiguous_or_started_work(self):
+        job, slot, row, args = self.interrupted_seek()
+        tool = "resolve_interrupted_test_run"
+        schema = next(item["inputSchema"] for item in self.rpc().json()["result"]["tools"] if item["name"] == tool)
+        self.assertEqual(set(schema["properties"]), {"job_id", "step", "device_proof"})
+        self.assertEqual(set(schema["required"]), {"job_id", "step"})
+        self.assertEqual(set(schema["properties"]["step"]["enum"]), {"close", "resume", "reattach"})
+        missing = dict(job_id=str(job.pk), step="reattach")
+        for invalid in (missing, dict(args, step="resume"), dict(args, step="close"),
+                        *(dict(args, device_proof=p) for p in (None, True, "A"*64, "a"*63, "a"*65, "g"*64))):
+            response = self.rpc(name=tool, **invalid)
+            self.assertTrue(response.json()["result"]["isError"])
+            if isinstance(invalid.get("device_proof"), str):
+                self.assertNotIn(invalid["device_proof"], response.text)
+        with self.assertLogs("fastapi_mcp.server", "ERROR") as logs:
+            response = self.rpc(name=tool, **dict(args, device_proof="0"*64))
+        self.assertTrue(response.json()["result"]["isError"])
+        self.assertNotIn("0"*64, response.text + str(logs.output))
+        for obj, change in ((row, dict(execution="worker")), (job, dict(active=True)),
+                            (self.grant, dict(sync_role=False)), (self.grant, dict(pool_grant="changed")),
+                            (slot, dict(updated=job.created - timedelta(seconds=1))),
+                            (slot, dict(updated=job.updated + timedelta(seconds=1))),
+                            (slot, dict(receipt=dict(slot.receipt, verified=False))),
+                            (job, dict(detail=dict(job.detail, seekShortage=False))),
+                            (job, dict(detail=dict(job.detail, usage={"1": {"calls": 1}}))),
+                            (job, dict(detail=dict(job.detail, sent=1)))):
+            record = type(obj).objects.filter(pk=obj.pk)
+            record.update(**change)
+            self.call(tool, **args, error=True)
+            record.update(**{k: getattr(obj, k) for k in change})
+        duplicate = PoolSlot.objects.create(pk=uuid4(), sponsor=self.owner, state="quarantined", days=1, price=100,
+                                            sku=13, template="base", expires=slot.expires)
+        PoolSlot.objects.filter(pk=duplicate.pk).update(updated=slot.updated)
+        self.call(tool, **args, error=True)
+        duplicate.delete()
+        ScreenIncident.objects.create(job=job, phase="menu")
+        self.call(tool, **args, error=True)
+        self.grant.expires = timezone.now()
+        self.grant.save()
+        self.assertEqual(self.rpc(name=tool, **args).status_code, 401)
+        self.t.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        self.assertIsNone(self.t.device)
+        self.assertTrue(PoolSlot.objects.filter(pk=slot.pk, state="quarantined", tenant=None, job=None).exists())
+        self.wake.assert_not_called()
 
     def test_seek_shortage_binds_the_nonce_and_only_marks_closed_granted_runs(self):
         args, retry = self.verified_test_phone()

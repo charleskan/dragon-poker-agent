@@ -902,11 +902,25 @@ def _video_probe_allowed(job, seconds, worker_until):
     return _single_run_allowed(job, seconds, detail__videoProbe=True, detail__count=1, detail__id=job.detail["id"])
 
 
+def _grant_binding(grant, user, nonce, mode, stage, slot):
+    from hmac import digest
+    from re import fullmatch
+
+    if (not grant or grant.user_id != user.pk or not grant.tenant_id or not isinstance(nonce, UUID)
+            or mode not in ("videoProbe", "seekShortage") or not user.has_usable_password()
+            or not all(type(v) is str and v for v in (stage, slot, user.password))
+            or not all(type(v) is str and fullmatch("[0-9a-f]{64}", v) for v in (grant.auth_hash, grant.digest))):
+        return None
+    payload = json.dumps(["single-run-v1", str(nonce), user.pk, str(grant.tenant_id), mode, stage, slot,
+                          grant.digest, user.password], separators=(",", ":")).encode()
+    return digest(grant.auth_hash.encode("ascii"), payload, "sha256").hex()
+
+
 def _single_run_allowed(job, seconds, **checks):
     from django.utils.crypto import constant_time_compare
 
     current = (Job.objects.select_related("actor__mcptestgrant", "tenant__poolslot")
-               .defer("detail", "tenant__profile", "tenant__activities", "actor__mcptestgrant__digest")
+               .defer("detail", "tenant__profile", "tenant__activities")
                .filter(pk=job.pk, actor_id=job.actor_id, tenant_id=job.tenant_id, active=True, action="run",
                        execution=job.execution, result="running", stop="", command="", options=job.options, **checks).first())
     if not current:
@@ -914,11 +928,15 @@ def _single_run_allowed(job, seconds, **checks):
     t, user, opts = current.tenant, current.actor, current.options
     grant = getattr(user, "mcptestgrant", None)
     slot = getattr(t, "poolslot", None)
+    modes = [key for key in ("videoProbe", "seekShortage") if key in opts]
+    if len(modes) != 1 or opts[modes[0]] is not True or type(opts.get("grantBinding")) is not str:
+        return False
+    binding = _grant_binding(grant, user, current.request_key, modes[0], job.detail.get("id"), opts.get("sameSlot"))
     until = timezone.now() + timedelta(seconds=seconds)
     return bool(t.enabled and t.provider == "vmos" and grant and grant.tenant_id == t.pk
                 and grant.pool_grant == opts["pool"] == test_pool_grant(t, user)
                 and user.is_active and user.is_superuser and user.has_usable_password()
-                and constant_time_compare(grant.auth_hash, user.get_session_auth_hash())
+                and binding and constant_time_compare(binding, opts["grantBinding"])
                 and (not grant.expires or grant.expires > until) and grant.job_ids and grant.job_ids[-1] == str(job.pk)
                 and (grant.all_stages or job.detail["id"] in grant.stage_ids)
                 and t.revision == opts.get("revision") and t.device == job.tenant.device and t.signature == job.tenant.signature
@@ -1379,10 +1397,16 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 t.handover["started"] = True
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
-            if video_probe:
-                first["videoProbe"] = True
-            if seek_shortage:
-                first["seekShortage"] = True
+            mode_options = {}
+            if pinned_run:
+                from django.utils.crypto import constant_time_compare
+
+                mode = "videoProbe" if video_probe else "seekShortage"
+                binding = _grant_binding(grant, request.user, key, mode, choice["id"], str(recovery.pk))
+                if not binding or not constant_time_compare(grant.auth_hash, request.user.get_session_auth_hash()):
+                    raise Problem("測試授權已變更，未啟動手機。", 403)
+                first[mode] = True
+                mode_options = {mode: True, "grantBinding": binding}
             if retry_run:
                 first["retryOf"] = str(retry_run)
             if transfer is not None:
@@ -1403,8 +1427,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
-                             **({"videoProbe": True} if video_probe else {}),
-                             **({"seekShortage": True} if seek_shortage else {}),
+                             **mode_options,
                              **({"recheckHome": True, "vmosDownload": False, "vmosTransfer": False,
                                  "rentVmos": False} if home_only else {}),
                              **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),
@@ -1588,12 +1611,13 @@ def cancel(request, tid):
     return {"stopping": how}
 
 
-def resolve_interrupted_test_run(grant, job_id, step):
+def resolve_interrupted_test_run(grant, job_id, step, *, device_proof=None):
     from . import dispatch, pool
     from .models import Audit, PoolSlot
 
     denied = Problem("未能核對失聯測試工作或管理授權，沒有更改。", 409)
-    if (not settings.CLOUD or step not in ("close", "resume") or not grant.pool_grant
+    if (not settings.CLOUD or step not in ("close", "resume", "reattach") or not grant.pool_grant
+            or (step == "reattach") != (device_proof is not None)
             or not grant.job_ids or grant.job_ids[-1] != str(job_id)):
         raise denied
     row = dispatch.lock()
@@ -1612,7 +1636,30 @@ def resolve_interrupted_test_run(grant, job_id, step):
     event = "結清失聯測試工作"
     trail = Audit.objects.filter(tenant=t)
     slots = PoolSlot.objects.select_for_update().filter(tenant=t)
-    if step == "close":
+    if step == "reattach":
+        data = job.detail
+        if (row.execution or job.active or job.result != "error" or job.options != {}
+                or not user.is_superuser or not user.has_usable_password() or grant.sync_role is not True
+                or grant.expires and grant.expires <= timezone.now() or grant.job_ids.count(str(job_id)) != 1
+                or not all(p.get(k) is True for k in ("paused", "shared", "automatic", "saved", "bound"))
+                or t.device or "vmos" in t.handover or slots.exists() or job.screen_incidents.exists()
+                or not matches_shortage_request(job, True) or type(data.get("started")) is not str or not data["started"]
+                or any(type(data.get(k)) is not int for k in ("sent", "verified", "done"))
+                or data != dict(**validate_choice(t, data, live=False), started=data["started"], phase="paused",
+                                requestedAction="run", seekShortage=True, message=pool.LOST,
+                                sent=0, verified=0, done=0, events=[])):
+            raise denied
+        slot = pool.reattach_slot(t, user, job, device_proof)
+        if not slot or not _single_run_slot(slot, None):
+            raise denied
+        t.device, t.label = slot.device, "VMOS · V08 · " + slot.pk.hex[:6]
+        t.handover.update(vmos=dict(slot.receipt), started=True)
+        slot.tenant, slot.state = t, "idle"
+        slot.save(update_fields=["tenant", "state", "updated"])
+        p["paused"] = False
+        pool.update(t)
+        audit(user, "回掛已核對原機", t, str(job_id))
+    elif step == "close":
         cutoff = timezone.now() - dispatch.HEARTBEAT_TIMEOUT
         if (not job.active or job.result != "running" or job.options.get("testRun") is not True
                 or not t.device or p.get("paused") is not False or job.options.get("pool") != grant.pool_grant

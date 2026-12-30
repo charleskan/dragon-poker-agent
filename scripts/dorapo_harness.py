@@ -583,9 +583,60 @@ def dorapo_stop(job_id: UUID) -> dict:
     return job(request("stop_test_run", job_id=str(job_id)))
 
 
-@server.tool(description="Close an interrupted test run or resume management separately. Neither step starts a run.")
-def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume"]) -> dict:
-    return job(request("resolve_interrupted_test_run", job_id=str(job_id), step=step))
+def _reattach(job_id, previous_job_id):
+    status = _request("get_test_diagnostics")
+    recent, blockers = status.get("recent"), status.get("blockers")
+    if ("error" in status or not isinstance(blockers, list) or "management_paused" not in blockers
+            or "account_busy" in blockers or not isinstance(recent, list) or len(recent) < 2
+            or not isinstance(recent[0], dict) or not isinstance(stage := recent[0].get("id"), str) or not stage):
+        return {"error": "job_changed"}
+
+    def matches(row, expected):
+        return (isinstance(row, dict) and "error" not in row and not row.get("outcome_unknown")
+                and all(type(row.get(k)) is type(v) and row[k] == v for k, v in expected.items()))
+
+    run = dict(action="run", active=False, id=stage, count=1, done=0)
+    current = dict(run, job_id=str(job_id), result="error", phase="paused", evidence_incomplete=True)
+    previous = dict(run, job_id=str(previous_job_id), result="incomplete", phase="off")
+    if not matches(recent[0], current) or not matches(recent[1], previous):
+        return {"error": "job_changed"}
+    for expected in (dict(current, seek_shortage=True, sent=0, verified=0), dict(previous, sent=0, victories=0)):
+        if not matches(_request("get_job_log", job_id=expected["job_id"]), expected):
+            return {"error": "job_changed"}
+    path = token_path.parent / f"stp-{previous_job_id}.json"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+        return {"error": "receipt_unavailable"}
+    state = json.loads(path.read_text())
+    if (not isinstance(state, dict) or state.keys() - {"device", "stage", "nonce", "cost", "sent", "level"}
+            or state.get("stage") != stage or state.get("sent") != ["tier"]
+            or type(state.get("cost")) is not int or state["cost"] <= 0
+            or not isinstance(state.get("nonce"), str) or str(UUID(state["nonce"])) != state["nonce"]
+            or not isinstance(state.get("device"), str) or not re.fullmatch(r"vmos-[0-9a-f]{64}", state["device"])):
+        return {"error": "receipt_unavailable"}
+    project_path()
+    from portal.vmos import device_digest
+    result = _request("resolve_interrupted_test_run", job_id=str(job_id), step="reattach",
+                      device_proof=device_digest(job_id.hex, state["device"]))
+    if not matches(result, current):
+        return {"error": "reattach_unconfirmed"}
+    return {k: result[k] for k in current}
+
+
+@server.tool(description="Close an interrupted test run, resume management, or reattach the original phone and resume management. Only reattach requires previous_job_id, the immediately preceding run with a local tier receipt. No step starts a run, rents a phone or sends game input.")
+def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume", "reattach"],
+                               previous_job_id: UUID | None = None) -> dict:
+    if step in ("close", "resume") and previous_job_id is None:
+        return job(request("resolve_interrupted_test_run", job_id=str(job_id), step=step))
+    if (step != "reattach" or not isinstance(job_id, UUID) or not isinstance(previous_job_id, UUID)
+            or job_id == previous_job_id):
+        return {"error": "invalid_resolution_options"}
+    try:
+        with exclusive():
+            return _reattach(job_id, previous_job_id)
+    except BlockingIOError:
+        return {"error": "operator_busy"}
+    except (OSError, ValueError, ImportError):
+        return {"error": "unavailable"}
 
 
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")

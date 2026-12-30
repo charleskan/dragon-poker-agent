@@ -11,7 +11,7 @@ import httpx
 from django.conf import settings
 from django.db import close_old_connections, transaction
 from django.db.models import F
-from fastapi import FastAPI, HTTPException, Path, Request
+from fastapi import Body, FastAPI, HTTPException, Path, Request
 from fastapi.responses import Response
 from fastapi_mcp import FastApiMCP
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -1023,9 +1023,13 @@ def tools(*, test=False):
             return _mutate(request, _stop, job_id)
 
         @service.post("/runs/{job_id}/resolve", operation_id="resolve_interrupted_test_run",
-                      description="Close an interrupted test run or resume management separately. Neither step starts a run.")
-        def resolve(request: Request, job_id: UUID, step: Literal["close", "resume"]):
-            return _mutate(request, jobs.resolve_interrupted_test_run, job_id, step)
+                      description="Close an interrupted test run, resume management, or reattach the original phone. "
+                                  "Only reattach requires device_proof. None of these steps starts a run.")
+        def resolve(request: Request, job_id: UUID, step: Literal["close", "resume", "reattach"],
+                    device_proof: str | None = Body(None, embed=True, description="64 lowercase hexadecimal digits for reattach only")):
+            if (step == "reattach") != (device_proof is not None):
+                raise HTTPException(400, "Invalid resolution options")
+            return _mutate(request, jobs.resolve_interrupted_test_run, job_id, step, device_proof=device_proof)
 
     @service.get("/characters", operation_id="list_characters")
     def characters(request: Request):
@@ -1243,6 +1247,8 @@ class _DrapoMCP(FastApiMCP):
         expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers",
                                     "inspect_template", "video_probe", "seek_shortage", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
+        if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
+            expected.add("device_proof")
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -1264,8 +1270,11 @@ class _DrapoMCP(FastApiMCP):
                 if value not in ("grant", "latest"):
                     raise ValueError("Invalid evidence scope")
             elif key == "step":
-                if tool_name != "resolve_interrupted_test_run" or value not in ("close", "resume"):
+                if tool_name != "resolve_interrupted_test_run" or value not in ("close", "resume", "reattach"):
                     raise ValueError("Invalid resolution step")
+            elif key == "device_proof":
+                if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+                    raise ValueError("Invalid device proof")
             elif key in ("incident_id", "reference_incident_id", "observed_at"):
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid observation time" if key == "observed_at" else "Invalid incident ID")

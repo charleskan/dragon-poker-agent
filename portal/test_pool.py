@@ -675,16 +675,23 @@ class PoolTest(TestCase):
         self.assertEqual([s for s, _ in self.cloud.submissions], ["createMoneyOrder", "clonePadBackup"] * 2)
 
     def video_grant(self):
-        from .models import MCPTestGrant
+        from .mcp_access import authenticate_test
 
         self.link(self.t)
         self.u.is_superuser = True
         self.u.set_password("Example-test-4513")
         self.u.save()
-        return MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
-                                          pool_grant=self.t.pool["grant"], stage_ids=["grass"], rounds=2)
+        self.client.force_login(self.u)
+        response = send(self.client, "/api/mcp/test-grant", dict(action="issue", game_id=str(self.t.pk),
+                        stage_ids=["grass"], rounds=2, hours=1, automatic_pool=True))
+        self.assertEqual(response.status_code, 200)
+        grant = authenticate_test("Bearer " + response.json()["token"], lock=True)
+        self.assertIsNotNone(grant)
+        return grant
 
     def test_video_probe_pins_one_round_and_checks_the_live_grant_until_close(self):
+        from django.contrib.auth.hashers import make_password
+
         grant, nonce = self.video_grant(), uuid4()
         orders = list(self.cloud.submissions)
 
@@ -692,6 +699,8 @@ class PoolTest(TestCase):
             return jobs.start_test_run(self.u, self.t.pk, "grass", 1, nonce, grant, video_probe=probe)
 
         task = start(True)
+        self.assertRegex(task.options["grantBinding"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("grantBinding", task.detail)
         grant.job_ids = [str(task.pk)]
         grant.save()
         self.assertEqual(start(True).pk, task.pk)
@@ -710,7 +719,9 @@ class PoolTest(TestCase):
             jobs.execute(job, runner, job.detail)
         self.assertIs(runner.video_probe, True)
         allowed = runner.video_probe_allowed
-        self.assertIs(allowed(288), True)
+        with self.settings(SECRET_KEY="independent-worker-key" * 3):
+            self.assertNotEqual(self.u.get_session_auth_hash(), grant.auth_hash)
+            self.assertIs(allowed(288), True)
         self.assertIs(allowed(610), False)
         slot = PoolSlot.objects.get(job=job)
         for row, fields in (
@@ -719,7 +730,9 @@ class PoolTest(TestCase):
                 (job, dict(detail=dict(job.detail, videoProbe=False))),
                 (slot, dict(receipt=dict(slot.receipt, verified=False))),
                 (grant, dict(expires=timezone.now()+timedelta(seconds=200))),
-                (grant, dict(job_ids=[])), (grant, dict(auth_hash="changed")), (grant, dict(stage_ids=["other"]))):
+                (grant, dict(job_ids=[])), (grant, dict(auth_hash="b" * 64)), (grant, dict(stage_ids=["other"])),
+                (grant, dict(digest="e" * 64)), (grant, dict(digest="")),
+                (self.u, dict(password=make_password("changed-credential")))):
             with self.subTest(fields=tuple(fields)), transaction.atomic():
                 type(row).objects.filter(pk=row.pk).update(**fields)
                 self.assertIs(allowed(288), False)
@@ -729,6 +742,7 @@ class PoolTest(TestCase):
         jobs.persist(job, runner, "progress", data, {}, self.t.profile)
         progress = Job.objects.get(pk=job.pk)
         self.assertIs(progress.detail["videoProbe"], True)
+        self.assertNotIn("grantBinding", progress.detail)
         self.assertNotIn("videoStats", progress.detail)
         self.assertIs(allowed(288), True)
         with transaction.atomic():
@@ -737,6 +751,7 @@ class PoolTest(TestCase):
             transaction.set_rollback(True)
         self.complete(job, rental, videoStats=stats)
         self.assertEqual(job.options, {})
+        self.assertNotIn("grantBinding", job.detail)
         self.assertIs(allowed(288), False)
         self.assertEqual(start(True).detail["videoStats"], stats)
         with self.assertRaises(Problem):
@@ -764,6 +779,7 @@ class PoolTest(TestCase):
         task = start(probe=False)
         self.assertNotIn("videoProbe", task.detail)
         self.assertNotIn("videoProbe", task.options)
+        self.assertNotIn("grantBinding", task.options)
         self.assertNotIn("sameSlot", task.options)
         job, rental = self.claim()
         rental.prepare()
@@ -786,6 +802,8 @@ class PoolTest(TestCase):
         self.assertEqual(start().pk, task.pk)
         self.assertIs(task.options["seekShortage"], True)
         self.assertIs(task.detail["seekShortage"], True)
+        self.assertRegex(task.options["grantBinding"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("grantBinding", task.detail)
         self.assertNotIn("videoProbe", task.options)
         for probe in (False, True):
             with self.assertRaises(Problem):
@@ -799,7 +817,8 @@ class PoolTest(TestCase):
             runner, _ = dispatch._launch(job)
         runner.updates = Mock()
         runner.updates.get.return_value = ("end", {}, {}, {})
-        with (patch("portal.jobs.Thread") as thread, patch("portal.jobs.persist"),
+        with (self.settings(SECRET_KEY="independent-worker-key" * 3),
+              patch("portal.jobs.Thread") as thread, patch("portal.jobs.persist"),
               patch("portal.jobs.close_old_connections"), patch("django.db.connections.close_all")):
             jobs.execute(job, runner, job.detail)
         thread.return_value.start.assert_called_once()
@@ -818,6 +837,7 @@ class PoolTest(TestCase):
             jobs.persist(job, rental.runner, kind, data, {"state": "leased"}, rental.t.profile)
             saved = Job.objects.get(pk=job.pk)
             self.assertIs(saved.detail["seekShortage"], True)
+            self.assertNotIn("grantBinding", saved.detail)
             self.assertNotIn("videoProbe", saved.detail)
             self.assertRegex(saved.detail["worker_version"], r"^[0-9a-f]{64}$")
         self.assertEqual(saved.options, {})
@@ -837,6 +857,8 @@ class PoolTest(TestCase):
                 start(**args)
         with patch.object(self.u, "is_superuser", False), self.assertRaises(Problem):
             start()
+        with self.settings(SECRET_KEY="wrong-web-key" * 5), self.assertRaises(Problem):
+            start()
         self.client.force_login(self.u)
         for key in ("seekShortage", "seek_shortage"):
             data = launch_data(self.t, "run", confirmed=True, **{key: True})
@@ -851,6 +873,19 @@ class PoolTest(TestCase):
         grant.job_ids = [str(task.pk)]
         grant.save()
         job, _ = self.claim()
+        self.assertTrue(jobs._single_run_allowed(job, 0, detail=job.detail))
+        missing = dict(job.options)
+        missing.pop("grantBinding")
+        swapped, detail = dict(job.options, videoProbe=True), dict(job.detail, videoProbe=True)
+        swapped.pop("seekShortage")
+        detail.pop("seekShortage")
+        for change in (dict(options=missing), dict(options=dict(job.options, grantBinding="0" * 64)),
+                       dict(options=swapped, detail=detail), dict(request_key=uuid4())):
+            with self.subTest(fields=tuple(change)), transaction.atomic():
+                Job.objects.filter(pk=job.pk).update(**change)
+                changed = Job.objects.get(pk=job.pk)
+                self.assertFalse(jobs._single_run_allowed(changed, 0, detail=changed.detail))
+                transaction.set_rollback(True)
         for obj, changes in (
                 (grant, dict(job_ids=[])), (grant, dict(auth_hash="changed")),
                 (grant, dict(expires=timezone.now())), (job, dict(detail=dict(job.detail, seekShortage=False))),
