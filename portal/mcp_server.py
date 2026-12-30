@@ -371,14 +371,14 @@ def _loss_comparison(history, job, raw, phase="loss_return"):
     return {"defeat" if phase == "results" else "loss_return": counts}
 
 
-def _history(jobs, *, inspect_frames=False, scan=False, path=(), created=None, stamina=False, closed_run=False):
+def _history(jobs, *, inspect_frames=False, metadata_only=False, scan=False, path=(), created=None, stamina=False, closed_run=False):
     incidents = _incidents(jobs)
     if not inspect_frames:
         incidents = incidents.exclude(phase="selection")
     rows = list(incidents.annotate(has_image=_has_image()).order_by("-has_image", "-pk").values(
         "id", "phase", "created", "updated", "attempts", "decisions", "has_image")[:MAX_IMAGES + 1])
     inspected = {}
-    if inspect_frames:
+    if inspect_frames and not metadata_only:
         import cv2 as cv
         import numpy as np
         from drapo.skills import SkillReader
@@ -814,7 +814,7 @@ def tools(*, test=False):
             close_old_connections()
 
     @service.get("/jobs/{job_id}/log", operation_id="get_job_log")
-    def job_log(request: Request, job_id: UUID, inspect_frames: bool = False):
+    def job_log(request: Request, job_id: UUID, inspect_frames: bool = False, metadata_only: bool = False):
         """Read one current or past job by job_id. Includes up to 70 events, 32 incidents and
         10 recent decisions plus earlier retained model calls and crop sources per incident.
         Menu frame_ids and frame_ages_ms are ordered oldest to newest.
@@ -832,7 +832,7 @@ def tools(*, test=False):
             if not job:
                 raise HTTPException(404, "Unknown job")
             path = ()
-            if test and inspect_frames and job.action == "events":
+            if test and inspect_frames and not metadata_only and job.action == "events":
                 grant = _grant(request)
                 if grant.all_stages and grant.scan_events:
                     from .replay_frame import scan_sources
@@ -883,7 +883,8 @@ def tools(*, test=False):
                 result["caption_id"] = caption.pk
                 result["caption_gap"] = caption.decisions == [{"gap": True}]
             stamina = closed_run and _grant(request).sync_role
-            return {**result, **_history(jobs, inspect_frames=test and inspect_frames, scan=job.action == "events",
+            return {**result, **_history(jobs, inspect_frames=test and inspect_frames, metadata_only=metadata_only,
+                                         scan=job.action == "events",
                                          path=path, created=job.created, stamina=stamina, closed_run=closed_run)}
         finally:
             close_old_connections()
@@ -909,7 +910,8 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames", "inspect_outcome", "evidence", "compare_stage_id", "reference_incident_id"} - arguments.keys())
+        expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "evidence",
+                                    "compare_stage_id", "reference_incident_id"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -923,7 +925,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key in ("inspect_frames", "inspect_outcome"):
+            elif key in ("inspect_frames", "metadata_only", "inspect_outcome"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

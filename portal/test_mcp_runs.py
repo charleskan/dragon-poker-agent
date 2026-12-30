@@ -267,6 +267,57 @@ class TestRunTransport(TransactionTestCase):
             self.assertNotIn("retained_stp", self.call("get_job_log", **args)["incidents"][0])
         self.call("get_job_log", job_id=str(jobs[1].pk), inspect_frames=True, error=True)
 
+    def test_metadata_keeps_scoped_receipts_without_selecting_images(self):
+        import cv2 as cv
+        import numpy as np
+        from django.db.backends.utils import CursorWrapper
+        from .screen_log import IMAGE_TTL
+
+        play = dict(round=1, seq=1, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    slot=2, rank="2", strategy="policy", reason="rank", outcome="seen_on_field")
+        tap = dict(round=1, seq=2, count=1, frame=8, x=350, y=480, source="model", target="$difficulty")
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 detail=dict(id="grass", count=1, plays=[play]))
+        raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        job.screen_incidents.create(phase="selection", decisions=[tap], screenshot=raw)
+        job.screen_incidents.create(phase="event_run", screenshot=raw, created=timezone.now() - IMAGE_TTL)
+        args = dict(job_id=str(job.pk), metadata_only=True)
+        self.call("get_job_log", inspect_frames=True, error=True, **args)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        plain = self.call("get_job_log", **args)
+        self.assertNotIn("plays", plain)
+        self.assertEqual([r["phase"] for r in plain["incidents"]], ["event_run"])
+        queries, execute = [], CursorWrapper.execute
+
+        def capture(cursor, sql, *params, **kwargs):
+            if ScreenIncident._meta.db_table in sql:
+                queries.append(sql)
+            return execute(cursor, sql, *params, **kwargs)
+
+        with patch.object(CursorWrapper, "execute", capture):
+            full = self.call("get_job_log", job_id=str(job.pk), inspect_frames=True)
+            blob = r'(?i)"screenshot"(?:\s+AS\s+"[^"]+")?\s*(?:,|FROM\b)'
+            self.assertRegex(" ".join(queries), blob)
+            queries.clear()
+            data = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertTrue(queries)
+        self.assertNotRegex(" ".join(queries), blob)
+        self.assertEqual(data["plays"], [play])
+        self.assertIn("black_playfield", full["incidents"][1])
+        self.assertNotIn("black_playfield", data["incidents"][1])
+        for row, inspected in zip(data["incidents"], full["incidents"], strict=True):
+            self.assertEqual(row, {k: inspected[k] for k in row})
+        self.assertEqual([r["has_image"] for r in data["incidents"]], [False, True])
+        self.assertEqual(data["incidents"][1]["selections"], [tap])
+        job.action = "events"
+        job.save()
+        self.grant.all_stages = self.grant.scan_events = True
+        self.grant.save()
+        with patch("portal.replay_frame.scan_sources") as sources:
+            self.assertEqual(self.call("get_job_log", inspect_frames=True, **args)["action"], "events")
+            sources.assert_not_called()
+
     def test_battle_indicators_require_a_common_seat_band(self):
         import numpy as np
         from drapo.skills import SEATS, SkillReader

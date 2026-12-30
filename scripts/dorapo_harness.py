@@ -592,7 +592,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
 def dorapo_plays(job_id: UUID, page: StrictInt = 1) -> dict:
     if not 1 <= page <= 11:
         return {"error": "invalid_page"}
-    data = request("get_job_log", job_id=str(job_id), inspect_frames=True)
+    data = request("get_job_log", job_id=str(job_id), inspect_frames=True, metadata_only=True)
     result = job(data)
     rows = data.get("plays")
     if not isinstance(rows, list):
@@ -607,7 +607,9 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: S
     scope = request("get_test_scope")
     if not scope.get("sync_role"):
         return {"error": "scope_unavailable"}
-    data = request("get_job_log", job_id=str(job_id), inspect_frames=True)
+    data = request("get_job_log", job_id=str(job_id), inspect_frames=True, metadata_only=True)
+    if "error" in data:
+        return fields(data, "error status")
     row = next((r for r in data.get("incidents", []) if r.get("incident_id") == incident_id and r.get("has_image")), None)
     if not row or row["phase"] not in ("menu", "events", "event_run", "results", "loss_return", "selection"):
         return {"error": "no_frame"}
