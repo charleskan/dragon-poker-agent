@@ -80,6 +80,7 @@ def _stability(prior, image, identity, *, diagnostic=False):
 
 
 def _catalogue(tenant, quest):
+    from drapo.registration import clean
     from .cloud_vision import event_quests
     from .scan_cache import tier_name
 
@@ -88,25 +89,28 @@ def _catalogue(tenant, quest):
         return [], {}, []
     tiers = sorted((q for q in event_quests(data, vmos=True) if q.jp == quest.jp and q.until == quest.until),
                    key=lambda q: q.row)
-    names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
+    if "★" in quest.difficulty:
+        names = {q.key: tier_name(q.difficulty).rpartition(" ") for q in tiers}
+    else:
+        labels = {q.key: clean(q.difficulty) for q in tiers}
+        if (len(tiers) < 2 or len({name.partition("【")[0] for name in labels.values()}) != 1
+                or not all(re.fullmatch(r"[^【】]+【[^【】]+】", name) for name in labels.values())
+                or not all(q.stp for q in tiers) or len({q.stp for q in tiers}) != len(tiers)):
+            return [], {}, []
+        names = {key: name.partition("【") for key, name in labels.items()}
     ranks = [names[q.key][2] for q in tiers]
     if not ranks or len(set(ranks)) != len(tiers) or len({q.row for q in tiers}) != len(tiers):
         return [], {}, []
     return tiers, names, ranks
 
 
-def _named_geometry(quest, tiers, identity, raw, reference, sample, tap, stats):
+def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats):
     from drapo.linux_ocr import read
     from drapo.registration import clean
     from .targets import contains
 
     stats["geometry_only"] = True
-    names = {q.key: clean(q.difficulty) for q in tiers}
-    series = {name.partition("【")[0] for name in names.values()}
-    if (len(tiers) < 2 or len(series) != 1 or len(set(names.values())) != len(tiers)
-            or not all(re.fullmatch(r"[^【】]+【[^【】]+】", name) for name in names.values())
-            or not all(q.stp for q in tiers) or len({q.stp for q in tiers}) != len(tiers)):
-        return "catalogue"
+    names = {key: "".join(parts) for key, parts in names.items()}
     source = reference.job.detail.get("id") if reference else None
     if reference and (source not in names or source == quest.key or tap["source"] != "model"):
         return "stage"
@@ -186,7 +190,7 @@ def compare_tiers(tenant, quest, raw, created, *, reference=None, sample=None, t
     try:
         identity = V08Identity(tenant.signature)
         if rule is None and "★" not in quest.difficulty:
-            return finish(_named_geometry(quest, tiers, identity, raw, reference, sample, tap, stats))
+            return finish(_named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats))
         current = _tier_page(raw, identity, tiers, ranks, deadline)
         if isinstance(current, str):
             return finish(current)
@@ -258,15 +262,13 @@ def _authorized(log, memory):
     return job, grant
 
 
-def _source(memory, grant, tiers, names, as_of):
+def _source(memory, grant, tiers, names, as_of, *, exclude_job=None):
     from .screen_api import _has_image
     from .selection import selections
     from .vmos_route import V08Route
 
     quest = memory.quest
-    if (quest not in tiers or not names[quest.key][0] or not quest.stp
-            or Job.objects.filter(tenant=grant.tenant, action="run", detail__id=quest.key,
-                                  created__lt=as_of).exists()):
+    if quest not in tiers or not names[quest.key][0] or not quest.stp:
         return
     siblings = {memory._scopes(V08Route.shared_key, quest=q)[0]: q for q in tiers
                 if q.key != quest.key and q.stp and names[q.key][0] == names[quest.key][0]}
@@ -286,46 +288,49 @@ def _source(memory, grant, tiers, names, as_of):
     history = Job.objects.filter(pk__in=grant.job_ids, tenant=grant.tenant, actor=grant.user, active=False, stop="",
                                  action="run", result="success", updated__lt=as_of,
                                  detail__id__in=set(keys.values()), detail__count=1, detail__done=1)
-    taught = {}
+    if exclude_job is not None:
+        history = history.exclude(pk=exclude_job)
+    taught, matches = {}, {}
     for prior in history.order_by("updated"):
-        if prior.detail.get("reuse_truncated"):
+        if prior.detail.get("reuse_truncated") or prior.created > prior.updated:
             continue
-        for row in prior.detail.get("reuse_trace", []):
-            key = row.get("key")
-            if keys.get(key) == prior.detail["id"] and row == dict(round=1, action="tap", key=key, kind="model_verified"):
+        rows = [r for r in prior.detail.get("reuse_trace", [])
+                if keys.get(r.get("key")) == prior.detail["id"]]
+        if not rows:
+            continue
+        matches[prior.pk] = rows
+        if len(rows) == 1:
+            key = rows[0]["key"]
+            if rows[0] == dict(round=1, action="tap", key=key, kind="model_verified"):
                 taught.setdefault(key, prior.updated)
     if not taught:
         return
-    found = None
-    seen = set()
-    refs = ScreenIncident.objects.filter(_has_image(), job__in=history, phase="selection").select_related(
-        "job").defer("screenshot").order_by("-created", "-pk")
-    for ref in refs:
+    fallback = None
+    refs = ScreenIncident.objects.filter(job_id__in=matches, phase="selection")
+    for ref in refs.filter(_has_image()).select_related("job").defer("screenshot").order_by("-job__updated", "-pk"):
         prior = ref.job
+        if not any(isinstance(r, dict) and r.get("target") == "$difficulty" and r.get("source") in ("model", "replay")
+                   for r in ref.decisions):
+            continue
         taps = selections(ref.decisions)
-        if not any(t["source"] == "replay" and t["target"] == "$difficulty" for t in taps):
-            continue
-        matches = [r["key"] for r in prior.detail.get("reuse_trace", [])
-                   if keys.get(r.get("key")) == prior.detail["id"] and r == dict(
-                       round=1, action="tap", key=r["key"], kind="replay_verified")]
-        if not any(k in taught and taught[k] < prior.created for k in matches):
-            continue
-        if (len(matches) != 1 or len(taps) != 1 or len(ref.decisions) != 1
-                or taps[0]["count"] != 1 or prior.pk in seen or prior.detail.get("reuse_truncated")
+        rows = matches[prior.pk]
+        if (len(rows) != 1 or len(taps) != 1 or len(ref.decisions) != 1
+                or taps[0]["count"] != 1 or taps[0]["frame"] < 1
                 or not prior.created <= ref.created <= prior.updated):
             return
-        seen.add(prior.pk)
-        tap = taps[0]
-        if found:
-            _, point, token = found
-            if (tap["x"], tap["y"], matches[0]) != (point["x"], point["y"], token):
-                return
-        else:
-            found = ref, tap, matches[0]
-    return found
+        tap, key = taps[0], rows[0]["key"]
+        if rows[0] != dict(round=1, action="tap", key=key, kind=tap["source"] + "_verified"):
+            return
+        if tap["source"] == "model":
+            fallback = ref, tap, key
+            break
+        if "★" in quest.difficulty and not fallback and key in taught and taught[key] < prior.created:
+            fallback = ref, tap, key
+    if fallback and not refs.filter(job_id=fallback[0].job_id).exclude(pk=fallback[0].pk).exists():
+        return fallback
 
 
-def current_reference(grant, quest):
+def current_reference(grant, quest, *, job_id=None):
     from .visual_memory import Memory
 
     class ReferenceMemory(Memory):
@@ -336,12 +341,13 @@ def current_reference(grant, quest):
     tenant = grant.tenant
     if (not grant.all_stages or not grant.sync_role or not grant.scan_events or grant.expires and grant.expires <= now
             or not tenant.enabled or tenant.removing or not tenant.signature or not hints_enabled()
-            or not quest.vmos_event or "★" not in quest.difficulty or quest.until and quest.until <= now):
+            or not quest.vmos_event or quest.until and quest.until <= now
+            or "★" not in quest.difficulty and job_id is None):
         return
     memory = ReferenceMemory(tenant, {}, quest)
     if memory.game and memory.version:
         tiers, names, _ = _catalogue(tenant, quest)
-        source = _source(memory, grant, tiers, names, now)
+        source = _source(memory, grant, tiers, names, now, exclude_job=job_id)
         if source and source[0].pk > 0:
             return source[0].pk
 

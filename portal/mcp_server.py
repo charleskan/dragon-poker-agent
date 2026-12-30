@@ -719,7 +719,7 @@ def tools(*, test=False):
                         result = compare_tiers(job.tenant, quest, raw, created)
                         stats = result["comparison"]
                         if job.action == "run" and stats.get("unknown") == "reference_required":
-                            selected = current_reference(grant, quest)
+                            selected = current_reference(grant, quest, job_id=job.pk)
                             stats["source_available"] = selected is not None
                             if selected is not None:
                                 stats["current_reference"] = selected

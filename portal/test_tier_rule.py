@@ -66,9 +66,9 @@ class TierRule(TestCase):
             dict(y=(y+20-185)*1200/913, text=f"STP{i+8}消費") for i, (y, _) in enumerate(self.rows)]))
 
     @override_settings(SECRET_KEY="worker-secret")
-    def test_latest_agreeing_receipt_and_same_frame_guard(self):
+    def test_model_receipt_precedes_replay_and_same_frame_guard(self):
         rule = propose(self.session, self.image)
-        self.assertEqual((rule["ref"], rule["key"], rule["points"]), (self.refs[-1].pk, self.token, (700, 375)))
+        self.assertEqual((rule["ref"], rule["key"], rule["points"]), (self.refs[0].pk, self.token, (700, 375)))
         self.assertIsNone(propose(self.session, self.image))
         self.ocr.reset_mock()
         self.assertTrue(recheck(rule, self.image, self.memory))
@@ -195,10 +195,101 @@ class TierRule(TestCase):
         data[1]["cost"] = 8
         self.assertEqual(compare()["unknown"], "catalogue")
 
-    def test_conflicting_replays_cannot_be_ranked_by_similarity(self):
-        ref = self.refs[1]
-        ref.decisions[0]["x"] += 1
+    def test_model_alone_can_transfer_after_a_prior_target_failure(self):
+        ref = self.refs[0]
+        self.grant.job_ids = [str(ref.job_id), str(self.session.log.job_id)]
+        self.grant.save()
+        job = ref.job
+        job.detail["reuse_trace"].append(dict(round=1, action="tap", kind="model_verified", key="0"*32))
+        Job.objects.filter(pk=job.pk).update(detail=job.detail)
+        Job.objects.create(tenant=job.tenant, actor=job.actor, action="run", result="incomplete", active=False,
+                           created=job.created, detail=dict(id=self.memory.quest.key, count=1, done=0))
+        rule = propose(self.session, self.image)
+        self.assertEqual((rule["ref"], rule["key"]), (ref.pk, self.token))
+
+    def test_named_reference_is_model_only_from_another_job_and_never_live(self):
+        tenant = self.grant.tenant
+        def catalogue(prefix):
+            data = [dict(jp="Event", level=name, cost=i+8, row=i, until=None)
+                    for i, name in enumerate(("A【上級】", prefix + "【鬼級】"))]
+            events = {event_key(d, vmos=True): d for d in data}
+            tenant.activities = dict(events=events, keys=list(events), build="42")
+            return tuple(event_quests(tenant.activities, vmos=True))
+
+        source, target = catalogue("A")
+        self.memory.quest = target
+        scope = self.memory._scopes(V08Route.shared_key, quest=source)[0]
+        VisualTransition.objects.filter(pk=self.edge.pk).update(scope=scope)
+        Knowledge.objects.filter(transition=self.edge).update(bound=binding("$difficulty", source))
+        key = scope, self.edge.cue, self.edge.action, self.edge.successor
+        self.memory.confirmed[key] = b""
+        trace = ScreenLog(None, "")
+        trace.round = "1"
+        trace.record_reuse(self.memory, key, "model_verified", "tap")
+        for ref in self.refs:
+            ref.job.detail["id"] = source.key
+            ref.job.detail["reuse_trace"][0]["key"] = trace.reuse_trace[0]["key"]
+            Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
+        teacher, sample = self.refs[0], self.refs[-1]
+        self.assertEqual(current_reference(self.grant, target, job_id=sample.job_id), teacher.pk)
+        self.assertIsNone(current_reference(self.grant, target, job_id=teacher.job_id))
+        self.assertIsNone(current_reference(self.grant, target))
+        self.assertIsNone(propose(self.session, self.image))
+        self.assertFalse(self.session.tier_attempted)
+        for prefix in ("B", ""):
+            _, other = catalogue(prefix)
+            self.assertIsNone(current_reference(self.grant, other, job_id=sample.job_id))
+        catalogue("A")
+        ScreenIncident.objects.filter(pk=teacher.pk).update(screenshot=None)
+        self.assertIsNone(current_reference(self.grant, target, job_id=sample.job_id))
+        self.ocr.assert_not_called()
+
+    def test_latest_model_can_have_a_different_key_and_position(self):
+        ref = self.refs[-1]
+        key = self.edge.scope, "other", "tap", "battle"
+        edge = VisualTransition.objects.create(tenant=self.grant.tenant, scope=key[0], cue=key[1], action="tap",
+                                               successor="battle", vector=b"", game_version="42")
+        old = self.edge.knowledge
+        Knowledge.objects.create(transition=edge, target=old.target, example=old.example, bound=old.bound)
+        VisualTransition.objects.filter(pk=edge.pk).update(verified=ref.created)
+        self.memory.confirmed[key] = b""
+        trace = ScreenLog(None, "")
+        trace.round = "1"
+        trace.record_reuse(self.memory, key, "model_verified", "tap")
+        ref.job.detail["reuse_trace"] = list(trace.reuse_trace)
+        Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
+        ref.decisions[0].update(x=381, source="model")
         ref.save()
+        rule = propose(self.session, self.image)
+        self.assertEqual((rule["ref"], rule["key"], rule["points"]),
+                         (ref.pk, trace.reuse_trace[0]["key"], (706, 375)))
+
+    def test_ambiguous_difficulty_proof_does_not_fall_back(self):
+        ref = self.refs[0]
+        ref.job.detail["reuse_trace"] *= 2
+        Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
+        self.assertIsNone(propose(self.session, self.image))
+        self.ocr.assert_not_called()
+
+    def test_duplicate_selection_does_not_fall_back(self):
+        ref = self.refs[0]
+        ScreenIncident.objects.create(job=ref.job, created=ref.created, phase="selection", decisions=ref.decisions)
+        self.assertIsNone(propose(self.session, self.image))
+        self.ocr.assert_not_called()
+
+    def test_bad_latest_model_sequence_cannot_use_an_older_replay(self):
+        ref = self.refs[-1]
+        ref.job.detail["reuse_trace"][0]["kind"] = "model_verified"
+        Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
+        ref.decisions[0].update(source="model", seq=0)
+        ref.save()
+        self.assertIsNone(propose(self.session, self.image))
+        self.ocr.assert_not_called()
+
+    def test_truncated_teacher_cannot_authorize_replays(self):
+        job = self.refs[0].job
+        job.detail["reuse_truncated"] = True
+        Job.objects.filter(pk=job.pk).update(detail=job.detail)
         self.assertIsNone(propose(self.session, self.image))
         self.ocr.assert_not_called()
 
@@ -220,13 +311,12 @@ class TierRule(TestCase):
 
     def test_preflight_and_worker_ignore_recovered_failures_and_obsolete_keys(self):
         VisualTransition.objects.filter(pk=self.edge.pk).update(failure_count=1)
+        ScreenIncident.objects.filter(pk=self.refs[0].pk).update(screenshot=None)
         old = self.refs[1].job
         old.detail["reuse_trace"][0]["key"] = "0" * 32
         Job.objects.filter(pk=old.pk).update(detail=old.detail)
         self.assertEqual(propose(self.session, self.image)["ref"], self.refs[-1].pk)
         self.ocr.reset_mock()
-        self.assertIsNone(current_reference(self.grant, self.memory.quest))
-        Job.objects.filter(pk=self.session.log.job_id).delete()
         self.assertEqual(current_reference(self.grant, self.memory.quest), self.refs[-1].pk)
         self.ocr.assert_not_called()
 
