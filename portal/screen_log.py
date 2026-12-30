@@ -27,6 +27,7 @@ NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fie
                       "direction", "error", "runner")
 NEUTRAL_LOCAL_REJECTIONS = ("private", "transaction", "defeat", "prompt", "unknown", "fields", "unreadable",
                             "observation", "direction", "hud", "words", "error")
+NEUTRAL_PRIVATE_KINDS = ("digits", "symbol", "other")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
@@ -80,6 +81,13 @@ REASONS = frozenset(("", "risk", "protected", "timeout", "low_confidence", "unav
 
 def _enum(value, allowed, default):
     return value if type(value) is str and value in allowed else default
+
+
+def _strong_hud(image):
+    from drapo.skills import SkillReader
+    from drapo.stream_menu import ScreenObserver
+
+    return ScreenObserver.strong_hud(SkillReader().battle_indicators, image)
 
 
 def normalize_phase(phase):
@@ -417,6 +425,7 @@ class ScreenLog:
         status = candidate if caption is None else "unknown"
         matched = False
         safety = "blocked"
+        private_kind = None
         if caption is not None:
             rejection = {}
             safety = image_safety(caption[1], caption=True, rejection=rejection)
@@ -432,6 +441,8 @@ class ScreenLog:
                         status, matched = "unknown", False
                 else:
                     status, matched = caption_match(*caption_views(caption[2], exact=True))
+                if matched and rejection.get("local_reason") == "private":
+                    private_kind = _enum(rejection.get("private_kind"), NEUTRAL_PRIVATE_KINDS, "other")
                 if status == "defeat":
                     matched = not self._saw_clear
                 elif status == "clear":
@@ -466,12 +477,22 @@ class ScreenLog:
             reason = None if unopposed_caption(caption[1], caption[2], status) is True else "direction"
         if trace:
             row.pop("neutral_reject_error")
+            qualify = reason is None and status == "clear" and play_gap is False
+            strong = None
             if reason:
                 row["neutral_reject_" + reason] = 1
-            elif reason is None and status == "clear" and play_gap is False:
+            elif qualify:
                 with suppress(Exception):
-                    if caption_hud(caption[1], safety) is True:
+                    strong = caption_hud(caption[1], safety)
+                    if strong is True:
                         row["neutral_clear_qualified"] = 1
+            if private_kind:
+                row["neutral_private_" + private_kind] = 1
+                with suppress(Exception):
+                    if not (qualify and safety == "hud_unreadable"):
+                        strong = _strong_hud(caption[1])
+                    if type(strong) is bool:
+                        row["neutral_private_hud"] = int(strong)
             if status == "clear":
                 issue = "error"
                 with suppress(Exception):
@@ -484,13 +505,10 @@ class ScreenLog:
                     elif reason and (reason == "direction" or unopposed_caption(caption[1], caption[2], status) is not True):
                         issue = "direction"
                     else:
-                        from drapo.skills import SkillReader
-                        from drapo.stream_menu import ScreenObserver
-                        if safety == "hud_unreadable" and reason is None:
-                            strong = row.get("neutral_clear_qualified") == 1
-                        else:
-                            strong = ScreenObserver.strong_hud(SkillReader().battle_indicators, caption[1])
-                        issue = None if strong is True else "hud"
+                        if not (qualify and safety == "hud_unreadable"):
+                            strong = _strong_hud(caption[1])
+                        if type(strong) is bool:
+                            issue = None if strong else "hud"
                 row["neutral_local_reject_" + issue if issue else "neutral_clear_local"] = 1
         if reason is None:
             return status

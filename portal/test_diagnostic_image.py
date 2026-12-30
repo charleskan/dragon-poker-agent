@@ -109,7 +109,64 @@ class DiagnosticImageTests(TestCase):
         self.read.return_value = [dict(text=t) for t in ("CPU", "パス", "機種変更はこちら", "ワード")]
         rejection = {}
         self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), "blocked")
-        self.assertEqual(rejection, dict(reason="sensitive", local_safe=False, local_reason="private"))
+        self.assertEqual(rejection, dict(reason="sensitive", local_safe=False, local_reason="private", private_kind="other"))
+
+    def test_private_kind_uses_only_the_current_ocr_and_never_changes_local_rejection(self):
+        rejection = {}
+        for lines, safety, kind in (
+            (("CPU", "１２３４５６", "QUEST CLEAR!"), "safe", "digits"),
+            (("現在TURN", "1234567"), "safe", "digits"),
+            (("CPU!", "@", "!"), "blocked", "symbol"),
+            (("CPU!", "@", "!123456"), "blocked", "other"),
+            (("CPU", "123456", "SPスキル", "654321"), "safe", "other"),
+            (("CPU", "09012345678"), "safe", "other"),
+            (("CPU", "+81-90-123456"), "safe", "other"),
+            (("CPU", "a@example.org"), "blocked", "other"),
+            (("CPU", "チャット", "123456"), "blocked", "other"),
+            (("CPU", "パスワード", "123456"), "blocked", "other"),
+            (("CPU", "電話", "123456"), "safe", "other"),
+            (("CPU", "未判読", "123456"), "safe", "other"),
+            (("CPU", "復活", "123456"), "safe", "other"),
+            (("CP", "123456", "U"), "hud_unreadable", "other"),
+            (("123456",), "hud_unreadable", "other"),
+        ):
+            with self.subTest(kind=kind, safety=safety):
+                self.read.reset_mock()
+                self.read.return_value = [dict(text=t) for t in lines]
+                self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), safety)
+                self.read.assert_called_once_with(self.image)
+                self.assertIs(rejection["local_safe"], False)
+                self.assertEqual(rejection["local_reason"], "private")
+                self.assertEqual(rejection["private_kind"], kind)
+                self.assertFalse(set(rejection) - {"reason", "local_safe", "local_reason", "private_kind"})
+        for word in ("CPU12345", "CPU購入123456", "GAME OVER", ""):
+            self.read.return_value = [dict(text=word)]
+            image_safety(self.image, caption=True, rejection=rejection)
+            self.assertNotIn("private_kind", rejection)
+
+    def test_standalone_symbol_next_to_battle_text_is_still_sensitive(self):
+        for lines, kind in (
+            (("CPU", "@"), "symbol"),
+            (("CPU", "＠", "現在TURN"), "symbol"),
+            (("CPU", "@", "QUEST CLEAR!"), "symbol"),
+            (("CPU@", "現在TURN"), "other"),
+            (("CPU", "@", "example.org"), "other"),
+            (("CPU", "user", "@", "example", ".", "org"), "other"),
+            (("CPU", "@", "account"), "other"),
+            (("CPU", "@", "player"), "other"),
+            (("CPU", "@", "123456"), "other"),
+            (("CPU", "@", "SPスキル", "@"), "other"),
+            (("CPUパス", "@", "ワード"), "other"),
+            (("CPU", "@", "復活"), "other"),
+        ):
+            with self.subTest(kind=kind):
+                self.read.reset_mock()
+                self.read.return_value = [dict(text=t) for t in lines]
+                rejection = {}
+                self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), "blocked")
+                self.assertEqual(rejection, dict(reason="sensitive", local_safe=False,
+                                                 local_reason="private", private_kind=kind))
+                self.read.assert_called_once_with(self.image)
 
     def test_isolated_symbol_is_still_blocked_and_never_overrides_other_protection(self):
         symbol = ("CPU!", "@", "!")

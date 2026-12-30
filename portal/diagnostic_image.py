@@ -6,6 +6,9 @@ from .transfer_screen import CONTEXT, TITLE, rectangles
 from .transfer_screen import UNSAFE as ACCOUNT_UNSAFE
 
 
+_BATTLE = re.compile(r"CPU|SPスキル|現在TURN|(?:DUNGEON|QUEST)CLEAR", re.I)
+
+
 def sensitive(image, *, caption=False):
     return image_safety(image, caption=caption) != "safe"
 
@@ -23,6 +26,19 @@ def _isolated_symbol(labels, full):
                 or re.search(r"[●•*]{4,}", text))
 
 
+def _private_kind(rows, labels, full):
+    parts = re.split(r"@|\d{6,}", full)
+    if len(parts) != 2 or protected_game(rows) or re.search(r"\d{8,}", full):
+        return "other"
+    if "@" in full and "@" not in labels:
+        return "other"
+    text = "".join(parts)
+    if (_protected([{"text": text}], text) or _local_reason(text, False) is not None
+            or any(_BATTLE.sub("", part).strip("!") for part in parts)):
+        return "other"
+    return "symbol" if "@" in full else "digits"
+
+
 def _local_reason(full, protected):
     if CHARGE.search(full) or re.search(r"消費|有償|[竜龍]石|チャージ|ガチャ|売却|交換|使用|buy|pay|spend|[¥￥$]", full, re.I):
         return "transaction"
@@ -36,7 +52,7 @@ def _local_reason(full, protected):
     if re.search(r"復活|再挑戦|再戦|リトライ|もう一度|回復|次へ|戻る|閉じる|はい|いいえ|同意|確認|キャンセル|"
                  r"出発|送信|申請|タップ|タッチ|メニュー|ダウンロード|エラー|retry|revive|continue|replay|next|tap|touch|ok|\?", full, re.I):
         return "prompt"
-    battle = re.sub(r"CPU|SPスキル|現在TURN|(?:DUNGEON|QUEST)CLEAR", "", full, flags=re.I)
+    battle = _BATTLE.sub("", full)
     if battle == full:
         return "unknown"
     if protected:
@@ -53,6 +69,8 @@ def image_safety(image, *, caption=False, rejection=None):
                 rejection.update(local_safe=False, local_reason=reason)
         return "blocked"
 
+    if caption and rejection is not None:
+        rejection.pop("private_kind", None)
     bars = rectangles(image)
     if caption and bars:
         return blocked("fields")
@@ -78,6 +96,8 @@ def image_safety(image, *, caption=False, rejection=None):
         if rejection is not None:
             reason = _local_reason(full, protected)
             rejection.update(local_safe=reason is None, local_reason=reason)
+            if reason == "private":
+                rejection["private_kind"] = _private_kind(recognized, labels, full)
         if protected:
             if rejection is not None and _isolated_symbol(labels, full):
                 return blocked("symbol_only")
@@ -87,7 +107,7 @@ def image_safety(image, *, caption=False, rejection=None):
                    and (bars or label not in ("パスキー発行", "パスワード設定")))
     if CREDENTIALS.search(text) or CONTEXT.search(text) and (bars or re.search(r"[●•*]{4,}", text)):
         if caption and rejection is not None:
-            rejection.update(local_safe=False, local_reason="private")
+            rejection.update(local_safe=False, local_reason="private", private_kind="other")
         return blocked("sensitive")
     if caption and not re.search(r"CPU|SPスキル|現在TURN", full, re.I):
         return "hud_unreadable"

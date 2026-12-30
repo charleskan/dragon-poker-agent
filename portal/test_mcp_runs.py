@@ -649,6 +649,64 @@ class TestRunTransport(TransactionTestCase):
             self.assertNotIn("neutral_local_shadow", data)
             self.assertNotIn("PRIVATE", str(data))
 
+    def test_private_caption_diagnostics_only_expose_the_kind_and_optional_hud(self):
+        row = dict(neutral_caption_clear=1, neutral_local_reject_private=1, neutral_reject_sensitive=1,
+                   neutral_private_digits=1, neutral_private_hud=0, neutral_private_text="PRIVATE")
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        kind, hud = "neutral_private_kind", "neutral_private_hud"
+        self.assertTrue({kind, hud}.isdisjoint(self.call("get_job_log", **args)))
+        job.active = False
+        job.save()
+        self.assertTrue({kind, hud}.isdisjoint(self.call("get_job_log", job_id=str(job.pk))))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        plain = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertTrue({kind, hud}.isdisjoint(json.loads(plain["content"][0]["text"])))
+        data = self.call("get_job_log", **args)
+        self.assertEqual(data[kind], "digits")
+        self.assertIs(data[hud], False)
+        self.assertEqual((data["neutral_local_rejection"], data["neutral_rejection"]), ("private", "sensitive"))
+        self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
+        self.assertNotIn("PRIVATE", str(data))
+        self.assertNotIn("neutral_private_digits", str(data))
+        for label, flag in (("symbol", 1), ("other", None), ("digits", True), ("other", 2)):
+            metrics = {"neutral_caption_defeat": 1, "neutral_private_" + label: 1}
+            if flag is not None:
+                metrics[hud] = flag
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual(data[kind], label)
+            if type(flag) is int and flag == 1:
+                self.assertIs(data[hud], True)
+            else:
+                self.assertNotIn(hud, data)
+
+    def test_private_caption_diagnostics_require_one_unopposed_verified_result(self):
+        row = dict(neutral_caption_clear=1, neutral_private_digits=1, neutral_private_hud=1)
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        keys = {"neutral_private_kind", "neutral_private_hud"}
+        self.assertTrue(keys.isdisjoint(self.call("get_job_log", **args)))
+        job.result = "success"
+        bad = (dict(row, neutral_private_digits=True), dict(row, neutral_private_digits=2),
+               dict(row, neutral_private_symbol=1), dict(row, neutral_private_other=False),
+               dict(row, neutral_clear_shadow=1), dict(row, neutral_local_shadow=1),
+               dict(row, neutral_caption_defeat=1), dict(neutral_caption_clear=1, neutral_private_hud=1),
+               dict(neutral_caption_unknown=1, neutral_private_digits=1, neutral_private_hud=1))
+        for change in (dict(count=2), dict(done=0), dict(sent=0, verified=0), dict(verified=1),
+                       dict(victories=1), dict(outcome_unknown=False), *(dict(usage={"1": data}) for data in bad)):
+            with self.subTest(change=change):
+                job.detail = dict(detail, **change)
+                job.save()
+                self.assertTrue(keys.isdisjoint(self.call("get_job_log", **args)))
+
     def test_one_neutral_rejection_is_scoped_to_an_inspected_unknown_single(self):
         key = "neutral_rejection"
         row = dict(neutral_caption_defeat=1, neutral_reject_blocked=1, neutral_safety_blocked=1)

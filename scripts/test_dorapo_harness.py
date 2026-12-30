@@ -90,6 +90,27 @@ class TestTransfer(TestCase):
 
 
 class TestReplay(TestCase):
+    def test_private_diagnostic_only_for_verified_unknown_rounds_without_shadow(self):
+        row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                   sent=1, verified=1, neutral_caption="defeat", neutral_private_kind="digits", neutral_private_hud=False)
+        key = uuid4()
+        flags = {"neutral_private_kind", "neutral_private_hud"}
+        with patch.object(harness, "request") as request:
+            request.return_value = row
+            self.assertTrue(flags.isdisjoint(harness.dorapo_job(key)))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual(result["neutral_private_kind"], "digits")
+            self.assertIs(result["neutral_private_hud"], False)
+            request.return_value = row | dict(neutral_caption="clear", neutral_private_kind="symbol", neutral_private_hud=1)
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual(result["neutral_private_kind"], "symbol")
+            self.assertNotIn("neutral_private_hud", result)
+            for change in (dict(neutral_private_kind="raw"), dict(neutral_local_shadow=True), dict(neutral_clear_shadow=True),
+                           dict(verified=True), dict(sent=2), dict(done=0), dict(victories=False), dict(outcome_unknown=False),
+                           dict(active=True), dict(count=2), dict(neutral_caption="unknown"), dict(result="incomplete")):
+                request.return_value = row | change
+                self.assertTrue(flags.isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_local_rejection_is_independent_of_original_rejection_and_excludes_shadow(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                    sent=1, verified=1, neutral_caption="clear", neutral_rejection="blocked", neutral_local_rejection="hud")

@@ -33,7 +33,7 @@ from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
 from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS,
-                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY,
+                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY,
                          REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
 
 
@@ -1019,6 +1019,17 @@ def tools(*, test=False):
                         if type(flag) is int and flag in (0, 1):
                             result[name] = bool(flag)
                     if result.get("count") == 1 and result["neutral_caption"] in ("clear", "defeat"):
+                        row = usage["1"]
+                        if (result["result"] == "success" and result.get("done") == 1
+                                and result.get("outcome_unknown") is True and result.get("victories") == 0
+                                and result.get("sent", 0) == result.get("verified", 0) > 0
+                                and "neutral_clear_shadow" not in row and "neutral_local_shadow" not in row):
+                            kinds = [k for k in NEUTRAL_PRIVATE_KINDS if "neutral_private_" + k in row]
+                            if len(kinds) == 1 and type(mark := row["neutral_private_" + kinds[0]]) is int and mark == 1:
+                                result["neutral_private_kind"] = kinds[0]
+                                hud = row.get("neutral_private_hud")
+                                if type(hud) is int and hud in (0, 1):
+                                    result["neutral_private_hud"] = bool(hud)
                         safety = _counts(usage["1"], ("neutral_safety_" + name for name in NEUTRAL_SAFETY))
                         if len(safety) == 1 and next(iter(safety.values())) == 1:
                             result["neutral_safety"] = next(iter(safety)).removeprefix("neutral_safety_")

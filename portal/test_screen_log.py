@@ -546,7 +546,9 @@ class ScreenLogTests(TestCase):
                 if case == "private_gap":
                     self.assertEqual(usage["neutral_reject_observation"], 1)
                     read.assert_called_once()
-                    hud.assert_not_called()
+                    hud.assert_called_once()
+                    self.assertEqual(usage["neutral_private_other"], 1)
+                    self.assertEqual(usage["neutral_private_hud"], 1)
                 if not issue:
                     self.assertEqual(usage.get("neutral_return_reconnect"), None if case == "plain" else 1)
                     self.assertEqual(usage["neutral_reject_sensitive" if case == "plain" else "neutral_reject_observation"], 1)
@@ -555,6 +557,55 @@ class ScreenLogTests(TestCase):
                     hud.assert_called_once()
                     np.testing.assert_array_equal(hud.call_args.args[0], self.public)
         self.assertFalse(self.job.screen_incidents.exists())
+
+    def test_private_caption_diagnostics_use_exact_sealed_words_and_the_original_hud_once(self):
+        from .vmos_panels import caption_bands
+
+        flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        for case in ("digits", "shared_hud", "symbol", "defeat", "error", "unknown", "mixed", "untraced", "unsealed"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = case != "untraced"
+            log.review_outcome = True
+            log.start_round(1)
+            labels = {"digits": ("CPU", "123456"), "shared_hud": ("QUEST CLEAR", "123456"),
+                      "symbol": ("CPU!", "@", "!")}.get(case, ("ログイン",))
+            self.ocr.reset_mock()
+            self.ocr.return_value = [dict(text=text) for text in labels]
+            band, words = (angled, ("defeat", "defeat")) if case == "defeat" else (flat, ("QUESTCLEAR", "QUESTCLEAR"))
+            if case == "mixed":
+                words = ("QUESTCLEAR", "DUNGEONCLEAR")
+            strong = {"symbol": False, "unknown": None}.get(case, True)
+            with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption") as store,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=[words, ("unknown", "unknown")]) as read,
+                  patch("drapo.skills.SkillReader"), patch("drapo.stream_menu.ScreenObserver.strong_hud", return_value=strong) as hud):
+                if case == "error":
+                    hud.side_effect = ValueError()
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                if case != "unsealed":
+                    log.seal_caption(log.caption_at_review(1), False)
+                allowed = case in ("digits", "shared_hud")
+                self.assertEqual(log.flush_selections(), "clear" if allowed else None)
+                self.assertIsNone(log.flush_selections())
+                row = log.snapshot()["1"]
+                self.assertEqual(store.call_count, int(case == "digits"))
+                self.assertEqual(read.call_count, 2 if allowed else int(case not in ("untraced", "unsealed")))
+                self.ocr.assert_called_once()
+                self.assertNotIn("neutral_clear_local", row)
+                values = {k: v for k, v in row.items() if k.startswith("neutral_private_")}
+                if case in ("mixed", "untraced", "unsealed"):
+                    self.assertEqual(values, {})
+                    hud.assert_not_called()
+                    continue
+                hud.assert_called_once()
+                np.testing.assert_array_equal(hud.call_args.args[1], self.public)
+                expected = {"neutral_private_" + ("digits" if allowed else "symbol" if case == "symbol" else "other"): 1}
+                if case not in ("error", "unknown"):
+                    expected["neutral_private_hud"] = int(strong)
+                self.assertEqual(values, expected)
+                self.assertTrue(all(type(value) is int for value in values.values()))
 
     def test_local_clear_requires_fresh_verified_play_after_battle_reconnect(self):
         from .vmos_panels import caption_bands
@@ -592,11 +643,12 @@ class ScreenLogTests(TestCase):
         from .vmos_panels import caption_bands
 
         flat, _ = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
-        for case in ("safe", "hud_unreadable", "weak", "read_error", "payment"):
+        for case in ("safe", "hud_unreadable", "weak", "read_error", "payment", "window", "weak_window", "error_window"):
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = log.review_outcome = True
             log.start_round(1)
-            lines = ("QUEST CLEAR",) if case == "hud_unreadable" else ("CPU", "QUEST CLEAR")
+            window = case.endswith("window")
+            lines = ("QUEST CLEAR",) if window or case == "hud_unreadable" else ("CPU", "QUEST CLEAR")
             if case == "payment":
                 lines += ("購入",)
             self.ocr.return_value = [dict(text=text) for text in lines]
@@ -608,16 +660,21 @@ class ScreenLogTests(TestCase):
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1., flat)]),
                   patch("portal.vmos_panels.caption_views", side_effect=OSError if case == "read_error" else views)):
                 hud = reader.return_value.battle_indicators
-                hud.return_value = dict(sp_label=.99, cpu_seats=1 if case == "weak" else 2)
+                hud.return_value = dict(sp_label=.99, cpu_seats=1 if case in ("weak", "weak_window") else 2)
+                if case == "error_window":
+                    hud.side_effect = ValueError()
                 log.observe_clear(1, played=True, epoch=1)
-                log.observe_clear(2, self.public, epoch=1)
-                self.assertIs(log.seal_caption(log.caption_at_review(1), False), True)
+                epoch = 2 if window else 1
+                log.observe_clear(2, self.public, epoch=epoch)
+                self.assertIs(log.seal_caption(log.caption_at_review(epoch), False), True)
                 self.assertEqual(log.flush_selections(), None if case in ("read_error", "payment") else "clear")
                 row = log.snapshot()["1"]
-                self.assertEqual(store.call_count, int(case not in ("hud_unreadable", "payment")))
+                self.assertEqual(store.call_count, int(not window and case not in ("hud_unreadable", "payment")))
                 self.assertEqual(hud.call_count, int(case not in ("read_error", "payment")))
-                self.assertEqual(row.get("neutral_clear_qualified"), None if case in ("read_error", "payment") else 1)
-                self.assertEqual(row.get("neutral_clear_local"), 1 if case in ("safe", "hud_unreadable") else None)
+                self.assertEqual(row.get("neutral_clear_qualified"), None if window or case in ("read_error", "payment") else 1)
+                self.assertEqual(row.get("neutral_clear_local"), 1 if case in ("safe", "hud_unreadable", "window") else None)
+                if case in ("weak_window", "error_window"):
+                    self.assertEqual(row["neutral_local_reject_hud" if case == "weak_window" else "neutral_local_reject_error"], 1)
                 if case == "payment":
                     self.assertEqual(row["neutral_local_reject_transaction"], 1)
 
