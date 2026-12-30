@@ -197,6 +197,21 @@ def validate_choice(t, data, *, live):
     return choice
 
 
+def independent_clear_row(row, block):
+    from .screen_log import NEUTRAL_CAPTIONS, NEUTRAL_RESOURCE_BLOCKS
+
+    if (type(row.get("neutral_caption_clear")) is not int or row["neutral_caption_clear"] != 1
+            or any("neutral_caption_" + k in row for k in NEUTRAL_CAPTIONS if k != "clear")
+            or "neutral_reject_conflict" in row or "neutral_reject_direction" in row):
+        return False
+    keys = [k for k in row if k.startswith("neutral_resource_")]
+    if block in ("numbers", "symbol", "mixed"):
+        return not keys
+    return (block in NEUTRAL_RESOURCE_BLOCKS and len(keys) == 1
+            and keys[0] in ("neutral_resource_position", "neutral_resource_anchor")
+            and type(row[keys[0]]) is int and row[keys[0]] == 1)
+
+
 class Runner(Panel):
     def __init__(self, tenant, action, allow_resource=False, allow_restart=False, allow_codex=False):
         self.tenant = tenant
@@ -510,9 +525,11 @@ class Runner(Panel):
             return decision, source
 
     def _neutral_shadows(self, log, verdict):
+        row = log.usage.get("1", {})
+        injected = "neutral_independent_clear" in row
+        row.pop("neutral_independent_clear", None)
         if not self._verified_return(log) or verdict is not None and (type(verdict) is not str or verdict != "clear"):
             return None, None
-        row = log.usage.get("1", {})
         local = (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
                  and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row))
         from .screen_log import NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES
@@ -535,12 +552,19 @@ class Runner(Panel):
         if (pair == "blocked" and type(block) is str and block in NEUTRAL_PAIR_BLOCKS
                 and not any(k.startswith(prefix + "_block_") for k in row)):
             diagnostics[prefix + "_block_" + block] = 1
-            if (prefix == "neutral" and no_pair_keys and block in NEUTRAL_RESOURCE_BLOCKS
+            if (prefix == "neutral" and no_pair_keys
                     and getattr(log, "gap_pair", None) is None and getattr(log, "gap_block", None) is None
                     and not any(k.startswith("neutral_resource_") for k in row)):
                 resource = getattr(log, "paired_resource", None)
-                if type(resource) is str and resource in NEUTRAL_RESOURCES:
+                if block in NEUTRAL_RESOURCE_BLOCKS and type(resource) is str and resource in NEUTRAL_RESOURCES:
                     diagnostics["neutral_resource_" + resource] = 1
+                if (not injected and getattr(log, "independent_clear", None) is True
+                        and log.pair_decision is None and log.pair_source is None and log.tier_veto is False
+                        and self.trace_selection is True and "outcome_source" not in self.current
+                        and type(self.router.counts.get("agentInputs", 0)) is int
+                        and (resource is None or block in NEUTRAL_RESOURCE_BLOCKS)
+                        and independent_clear_row(row | diagnostics, block)):
+                    diagnostics["neutral_independent_clear"] = 1
         return row if local else None, diagnostics
 
     def live(self, key, count, sp, when):

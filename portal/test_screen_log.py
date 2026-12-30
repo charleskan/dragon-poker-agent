@@ -370,6 +370,7 @@ class ScreenLogTests(TestCase):
                      "late_selection", "wrong_return", "new_hand", "sealed_hand", "return_gap", "resume",
                      "stale", "backward_frame", "backward_time", "loss_proposal", "win_proposal", "win_box", "no_win_box",
                      "peer_clear", "blocked_conflict", "loss_hard", "loss_split", "hud", "hud_loss", "hud_veto", "hud_opposed",
+                     "hud_mixed", "hud_shift", "hud_clean", "hud_anchor", "hud_stale", "hud_resume",
                      "clear_seen", "blocked", "sensitive_peer", "missing", "ocr_error", "weak_hud"):
             loss = case in ("defeat", "win_proposal", "win_box", "no_win_box", "clear_seen", "peer_clear",
                             "blocked_conflict", "loss_hard", "loss_split", "hud_loss")
@@ -419,6 +420,16 @@ class ScreenLogTests(TestCase):
                 second = [*safe, dict(icon, text="@87654321")]
                 if case == "hud_veto":
                     second.append(dict(text="購入"))
+                if case == "hud_mixed":
+                    second = [*safe, dict(icon, text="12345678", x=449, w=80)]
+                if case == "hud_shift":
+                    exp = dict(icon, text="123456", x=215, y=1065, w=72)
+                    first.extend([*safe, exp])
+                    second.extend([*safe, dict(exp, x=305)])
+                if case == "hud_clean":
+                    second = safe
+                if case == "hud_anchor":
+                    peer[1042:1065, 409:445] = 0
                 if case == "loss_split":
                     coin = dict(icon, text="12345678", x=30, w=96)
                     first = [*safe, coin]
@@ -433,12 +444,12 @@ class ScreenLogTests(TestCase):
                   patch("portal.vmos_panels._strong_caption_hud", side_effect=[True, case != "weak_hud"]),
                   patch("drapo.linux_ocr.single_line", side_effect=read)):
                 log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=0)
-                connection = int(case in ("resume", "reverified"))
+                connection = int(case in ("resume", "hud_resume", "reverified"))
                 if connection:
                     ticket = log.gap_ticket(4, 0)
                     log.observe_clear(None)
                     log.remember(None)
-                    if case == "resume":
+                    if case in ("resume", "hud_resume"):
                         log.resume_gap(ticket, 1)
                     else:
                         log.observe_clear(2., played=True, epoch=2, frame_number=1, seq=4, connection=1)
@@ -447,7 +458,7 @@ class ScreenLogTests(TestCase):
                 if case in ("backward_frame", "backward_time"):
                     log.observe_clear(2.9 if case == "backward_time" else 3.1, self.public,
                                       frame_number=14 if case == "backward_frame" else 16, **source)
-                log.observe_clear(4.1 if case == "stale" else 4., peer, frame_number=21, **source)
+                log.observe_clear(4.1 if case in ("stale", "hud_stale") else 4., peer, frame_number=21, **source)
                 if case == "new_hand":
                     log.invalidate_pair()
                 log.seal_caption(log.caption_at_review(source["epoch"]), True, seq=5, connection=connection)
@@ -458,16 +469,19 @@ class ScreenLogTests(TestCase):
                     log.observe_clear(None)
                 log.note_pair_return(6 if case == "wrong_return" else 5, connection)
                 self.assertIsNone(log.pair_decision)
+                self.assertIs(log.independent_clear, False)
                 verdict = log.flush_selections()
                 expected = {"clear": "clear", "defeat": "defeat", "no_win_box": "defeat", "reverified": "clear",
                             "window_reset": "clear", "save_error": "clear", "hud": "clear", "hud_loss": "defeat"}
                 self.assertEqual(log.pair_decision, expected.get(case))
+                self.assertIs(log.independent_clear, case in ("hud_mixed", "hud_shift", "hud_clean", "hud_anchor"))
+                self.assertFalse(any("independent" in key for key in log.usage["1"]))
                 self.assertEqual(log.pair_source, ("paired_hud" if case.startswith("hud") else "paired_caption")
                                  if case in expected else None)
                 if case.startswith("hud"):
                     store.assert_not_called()
                     self.assertIsNone(verdict)
-                    self.assertEqual(log.paired_caption, "blocked")
+                    self.assertEqual(log.gap_pair if case == "hud_resume" else log.paired_caption, "blocked")
                     if case in expected:
                         self.assertEqual((log.paired_block, log.paired_resource), ("resource_mixed", "aligned"))
                 if case in ("defeat", "no_win_box"):
@@ -487,11 +501,16 @@ class ScreenLogTests(TestCase):
                     self.assertEqual((log.paired_caption, log.paired_block), ("blocked", "resource_mixed"))
                 if case == "resume":
                     self.assertEqual(log.gap_pair, "clear")
-                if case in ("clear", "hud"):
+                if case in ("clear", "hud", "hud_mixed"):
                     log.decision(model=MODEL, phase="results", action="defeat", outcome="proposed")
                     self.assertIsNone(log.pair_decision)
                     self.assertIsNone(log.pair_source)
+                    self.assertIs(log.independent_clear, False)
+                if case == "hud_shift":
+                    self.assertIsNone(log.flush_selections())
+                    self.assertIs(log.independent_clear, False)
                 log.invalidate_pair()
+                self.assertIs(log.independent_clear, False)
                 self.assertIsNone(log.pair_decision)
                 self.assertIsNone(log.pair_source)
 

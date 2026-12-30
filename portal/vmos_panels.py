@@ -187,7 +187,7 @@ def paired_caption(image, band, image2, band2, *, first_risk=None, rejection=Non
     from .diagnostic_image import paired_veto
 
     if rejection is not None:
-        for key in ("block", "resource_check", "hud_status"):
+        for key in ("block", "resource_check", "hud_status", "independent_clear"):
             rejection.pop(key, None)
     if image is image2:
         return "unknown"

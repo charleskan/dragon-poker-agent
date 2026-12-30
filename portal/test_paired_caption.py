@@ -207,7 +207,7 @@ class PairedCaptionTests(TestCase):
                 with self.subTest(block=block, check=check, first=first):
                     self.full.reset_mock()
                     self.full.side_effect = [[cpu, *first], [cpu, *second]]
-                    risk, rejection = {}, {"resource_check": "stale", "hud_status": "defeat"}
+                    risk, rejection = {}, {"resource_check": "stale", "hud_status": "defeat", "independent_clear": True}
                     image_safety(self.a, caption=True, pair_risk=risk)
                     self.assertTrue(all(type(value) is bool for value in risk.values()))
                     self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "other",
@@ -219,6 +219,8 @@ class PairedCaptionTests(TestCase):
                         expected["resource_check"] = check
                     if check == "matched":
                         expected["hud_status"] = "clear"
+                    if check in ("matched", "position"):
+                        expected["independent_clear"] = True
                     self.assertEqual(rejection, expected)
                     self.assertEqual(self.full.call_count, 2)
 
@@ -236,12 +238,15 @@ class PairedCaptionTests(TestCase):
                 self.assertEqual(safety["reason"], "sensitive")
                 self.assertNotIn("hud_status", safety)
                 self.assertEqual(self.read(word, first_risk=risk, rejection=rejection), "blocked")
-                self.assertEqual(rejection, dict(block="resource_mixed", resource_check="matched", hud_status=status))
+                expected = dict(block="resource_mixed", resource_check="matched", hud_status=status)
+                if status == "clear":
+                    expected["independent_clear"] = True
+                self.assertEqual(rejection, expected)
                 self.assertEqual((self.line.call_count, self.hud.call_count, self.full.call_count), (8, 2, 2))
         self.full.reset_mock()
         for opts, result in ((dict(last="fragment"), "words"), (dict(second="QUEST CLEAR"), "conflict"),
                              (dict(other="GAME OVER"), "direction"), ({}, "hud")):
-            rejection.update(block="resource_mixed", resource_check="matched", hud_status="clear")
+            rejection.update(block="resource_mixed", resource_check="matched", hud_status="clear", independent_clear=True)
             if not opts:
                 self.hud.side_effect = (True, False)
             self.assertEqual(self.read(rejection=rejection, **opts), result)
@@ -263,6 +268,7 @@ class PairedCaptionTests(TestCase):
                     rejection = {}
                     self.assertEqual(self.read(rejection=rejection), "blocked")
                     self.assertNotIn("hud_status", rejection)
+                    self.assertNotIn("independent_clear", rejection)
         self.full.side_effect = [clean, clean, clean]
         risk, rejection = {}, {}
         image_safety(self.a, caption=True, pair_risk=risk)
@@ -283,8 +289,26 @@ class PairedCaptionTests(TestCase):
                 self.assertEqual(self.read(rejection=rejection), "blocked")
                 expected = dict(block="resource_mixed", resource_check="matched")
                 if x == 132:
-                    expected["hud_status"] = "clear"
+                    expected.update(hud_status="clear", independent_clear=True)
                 self.assertEqual(rejection, expected)
+
+    def test_independent_clear_accepts_each_page_only_on_its_own_evidence(self):
+        cpu = dict(text="CPU")
+        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+        coin = dict(icon, text="12345678", x=30, w=96)
+        for peer, accepted in (([cpu], True), ([cpu, coin], True), ([cpu, dict(coin, single_word=False)], False),
+                               ([cpu, dict(text="復活")], False), ([cpu, dict(text="ログイン")], False),
+                               ([cpu, dict(text="GAME OVER")], False), (Unrecognized("unavailable"), False)):
+            for pages in (([cpu, icon], peer), (peer, [cpu, icon])):
+                with self.subTest(pages=pages):
+                    self.full.reset_mock()
+                    self.full.side_effect = pages
+                    rejection = {"independent_clear": True}
+                    self.assertIn(self.read(rejection=rejection), ("blocked", "conflict"))
+                    self.assertIs(rejection.get("independent_clear"), True if accepted else None)
+                    if accepted:
+                        self.assertEqual(rejection, dict(block="mixed", independent_clear=True))
+                        self.assertEqual(self.full.call_count, 2)
 
     def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):
         for labels in (("name", "@", "example.org"), ("パス", "チャット", "ワード"), ("ユーザーID",),

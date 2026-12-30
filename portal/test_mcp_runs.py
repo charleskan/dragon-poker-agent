@@ -1112,6 +1112,29 @@ class TestRunTransport(TransactionTestCase):
             job.save()
             self.assertEqual(self.call("get_job_log", **args)["usage"]["1"], {})
 
+    def test_independent_clear_is_only_a_verified_unknown_round_diagnostic(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        key = "neutral_independent_clear"
+        row = dict(neutral_caption_clear=1, neutral_pair_blocked=1, neutral_block_numbers=1, neutral_independent_clear=1)
+        detail = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False, detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertNotIn(key, str(self.call("get_job_log", job_id=str(job.pk))))
+        data = self.call("get_job_log", **args)
+        self.assertEqual(data["usage"]["1"], {key: 1})
+        self.assertNotIn(key, data["usage_total"])
+        self.assertEqual((data["victories"], data["outcome_unknown"]), (0, True))
+        for change in (dict(verified=1), dict(routes={"agentInputs": 1}), dict(outcome_source="paired_hud"),
+                       *(dict(usage={"1": row | extra}) for extra in (
+                           {key: True}, dict(neutral_caption_defeat=1), dict(gap_pair_clear=1),
+                           dict(neutral_return_reconnect=1), dict(neutral_resource_token=1)))):
+            job.detail = detail | change
+            job.save()
+            self.assertNotIn(key, str(self.call("get_job_log", **args)))
+
     def test_gap_pair_only_describes_one_pre_review_reconnect_on_a_verified_unknown_run(self):
         row = dict(clear_gaps=1, neutral_play_gap=1, neutral_caption_unknown=1)
         detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)

@@ -227,6 +227,7 @@ def paired_veto(image, image2, word, first, rejection, *, hud_status=None):
     if rejection is not None:
         rejection.pop("resource_check", None)
         rejection.pop("hud_status", None)
+        rejection.pop("independent_clear", None)
     key = {"defeat": "loss", "DUNGEONCLEAR": "dungeon", "QUESTCLEAR": "quest"}[word]
     if first is None:
         first = {}
@@ -263,6 +264,11 @@ def paired_veto(image, image2, word, first, rejection, *, hud_status=None):
                     if (hud_status == ("defeat" if key == "loss" else "clear")
                             and all(risk.get("resource_only") is True and risk.get(key) is True for risk in pair)):
                         rejection["hud_status"] = hud_status
+            if (hud_status == "clear" and key != "loss"
+                    and all(not (r.get("hard") or r.get("missing") or r.get("saw_defeat"))
+                            and (_veto(r, key) is None or r.get(key) is True and r.get("resource_only") is True)
+                            for r in pair)):
+                rejection["independent_clear"] = True
     return result
 
 

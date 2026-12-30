@@ -768,6 +768,13 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                             "readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
                         and all(type(row[k]) is int and row[k] == 1 for k in (entries[0], counters[0]))):
                     rounds["1"].update({entries[0]: 1, counters[0]: 1})
+                if (type(row.get("neutral_independent_clear")) is int and row["neutral_independent_clear"] == 1
+                        and data.get("neutral_caption") == "clear" and data.get("neutral_pair") == "blocked"
+                        and not {"gap_pair", "gap_block", "neutral_return_reconnect", "operatorReceipt"}.intersection(data)
+                        and (data.get("neutral_block") in ("numbers", "symbol", "mixed") and "neutral_resource" not in data
+                             or data.get("neutral_block") in ("resource_numbers", "resource_symbol", "resource_mixed")
+                             and data.get("neutral_resource") in ("position", "anchor"))):
+                    rounds["1"]["neutral_independent_clear"] = 1
             if verified and "neutral_return_reconnect" not in data:
                 pairs = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
                 blocks = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",

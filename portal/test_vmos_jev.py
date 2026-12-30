@@ -303,8 +303,10 @@ class SharedV08Controller(SimpleTestCase):
         cases = [(label, "unknown", label) for label in labels]
         cases.extend([("defeat", "clear", "conflict"), ("clear", "defeat", "conflict"),
                       (None, "clear", None), (True, "unknown", None), ("PRIVATE", "unknown", None)])
-        for pair, caption, expected in cases:
-            with (self.subTest(pair=pair, caption=caption), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+        cases = [(pair, caption, expected, "masked") for pair, caption, expected in cases]
+        cases.extend(("blocked", "clear", "blocked", block) for block in ("numbers", "resource_mixed", "hard", "injected"))
+        for pair, caption, expected, block in cases:
+            with (self.subTest(pair=pair, caption=caption, block=block), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
                   patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
                   patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
                   patch("portal.screen_log.ScreenLog.flush_selections") as flush):
@@ -321,7 +323,12 @@ class SharedV08Controller(SimpleTestCase):
                 def review():
                     log = runner.screen_log
                     log.paired_caption = pair
-                    log.paired_block = "masked"
+                    log.paired_block = "numbers" if block == "injected" else block
+                    log.independent_clear = True
+                    if block == "resource_mixed":
+                        log.paired_resource = "position"
+                    if block == "injected":
+                        log.usage.setdefault("1", {})["neutral_independent_clear"] = 1
                     log.usage.setdefault("1", {})["neutral_caption_" + caption] = 1
                     return "clear" if caption == "clear" else None
 
@@ -331,7 +338,8 @@ class SharedV08Controller(SimpleTestCase):
                 self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_pair_")},
                                  {"neutral_pair_" + expected: 1} if expected else {})
                 self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_block_")},
-                                 {"neutral_block_masked": 1} if expected == "blocked" else {})
+                                 {"neutral_block_" + runner.screen_log.paired_block: 1} if expected == "blocked" else {})
+                self.assertEqual(row.get("neutral_independent_clear"), 1 if block in ("numbers", "resource_mixed") else None)
                 self.assertEqual(row.get("neutral_clear_shadow"), 1 if caption == "clear" else None)
                 self.assertEqual(row["neutral_caption_" + caption], 1)
                 self.assertEqual(result, "success")

@@ -334,6 +334,7 @@ class ScreenLog:
         return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
 
     def invalidate_pair(self):
+        self.independent_clear = False
         self.pair_decision = self.pair_source = self._pair_last = None
         self._pair_returned = False
 
@@ -424,6 +425,7 @@ class ScreenLog:
             return self._local_review
 
     def note_pair_return(self, first_seq, connection):
+        self.independent_clear = False
         self._pair_returned = False
         if (type(first_seq) is int and type(connection) is int
                 and self._pair_sealed is not None and self._pair_sealed[:2] == (first_seq, connection)
@@ -596,6 +598,7 @@ class ScreenLog:
             return image, (x, y), prefix, self._latest
 
     def flush_selections(self):
+        self.independent_clear = False
         self.tier_prefix = None
         from .diagnostic_image import image_safety
         from .vmos_panels import caption_hud, caption_match, caption_views, unopposed_caption
@@ -734,6 +737,7 @@ class ScreenLog:
                         row["neutral_reject_conflict"] = 1
                 decision, source = label, "paired_caption"
                 permitted = safety in ("safe", "hud_unreadable") and reason in (None, "gap")
+                sensitive = safety == "blocked" and rejection.get("reason") == "sensitive" and reason in ("sensitive", "gap")
                 if label == "blocked" and block in NEUTRAL_RESOURCE_BLOCKS:
                     check = _enum(blocked.get("resource_check"), ("matched", "token", "position"), None)
                     if check == "matched":
@@ -744,14 +748,18 @@ class ScreenLog:
                         if aligned and prior not in ("fields", "unreadable", "transaction", "prompt"):
                             decision = _enum(blocked.get("hud_status"), ("clear", "defeat"), None)
                             source = "paired_hud"
-                            permitted = permitted or (safety == "blocked" and rejection.get("reason") == "sensitive"
-                                                      and reason in ("sensitive", "gap"))
+                            permitted = permitted or sensitive
                     else:
                         self.paired_resource = check
                 if (self._pair_returned and self.review_outcome is True and self._clear_gap is False
-                        and permitted and matched and status == decision and decision in ("clear", "defeat")
-                        and decision not in self._opposed):
-                    self.pair_decision, self.pair_source = decision, source
+                        and matched and status not in self._opposed):
+                    if permitted and status == decision and decision in ("clear", "defeat"):
+                        self.pair_decision, self.pair_source = decision, source
+                    elif (status == "clear" and label == "blocked" and (permitted or sensitive)
+                          and block in ("numbers", "symbol", "mixed", *NEUTRAL_RESOURCE_BLOCKS)
+                          and prior not in ("fields", "unreadable", "transaction", "prompt", "defeat")
+                          and blocked.get("independent_clear") is True):
+                        self.independent_clear = True
         self.tier_veto = (status == "defeat" or reason in ("conflict", "direction")
                           or caption is not None and rejection.get("local_reason") in (
                               "defeat", "transaction", "fields", "prompt")
@@ -841,6 +849,7 @@ class ScreenLog:
         if self.round == "1":
             if action == "defeat":
                 self._opposed.add("clear")
+                self.independent_clear = False
             if action == "victory" or win_box_supplied is True:
                 self._opposed.add("defeat")
             if self.pair_decision in self._opposed:

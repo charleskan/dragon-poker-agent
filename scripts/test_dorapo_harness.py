@@ -464,6 +464,21 @@ class TestReplay(TestCase):
                 request.return_value = data | change
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], {"micro_usd": 0})
 
+    def test_independent_clear_only_reaches_the_inspected_unknown_round(self):
+        key, job = "neutral_independent_clear", uuid4()
+        data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2,
+                    victories=0, outcome_unknown=True, neutral_caption="clear", neutral_pair="blocked",
+                    neutral_block="resource_mixed", neutral_resource="position", usage={"1": {key: 1}})
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertNotIn(key, str(harness.dorapo_job(job)))
+            result = harness.dorapo_job(job, inspect_frames=True)
+            self.assertEqual(result["rounds"]["1"][key], 1)
+            self.assertNotIn(key, result["usage"])
+            for change in (dict(usage={"1": {key: True}}), dict(neutral_block="hard"),
+                           dict(neutral_resource="aligned"), dict(neutral_return_reconnect=True)):
+                request.return_value = data | change
+                self.assertNotIn(key, str(harness.dorapo_job(job, inspect_frames=True)))
+
     def test_paired_source_requires_explicit_committed_result(self):
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2, victories=0)
         key = uuid4()
