@@ -177,8 +177,8 @@ class TierRule(TestCase):
         source, target = event_quests(tenant.activities, vmos=True)
         ref = self.refs[0]
         ref.job.detail["id"] = source.key
-        def compare():
-            return compare_tiers(tenant, target, ref.screenshot, ref.created, reference=ref,
+        def compare(raw=ref.screenshot):
+            return compare_tiers(tenant, target, raw, ref.created, reference=ref,
                                  sample=ref.screenshot, tap=ref.decisions[0])["comparison"]
 
         first = dict(x=60, y=140, w=250, h=24, text="A【上級】")
@@ -187,7 +187,24 @@ class TierRule(TestCase):
         self.ocr.return_value = rows
         result = compare()
         self.assertTrue(result["geometry_only"] and result["source_inside"] and result["target_inside"])
+        self.assertTrue(result["old_point_on_source"] and result["gesture_on_target"])
+        self.assertTrue(result["page_same"] and result["page_similar"])
         self.assertEqual((result["candidates"], result["paired"], self.ocr.call_count), (1, 2, 2))
+        for index, box in ((0, dict(first, w=160)), (2, dict(other, y=294, h=12))):
+            shifted = rows.copy()
+            shifted[index] = box
+            self.ocr.side_effect = [shifted, rows]
+            result = compare()
+            self.assertEqual(result["candidates"], 1)
+            self.assertIs(result["old_point_on_source"], index != 0)
+            self.assertIs(result["gesture_on_target"], index != 2)
+        self.ocr.side_effect = None
+        self.ocr.reset_mock()
+        self.ocr.return_value = rows[:2]
+        missing = compare(cv.imencode(".jpg", np.full_like(self.image, 255))[1].tobytes())
+        self.assertEqual((missing["unknown"], missing["candidates"], self.ocr.call_count), ("row_mismatch", 0, 1))
+        self.assertFalse(missing["page_same"] or missing["page_similar"])
+        self.assertNotIn("gesture_on_target", missing)
         for bad in (rows + [other], rows[:-1], rows + [dict(first, y=480, text="STP9消費")],
                     [*rows[:2], dict(other, text="B【鬼級】"), rows[3]]):
             self.ocr.return_value = bad

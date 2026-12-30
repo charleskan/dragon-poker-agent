@@ -516,7 +516,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 result["neutral_clear_shadow"] = True
             elif (data["neutral_caption"] in ("clear", "defeat") and data.get("outcome_unknown") is True
                   and data.get("neutral_rejection") in ("conflict", "words", "observation", "gap", "blocked",
-                                                       "direction", "error", "runner")):
+                                                       "fields", "sensitive", "unreadable", "direction", "error", "runner")):
                 result["neutral_rejection"] = data["neutral_rejection"]
             for key in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                 if type(data.get(key)) is bool:
@@ -688,6 +688,9 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 "posthoc reference_complete_before "
                 "source_inside target_inside")
         summary = {k: v for k, v in fields(row, keys).items() if type(v) in (int, bool)}
+        for key in ("old_point_on_source", "gesture_on_target", "page_same", "page_similar"):
+            if type(row.get(key)) is bool:
+                summary[key] = row[key]
         if isinstance(row.get("stability"), dict):
             checks = fields(row["stability"], "role badges focus body stable_list stable_preview stable_table")
             summary["stability"] = {k: v for k, v in checks.items() if type(v) is bool}

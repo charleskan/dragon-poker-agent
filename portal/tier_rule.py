@@ -107,7 +107,9 @@ def _catalogue(tenant, quest):
 def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats):
     from drapo.linux_ocr import read
     from drapo.registration import clean
+    from drapo.vision_agent import RecoveryDecision
     from .targets import contains
+    from .visual_memory import menu_vector, similar
 
     stats["geometry_only"] = True
     names = {key: "".join(parts) for key, parts in names.items()}
@@ -115,10 +117,12 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
     if reference and (source not in names or source == quest.key or tap["source"] != "model"):
         return "stage"
 
-    def page(data, prefix):
+    def decode(data):
         frame = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
-        if frame is None or frame.shape != (1200, 540, 3) or not identity.owns(frame):
-            return "role"
+        if frame is not None and frame.shape == (1200, 540, 3) and identity.owns(frame):
+            return frame
+
+    def page(frame, prefix):
         crop = frame[185:1098, 252:]
         labels, costs = [], []
         for row in read(cv.imencode(".png", crop)[1].tobytes()):
@@ -141,26 +145,47 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
             stats[prefix + name] = len(items)
         return found
 
-    current = page(raw, "")
-    if isinstance(current, str):
-        return current
+    frame = decode(raw)
+    if frame is None:
+        return "role"
+    current = page(frame, "")
+    teacher = None
+    if reference:
+        try:
+            teacher = decode(sample)
+        except (TypeError, ValueError, cv.error):
+            return "unavailable" if source in current and quest.key in current else "row_mismatch"
+        if teacher is not None:
+            try:
+                stats.update(page_same=bool(same_menu(menu_pixels(teacher), menu_pixels(frame))),
+                             page_similar=similar(menu_vector(teacher), menu_vector(frame), whole=True))
+            except (ValueError, cv.error):
+                pass
     if quest.key not in current:
         return "row_mismatch"
     if not reference:
         return "reference_required"
     if source not in current:
         return "row_mismatch"
-    earlier = page(sample, "reference_")
-    if isinstance(earlier, str):
-        return "reference_" + earlier
+    if teacher is None:
+        return "reference_role"
+    earlier = page(teacher, "reference_")
     if not {source, quest.key} <= earlier.keys():
         return "row_mismatch"
     x, y = tap["x"], tap["y"]
     stats["source_inside"] = [k for k, box in earlier.items() if contains(box, (x, y))] == [source]
     if not stats["source_inside"]:
         return "source_point"
+
+    def hits(position):
+        return [k for k, box in current.items() if contains(box, position)]
+
     point = x, y - earlier[source][1] + current[quest.key][1]
-    stats["target_inside"] = [k for k, box in current.items() if contains(box, point)] == [quest.key]
+    points = round(point[0] / .54), round(point[1] / 1.2)
+    action = RecoveryDecision("tap", None, None, None, points=points).gesture()
+    stats["old_point_on_source"] = hits((x, y)) == [source]
+    stats["gesture_on_target"] = hits((action["x"], action["y"])) == [quest.key]
+    stats["target_inside"] = hits(point) == [quest.key]
     if not stats["target_inside"]:
         return "target_point"
     stats["candidates"] = 1

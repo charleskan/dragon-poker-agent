@@ -358,7 +358,8 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed", played=False):
+    async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed", played=False,
+                           result=None):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
@@ -371,7 +372,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         reader.played.return_value = played
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
-        actions = [tool("tap", 500, 300), tap, *answers]
+        actions = [tool("tap", 500, 300), result or tap, *answers]
         point = tap.points if followup is True else followup
         with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value=menu_result,
                     side_effect=menu_result if callable(menu_result) else None) as check,
@@ -464,6 +465,40 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.log.round = "2"
         self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1), 1)
         self.assertFalse(self.menu_check.call_args.kwargs["neutral_finish"])
+
+    async def test_motion_return_after_explicit_defeat_is_single_round_only(self):
+        next_button = RecoveryDecision("tap", None, None, None, points=(735, 940), target="次へ",
+                                       target_box=(620, 910, 850, 960))
+        for runs, number, allow in ((1, "1", True), (2, "1", False), (1, "2", False)):
+            with self.subTest(runs=runs, number=number):
+                self.select(self.route.quest)
+                self.frame.image.fill(0)
+                self.log.round, self.log.counts = number, {}
+
+                def check(*args, returning, neutral_finish):
+                    self.assertIs(returning, True)
+                    self.assertIs(self.route.loss_return, True)
+                    self.assertIs(self.route.menu_session.neutral_return, False)
+                    self.assertIs(neutral_finish, allow)
+                    return "motion_confirmed" if neutral_finish else "confirmed"
+
+                with patch("portal.settlement.confirm_neutral_next") as teach:
+                    completed = await self.neutral_play(False, next_button, tool("finish"), runs=runs,
+                                                        result=tool("defeat"), menu_result=check)
+                self.assertEqual(completed, 1)
+                self.menu_check.assert_called_once()
+                self.assertEqual(self.log.counts.get("nav_menu_motion_confirmed", 0), int(allow))
+                self.assertEqual([e["results"] for e in self.events if e.get("loss_returned")], [1])
+                self.assertFalse(any("victory" in e or "outcome_unknown" in e for e in self.events))
+                self.assertEqual(self.phone.act.call_count, 3)
+                self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
+                teach.assert_not_called()
+
+    async def test_single_victory_keeps_strict_motion(self):
+        self.log.round = "1"
+        self.assertEqual(await self.neutral_play(False, tool("victory"), runs=1, result=win_tap()), 1)
+        self.assertIs(self.menu_check.call_args.kwargs["neutral_finish"], False)
+        self.assertFalse(any("loss_returned" in e for e in self.events))
 
     async def test_neutral_reuses_one_local_next_and_verifies_return_without_a_win(self):
         self.log.trace_selection = True

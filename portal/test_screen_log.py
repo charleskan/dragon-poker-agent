@@ -365,15 +365,16 @@ class ScreenLogTests(TestCase):
         from .vmos_panels import caption_bands
 
         flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
-        for case in ("ordinary", "missing_hud", "blocked", "clear", "mixed", "flat", "conflict",
+        protected = {"sensitive": "ログイン", "unreadable": "?!"}
+        for case in ("ordinary", "missing_hud", "blocked", *protected, "clear", "mixed", "flat", "conflict",
                      "hand", "after_ack", "before_review", "reconnect", "unsealed", "unverified", "failed",
                      "new_play", "seen_clear", "earlier_error"):
             log = ScreenLog(self.job.pk, self.job.execution)
             log.review_outcome = True
-            log.trace_selection = case == "missing_hud"
+            log.trace_selection = case == "missing_hud" or case in protected
             log.start_round(1)
             self.ocr.reset_mock()
-            self.ocr.return_value = [dict(text={"missing_hud": "GAME OVER", "blocked": "ログイン"}.get(case, "CPU"))]
+            self.ocr.return_value = [dict(text={"missing_hud": "GAME OVER", "blocked": "ログイン", **protected}.get(case, "CPU"))]
             views = {"clear": ("QUESTCLEAR", "QUESTCLEAR"), "mixed": ("defeat", "unknown")}.get(case, ("defeat", "defeat"))
             other = ("unknown", "clear" if case == "conflict" else "unknown")
             with (self.subTest(case=case), self.assertNumQueries(0),
@@ -400,9 +401,13 @@ class ScreenLogTests(TestCase):
                 log.failed = case == "failed"
                 self.assertEqual(log.flush_selections(), "defeat" if case in ("ordinary", "missing_hud", "new_play") else None)
                 self.assertIsNone(log.flush_selections())
-                if case == "missing_hud":
+                if log.trace_selection:
                     self.assertEqual(log.snapshot()["1"]["neutral_caption_sensitive"], 1)
                     self.ocr.assert_called_once()
+                if case in protected:
+                    self.assertEqual(log.snapshot()["1"]["neutral_reject_" + case], 1)
+                elif case == "blocked":
+                    self.assertFalse(any(k.startswith("neutral_reject_") for k in log.snapshot()["1"]))
         self.assertFalse(self.job.screen_incidents.exists())
 
     def test_shadow_clear_needs_exact_horizontal_words_and_no_opposite(self):

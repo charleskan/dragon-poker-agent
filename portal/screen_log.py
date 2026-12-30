@@ -18,7 +18,8 @@ MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 MAX_REUSE = 128
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
-NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "direction", "error", "runner")
+NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "unreadable",
+                      "direction", "error", "runner")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
@@ -391,7 +392,8 @@ class ScreenLog:
         matched = False
         safety = "blocked"
         if caption is not None:
-            safety = image_safety(caption[1], caption=True)
+            rejection = {}
+            safety = image_safety(caption[1], caption=True, rejection=rejection)
             if safety in ("safe", "hud_unreadable") or self.trace_selection is True:
                 a, b = caption_views(caption[2], exact=True)
                 if a == b == "defeat":
@@ -421,7 +423,7 @@ class ScreenLog:
               or self._clear_gap is not False or caption is None or caption[4] is not False):
             reason = "gap"
         elif safety not in ("safe", "hud_unreadable"):
-            reason = "blocked"
+            reason = rejection.get("reason", "blocked")
         else:
             reason = None if unopposed_caption(caption[1], caption[2], status) is True else "direction"
         if trace:

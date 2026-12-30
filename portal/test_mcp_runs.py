@@ -446,6 +446,10 @@ class TestRunTransport(TransactionTestCase):
         data = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
         self.assertFalse(data.get("isError"))
         self.assertNotIn(key, json.loads(data["content"][0]["text"]))
+        for name in ("fields", "sensitive", "unreadable", "error"):
+            job.detail = dict(detail, usage={"1": {"neutral_caption_clear": 1, "neutral_reject_" + name: 1}})
+            job.save()
+            self.assertEqual(self.call("get_job_log", **args)[key], name)
         for change in (dict(count=2), dict(outcome_unknown=False), dict(usage={"1": dict(row, neutral_reject_gap=1)}),
                        dict(usage={"1": dict(row, neutral_reject_blocked=True)}),
                        dict(usage={"1": dict(neutral_caption_clear=1, neutral_reject_private=1)}),

@@ -948,11 +948,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             or same_menu(session.before.image, session.frames[-1].image)
                             or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
                         raise NavigationIncomplete("沒有確認結算已離開。")
-                    neutral_finish = (runs.returning and session.neutral_return and not learning.loss_return
-                                      and proposal.choice == "finish" and not getattr(proposal, "points", ())
-                                      and runs.started == runs.limit == 1 and getattr(screen_log, "round", None) == "1")
+                    neutral = session.neutral_return is True and learning.loss_return is False
+                    loss = learning.loss_return is True and session.neutral_return is False
+                    single_finish = (runs.returning and (neutral or loss)
+                                     and proposal.choice == "finish" and not getattr(proposal, "points", ())
+                                     and runs.started == runs.limit == 1 and getattr(screen_log, "round", None) == "1")
                     check = observer.menu_check(window, frame.image, identity, battle_indicators,
-                                                session.frames[-1], returning=True, neutral_finish=neutral_finish)
+                                                session.frames[-1], returning=True, neutral_finish=single_finish)
                     if check == "motion_confirmed":
                         nav_count("nav_menu_motion_confirmed")
                         check = "confirmed"
@@ -968,7 +970,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = None
                         continue
                     verify_menu_input()
-                    if neutral_finish and central_proof:
+                    if single_finish and neutral and central_proof:
                         first_seq, connection, key, source, vector = central_proof
                         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
                         if restarts == connection and seq == expected.get(session.pending.source):

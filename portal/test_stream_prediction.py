@@ -15,7 +15,7 @@ from .test_vmos_play_menu import OfflineStream, tool
 
 
 class PredictionObserver(SimpleTestCase):
-    def test_only_neutral_finish_tolerates_small_motion_in_the_same_menu(self):
+    def test_single_return_finish_tolerates_small_motion_only_in_the_same_menu(self):
         from drapo.window import menu_pixels
         from portal.visual_memory import embedding
 
@@ -27,7 +27,8 @@ class PredictionObserver(SimpleTestCase):
                   for i, p in enumerate((blink, blink, pixels))]
         identity = Mock()
         identity.owns.return_value = True
-        args = (SimpleNamespace(items=frames), image, identity, lambda _: dict(sp_label=0, cpu_seats=0),
+        hud = dict(sp_label=0, cpu_seats=0)
+        args = (SimpleNamespace(items=frames), image, identity, lambda _: hud,
                 SimpleNamespace(at=0, image=image))
         stats = self.enterContext(patch("portal.vmos_hud.read_stats", return_value={"stp": 1, "capacity": 2}))
         check = ScreenObserver.menu_check
@@ -43,6 +44,9 @@ class PredictionObserver(SimpleTestCase):
             self.assertEqual(encode.call_count, 3)
         with patch("portal.visual_memory.similar", return_value=False):
             self.assertEqual(finish(), "wait_motion")
+        hud["cpu_seats"] = 1
+        self.assertEqual(finish(), "reject")
+        hud["cpu_seats"] = 0
         identity.owns.return_value = False
         self.assertEqual(finish(), "wait_identity")
         identity.owns.return_value = True
