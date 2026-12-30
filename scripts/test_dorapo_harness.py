@@ -162,6 +162,13 @@ class TestVideoProbe(IsolatedAsyncioTestCase):
             with self.assertRaises(TypeError):
                 harness.dorapo_retry_run(uuid4(), "grass", uuid4(), video_probe=True)
 
+    def test_blocked_repeat_is_counted_in_job_and_round(self):
+        row = dict(action="run", usage_total=dict(same_hand_blocked=1), usage={"1": dict(same_hand_blocked=1)})
+        with patch.object(harness, "request", return_value=row):
+            result = harness.dorapo_job(uuid4())
+        self.assertEqual(result["usage"]["same_hand_blocked"], 1)
+        self.assertEqual(result["rounds"]["1"]["same_hand_blocked"], 1)
+
     def test_video_stats_only_for_inspected_closed_single_runs_and_complete_integer_summaries(self):
         stats = dict(code=0, fresh=2, late=0, span_ms=180001, pts_span_ms=180001, gap_ms=0, lag_ms=0, first_ms=0)
         row = dict(action="run", active=False, count=1, video_stats=stats)

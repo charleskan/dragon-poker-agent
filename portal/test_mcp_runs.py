@@ -19,6 +19,39 @@ ORIGIN = "https://testserver"
 
 
 class ConfirmationTrace(SimpleTestCase):
+    def test_changed_hand_closes_unverified_before_same_slot_is_played_again(self):
+        trace, detail = PlayTrace(0, 0), {}
+        hand = ["A", "2", "3", "4"]
+        sent = dict(sent=True, hand=hand, field=[], enabled=[1, 2, 3, 4], pick=dict(slot=2, rank="2"), reason="rank")
+        counts = dict(after_ack_ms=1400, confirmation_attempts=3, max_observation_gap_ms=550,
+                      confirmation_stage="field_incomplete", confirmation_stages=[1, 0, 2, 0],
+                      same_board_frames=4, changed_board_frames=2, deadline_no_board=False, confirmation_reconnected=False)
+        trace.record(detail, sent)
+        trace.record(detail, dict(play="unverified", slot=2, hand=hand, reason="hand_changed", **counts))
+        trace.record(detail, dict(sent, hand=["A", "5", "3", "4"], pick=dict(slot=2, rank="5")))
+        trace.record(detail, dict(play="seen_on_field", slot=2))
+        first, second = safe_plays(detail["plays"])
+        self.assertEqual([(p["seq"], p["slot"], p["rank"], p["outcome"]) for p in (first, second)],
+                         [(1, 2, "2", "unverified"), (2, 2, "5", "seen_on_field")])
+        self.assertEqual(first["confirmation_reason"], "hand_changed")
+        self.assertEqual({k: first[k] for k in counts}, counts)
+        self.assertNotIn("confirmation_reason", second)
+        self.assertTrue(counts.keys().isdisjoint(second))
+
+    def test_changed_hand_requires_complete_positive_board_evidence(self):
+        row = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                   strategy="tactics", reason="rank", outcome="unverified")
+        counts = dict(confirmation_reason="hand_changed", after_ack_ms=1400, max_observation_gap_ms=550,
+                      confirmation_attempts=0, confirmation_stages=[0, 0, 0, 0], same_board_frames=0,
+                      changed_board_frames=1, deadline_no_board=False, confirmation_reconnected=False)
+        self.assertEqual(safe_plays([row | counts]), [row | counts])
+        for key in counts:
+            self.assertEqual(safe_plays([row | {k: v for k, v in counts.items() if k != key}]), [row])
+        for bad in (dict(changed_board_frames=0), dict(changed_board_frames=True), dict(deadline_no_board=True),
+                    dict(confirmation_stage="slot_not_empty"), dict(confirmation_stages=[0, 0, 1, 0]),
+                    dict(confirmation_attempts=1, confirmation_stages=[1, 0, 0, 0], confirmation_stage="field_incomplete")):
+            self.assertEqual(safe_plays([row | counts | bad]), [row])
+
     def test_evidence_requires_the_pending_card_and_preserves_strategy(self):
         trace, detail = PlayTrace(0, 0), {}
         hand = ["A", "2", "3", "4"]

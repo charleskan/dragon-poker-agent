@@ -229,6 +229,12 @@ def confirm_same(board, page, other, new_page):
     return bool(page and page==new_page)
 
 
+def _hand_changed(previous, current):
+    return len(previous) == len(current) == 4 and any(
+        type(a) is type(b) is int and 1 <= a <= 13 and 1 <= b <= 13 and a != b
+        for a, b in zip(previous, current))
+
+
 class _FirstBoard:
     def __init__(self, row, board, epoch, at, start, end):
         self.row, self.board, self.epoch, self.at = row, board, epoch, at
@@ -476,7 +482,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         discarded_request = menu_step.discard()
         menu_step = None
 
-    pending=None
+    pending = locked_hand = None
+    same_hand_blocked = False
     watching=None
     confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
@@ -492,6 +499,25 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             and getattr(args,'identity',None) is not None):
         from .agent_turn import TurnFallback
         assist=TurnFallback(router.agent,stop,clock=time.monotonic)
+
+    def record_play(board, slot, hand):
+        nonlocal pending, locked_hand, same_hand_blocked
+        locked_hand = board.hand
+        same_hand_blocked = False
+        pending = _PendingPlay(board, slot, hand, last_progress, restarts) if len(board.enabled) == 4 else None
+
+    def unverified(reason, at, no_board=False):
+        nonlocal pending
+        event(device=phone.name, play='unverified', slot=pending.slot, hand=pending.hand,
+              after_ack_ms=round(1000*(at-pending.sent_at)), confirmation_attempts=pending.attempts,
+              max_observation_gap_ms=round(1000*pending.max_gap),
+              confirmation_stage=CONFIRMATION_STAGES[pending.stage-1] if pending.stage else None,
+              same_board_frames=pending.same_board_frames, changed_board_frames=pending.changed_board_frames,
+              confirmation_stages=pending.stages, deadline_no_board=no_board,
+              confirmation_reconnected=pending.connection != restarts, reason=reason)
+        pending = None
+        if assist:
+            assist.result(False)
 
     def read(video,at,n):
         nonlocal cue, first_board
@@ -873,17 +899,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     else:
                         pending.changed_board_frames += 1
                 if at-sent_at>10 or expired:
-                    event(device=phone.name,play='unverified',slot=slot,hand=pending.hand,
-                          after_ack_ms=round(1000*(at-sent_at)),confirmation_attempts=pending.attempts,
-                          max_observation_gap_ms=round(1000*pending.max_gap),
-                          confirmation_stage=CONFIRMATION_STAGES[pending.stage-1] if pending.stage else None,
-                          same_board_frames=pending.same_board_frames, changed_board_frames=pending.changed_board_frames,
-                          confirmation_stages=pending.stages, deadline_no_board=usable and not board,
-                          confirmation_reconnected=pending.connection != restarts,
-                          reason='timer_elapsed' if expired else 'no_confirmation')
-                    pending=None
-                    if assist:
-                        assist.result(False)
+                    unverified('timer_elapsed' if expired else 'no_confirmation', at, usable and not board)
                 elif usable and at>=sent_at and not board and pending.played(reader,frame.image):
                     confirmed+=1
                     played_slot=slot
@@ -891,7 +907,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         observe_clear(at, played=True)
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)))
-                    pending=None
+                    pending = locked_hand = None
                     if assist:
                         assist.result(True,image=frame.image,anchor=prior.y,window=window,
                                       elapsed=round(1000*(at-sent_at)))
@@ -905,6 +921,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
             ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            if ready and board and locked_hand is not None and not _hand_changed(locked_hand, board.hand):
+                gate.unsent(board)
+                ready = False
+                if not same_hand_blocked:
+                    nav_count('same_hand_blocked')
+                    same_hand_blocked = True
             if first_board:
                 first_board.checked(ready)
             if navigating and not menu_blocked:
@@ -1065,7 +1087,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     learning.loss_return = True
                     learning.menu_session = MenuSession(clock=session.clock)
                     observer = ScreenObserver()
-                    pending = watching = None
+                    pending = watching = locked_hand = None
                     event(device=phone.name, defeat=runs.started)
                 elif decision.choice == 'finish' and not in_round:
                     rejected_menu = None
@@ -1084,7 +1106,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     event(device=phone.name, victory=runs.started)
                     runs.in_battle = False
                     learning.battle_seen = False
-                    pending = watching = None
+                    pending = watching = locked_hand = None
                     runs.finished += 1
                     event(device=phone.name, returned='menu', results=runs.finished)
                     if runs.finished >= runs.limit or finished():
@@ -1151,7 +1173,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if session.neutral_return:
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
-                        pending = watching = None
+                        pending = watching = locked_hand = None
                     if (decision.choice == "tap" and not in_round and not runs.returning
                             and getattr(screen_log, "trace_selection", False) is True
                             and callable(getattr(session, "note_selection", None))):
@@ -1175,7 +1197,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                           and at>=sp_lock_until and count<args.limit)
                 swipe=await assist.observe(
                     frame=frame,at=at,detail=reader.detail,skills=skills,window=window,gate=gate,
-                    eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,
+                    eligible=eligible,local=bool(board or page),deadline=deadline,phone=phone,locked_hand=locked_hand,
                     foreground=lambda device: require_foreground(device,screen_log),reconnects=restarts)
                 if swipe:
                     if clear_probe:
@@ -1184,7 +1206,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     seq,partial,slot,details=swipe
                     count+=1
                     last_progress=time.monotonic()
-                    pending=_PendingPlay(partial,slot,details.get('hand'),last_progress,restarts)
+                    record_play(partial, slot, details.get('hand'))
                     window.reset(last_progress)
                     event(device=phone.name,sent=True,**details)
                     if count>=args.limit:
@@ -1327,10 +1349,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             remaining=skills.ticks(frame.image,board) if skills and board else None
             if situation:
                 info['time_bars']=remaining
+            def too_late(now):
+                return (now-last_frame>.35 or now-at>budget or now>=deadline or stop.is_set() or
+                        router and not window.stable(now) or
+                        board and not within_turn(now-at,now-gate.since,remaining))
             now=time.monotonic()
-            if (now-last_frame>.35 or now-at>budget or now>=deadline or stop.is_set() or
-                    router and not window.stable(now) or
-                    board and not within_turn(now-at,now-gate.since,remaining)):
+            late = too_late(now)
+            if board and pending and not late:
+                unverified('hand_changed', at)
+                watching = None
+                now = time.monotonic()
+                late = too_late(now)
+            if late:
                 gate.unsent(board)
                 skipped+=1
                 event(device=phone.name,discarded='late_or_stopped')
@@ -1383,16 +1413,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic())
             count+=1
             last_progress=time.monotonic()
-            if args.execute and board and len(board.enabled)==4:
+            if args.execute and board:
                 if assist:
                     assist.result(False)
-                pending=_PendingPlay(board,info['pick']['slot'],info.get('hand'),last_progress,restarts)
+                record_play(board, info['pick']['slot'], info.get('hand'))
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)
             event(device=phone.name,sent=args.execute,read_ms=read_ms,
                   total_ms=round((last_progress-at)*1000),**info)
             runs.commit(page)
+            if page and runs.returning:
+                pending = watching = locked_hand = None
             if runs.steps and page and page[0]==runs.confirm:
                 cards_at_departure=confirmed
                 victory=False

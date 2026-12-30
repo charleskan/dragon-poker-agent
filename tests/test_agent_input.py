@@ -275,7 +275,7 @@ class TurnTests(AgentFixture, IsolatedAsyncioTestCase):
         self.phone.act = Mock(return_value={"seq": 2})
         self.num = 0
 
-    async def tick(self, dt=0.1, local=False):
+    async def tick(self, dt=0.1, local=False, locked_hand=None):
         self.num += 1
         self.time += dt
         self.gate.update(None, 0.9, self.time)
@@ -296,6 +296,7 @@ class TurnTests(AgentFixture, IsolatedAsyncioTestCase):
             phone=self.phone,
             foreground=lambda _: None,
             reconnects=0,
+            locked_hand=locked_hand,
         )
 
     async def start(self):
@@ -341,6 +342,53 @@ class TurnTests(AgentFixture, IsolatedAsyncioTestCase):
         await self.tick(local=True)
         self.phone.act.assert_not_called()
         self.assertEqual(self.last()["outcome"], "superseded")
+
+    async def test_partial_hand_needs_a_proven_change_before_consulting_the_agent(self):
+        self.detail["hand"][1] = (7, .70, .03)
+        locked = (3, 7, 10, 6)
+        for _ in range(5):
+            self.assertIsNone(await self.tick(locked_hand=locked))
+        self._ask.assert_not_called()
+        self.assertIsNone(self.agent_turn.task)
+        self.detail["hand"][0] = (8, .92, .12)
+        for _ in range(4):
+            self.assertIsNone(await self.tick(locked_hand=locked))
+        await self.agent_turn.task
+        self.assertIsNone(await self.tick(locked_hand=locked))
+        self.assertIsNone(await self.tick(locked_hand=locked))
+        seq, board, slot, _ = await self.tick(locked_hand=locked)
+        self.assertEqual((seq, board.hand, slot), (2, (8, 0, 10, 6), 3))
+        self.agent_turn.result(True)
+        self.phone.act.assert_called_once()
+
+    async def test_acknowledged_hand_invalidates_an_outstanding_agent_reply(self):
+        await self.start()
+        self.assertIsNone(await self.tick(locked_hand=(3, 7, 10, 6)))
+        self.phone.act.assert_not_called()
+        self.assertEqual(self.last()["outcome"], "target_changed")
+
+    async def test_all_unknown_ranks_do_not_consult_or_latch_the_agent(self):
+        hand = self.detail["hand"]
+        self.detail["hand"] = [(rank, .70, .03) for rank, _, _ in hand]
+        for _ in range(5):
+            self.assertIsNone(await self.tick())
+        self.assertIsNone(self.agent_turn.task)
+        self._ask.assert_not_called()
+        self.detail["hand"] = hand
+        await self.start()
+        self.assertIsNone(await self.tick())
+        self.assertIsNone(await self.tick())
+        seq, board, slot, _ = await self.tick()
+        self.assertEqual((seq, board.hand, slot), (2, (3, 7, 10, 6), 3))
+        self.agent_turn.result(True)
+        self.phone.act.assert_called_once()
+
+    async def test_all_unknown_ranks_invalidate_an_outstanding_agent_reply(self):
+        await self.start()
+        self.detail["hand"] = [(rank, .70, .03) for rank, _, _ in self.detail["hand"]]
+        self.assertIsNone(await self.tick())
+        self.phone.act.assert_not_called()
+        self.assertEqual(self.last()["outcome"], "target_changed")
 
     async def test_discontinuous_hand_is_never_replayed(self):
         await self.start()

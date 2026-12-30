@@ -67,8 +67,9 @@ class TurnFallback:
         phone,
         foreground,
         reconnects,
+        locked_hand=None,
     ):
-        from .stream import within_turn
+        from .stream import _hand_changed, within_turn
 
         if gate.since is None:
             self.latched = False
@@ -86,6 +87,9 @@ class TurnFallback:
             and window.items[-1].cue == "unknown"
         ):
             view = turn_view(frame.image, detail, skills)
+            if view and (not any(view.board.hand)
+                         or locked_hand is not None and not _hand_changed(locked_hand, view.board.hand)):
+                view = None
         now = self.clock()
 
         if not in_flight:
@@ -137,6 +141,7 @@ class TurnFallback:
                 self.seq != frame.seq
                 or self.reconnects != reconnects
                 or self.anchor != gate.since
+                or view is None
                 or not self.original.matches(view)
                 or at - self.last > 0.52
                 or now - at > 0.35

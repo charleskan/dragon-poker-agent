@@ -237,6 +237,100 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.exercise([BOARD]*3),3)
         self.phone.act.assert_called_once_with(BOARD.swipe(2,1080,2400),frame=FIRST)
 
+    async def play_sequence(self, *samples):
+        from drapo.semantic import Router
+        from portal.plays import PlayTrace, safe_plays
+
+        source, stop = FakeSource(), Event()
+        source.now = 10.
+        frames = iter(samples)
+        reader = Mock(detail={})
+        log = Mock(counts={})
+        route = Mock(steps=(), agent_navigation=False)
+        route.ready.return_value = False
+        route.match.return_value = None
+        phone = Mock(path="/devices/mock")
+        phone.call.return_value = {"data": {"foreground": True}}
+        phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
+        events, detail, trace = [], {}, PlayTrace(0, 0)
+
+        async def get(last, timeout):
+            sample = next(frames, stop)
+            if sample is stop:
+                stop.set()
+                raise VideoLost()
+            if sample is VideoLost:
+                raise VideoLost()
+            source.now += 10.1 if sample == "timeout" else .1
+            source.number += 1
+            board = sample if isinstance(sample, Board) else None
+            reader.read.return_value = board
+            reader.detail = {"marker": .92 if board else .1}
+            reader.played.return_value = sample == "seen"
+            return source.number, object(), source.now
+
+        def report(**event):
+            events.append(event)
+            trace.record(detail, event)
+
+        source.get = get
+        args = SimpleNamespace(calibrated=route, visual_route=route, router=Router(), identity=Mock(), screen_log=log,
+                               seconds=30, idle=30, limit=8, team="mixed", execute=True, report=report)
+        with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
+              patch("drapo.stream.as_frame", side_effect=lambda _, w, h, seq: Frame(BLACK, PACKAGE, w, h, seq)),
+              patch("drapo.vision.Reader", return_value=reader)):
+            await process(phone, source, FIRST, args, stop, reopen=AsyncMock(return_value=source))
+        rows = safe_plays(detail["plays"])
+        self.assertEqual(phone.act.call_count, len(rows))
+        self.assertEqual(events[-1]["confirmed_cards"], sum(r["outcome"] == "seen_on_field" for r in rows))
+        return rows, log.counts.get("same_hand_blocked", 0)
+
+    async def test_same_hand_does_not_rearm_on_blanks_field_enabled_timeout_or_reconnect(self):
+        guided = Board(BOARD.field, BOARD.hand, BOARD.y, .97, (1, 3, 4))
+        for first, gap, repeated in ((BOARD, (), OTHER), (BOARD, (), guided), (guided, (), BOARD),
+                                     (BOARD, ("timeout",), BOARD), (BOARD, (VideoLost,), BOARD)):
+            with self.subTest(first=first, gap=gap, repeated=repeated):
+                rows, blocked = await self.play_sequence(first, first, first, *gap, None, None,
+                                                         repeated, repeated, repeated, None, None, BOARD, BOARD, BOARD)
+                self.assertEqual(blocked, 1)
+                row, = rows
+                self.assertEqual(row["outcome"], "unverified" if gap == ("timeout",) else "unknown")
+                if gap == ("timeout",):
+                    self.assertEqual(row["confirmation_reason"], "no_confirmation")
+
+    def test_partial_hands_need_a_known_rank_change_in_the_same_position(self):
+        from drapo.stream import _hand_changed
+
+        for unknown in (0, None, "?", True, 14):
+            partial = (3, unknown, 10, 13)
+            self.assertFalse(_hand_changed(BOARD.hand, partial))
+            self.assertFalse(_hand_changed(partial, BOARD.hand))
+            self.assertFalse(_hand_changed(partial, (0, 7, 10, 13)))
+            self.assertTrue(_hand_changed(partial, (1, 7, 10, 13)))
+
+    async def test_field_confirmation_releases_the_hand_for_the_next_deal(self):
+        rows, blocked = await self.play_sequence(BOARD, BOARD, BOARD, "seen", None, BOARD, BOARD, BOARD, "seen")
+        self.assertEqual(blocked, 0)
+        self.assertEqual([row["outcome"] for row in rows], ["seen_on_field", "seen_on_field"])
+
+    async def test_verified_new_hand_at_same_slot_preserves_old_unverified_play(self):
+        new = Board(BOARD.field, (1, 7, 10, 13), BOARD.y, .97)
+        for replay in ((), (OTHER, OTHER)):
+            with self.subTest(replay=replay):
+                rows, blocked = await self.play_sequence(BOARD, BOARD, BOARD, None, None, *replay, new, new, new, "seen")
+                self.assertEqual(blocked, int(bool(replay)))
+                old, current = rows
+                self.assertEqual((old["slot"], current["slot"]), (2, 2))
+                self.assertEqual((old["outcome"], old["confirmation_reason"]), ("unverified", "hand_changed"))
+                self.assertGreater(old["changed_board_frames"], 0)
+                self.assertEqual(old["confirmation_attempts"], 2)
+                self.assertEqual(current["outcome"], "seen_on_field")
+
+    async def test_transient_new_hand_cannot_replace_a_later_field_confirmation(self):
+        transient = Board(BOARD.field, (1, 7, 10, 13), BOARD.y, .97)
+        rows, _ = await self.play_sequence(BOARD, BOARD, BOARD, None, None, transient, transient, BOARD, "seen")
+        self.assertEqual([row["outcome"] for row in rows], ["seen_on_field"])
+
     async def test_unverified_trace_includes_first_and_last_observation_gaps(self):
         from portal.plays import PlayTrace, safe_plays
 

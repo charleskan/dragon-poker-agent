@@ -38,11 +38,11 @@ def _confirmation(row, reason):
     elapsed = row.get("after_ack_ms")
     attempts = row.get("confirmation_attempts")
     gap = row.get("max_observation_gap_ms")
-    if (reason in ("timer_elapsed", "no_confirmation") and type(elapsed) is int and 0 <= elapsed <= 600_000
+    if (reason in ("timer_elapsed", "no_confirmation", "hand_changed") and type(elapsed) is int and 0 <= elapsed <= 600_000
             and type(attempts) is int and 0 <= attempts <= 1024 and type(gap) is int and 0 <= gap <= elapsed):
         result = dict(confirmation_reason=reason, after_ack_ms=elapsed, confirmation_attempts=attempts,
                       max_observation_gap_ms=gap)
-        if "confirmation_stages" not in row and not (attempts and "confirmation_stage" in row):
+        if reason != "hand_changed" and "confirmation_stages" not in row and not (attempts and "confirmation_stage" in row):
             return result
         from drapo.vision import CONFIRMATION_STAGES
         if attempts and row.get("confirmation_stage") in CONFIRMATION_STAGES:
@@ -58,6 +58,9 @@ def _confirmation(row, reason):
             if deepest == result.get("confirmation_stage"):
                 result.update(same_board_frames=same, changed_board_frames=changed, confirmation_stages=stages.copy(),
                               deadline_no_board=deadline, confirmation_reconnected=reconnected)
+        if reason == "hand_changed" and (not result.get("changed_board_frames") or deadline is not False
+                                         or row.get("confirmation_stage") != result.get("confirmation_stage")):
+            return {}
         return result
     return {}
 
