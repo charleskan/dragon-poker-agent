@@ -1,3 +1,4 @@
+import json
 from collections import Counter
 from time import monotonic
 
@@ -11,7 +12,7 @@ from .jev_menu import menu_image
 from .menus import normalize
 from .models import VisualTransition
 from .screen_log import MAX_IMAGE_BYTES
-from .targets import bounds, common_taps, digest, match_target
+from .targets import binding, bounds, common_taps, digest, match_target
 from .visual_memory import Memory, menu_vector, similar
 from .vmos_observer import same_menu
 from .vmos_route import V08Route
@@ -307,6 +308,96 @@ def replay_frame(job, quest, raw, *, previous=()):
         transfer["sibling_match"] = bool(entry_tap(siblings, vector, image))
     result["shared"]["transfer"] = transfer
     return result
+
+
+def _teacher_key(memory, teacher, context, now):
+    trace = teacher.detail.get("reuse_trace")
+    if (teacher.detail.get("reuse_truncated") is not False or not isinstance(trace, list)
+            or not all(type(row) is dict and type(row.get("round")) is int for row in trace)):
+        return
+    goal = V08Route.shared_key
+    scope = memory._scopes(goal)[0]
+    found = []
+    for key in context:
+        edge = memory.edges.get(key)
+        history = memory.history[key]
+        if (key[0] != scope or key[2] != "tap" or key in memory.borrowed or not edge or not edge.get("template")
+                or edge.get("target") != "$difficulty" or edge.get("bound") != binding("$difficulty", memory.quest)
+                or edge.get("example") != digest(memory.quest.jp) or history.expires_at != memory.quest.until
+                or history.streak or not teacher.created <= history.verified <= teacher.updated
+                or not memory._active_edge(goal, key, now)):
+            continue
+        token = digest(json.dumps([str(memory.tenant.pk), memory.version, key], separators=(",", ":")))[:32]
+        rows = [r for r in trace if r.get("key") == token]
+        if rows == [dict(round=1, key=token, kind="model_verified", action="tap")]:
+            found.append(key)
+    if len(found) == 1:
+        return found[0]
+
+
+def replay_template(job, quest, raw, *, teacher, tap, proposal, sent):
+    from .vmos_route import V08Identity
+
+    try:
+        identity = V08Identity(job.tenant.signature)
+        images = []
+        for data in (raw, proposal, sent):
+            image = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
+            if image is None or image.shape != (1200, 540, 3) or not identity.owns(image):
+                return
+            images.append(menu_image(image))
+        image, before, delivered = images
+        vector = menu_vector(image)
+        goal = V08Route.shared_key
+        memory = Memory(job.tenant, {}, quest, goals=V08Route.goals(job.detail))
+        memory.refresh(verified_before=job.created)
+        context = set(memory._context(goal, vector, page=True)[2])
+        now = timezone.now()
+        key = _teacher_key(memory, teacher, context, now)
+        if key is None:
+            return
+        route = memory._route(goal, context, now)
+        if route and route != {key}:
+            return
+        edge = memory.edges[key]
+        point, _ = match_target(cv.cvtColor(before, cv.COLOR_BGR2GRAY), edge)
+        x, y = tap["x"], tap["y"]
+        if (not point or (round(point[0]*.54), round(point[1]*1.2)) != (x, y)
+                or memory.points.get(key) != (round(x*1000/540), round(y*1000/1200))):
+            return
+        left, top, right, bottom = (round(n*s) for n, s in zip(bounds(edge, point), (.54, 1.2, .54, 1.2)))
+        if not (0 <= left <= x < right <= 540 and 96 <= top <= y < bottom <= 1176):
+            return
+        gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+        result = dict(route="unique" if route else "route_unavailable")
+        for name, source in (("original", None), ("proposal", before), ("sent", delivered)):
+            candidate = edge
+            if source is not None:
+                crop = cv.cvtColor(source[top:bottom, left:right], cv.COLOR_BGR2GRAY)
+                if not np.ptp(crop):
+                    return
+                candidate = dict(edge, template=cv.imencode(".png", crop)[1].tobytes())
+            hit, reason = match_target(gray, candidate)
+            if not hit and reason not in ("target_missing", "ambiguous"):
+                return
+            match = ("same_point" if hit == point else "other_point") if hit else reason
+            recommendation = "route_unavailable"
+            if route:
+                memory.edges[key] = candidate
+                try:
+                    step = memory.recommend(goal, vector, screen=image)
+                finally:
+                    memory.edges[key] = edge
+                if not step:
+                    recommendation = "miss"
+                elif step[-1] != key:
+                    recommendation = "other_edge"
+                else:
+                    recommendation = "same_point" if step[3] == point else "other_point"
+            result[name] = dict(match=match, recommendation=recommendation)
+        return dict(retrospective_only=True, template=result)
+    except (cv.error, ValueError, TypeError, OverflowError):
+        return
 
 
 def compare_home(signature, raw):

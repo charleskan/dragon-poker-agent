@@ -322,6 +322,72 @@ def _retained_jpeg(rows, incident_id):
     return bytes(raw)
 
 
+def _template_tap(proposal, selection):
+    from drapo.vision_agent import MODEL
+
+    taps = _selections(selection.decisions)
+    if (len(taps) != 1 or len(selection.decisions) != 1 or taps[0]["target"] != "$difficulty"
+            or taps[0]["source"] != "model" or taps[0]["count"] != 1):
+        return
+    records = proposal.decisions
+    if proposal.attempts != 1 or type(records) is not list or len(records) != 2:
+        return
+    decisions = recent_decisions(records)
+    if len(decisions) != 2:
+        return
+    model, ack = decisions
+    if (model["model"] != MODEL or model["action"] != "tap" or model["outcome"] != "proposed"
+            or not model["called"] or model.get("target_box_supplied") is not True
+            or ack["model"] != "local" or ack["action"] != "tap" or ack["outcome"] != "acknowledged"
+            or records[1].get("called") is not False or ack.get("template_source") != "model"
+            or not model.get("frame_ids") or model["frame_ids"] != ack.get("frame_ids")
+            or not 0 < model["frame_ids"][-1] < taps[0]["frame"] or not model["timestamp"] or not ack["timestamp"]):
+        return
+    if (proposal.created <= datetime.fromisoformat(model["timestamp"]) <= selection.created
+            <= datetime.fromisoformat(ack["timestamp"]) <= selection.job.updated):
+        return taps[0]
+
+
+def _inspect_template(grant, history, job, incident_id, reference_id):
+    from django.utils import timezone
+    from .menu_session import MENU_MAX_AGE
+    from .replay_frame import replay_template
+
+    if not (grant.all_stages and grant.scan_events and grant.sync_role and job.tenant.provider == "vmos"):
+        raise HTTPException(403, "Template comparison unavailable")
+    denied = HTTPException(404, "No verified template comparison")
+    if job.active or job.action != "run" or _counts(job.detail, ("count",)).get("count") != 1:
+        raise denied
+    stage = job.detail.get("id")
+    quest = catalogue_for(job.tenant).get(stage) if type(stage) is str else None
+    if not quest or not quest.vmos_event or quest.until and quest.until <= timezone.now():
+        raise denied
+    targets = _incidents(history.filter(pk=job.pk)).filter(
+        phase__in=("event_run", "selection"), created__range=(job.created, job.updated))
+    raw = _retained_jpeg(targets, incident_id)
+    teachers = history.filter(action="run", active=False, result="success", detail__id=stage, updated__lt=job.created)
+    frames = _incidents(teachers)
+    selection = frames.filter(pk=reference_id, phase="selection").select_related("job").defer("screenshot").first()
+    if not selection:
+        raise denied
+    teacher = selection.job
+    frames = frames.filter(job=teacher)
+    if (_counts(teacher.detail, ("count", "done")) != {"count": 1, "done": 1}
+            or teacher.detail.get("reuse_truncated") is not False or not teacher.created <= selection.created <= teacher.updated
+            or frames.filter(phase="selection").exclude(pk=reference_id).exists()):
+        raise denied
+    start = max(teacher.created, selection.created - timedelta(seconds=MENU_MAX_AGE))
+    prior = list(frames.filter(phase="event_run", created__gte=start, created__lt=selection.created)
+                 .defer("screenshot")[:2])
+    if len(prior) != 1 or not (tap := _template_tap(prior[0], selection)):
+        raise denied
+    result = replay_template(job, quest, raw, teacher=teacher, tap=tap,
+                             proposal=_retained_jpeg(frames, prior[0].pk), sent=_retained_jpeg(frames, reference_id))
+    if result is None:
+        raise denied
+    return result
+
+
 def _inspect_tiers(scoped, job, incident_id):
     import cv2 as cv
     import numpy as np
@@ -806,7 +872,7 @@ def tools(*, test=False):
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
         def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1),
                    compare_stage_id: str | None = None, reference_incident_id: int | None = None,
-                   inspect_outcome: bool = False, inspect_tiers: bool = False):
+                   inspect_outcome: bool = False, inspect_tiers: bool = False, inspect_template: bool = False):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns.
             Use inspect_tiers alone for historical counts on a single run's difficulty selection."""
             close_old_connections()
@@ -817,6 +883,10 @@ def tools(*, test=False):
                 job = scoped.select_related("tenant").first()
                 if not job:
                     raise HTTPException(404, "Unknown test job")
+                if inspect_template:
+                    if inspect_outcome or inspect_tiers or compare_stage_id is not None or reference_incident_id is None:
+                        raise HTTPException(400, "Conflicting replay options")
+                    return _inspect_template(grant, history, job, incident_id, reference_incident_id)
                 if inspect_tiers:
                     if inspect_outcome or compare_stage_id is not None or reference_incident_id is not None:
                         raise HTTPException(400, "Conflicting replay options")
@@ -1137,7 +1207,8 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "evidence",
+        expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers",
+                                    "inspect_template", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
@@ -1152,7 +1223,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers"):
+            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

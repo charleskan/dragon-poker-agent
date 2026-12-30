@@ -90,6 +90,51 @@ class TestTransfer(TestCase):
 
 
 class TestReplay(TestCase):
+    def test_template_replay_only_sends_two_distinct_incidents_and_the_job(self):
+        key = uuid4()
+        args = dict(incident_id=5, reference_incident_id=3, inspect_template=True)
+        with patch.object(harness, "request") as request:
+            for change in (dict(inspect_template=1), dict(inspect_tiers=True), dict(inspect_outcome=True),
+                           dict(compare_stage_id="stage"), dict(reference_incident_id=5)):
+                self.assertIn("error", harness.dorapo_replay(key, **(args | change)))
+            for field in ("incident_id", "reference_incident_id"):
+                for value in (None, True, "4", 0, -1, 2**63):
+                    self.assertIn("error", harness.dorapo_replay(key, **(args | {field: value})))
+            request.assert_not_called()
+            original = dict(match="same_point", recommendation="same_point")
+            proposal = dict(match="other_point", recommendation="other_edge")
+            sent = dict(match="ambiguous", recommendation="miss")
+            template = dict(route="unique", original=original, proposal=proposal, sent=sent)
+            request.return_value = dict(retrospective_only=True, template=template)
+            self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
+            request.assert_called_once_with("replay_test_frame", job_id=str(key), **args)
+            template["sent"] = dict(match="target_missing", recommendation="other_point")
+            self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
+            template["route"] = "route_unavailable"
+            for name in ("original", "proposal", "sent"):
+                template[name]["recommendation"] = "route_unavailable"
+            self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
+            request.return_value = {"error": "request_rejected"}
+            harness.dorapo_replay(key, 5, compare_stage_id="stage", reference_incident_id=3)
+            request.assert_called_with("replay_test_frame", job_id=str(key), incident_id=5,
+                                       compare_stage_id="stage", reference_incident_id=3)
+
+    def test_template_replay_rejects_unknown_data_and_conflicting_routes(self):
+        row = dict(match="same_point", recommendation="same_point")
+        template = dict(route="unique", original=row, proposal=row, sent=row)
+        reply = dict(retrospective_only=True, template=template)
+        invalid = [None, {"error": "PRIVATE"}, dict(reply, retrospective_only=1), dict(reply, jpeg="PRIVATE")]
+        for change in (dict(route="PRIVATE"), dict(route="route_unavailable"), dict(original=None),
+                       dict(text="PRIVATE"), dict(proposal=dict(row, match=["other_point"])),
+                       dict(sent=dict(row, recommendation="route_unavailable")), dict(original=dict(row, x=42)),
+                       dict(sent=dict(match="same_point")), dict(proposal=dict(row, recommendation="PRIVATE"))):
+            invalid.append(dict(reply, template=template | change))
+        with patch.object(harness, "request") as request:
+            for response in invalid:
+                request.return_value = response
+                self.assertEqual(harness.dorapo_replay(uuid4(), 5, reference_incident_id=3, inspect_template=True),
+                                 {"error": "template_unavailable"})
+
     def test_tier_replay_is_exclusive_and_preserves_rows_and_unknowns(self):
         key = uuid4()
         rows = [dict(row=1, stp=0, clears=None, selected=False), dict(row=2, stp=9999, clears=999999, selected=True)]

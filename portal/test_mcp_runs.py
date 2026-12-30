@@ -479,6 +479,92 @@ class TestRunTransport(TransactionTestCase):
         self.grant.save()
         return job, frame, dict(job_id=str(job.pk), incident_id=frame.pk, inspect_tiers=True)
 
+    def template_inspection(self):
+        from drapo.quests import Quest
+        from drapo.vision_agent import MODEL
+
+        self.t.provider = "vmos"
+        self.t.save()
+        stage = "scan-" + "1"*24
+        quest = Quest(stage, "event", "event", 0, vmos_event=True, scanned=True)
+        self.enterContext(patch("portal.mcp_server.catalogue_for", return_value={stage: quest}))
+        start = timezone.now() - timedelta(minutes=2)
+        detail = dict(id=stage, count=1, done=1, reuse_truncated=False)
+        teacher, student = [Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                               result="success", created=start + timedelta(minutes=i), detail=detail)
+                            for i in range(2)]
+        teacher.updated = start + timedelta(seconds=40)
+        Job.objects.filter(pk=teacher.pk).update(updated=teacher.updated)
+        self.grant.all_stages = self.grant.sync_role = self.grant.scan_events = True
+        self.grant.job_ids = [str(teacher.pk), str(student.pk)]
+        self.grant.save()
+        common = dict(action="tap", frame_ids=[732], frame_ages_ms=[0])
+        model = dict(common, model=MODEL, outcome="proposed", called=True, target_box_supplied=True,
+                     timestamp=(start + timedelta(seconds=14)).isoformat())
+        ack = dict(common, model="local", outcome="acknowledged", called=False, template_source="model",
+                   timestamp=(start + timedelta(seconds=16)).isoformat())
+        proposal = teacher.screen_incidents.create(phase="event_run", attempts=1, decisions=[model, ack],
+            created=start + timedelta(seconds=10), screenshot=b"\xff\xd8\xffproposal\xff\xd9")
+        tap = dict(target="$difficulty", source="model", count=1, round=1, frame=992, seq=6, x=356, y=629)
+        sent = teacher.screen_incidents.create(phase="selection", created=start + timedelta(seconds=15),
+            decisions=[tap], screenshot=b"\xff\xd8\xffsent\xff\xd9")
+        target = student.screen_incidents.create(phase="event_run", created=start + timedelta(seconds=70),
+            screenshot=b"\xff\xd8\xfftarget\xff\xd9")
+        args = dict(job_id=str(student.pk), incident_id=target.pk, reference_incident_id=sent.pk, inspect_template=True)
+        return args, quest, proposal, sent, target
+
+    def test_template_inspection_pairs_the_earlier_model_and_sent_frames_with_one_student_image(self):
+        args, quest, proposal, sent, target = self.template_inspection()
+        match = dict(match="same_point", recommendation="same_point")
+        expected = dict(retrospective_only=True, template=dict(route="unique", original=match, proposal=match, sent=match))
+        with (patch("portal.replay_frame.replay_template", return_value=expected) as replay,
+              patch("portal.replay_frame.replay_frame") as ordinary):
+            for phase in ("event_run", "selection"):
+                ScreenIncident.objects.filter(pk=target.pk).update(phase=phase)
+                self.assertEqual(self.call("replay_test_frame", **args), expected)
+                replay.assert_called_once_with(target.job, quest, target.screenshot, teacher=sent.job,
+                                                tap=sent.decisions[0], proposal=proposal.screenshot, sent=sent.screenshot)
+                replay.reset_mock()
+            replay.return_value = None
+            self.call("replay_test_frame", error=True, **args)
+            ordinary.assert_not_called()
+
+    def test_template_inspection_rejects_conflicting_options_scope_and_receipts(self):
+        args, quest, proposal, sent, target = self.template_inspection()
+        model, ack = proposal.decisions
+        tap, = sent.decisions
+        with patch("portal.replay_frame.replay_template") as replay:
+            for key in ("inspect_template", "reference_incident_id"):
+                self.call("replay_test_frame", error=True, **{k: v for k, v in args.items() if k != key})
+            for change in (dict(inspect_tiers=True), dict(inspect_outcome=True), dict(compare_stage_id=quest.key),
+                           dict(incident_id=sent.pk), dict(reference_incident_id=target.pk)):
+                self.call("replay_test_frame", error=True, **(args | change))
+            invalid = self.rpc(name="replay_test_frame", **dict(args, inspect_template=1))
+            self.assertTrue(invalid.json()["result"]["isError"])
+            for item, changes in (
+                (self.grant, [dict(sync_role=False), dict(job_ids=[str(target.job_id)])]),
+                (target.job, [dict(active=True), dict(detail=dict(target.job.detail, count=2))]),
+                (target, [dict(phase="results"), dict(created=sent.created), dict(screenshot=None)]),
+                (sent.job, [dict(updated=target.job.created), dict(detail=dict(sent.job.detail, id="other")),
+                            dict(detail=dict(sent.job.detail, reuse_truncated=True))]),
+                (sent, [dict(decisions=[dict(tap, source="replay")]), dict(decisions=[dict(tap, count=2)]),
+                        dict(created=proposal.created), dict(screenshot=None)]),
+                (proposal, [dict(created=sent.created-timedelta(seconds=21)), dict(attempts=2), dict(screenshot=None),
+                            dict(decisions=[model]), dict(decisions=[dict(model, target_box_supplied=False), ack]),
+                            dict(decisions=[model, dict(ack, template_source="inferred")]),
+                            dict(decisions=[model, dict(ack, frame_ids=[733])]),
+                            dict(decisions=[model, dict(ack, timestamp=model["timestamp"])])]),
+            ):
+                rows = type(item).objects.filter(pk=item.pk)
+                for change in changes:
+                    with self.subTest(item=type(item).__name__, fields=change.keys()):
+                        rows.update(**change)
+                        self.call("replay_test_frame", error=True, **args)
+                        rows.update(**{k: getattr(item, k) for k in change})
+            sent.job.screen_incidents.create(phase="event_run", created=proposal.created, decisions=proposal.decisions)
+            self.call("replay_test_frame", error=True, **args)
+            replay.assert_not_called()
+
     def test_tier_inspection_uses_only_the_retained_selection_and_its_original_point(self):
         job, frame, args = self.tier_inspection()
         receipt, = frame.decisions
