@@ -44,6 +44,7 @@ class _PendingPlay:
         self.same_board_frames = self.changed_board_frames = 0
         self.max_gap = 0.
         self.tick_stats = {}
+        self.next_marker = at
 
     def measure_input(self, info, at, start, cue, commit):
         info["input_start_ms"] = max(0, round(1000 * (start - at)))
@@ -70,6 +71,20 @@ class _PendingPlay:
         if at >= self.last:
             self.max_gap = max(self.max_gap, at - self.last)
             self.last = at
+
+    def observe_marker(self, at, skills, image, board):
+        rows = self.tick_stats.get("marker_after")
+        if (rows is None or self.changed_board_frames or len(rows) >= 20 or at < self.next_marker
+                or not self.last < at <= self.sent_at + 10):
+            return
+        ms = round(1000 * (at - self.sent_at))
+        if rows and ms - rows[-1][0] < 500:
+            return
+        self.next_marker = at + .5
+        with suppress(Exception):
+            value = skills.marker_ticks(image, board)
+            if _valid_ticks(value):
+                rows.append([ms, value])
 
     def played(self, reader, image):
         self.attempts += 1
@@ -524,6 +539,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 return
             samples.append(dict(ticks=bars, cpu_only=cpu, skills=list(slots)))
         info["marker_probe"] = samples
+        if samples[-1]["ticks"] is not None:
+            pending.tick_stats["marker_after"] = []
 
     def gap_ticket(session):
         if (not trace_selection or restarts or not reopen or hasattr(args, "live_source")
@@ -626,6 +643,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                sequence=seq,cue=cue,key=key,pts=presentation(video)):
                 if navigating:
                     nav_count("nav_window_rejected")
+                if (board and pending and "marker_after" in pending.tick_stats
+                        and _hand_changed(pending.board.hand, board.hand)):
+                    pending.next_marker = float("inf")
                 window.reset()
                 return frame,None,marker,None
             if menu_step and getattr(menu_step, "next_timing", None):
@@ -994,6 +1014,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         expired = bool(value == 0)
                         if usable and pending.connection == restarts and tick < deadline and 0 <= tick - at <= window.max_age:
                             tick_sample = value
+                            pending.observe_marker(at, skills, frame.image, board)
                     else:
                         pending.changed_board_frames += 1
                 if usable or at-sent_at>10:

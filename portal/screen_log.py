@@ -23,8 +23,10 @@ JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
 JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
+NEUTRAL_RESOURCES = ("token", "position", "anchor", "aligned")
+NEUTRAL_RESOURCE_BLOCKS = ("resource_numbers", "resource_symbol", "resource_mixed")
 NEUTRAL_PAIR_BLOCKS = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
-                       "resource_numbers", "resource_symbol", "resource_mixed")
+                       *NEUTRAL_RESOURCE_BLOCKS)
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")
@@ -34,7 +36,8 @@ NEUTRAL_PRIVATE_KINDS = ("digits", "symbol", "other")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
-              "transition_deferred", "transition_settled", "transition_expired", "nav_strokes_deferred",
+              "transition_deferred", "transition_settled", "transition_expired",
+              "nav_strokes_deferred", "nav_mixed_strokes_deferred",
               "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",
               "nav_next_identity", "nav_next_hud", "nav_next_changed",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries", "same_hand_blocked",
@@ -92,6 +95,40 @@ def _strong_hud(image):
     from drapo.stream_menu import ScreenObserver
 
     return ScreenObserver.strong_hud(SkillReader().battle_indicators, image)
+
+
+def _resource_anchor(image):
+    import cv2 as cv
+    import numpy as np
+    from .vmos_panels import feature
+
+    if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
+        return
+    coin = image[1042:1065, 9:31]
+    gold = cv.inRange(cv.cvtColor(coin, cv.COLOR_BGR2HSV), (12, 65, 95), (38, 255, 255))
+    _, _, stats, _ = cv.connectedComponentsWithStats(gold)
+    if not any(w >= coin.shape[1] // 2 and h >= coin.shape[0] // 2 and .1 < area / gold.size < .65
+               for _, _, w, h, area in stats[1:]):
+        return
+    parts = (coin, image[1042:1065, 31:130], image[1049:1086, 142:205],
+             image[1062:1085, 205:386], image[1042:1065, 409:445], image[1042:1065, 446:533])
+    features = tuple(map(feature, parts))
+    if all(v[3] >= 12 and int(v[4], 16) for v in features):
+        return features
+
+
+def _resource_check(check, anchor, first, second):
+    from .vmos_panels import same
+
+    if type(check) is not str or check != "matched":
+        return _enum(check, ("token", "position"), None)
+    if anchor:
+        for frame in (first, second):
+            current = _resource_anchor(frame)
+            if not current or not all(map(same, anchor, current)):
+                return "anchor"
+        return "aligned"
+    return "anchor"
 
 
 def normalize_phase(phase):
@@ -290,6 +327,7 @@ class ScreenLog:
 
     def _reset_pair(self):
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = self._pair_sealed = None
+        self._pair_anchor = self.paired_resource = None
         self.paired_caption = None
         self.paired_block = None
         self.gap_pair = self.gap_block = None
@@ -415,6 +453,8 @@ class ScreenLog:
             if played:
                 if tracked:
                     self._pair_play = seq, connection, frame_number, at
+                    with suppress(Exception):
+                        self._pair_anchor = _resource_anchor(self._latest)
                 self._play_epoch = epoch
                 self._caption_epoch = None
                 self._caption_open = True
@@ -511,6 +551,7 @@ class ScreenLog:
         sealed, self._neutral_caption = self._neutral_caption, None
         caption, self._caption = self._caption, None
         pair, self._pair_sealed = self._pair_sealed, None
+        anchor, self._pair_anchor = self._pair_anchor, None
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
         self._flush_selections()
         if not self._observing():
@@ -631,6 +672,10 @@ class ScreenLog:
                 self.gap_pair, self.gap_block = label, block
             else:
                 self.paired_caption, self.paired_block = label, block
+                if label == "blocked" and block in NEUTRAL_RESOURCE_BLOCKS:
+                    with suppress(Exception):
+                        self.paired_resource = _resource_check(blocked.get("resource_check"), anchor,
+                                                               caption[1], pair[2][0])
         if reason is None:
             return status
 

@@ -1,11 +1,71 @@
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
 
-from drapo.registration import Unrecognized
-from .diagnostic_image import image_safety
+from drapo.registration import Unrecognized, recognize as read_image
+from .diagnostic_image import image_safety, paired_veto, recognize as read_checked
 from .vmos_panels import caption_bands, paired_caption
+
+
+class ResourceWordTests(TestCase):
+    @staticmethod
+    def tsv(parts, x=12, w=114):
+        rows = ["level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"]
+        for i, part in enumerate(parts):
+            a, b = 2*w*i//len(parts), 2*w*(i+1)//len(parts)
+            rows.append(f"5\t1\t1\t1\t1\t{i+1}\t{2*x+a}\t2088\t{b-a}\t32\t95\t{part}")
+        return SimpleNamespace(stdout="\n".join(rows).encode())
+
+    @patch.dict("os.environ", DRAPO_OCR="tesseract")
+    @patch("drapo.linux_ocr.subprocess.run")
+    def test_tsv_word_proof_does_not_change_normalized_text_boxes_or_veto(self, run):
+        image = np.zeros((1200, 540, 3), np.uint8)
+        for parts, x, w, single in (
+            (("＠12345678",), 12, 114, True),
+            (("＠", "12345678"), 12, 114, False),
+            (("@1234", "5678"), 12, 114, False),
+            (("@1234 5678",), 12, 114, False),
+            (("12345678",), 30, 96, True),
+            (("1234", "5678"), 30, 96, False),
+        ):
+            with self.subTest(parts=parts):
+                token = "@12345678" if x == 12 else "12345678"
+                plain = dict(x=x, y=1044, w=w, h=16, confidence=.95, text=token)
+                run.side_effect = None
+                run.return_value = self.tsv(parts, x, w)
+                self.assertEqual(read_image(image), [plain])
+                self.assertEqual(read_checked(image), [dict(plain, single_word=single)])
+                self.assertEqual(read_image(image), [plain])
+                run.reset_mock()
+                run.side_effect = [run.return_value, self.tsv((token,), x, w)]
+                risk, rejection = {}, {}
+                self.assertEqual(image_safety(image, caption=True, pair_risk=risk),
+                                 "blocked" if x == 12 else "hud_unreadable")
+                self.assertEqual(paired_veto(image, image.copy(), "DUNGEONCLEAR", risk, rejection), "blocked")
+                self.assertEqual(rejection, dict(block="resource_mixed" if x == 12 else "resource_numbers",
+                                                 resource_check="matched" if single else "token"))
+                self.assertEqual(run.call_count, 2)
+
+    @patch.dict("os.environ", DRAPO_OCR="tesseract")
+    @patch("drapo.linux_ocr.subprocess.run")
+    def test_failed_read_does_not_enable_proof_on_a_later_default_read(self, run):
+        run.side_effect = [OSError(), self.tsv(("@12345678",))]
+        image = np.zeros((1200, 540, 3), np.uint8)
+        with self.assertRaises(Unrecognized):
+            read_checked(image)
+        self.assertNotIn("single_word", read_image(image)[0])
+
+    @patch.dict("os.environ", DRAPO_OCR="", DRAPO_COMPONENT="")
+    @patch("drapo.stamina.subprocess.run")
+    def test_non_tsv_reader_cannot_assert_word_proof(self, run):
+        run.return_value = SimpleNamespace(stdout=b'[{"text":"@12345678","x":12,"y":1044,"w":114,"h":16,"single_word":true}]')
+        image = np.zeros((1200, 540, 3), np.uint8)
+        rejection = {}
+        self.assertEqual(paired_veto(image, image.copy(), "DUNGEONCLEAR", None, rejection), "blocked")
+        self.assertEqual(rejection, dict(block="resource_mixed", resource_check="token"))
+        self.assertEqual(run.call_count, 2)
 
 
 class PairedCaptionTests(TestCase):
@@ -89,7 +149,75 @@ class PairedCaptionTests(TestCase):
                                                        "other", "missing", "numbers", "symbol", "joined", "resource"})
                     self.assertTrue(all(type(v) is bool for v in risk.values()))
                     self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
-                    self.assertEqual(rejection, {"block": block})
+                    expected = {"block": block}
+                    if block.startswith("resource_"):
+                        expected["resource_check"] = "token"
+                    self.assertEqual(rejection, expected)
+                    self.assertEqual(self.full.call_count, 2)
+
+    def test_resource_check_compares_only_whole_rows_and_their_slots(self):
+        def row(text, x, y, w):
+            return dict(text=text, x=x, y=y, w=w, h=16, single_word=True)
+
+        cpu = row("CPU", 100, 780, 28)
+        coin = row("12345678", 30, 1045, 96)
+        icon = row("@12345678", 12, 1044, 114)
+        short = row("@12345", 12, 1044, 68)
+        left = row("123456", 215, 1065, 72)
+        right = row("1234567", 305, 1065, 74)
+        ratio = row("1234567/2345678", 211, 1065, 168)
+        bag = row("12345678", 449, 1045, 80)
+        cases = [
+            ("resource_numbers", "matched", [coin], [dict(coin, text="87654321")]),
+            ("resource_numbers", "matched", [bag], [bag]),
+            ("resource_numbers", "matched", [ratio], [ratio]),
+            ("resource_symbol", "matched", [short], [short]),
+            ("resource_mixed", "matched", [icon], [dict(icon, text="＠987654321")]),
+            ("resource_mixed", "matched", [icon, cpu, left], [icon, cpu, left]),
+            ("resource_numbers", "position", [coin], [bag]),
+            ("resource_mixed", "position", [icon, cpu, left], [icon, cpu, right]),
+            ("resource_mixed", "position", [icon, cpu, right], [icon]),
+            ("resource_mixed", "token", [icon, cpu, dict(text="123456")], [icon]),
+            ("resource_mixed", "token", [icon, cpu, dict(left, y=401)], [icon]),
+            ("resource_mixed", "token", [icon, cpu, dict(right, w=True)], [icon]),
+            ("resource_mixed", "token", [icon, cpu, icon], [icon]),
+            ("resource_mixed", "token", [icon, cpu, ratio, cpu, left], [icon]),
+            ("resource_mixed", "token", [row("@", 12, 1044, 16), coin], [icon]),
+            ("resource_mixed", "token", [dict(icon, x=30, w=95)], [icon]),
+            ("resource_mixed", "token", [dict(icon, single_word=1)], [icon]),
+            ("resource_mixed", "token", [dict(icon, single_word=False)], [icon]),
+            ("resource_mixed", "token", [dict(text="@12345678", x=12, y=1044, w=114, h=16)], [icon]),
+            ("resource_mixed", "token", [dict(icon, text="@1234 5678")], [icon]),
+            ("resource_symbol", "token", [dict(short, text="CPU@")], [short]),
+            ("resource_numbers", "token", [dict(coin, text="ABC123456")], [coin]),
+            ("resource_numbers", "token", [dict(coin, text="金貨123456")], [coin]),
+            ("resource_numbers", "token", [dict(coin, text="09012345678")], [coin]),
+            ("resource_numbers", "token", [dict(coin, w=1)], [coin]),
+            ("resource_numbers", "token", [dict(coin, w=179)], [coin]),
+            ("resource_numbers", "token", [dict(ratio, text="12345678")], [coin]),
+            ("resource_numbers", "token", [dict(bag, y=1080)], [bag]),
+            ("joined", None, [dict(coin, text="123"), dict(coin, text="456")],
+             [dict(coin, text="123"), dict(coin, text="456")]),
+            ("hard", None, [icon, cpu, dict(coin, text="a@example.org")], [icon]),
+            ("hard", None, [icon, cpu, dict(coin, text="購入")], [icon]),
+            ("conflict", None, [icon, cpu, dict(coin, text="GAME OVER")], [icon]),
+        ]
+        for block, check, a, b in cases:
+            for first, second in ((a, b), (b, a)):
+                with self.subTest(block=block, check=check, first=first):
+                    self.full.reset_mock()
+                    self.full.side_effect = [[cpu, *first], [cpu, *second]]
+                    risk, rejection = {}, {"resource_check": "stale"}
+                    image_safety(self.a, caption=True, pair_risk=risk)
+                    self.assertTrue(all(type(value) is bool for value in risk.values()))
+                    self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "other",
+                                                       "numbers", "symbol", "joined", "resource", "coin", "coin_icon",
+                                                       "exp_left", "exp_right", "exp_ratio", "bag"})
+                    self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
+                    expected = {"block": block}
+                    if check:
+                        expected["resource_check"] = check
+                    self.assertEqual(rejection, expected)
                     self.assertEqual(self.full.call_count, 2)
 
     def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):

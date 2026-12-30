@@ -458,13 +458,13 @@ class Runner(Panel):
         row = log.usage.get("1", {})
         local = (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
                  and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row))
-        from .screen_log import NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS
+        from .screen_log import NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES
         prefix = "neutral"
         pair = getattr(log, "paired_caption", None)
         block = getattr(log, "paired_block", None)
-        if (pair is None and block is None and verdict is None and not local
-                and all(type(row.get(k)) is int and row[k] == 1 for k in ("clear_gaps", "neutral_play_gap"))
-                and not any(k.startswith(("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_")) for k in row)):
+        no_pair_keys = not any(k.startswith(("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_")) for k in row)
+        if (pair is None and block is None and verdict is None and not local and no_pair_keys
+                and all(type(row.get(k)) is int and row[k] == 1 for k in ("clear_gaps", "neutral_play_gap"))):
             prefix = "gap"
             pair = getattr(log, "gap_pair", None)
             block = getattr(log, "gap_block", None)
@@ -478,6 +478,12 @@ class Runner(Panel):
         if (pair == "blocked" and type(block) is str and block in NEUTRAL_PAIR_BLOCKS
                 and not any(k.startswith(prefix + "_block_") for k in row)):
             diagnostics[prefix + "_block_" + block] = 1
+            if (prefix == "neutral" and no_pair_keys and block in NEUTRAL_RESOURCE_BLOCKS
+                    and getattr(log, "gap_pair", None) is None and getattr(log, "gap_block", None) is None
+                    and not any(k.startswith("neutral_resource_") for k in row)):
+                resource = getattr(log, "paired_resource", None)
+                if type(resource) is str and resource in NEUTRAL_RESOURCES:
+                    diagnostics["neutral_resource_" + resource] = 1
         return row if local else None, diagnostics
 
     def live(self, key, count, sp, when):

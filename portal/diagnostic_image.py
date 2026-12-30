@@ -1,17 +1,20 @@
 from contextlib import suppress
+from functools import partial
 import re
 
-from drapo.registration import Unrecognized, clean, recognize
+from drapo.registration import Unrecognized, clean, recognize as read_image
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, UNSAFE, protected_game
 from .transfer_screen import CONTEXT, TITLE, rectangles
 from .transfer_screen import UNSAFE as ACCOUNT_UNSAFE
 
 
+recognize = partial(read_image, mark_words=True)
 _BATTLE = re.compile(r"CPU|SPスキル|現在TURN|(?:DUNGEON|QUEST)CLEAR", re.I)
 _DEFEAT = re.compile(r"全滅|敗北|負け|失敗|ゲームオーバー|game.?over|defeat|youlose|failed", re.I)
 _PROMPT = re.compile(
     r"復活|再挑戦|再戦|リトライ|もう一度|回復|次へ|戻る|閉じる|はい|いいえ|同意|確認|キャンセル|"
     r"出発|送信|申請|タップ|タッチ|メニュー|ダウンロード|エラー|retry|revive|continue|replay|next|tap|touch|ok|\?", re.I)
+_RESOURCE_SLOTS = ("coin", "coin_icon", "exp_left", "exp_right", "exp_ratio", "bag")
 
 
 def sensitive(image, *, caption=False):
@@ -136,6 +139,44 @@ def _other_block(pair, key):
     return kind
 
 
+def _resource_slot(label, row):
+    x, y, w, h = (row.get(k) for k in ("x", "y", "w", "h"))
+    if not (all(type(n) is int for n in (x, y, w, h)) and 4 * len(label) <= w and 8 <= h <= 26):
+        return
+    if row.get("single_word") is not True or re.search(r"\s", row["text"]):
+        return
+    right = x + w
+    if 1040 <= y and y + h <= 1066:
+        if 8 <= x <= 24 and 34 <= right <= 132 and re.fullmatch(r"@(?:0|[1-9][0-9]{0,10})", label):
+            return "coin_icon"
+        if 28 <= x and right <= 132 and re.fullmatch(r"[1-9][0-9]{5,10}", label):
+            return "coin"
+        if 446 <= x and right <= 533 and re.fullmatch(r"[1-9][0-9]{5,7}", label):
+            return "bag"
+    if 1062 <= y and y + h <= 1085 and 205 <= x and right <= 386:
+        if x < 295 and right > 302 and re.fullmatch(r"(?:0|[1-9][0-9]{0,7})/[1-9][0-9]{0,7}", label):
+            return "exp_ratio"
+        if re.fullmatch(r"[1-9][0-9]{5,7}", label):
+            if right <= 295:
+                return "exp_left"
+            if x >= 302:
+                return "exp_right"
+
+
+def _resource_slots(labels, rows):
+    slots = {}
+    for label, row in zip(labels, rows):
+        if re.search(r"@|\d{6,}", label):
+            slot = _resource_slot(label, row)
+            if not slot or slot in slots:
+                return {}
+            slots[slot] = True
+    if ("coin" in slots and "coin_icon" in slots
+            or "exp_ratio" in slots and ("exp_left" in slots or "exp_right" in slots)):
+        return {}
+    return slots
+
+
 def _pair_risk(full, labels, protected):
     opposed = re.search(r"撤退|未クリア|not(?:dungeon|quest)?clear", full, re.I)
     clear = not (opposed or _DEFEAT.search(full))
@@ -160,6 +201,8 @@ def _veto(risk, key):
 
 
 def paired_veto(image, image2, word, first, rejection):
+    if rejection is not None:
+        rejection.pop("resource_check", None)
     key = {"defeat": "loss", "DUNGEONCLEAR": "dungeon", "QUESTCLEAR": "quest"}[word]
     if first is None:
         first = {}
@@ -185,6 +228,12 @@ def paired_veto(image, image2, word, first, rejection):
             rejection["block"] = "masked"
         else:
             rejection["block"] = _other_block(pair, key)
+            if rejection["block"] in ("resource_numbers", "resource_symbol", "resource_mixed"):
+                slots = [{k for k in _RESOURCE_SLOTS if risk.get(k) is True} for risk in pair]
+                if not all(slots):
+                    rejection["resource_check"] = "token"
+                else:
+                    rejection["resource_check"] = "matched" if slots[0] == slots[1] else "position"
     return result
 
 
@@ -231,6 +280,8 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
                 pair_risk.update(_pair_risk(full, labels, protected))
                 if pair_risk.get("blocked") and not pair_risk.get("hard"):
                     pair_risk.update(_block_rows(full, labels, recognized))
+                    if pair_risk.get("resource") is True:
+                        pair_risk.update(_resource_slots(labels, recognized))
         if rejection is not None:
             reason = _local_reason(full, protected)
             rejection.update(local_safe=reason is None, local_reason=reason)

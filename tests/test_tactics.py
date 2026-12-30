@@ -139,20 +139,26 @@ class SkillVision(TestCase):
                 image[700+shift:900+shift]=self.image[700:900]
                 self.assertEqual(self.reader.marker_probe(image,board),
                                  (5,True,('unknown','attack','unknown','unknown')))
+                with patch.object(self.reader,'_seats_and_slots') as seats:
+                    self.assertEqual(self.reader.marker_ticks(image,board),5)
+                    seats.assert_not_called()
                 self.assertIsNone(self.reader.ticks(image,board))
                 self.assertEqual(self.reader.read(image,board),Situation())
                 image[748+shift:783+shift,55:104]=0
                 image[722+shift:736+shift,257:308]=0
                 self.assertEqual(self.reader.marker_probe(image,board)[:2],(0,False))
+                self.assertEqual(self.reader.marker_ticks(image,board),0)
             trigger.assert_not_called()
 
     def test_marker_probe_rejects_in_band_guided_and_incomplete_samples(self):
-        for y in (981,989,996,206,1198):
-            self.assertIsNone(self.reader.marker_probe(self.image,replace(self.b,y=y)))
         board=replace(self.b,y=1100)
-        self.assertIsNone(self.reader.marker_probe(self.image,replace(board,enabled=(2,))))
-        self.assertIsNone(self.reader.marker_probe(self.image[:-1],board))
+        for probe in (self.reader.marker_probe,self.reader.marker_ticks):
+            for y in (981,989,996,206,1198):
+                self.assertIsNone(probe(self.image,replace(self.b,y=y)))
+            self.assertIsNone(probe(self.image,replace(board,enabled=(2,))))
+            self.assertIsNone(probe(self.image[:-1],board))
         self.assertEqual(self.reader.marker_probe(self.image,board),(None,False,('unknown',)*4))
+        self.assertIsNone(self.reader.marker_ticks(self.image,board))
 
     def test_selection_and_banner_are_different(self):
         r=self.reader

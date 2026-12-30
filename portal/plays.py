@@ -85,16 +85,33 @@ def _input_timing(row):
     return result
 
 
+def _marker_after(row, play, elapsed):
+    probe, after = play.get("marker_probe"), row.get("marker_after")
+    if (not probe or probe[-1]["ticks"] is None or type(after) is not list or len(after) > 20
+            or type(elapsed) is not int or elapsed < 0):
+        return {}
+    previous = -500
+    for pair in after:
+        if (type(pair) is not list or len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int
+                or not previous + 500 <= pair[0] <= min(elapsed, 10000) or not 0 <= pair[1] <= 7):
+            return {}
+        previous = pair[0]
+    return {"marker_after": [pair.copy() for pair in after]}
+
+
 def _tick_observations(row, play):
     samples, minimum, drop = row.get("tick_samples"), row.get("tick_min"), row.get("tick_drop_ms")
-    if "input_ack_ms" not in play or type(samples) is not int or not 0 <= samples <= 2**31 - 1:
+    if "input_ack_ms" not in play:
         return {}
-    if not samples:
-        return {"tick_samples": 0}
-    if type(minimum) is not int or not 0 <= minimum <= 7:
-        return {}
-    result = dict(tick_samples=samples, tick_min=minimum)
     elapsed = row.get("after_ack_ms", 10000)
+    result = _marker_after(row, play, elapsed)
+    if type(samples) is not int or not 0 <= samples <= 2**31 - 1:
+        return result
+    if not samples:
+        return dict(result, tick_samples=0)
+    if type(minimum) is not int or not 0 <= minimum <= 7:
+        return result
+    result.update(tick_samples=samples, tick_min=minimum)
     if (type(drop) is int and type(elapsed) is int and 0 <= drop <= min(elapsed, 10000)
             and minimum < play.get("commit_ticks", 7) and ("commit_ticks" in play or samples >= 2)):
         result["tick_drop_ms"] = drop

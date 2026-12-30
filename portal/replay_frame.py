@@ -58,6 +58,7 @@ def _current_button(tenant, image):
 
 
 def replay_outcome(raw, tenant):
+    from .screen_log import _resource_anchor
     from .vmos_panels import caption_bands, caption_candidate, caption_views, qualified_caption, reward_evidence, seen
 
     start = monotonic()
@@ -69,6 +70,10 @@ def replay_outcome(raw, tenant):
         return None
     bands = tuple(caption_bands(cv.cvtColor(color, cv.COLOR_BGR2GRAY)))
     extra = dict(caption_direction="none", caption_qualified=False)
+    try:
+        extra["resource_anchor"] = bool(_resource_anchor(color))
+    except Exception:
+        pass
     best = max(caption_candidate(color), key=lambda item: item[0], default=None)
     if best is None:
         flat, angled = map(caption_views, bands)

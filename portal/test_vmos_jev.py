@@ -240,11 +240,42 @@ class SharedV08Controller(SimpleTestCase):
                 self.assertIs(runner.loss_returned, False)
                 self.assertEqual(runner.current["victories"], 0)
 
+    def test_resource_diagnostic_requires_one_original_blocked_pair(self):
+        runner = Runner(self.tenant, "run")
+        runner.job_id, runner.execution = uuid4(), "worker"
+        runner.neutral_returned = True
+        runner.neutral_conflict = runner.loss_returned = False
+        runner.current = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)
+        row = {}
+        log = runner.screen_log = SimpleNamespace(job_id=runner.job_id, execution=runner.execution,
+            trace_selection=True, review_outcome=True, failed=False, round="1", usage={"1": row},
+            paired_caption="blocked", paired_block="resource_mixed")
+        for block in ("resource_mixed", "resource_numbers", "resource_symbol", "masked"):
+            for tag in ("token", "position", "anchor", "aligned", None, True, "PRIVATE"):
+                with self.subTest(block=block, tag=tag):
+                    log.paired_block, log.paired_resource = block, tag
+                    expected = {"neutral_pair_blocked": 1, "neutral_block_" + block: 1}
+                    if block != "masked" and tag in ("token", "position", "anchor", "aligned"):
+                        expected["neutral_resource_" + tag] = 1
+                    self.assertEqual(runner._neutral_shadows(log, None), (None, expected))
+        log.paired_block, log.paired_resource = "resource_numbers", "aligned"
+        original = dict(neutral_pair_blocked=1, neutral_block_resource_numbers=1)
+        for key in ("neutral_resource_anchor", "neutral_resource_PRIVATE", "gap_pair_unknown", "neutral_pair_clear"):
+            row[key] = 0
+            self.assertEqual(runner._neutral_shadows(log, None), (None, original))
+            self.assertEqual(row.pop(key), 0)
+        log.gap_pair = "blocked"
+        self.assertEqual(runner._neutral_shadows(log, None), (None, original))
+        log.gap_pair = None
+        runner.current["verified"] = 1
+        self.assertEqual(runner._neutral_shadows(log, None), (None, None))
+
     def test_gap_pair_requires_a_verified_return_and_never_replaces_an_existing_diagnostic(self):
         self.tenant.device, self.tenant.label = "phone-a", "offline"
         expected = {
             "clear": {"gap_pair_clear": 1}, "defeat": {"gap_pair_defeat": 1},
             "blocked": {"gap_pair_blocked": 1, "gap_block_masked": 1},
+            "resource": {"gap_pair_blocked": 1, "gap_block_resource_mixed": 1},
             "unpaired": {"gap_pair_unpaired": 1}, "opposed": {"gap_pair_conflict": 1},
             "invalid_block": {"gap_pair_blocked": 1},
             "original": {"neutral_pair_blocked": 1, "neutral_block_hard": 1},
@@ -283,6 +314,8 @@ class SharedV08Controller(SimpleTestCase):
                                neutral_play_gap=True if case == "bool" else int(case != "missing"))
                     if case == "original":
                         log.paired_caption, log.paired_block = "blocked", "hard"
+                    elif case == "resource":
+                        log.gap_pair, log.gap_block, log.paired_resource = "blocked", "resource_mixed", "aligned"
                     elif case in ("old_row", "stale_pair", "stale_block"):
                         row.update(expected[case])
                     elif case == "reconnect":
@@ -301,7 +334,7 @@ class SharedV08Controller(SimpleTestCase):
                 run.side_effect, flush.side_effect = complete, review
                 runner.live("grass", 1, "off", uuid4().hex)
                 row = runner.screen_log.snapshot()["1"]
-                keys = ("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_")
+                keys = ("neutral_pair_", "neutral_block_", "gap_pair_", "gap_block_", "neutral_resource_")
                 self.assertEqual({k: v for k, v in row.items() if k.startswith(keys)}, expected.get(case, {}))
                 self.assertEqual(runner.current["victories"], 0)
                 self.assertEqual(row.get("neutral_clear_shadow"), 1 if case == "confirmed_clear" else None)

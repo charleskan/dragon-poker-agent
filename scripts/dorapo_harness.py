@@ -41,7 +41,8 @@ RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_lea
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
-              "transition_deferred transition_settled transition_expired nav_strokes_deferred "
+              "transition_deferred transition_settled transition_expired "
+              "nav_strokes_deferred nav_mixed_strokes_deferred "
               "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "
               "nav_next_identity nav_next_hud nav_next_changed "
               "live_prepares live_check_ms live_auth_ms live_frames live_frame_ms live_hand_expired "
@@ -766,6 +767,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                     result["neutral_pair"] = data["neutral_pair"]
                     if inspect_frames is True and data["neutral_pair"] == "blocked" and data.get("neutral_block") in blocks:
                         result["neutral_block"] = data["neutral_block"]
+                        if (data["neutral_block"] in ("resource_mixed", "resource_numbers", "resource_symbol")
+                                and data.get("neutral_resource") in ("token", "position", "anchor", "aligned")):
+                            result["neutral_resource"] = data["neutral_resource"]
             if (verified and data.get("neutral_caption") in ("clear", "defeat")
                     and "neutral_local_shadow" not in data and "neutral_clear_shadow" not in data
                     and data.get("neutral_private_kind") in ("digits", "symbol", "other")):
@@ -999,7 +1003,7 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
             return {"error": "outcome_unavailable"}
         summary = fields(row, keys + " elapsed_ms")
         for name in ("caption_qualified", "results_seen", "alternate_next_current_only", "central_next_current_only",
-                     "next_after_results_current_only"):
+                     "next_after_results_current_only", "resource_anchor"):
             if type(row.get(name)) is bool:
                 summary[name] = row[name]
         if row.get("next_after_results_position") in ("central", "shifted", "unavailable"):

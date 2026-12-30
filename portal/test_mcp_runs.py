@@ -60,6 +60,29 @@ class ConfirmationTrace(SimpleTestCase):
                     dict(skills=["heal"] * 3), dict(skills=["private"] * 4)):
             self.assertNotIn("marker_probe", safe_plays([dict(row, marker_probe=[frame, frame | bad])])[0])
 
+    def test_marker_after_only_follows_the_probed_hand_until_confirmation(self):
+        trace, detail = PlayTrace(0, 0), {}
+        frame = dict(ticks=0, cpu_only=True, skills=["none"] * 4)
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=0, input_ack_ms=120,
+                    marker_y=745, marker_probe=[frame, frame])
+        after = [[0, 7], [500, 0]]
+        seen = dict(play="seen_on_field", slot=2, hand=sent["hand"], after_ack_ms=500, tick_samples=0, marker_after=after)
+        for event in (seen, dict(seen, play="unverified", marker_after=[]), dict(seen, after_ack_ms=499),
+                      dict(seen, slot=3), dict(seen, hand=sent["hand"][::-1])):
+            trace.record(detail, sent)
+            trace.record(detail, event)
+        rows = safe_plays(detail["plays"])
+        self.assertEqual([r.get("marker_after") for r in rows], [after, [], None, None, None])
+        row = rows[0]
+        self.assertNotIn("marker_after", safe_plays([dict(row, marker_probe=[frame, dict(frame, ticks=None)])])[0])
+        full = [[i * 500, 1] for i in range(21)]
+        self.assertEqual(safe_plays([dict(row, marker_after=full[1:])])[0]["marker_after"], full[1:])
+        for bad in (full, [[0, 1], [499, 2]], [[True, 1]], [[0, False]], [[0, 8]], [[10001, 1]], [[0, 1, 2]]):
+            clean = safe_plays([dict(row, marker_after=bad)])[0]
+            self.assertNotIn("marker_after", clean)
+            self.assertEqual(clean["tick_samples"], 0)
+
     def test_invalid_tick_values_do_not_change_the_original_receipt(self):
         old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[],
                    enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
@@ -972,13 +995,14 @@ class TestRunTransport(TransactionTestCase):
         job.save()
         self.assertTrue(flags.isdisjoint(self.call("get_job_log", job_id=str(job.pk))))
         for label, block in (("clear", None), ("defeat", None), ("blocked", None), ("blocked", "resource_mixed")):
-            metrics = row | {"gap_pair_" + label: 1}
+            metrics = row | {"gap_pair_" + label: 1, "neutral_resource_aligned": 1}
             if block:
                 metrics["gap_block_" + block] = 1
             job.detail = dict(detail, usage={"1": metrics})
             job.save()
             data = self.call("get_job_log", **args)
             self.assertEqual((data["gap_pair"], data.get("gap_block")), (label, block))
+            self.assertNotIn("neutral_resource", data)
             self.assertEqual((data["outcome_unknown"], data["victories"], data["neutral_play_gap"]), (True, 0, True))
             self.assertTrue({"neutral_pair", "neutral_block"}.isdisjoint(data))
         metrics = dict(row, gap_pair_blocked=1, gap_block_resource_mixed=1)
@@ -1026,6 +1050,21 @@ class TestRunTransport(TransactionTestCase):
             self.assertEqual((data["neutral_pair"], data["neutral_block"]), ("blocked", reason))
             self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
             self.assertNotIn("neutral_block_", str(data))
+            self.assertNotIn("neutral_resource", data)
+        resource = dict(blocked, neutral_block_resource_mixed=1)
+        for tag in ("token", "position", "anchor", "aligned"):
+            job.detail = dict(detail, usage={"1": resource | {"neutral_resource_" + tag: 1}})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual((data["neutral_block"], data["neutral_resource"]), ("resource_mixed", tag))
+        for metrics in (dict(resource, neutral_resource_PRIVATE=1), dict(resource, neutral_resource_token=True),
+                        dict(resource, neutral_resource_token=1, neutral_resource_aligned=1),
+                        dict(blocked, neutral_block_hard=1, neutral_resource_token=1)):
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual(data["neutral_pair"], "blocked")
+            self.assertNotIn("neutral_resource", str(data))
         for metrics in (dict(row, neutral_block_hard=1), dict(row, neutral_block_resource_mixed=1),
                         dict(blocked, neutral_block_missing=1, neutral_block_hard=1), dict(blocked, neutral_block_hard=True),
                         dict(blocked, neutral_block_hard=1.0), dict(blocked, neutral_block_PRIVATE=1),
@@ -1256,6 +1295,7 @@ class TestRunTransport(TransactionTestCase):
         job.save()
         args = dict(job_id=str(job.pk), incident_id=result.pk)
         with (patch("drapo.linux_ocr.single_line") as read,
+              patch("portal.screen_log._resource_anchor", side_effect=[("PRIVATE",), None, ValueError(), None]) as anchor,
               patch("portal.diagnostic_image.image_safety") as safety):
             self.call("replay_test_frame", **args, inspect_outcome=True, error=True)
             self.grant.job_ids = [str(job.pk)]
@@ -1266,6 +1306,8 @@ class TestRunTransport(TransactionTestCase):
                            dict(compare_stage_id="scan-" + "a"*24)):
                 self.call("replay_test_frame", **(args | change), inspect_outcome=True, error=True)
             read.assert_not_called()
+            anchor.assert_not_called()
+            anchors = iter((True, False, None, False))
             win, lose = ("DUNGEON CLEAR!!", .9), ("GAME OVER", .9)
             read.side_effect = [win, ("Quest Clear", .85), None, None,
                                 ("PRIVATE CLEAR", .99), None, lose, lose,
@@ -1276,6 +1318,11 @@ class TestRunTransport(TransactionTestCase):
                     (loss, "clear", "clear", "defeat", "unknown", "unknown"),
                     (result, "clear", "unknown", "unknown", "clear", "unknown")):
                 data = self.call("replay_test_frame", job_id=str(job.pk), incident_id=incident.pk, inspect_outcome=True)
+                expected = next(anchors)
+                if expected is None:
+                    self.assertNotIn("resource_anchor", data["outcome"])
+                else:
+                    self.assertIs(data["outcome"].pop("resource_anchor"), expected)
                 self.assertGreaterEqual(data["outcome"].pop("elapsed_ms"), 0)
                 reward = data["outcome"].pop("rewards")
                 self.assertGreaterEqual(reward.pop("elapsed_ms"), 0)

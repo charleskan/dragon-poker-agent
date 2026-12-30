@@ -318,12 +318,68 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
         np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
 
-    def paired_log(self, connection=1):
+    def paired_log(self, connection=1, image=None):
         log = ScreenLog(self.job.pk, self.job.execution)
         log.trace_selection = log.review_outcome = True
         log.start_round(1)
+        if image is not None:
+            log.remember(image, "battle")
         log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
         return log
+
+    def test_resource_check_is_local_to_an_already_blocked_pair_and_its_play(self):
+        frame = self.public.copy()
+        frame[1040:1086] = 25
+        cv.ellipse(frame, (20, 1053), (6, 9), 30, 0, 360, (10, 190, 236), -1)
+        for left, right, top in ((33, 128, 1042), (145, 202, 1062), (208, 383, 1062),
+                                (412, 442, 1042), (449, 530, 1042)):
+            cv.rectangle(frame, (left, top + 3), (right, top + 18), (245, 245, 245), 2)
+        band = np.zeros((50, 444), np.uint8)
+        for case, expected in (("same", "aligned"), ("missing", "anchor"), ("coin", "anchor"),
+                               ("first", "anchor"), ("second", "anchor"), ("token", "token"),
+                               ("position", "position"), ("invalid", None), ("hard", None), ("gap", None)):
+            log = self.paired_log(0, None if case == "missing" else frame)
+            first, second = frame.copy(), frame.copy()
+            if case == "coin":
+                first[1042:1065, 9:31] = (180, 180, 180)
+            if case == "first":
+                first[1062:1085, 205:386] = 0
+            if case == "second":
+                second[1042:1065, 409:445] = 0
+            block = "hard" if case == "hard" else "resource_mixed"
+
+            def blocked(*args, rejection, **kwargs):
+                check = case if case in ("token", "position", "invalid") else "matched"
+                rejection.update(block=block, resource_check=check)
+                return "blocked"
+
+            with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption") as store,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=("DUNGEONCLEAR", "DUNGEONCLEAR")),
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked"),
+                  patch("portal.vmos_panels.paired_caption", side_effect=blocked) as read):
+                connection = int(case == "gap")
+                if connection:
+                    ticket = log.gap_ticket(4, 0)
+                    log.observe_clear(None)
+                    log.remember(None)
+                    log.resume_gap(ticket, connection)
+                    self.assertIsNone(log._pair_anchor)
+                for n, image in enumerate((first, second), 11):
+                    log.observe_clear(n, image, epoch=1+connection, frame_number=n, seq=4, connection=connection)
+                log.seal_caption(log.caption_at_review(1+connection), False, seq=5, connection=connection)
+                log.note_pair_return(5, connection)
+                self.assertIsNone(log.flush_selections())
+                read.assert_called_once()
+                store.assert_not_called()
+                self.assertIsNone(log._pair_anchor)
+                self.assertEqual(log.paired_resource, expected)
+                self.assertEqual((log.gap_pair, log.gap_block) if connection else (log.paired_caption, log.paired_block),
+                                 ("blocked", block))
+                self.assertFalse(any("resource" in k for k in log.usage["1"]))
+                log.start_round(2)
+                self.assertIsNone(log.paired_resource)
 
     def test_gap_pair_uses_only_the_reopened_segment_and_keeps_the_original_gap(self):
         band = np.zeros((50, 444), np.uint8)

@@ -34,8 +34,8 @@ from .screen_api import _has_image
 from .selection import selections as _selections
 from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS,
                          NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
-                         NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS,
-                         normalize_phase, recent_decisions)
+                         NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES,
+                         NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -1192,6 +1192,9 @@ def tools(*, test=False):
                             result["neutral_pair"] = label
                             if label == "blocked" and (block := _neutral_mark(row, "neutral_block_", NEUTRAL_PAIR_BLOCKS)):
                                 result["neutral_block"] = block
+                                if (block in NEUTRAL_RESOURCE_BLOCKS
+                                        and (tag := _neutral_mark(row, "neutral_resource_", NEUTRAL_RESOURCES))):
+                                    result["neutral_resource"] = tag
                 steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
                                                   "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))
                 if (result.get("count") == 1 and len(steps) == 7 and steps["neutral_next_sent"] == 1

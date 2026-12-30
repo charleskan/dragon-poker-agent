@@ -497,6 +497,58 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertNotIn("marker_probe", row)
 
+    async def test_marker_after_never_expires_a_play_or_resumes_across_a_change(self):
+        from drapo.tactics import Situation
+        from portal.menu_session import MenuSession
+
+        same = Board(BOARD.field, (1, 7, 10, 13), 1013, .97)
+        changed = Board(OTHER.field, same.hand, same.y, .97)
+        image = np.zeros((1200, 540, 3), np.uint8)
+        for baseline, tail, expected in (
+            (5, ("seen",), []),
+            (None, (same, "seen"), None),
+            (5, (same, same, "seen"), [[100, 0]]),
+            (5, (same, "stale_hand", same, "seen"), [[100, 0]]),
+            (5, (same, changed, *([same] * 7), "timeout"), [[100, 0]]),
+            (5, (same, VideoLost, *([same] * 7), "seen"), [[100, 0]]),
+        ):
+            counter = Mock(return_value=0)
+
+            def setup(args, phone, reopen, skills):
+                args.pool_guard = args.screen_log.trace_selection = True
+                phone.sequence, phone.screen_log = FIRST.seq + 1, args.screen_log
+                args.screen_log.round = "1"
+                args.visual_route.agent_navigation = True
+                args.visual_route.menu_session = MenuSession()
+                skills.stable.return_value = skills.read.return_value = Situation()
+                skills.marker_probe.side_effect = [(t, False, ("unknown",)*4) for t in (None, baseline)]
+                skills.marker_ticks = counter
+                return iter((BLACK, image.copy(), image, *([image] * len(tail))))
+
+            with self.subTest(tail=tail), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                rows, _ = await self.play_sequence(same, same, same, *tail, ticks=(None,)*(3+len(tail)), setup=setup)
+                row, = rows
+                self.assertEqual(row["outcome"], "seen_on_field" if tail[-1] == "seen" else "unverified")
+                self.assertEqual(row["tick_samples"], 0)
+                self.assertEqual("marker_after" in row, expected is not None)
+                self.assertEqual(row.get("marker_after"), expected)
+                self.assertEqual(counter.call_count, len(expected or []))
+
+    def test_marker_after_throttles_failed_reads_and_preserves_rises(self):
+        from drapo.stream import _PendingPlay
+
+        play = _PendingPlay(BOARD, 2, None, 10.)
+        play.tick_stats["marker_after"] = []
+        skills = Mock()
+        skills.marker_ticks.side_effect = [None, ValueError(), True, 8, 5, 6] + [0]*14
+        for step in range(82):
+            at = 10. + step / 8
+            play.observe_marker(at, skills, BLACK, BOARD)
+            play.observe(at)
+        self.assertEqual(skills.marker_ticks.call_count, 20)
+        self.assertEqual(play.tick_stats["marker_after"], [[2125, 5], [2625, 6]] +
+                         [[ms, 0] for ms in range(3125, 10000, 500)])
+
     async def test_countdown_on_same_board_uses_commit_or_first_valid_sample(self):
         final = Board(BOARD.field, BOARD.hand, BOARD.y + 8, .97)
         for commit, end, drop in ((6, "seen", 100), (None, "timeout", 300)):

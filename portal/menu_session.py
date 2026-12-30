@@ -364,12 +364,12 @@ class MenuSession:
             view = safe if phase in ("events", "event_run", "results") else None
             step = None
             conflict = False
+            gates = set() if phase == "event_run" else None
             if predicted and not revisit:
                 replay_key, step = predicted
             elif not revisit or (revisit == "similar_page" and scroll_only):
                 previous = self.pending.edge if phase in ("event_run", "results") and self.pending else None
                 misses = []
-                gates = set() if phase == "event_run" else None
                 for scope in self.scopes:
                     step = memory.recommend(scope, self.vector, self.landmarks, screen=view, previous=previous,
                                             prepared=self.predictions.get(scope), target_gates=gates,
@@ -452,9 +452,9 @@ class MenuSession:
                         self.learned = RecoveryDecision("tap", None, None, None, points=rule["points"], target="$difficulty")
                         return Decision("unknown", 0, 0, None)
                 if (phase == "event_run" and reader is None and not conflict and not self.retry
-                        and not self.strokes_deferred and self.lookup_miss == "target_missing" and self.target_gate == "strokes"):
+                        and not self.strokes_deferred and self.lookup_miss == "target_missing" and "strokes" in gates):
                     self.strokes_deferred = True
-                    memory.count("nav_strokes_deferred")
+                    memory.count("nav_mixed_strokes_deferred" if len(gates) > 1 else "nav_strokes_deferred")
                     return WAIT
         if reader is None or self.review_source == "model" or self.misses and self.duplicates:
             return self._handoff(image)

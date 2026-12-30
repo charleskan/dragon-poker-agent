@@ -50,10 +50,11 @@ def load_screen(path):
     return cv.resize(frame,(540,1200),interpolation=cv.INTER_AREA)
 
 
-def recognize(screen):
+def recognize(screen, *, mark_words=False):
     data=cv.imencode('.png',screen)[1].tobytes()
     try:
-        return [dict(r,text=clean(r['text'])) for r in text_lines(data)]
+        rows = text_lines(data, mark_words=True) if mark_words else text_lines(data)
+        return [dict(r,text=clean(r['text'])) for r in rows]
     except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
         raise Unrecognized('無法辨認畫面，請核對文字辨認程式。') from exc
 

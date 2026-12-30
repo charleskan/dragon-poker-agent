@@ -446,8 +446,9 @@ class TestReplay(TestCase):
             self.assertTrue(flags.isdisjoint(harness.dorapo_job(key)))
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["gap_pair"], result["outcome_unknown"], result["victories"]), ("clear", True, 0))
-            request.return_value = dict(data, gap_pair="blocked", gap_block="resource_mixed")
+            request.return_value = dict(data, gap_pair="blocked", gap_block="resource_mixed", neutral_resource="token")
             result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertNotIn("neutral_resource", result)
             self.assertEqual((result["gap_pair"], result["gap_block"]), ("blocked", "resource_mixed"))
             self.assertTrue({"neutral_pair", "neutral_block"}.isdisjoint(result))
             for change in (dict(verified=1), dict(active=True), dict(count=2), dict(neutral_return_reconnect=True),
@@ -472,9 +473,13 @@ class TestReplay(TestCase):
                 self.assertEqual((result["victories"], result["outcome_unknown"]), (0, True))
             for reason in ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",
                            "resource_numbers", "resource_symbol", "resource_mixed"):
-                request.return_value = row | dict(neutral_pair="blocked", neutral_block=reason)
-                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["neutral_block"], reason)
+                request.return_value = row | dict(neutral_pair="blocked", neutral_block=reason, neutral_resource="aligned")
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual(result["neutral_block"], reason)
+                self.assertEqual(result.get("neutral_resource"), "aligned" if reason.startswith("resource_") else None)
             self.assertNotIn("neutral_block", harness.dorapo_job(key))
+            request.return_value = dict(row, neutral_pair="blocked", neutral_block="resource_mixed", neutral_resource="PRIVATE")
+            self.assertNotIn("neutral_resource", harness.dorapo_job(key, inspect_frames=True))
             request.return_value = row | dict(neutral_block="resource_mixed")
             self.assertNotIn("neutral_block", harness.dorapo_job(key, inspect_frames=True))
             request.return_value = row | dict(neutral_pair="blocked", neutral_block="PRIVATE")
@@ -566,12 +571,14 @@ class TestReplay(TestCase):
         row["elapsed_ms"] = 1
         with patch.object(harness, "request", return_value={"outcome": row}):
             for value in (True, False, None, 1, "false"):
-                row["caption_qualified"] = value
+                row["caption_qualified"] = row["resource_anchor"] = value
                 outcome = harness.dorapo_replay(uuid4(), 1, inspect_outcome=True)["outcome"]
                 if type(value) is bool:
                     self.assertIs(outcome["caption_qualified"], value)
+                    self.assertIs(outcome["resource_anchor"], value)
                 else:
                     self.assertNotIn("caption_qualified", outcome)
+                    self.assertNotIn("resource_anchor", outcome)
 
 
 class TestCostBound(TestCase):

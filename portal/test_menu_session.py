@@ -43,6 +43,31 @@ class MenuEvidence(SimpleTestCase):
             self.assertEqual(model.call_args.kwargs["target_gate"], "strokes")
         self.memory.count.assert_called_once_with("nav_strokes_deferred")
 
+    def test_mixed_strokes_shares_one_deferral_and_keeps_the_model_gate(self):
+        def mixed(*args, target_gates, **kwargs):
+            self.memory.last_miss = "target_missing"
+            target_gates.update(("similarity", "strokes"))
+
+        self.memory.recommend.side_effect = mixed
+        self.assertEqual(self.see(self.a), "wait")
+        self.assertEqual(self.see(self.a), "unknown")
+        with patch("portal.vmos_unknown.recover") as model:
+            self.session.recovery()()
+            self.assertEqual(model.call_args.kwargs["target_gate"], "mixed")
+        self.memory.recommend.side_effect = self.strokes_miss
+        self.assertEqual(self.see(self.b), "unknown")
+        self.memory.count.assert_called_once_with("nav_mixed_strokes_deferred")
+
+    def test_mixed_without_strokes_does_not_defer(self):
+        def mixed(*args, target_gates, **kwargs):
+            self.memory.last_miss = "target_missing"
+            target_gates.update(("similarity", "weighted"))
+
+        self.memory.recommend.side_effect = mixed
+        self.assertEqual(self.see(self.a), "unknown")
+        self.assertEqual(self.session.target_gate, "mixed")
+        self.memory.count.assert_not_called()
+
     def test_strokes_next_frame_can_replay(self):
         self.memory.recommend.side_effect = self.strokes_miss
         self.assertEqual(self.see(self.a), "wait")

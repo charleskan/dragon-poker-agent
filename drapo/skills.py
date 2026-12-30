@@ -171,13 +171,22 @@ class SkillReader:
         cpu=all(similarity(gray,self.cpu,x,y-70)>=.88 for x in SEATS)
         return cpu,slots
 
-    def marker_probe(self,image,board):
+    def _probe_y(self,image,board):
         if (not isinstance(image,np.ndarray) or image.shape!=(1200,540,3) or image.dtype!=np.uint8
                 or board is None or board.enabled!=(1,2,3,4) or type(board.y) is not int
                 or board.y<207 or board.y+225>round(len(image)*640/540)):
             return None
         y=round(board.y*540/640)
-        if abs(y-834)<=6:return None
+        return y if abs(y-834)>6 else None
+
+    def marker_ticks(self,image,board):
+        y=self._probe_y(image,board)
+        if y is None:return None
+        return self._ticks(image,cv.cvtColor(image,cv.COLOR_BGR2GRAY),y)
+
+    def marker_probe(self,image,board):
+        y=self._probe_y(image,board)
+        if y is None:return None
         gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
         cpu,slots=self._seats_and_slots(gray,y)
         return self._ticks(image,gray,y),cpu,slots
