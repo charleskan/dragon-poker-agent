@@ -45,10 +45,68 @@ class TierCounts(SimpleTestCase):
     def setUp(self):
         self.image = np.zeros((1200, 540, 3), np.uint8)
         self.stars = self.enterContext(patch("portal.tier_rule.badge_rows", return_value=[(308, "銀★4"), (422, "銀★8")]))
+        self.bands = self.enterContext(patch("portal.tier_rule.count_bands", return_value=[]))
         self.read = self.enterContext(patch("drapo.linux_ocr.read"))
 
     def line(self, top, text):
         return dict(x=54, y=round((top-185)*1200/913), w=280, h=19, text=text)
+
+    def counters(self, first=306, last=421):
+        one = np.full((12, 6), 255, np.uint8)
+        two = np.hstack((one[:, :3], np.zeros((12, 2), np.uint8), one))
+        self.bands.return_value = [(first, one), (last, two)]
+        return (dict(x=round(34*540/92), y=150, w=round(24*540/92), h=300, text="9"),
+                dict(x=round(24*540/92), y=750, w=round(44*540/92), h=300, text="10"))
+
+    def test_one_digit_pass_preserves_blanks_and_original_selection(self):
+        nine, ten = self.counters(last=536)
+        self.bands.return_value.insert(1, (422, None))
+        self.read.side_effect = [[self.line(325, "STP48消費"), self.line(354, "クリアー回数9回"),
+                                  self.line(439, "STP48消費"), self.line(469, "クリア回数1回")], [ten, nine]]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 414)), [
+            dict(row=1, stp=48, clears=9, selected=False), dict(row=2, stp=48, clears=None, selected=True),
+            dict(row=3, stp=None, clears=10, selected=False)])
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(self.read.call_args.kwargs, dict(digits=True, preserve_number_boundaries=True))
+        sheet = cv.imdecode(np.frombuffer(self.read.call_args.args[0], np.uint8), cv.IMREAD_GRAYSCALE)
+        self.assertEqual(sheet.shape, (192, 92))
+        self.assertEqual(sheet[120:168, 24:68].min(), 0)
+        self.assertTrue((sheet[72:120] == 255).all())
+        self.assertTrue((sheet[:, :24] == 255).all())
+        self.assertTrue((sheet[:, -24:] == 255).all())
+
+    def test_unread_or_conflicting_digit_boxes_never_replace_a_row(self):
+        nine, ten = self.counters()
+        for bad in ([], [ten, ten], [dict(ten, text="1 0")], [dict(ten, text="1/0")], [dict(ten, text="01")],
+                    [dict(ten, text="0")], [dict(ten, text="100")], [dict(ten, x=nine["x"], w=nine["w"])],
+                    [dict(ten, y=600)], [dict(ten, h=100)]):
+            with self.subTest(rows=bad):
+                self.read.side_effect = [[], [nine, *bad]]
+                rows = inspect_tier_counts(self.image, (378, 414))
+                self.assertEqual([r["clears"] for r in rows], [9, None])
+        self.read.side_effect = [[], [nine, ten, dict(nine, h=600)]]
+        self.assertEqual([r["clears"] for r in inspect_tier_counts(self.image, None)], [None, None])
+        self.read.side_effect = [[self.line(469, "クリア回数0回")], [nine, ten]]
+        self.assertEqual([r["clears"] for r in inspect_tier_counts(self.image, None)], [9, None])
+
+    def test_band_anchors_without_stars_and_unavailable_reads(self):
+        self.stars.return_value = []
+        nine, ten = self.counters()
+        self.read.side_effect = [OSError, [nine, ten]]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 414)), [
+            dict(row=1, stp=None, clears=9, selected=False), dict(row=2, stp=None, clears=10, selected=True)])
+        self.read.side_effect = [[], OSError]
+        self.assertEqual([r["clears"] for r in inspect_tier_counts(self.image, None)], [None, None])
+        nine, ten = self.counters(421, 536)
+        self.read.side_effect = [[self.line(278, "祭【初級】")], [nine, ten]]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 414)), [
+            dict(row=1, stp=None, clears=None, selected=False), dict(row=2, stp=None, clears=9, selected=True),
+            dict(row=3, stp=None, clears=10, selected=False)])
+        self.read.reset_mock()
+        self.read.side_effect = [[]]
+        self.bands.return_value = [(306, None), (536, None)]
+        self.assertEqual(inspect_tier_counts(self.image, (378, 530)), [])
+        self.read.assert_called_once()
 
     def test_separate_same_cost_rows_and_counter_widths(self):
         self.image[:] = 201

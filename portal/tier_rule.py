@@ -13,7 +13,58 @@ from .game_memory import game_version, hints_enabled
 from .models import Job, MCPTestGrant, ScreenIncident, VisualTransition
 from .scan_stars import badge_rows
 from .targets import binding, digest
+from .tier_counts import count_bands
 from .vmos_observer import same_menu
+
+
+def _ocr_line(line):
+    return (isinstance(line, dict) and type(line.get("text")) is str
+            and all(type(line.get(k)) is int for k in ("x", "y", "w", "h")))
+
+
+def _read_counters(bands):
+    from drapo.linux_ocr import read
+
+    cells = []
+    for y, digits in bands.items():
+        if digits is None:
+            continue
+        h, w = digits.shape
+        ink = digits.any(axis=0)
+        parts = np.count_nonzero(ink & ~np.r_[False, ink[:-1]])
+        if parts:
+            glyph = cv.resize(digits, (round(w*48/h), 48), interpolation=cv.INTER_CUBIC)
+            cells.append((y, glyph, parts))
+    if not cells:
+        return {}
+    width = max(glyph.shape[1] for _, glyph, _ in cells) + 48
+    sheet = np.full((96*len(cells), width), 255, np.uint8)
+    for i, (_, glyph, _) in enumerate(cells):
+        x = (width-glyph.shape[1])//2
+        sheet[96*i+24:96*i+72, x:x+glyph.shape[1]] = 255-glyph
+    try:
+        rows = read(cv.imencode(".png", sheet)[1].tobytes(), digits=True, preserve_number_boundaries=True)
+    except (OSError, ValueError, CalledProcessError, TimeoutExpired, cv.error):
+        return {}
+    if not isinstance(rows, list) or not all(_ocr_line(row) for row in rows):
+        return {}
+    result = {}
+    for i, (y, glyph, parts) in enumerate(cells):
+        start, end = i*1200/len(cells), (i+1)*1200/len(cells)
+        hits = [r for r in rows if r["y"] < end and r["y"]+r["h"] > start]
+        if len(hits) != 1:
+            continue
+        row = hits[0]
+        text = row["text"]
+        w = glyph.shape[1]
+        x = (width-w)//2
+        top = (row["y"]-start)*len(sheet)/1200
+        bottom = top + row["h"]*len(sheet)/1200
+        if (re.fullmatch(r"0|[1-9][0-9]{0,5}", text) and parts == len(text) and w < 48*len(text)
+                and 0 < top < 36 and 60 < bottom < 96 and row["w"] > 0
+                and abs(row["x"]*width/540-x) <= 6 and abs((row["x"]+row["w"])*width/540-x-w) <= 6):
+            result[y] = int(text)
+    return result
 
 
 def inspect_tier_counts(image, point):
@@ -23,6 +74,7 @@ def inspect_tier_counts(image, point):
     if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
         return []
     anchors = [y for y, _ in badge_rows(image)]
+    strips = count_bands(image)
     crop = image[185:1098, 252:540]
     if anchors:
         strip = np.zeros_like(crop)
@@ -34,14 +86,15 @@ def inspect_tier_counts(image, point):
     try:
         lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
     except (OSError, ValueError, CalledProcessError, TimeoutExpired, cv.error):
-        return []
+        if not strips:
+            return []
+        lines = []
     if not isinstance(lines, list):
         return []
     labels, costs, counts = [], [], []
     numeric = str.maketrans("０１２３４５６７８９ＳＴＰ（）", "0123456789STP()")
     for line in lines:
-        if (not isinstance(line, dict) or type(line.get("text")) is not str
-                or not all(type(line.get(k)) is int for k in ("x", "y", "w", "h"))):
+        if not _ocr_line(line):
             return []
         x, y, w, h = (line[k] for k in ("x", "y", "w", "h"))
         if not (0 < x < x+w < 540 and 0 < y < y+h < 1200):
@@ -56,13 +109,28 @@ def inspect_tier_counts(image, point):
         elif not anchors and (valid_level(text) or re.fullmatch(r"[^【】]+【[^【】]+】", text)):
             labels.append(round(top) + 30)
     anchors = anchors or sorted(labels)
+    bands = {}
+    for y, digits in strips:
+        aligned = [a for a in anchors if a+36 < y+56 < a+72]
+        if not aligned:
+            anchors.append(y)
+        key = aligned[0] if aligned else y
+        if len(aligned) > 1 or key in bands:
+            return []
+        bands[key] = digits
+    anchors.sort()
     if not 1 <= len(anchors) <= 10 or any(b-a <= 72 or round((b-a)/115) != 1 for a, b in zip(anchors, anchors[1:])):
         return []
     if any(top < anchors[0]-35 for top, _, _ in costs + counts):
         return []
 
+    counters = _read_counters(bands)
+
     def value(items, y, low, high):
         hits = [n for top, bottom, n in items if y+low < top < y+high and bottom < y+high]
+        if items is counts and y in bands:
+            number = counters.get(y)
+            return number if not hits or hits == [number] else None
         return hits[0] if len(hits) == 1 else None
 
     selected = []
