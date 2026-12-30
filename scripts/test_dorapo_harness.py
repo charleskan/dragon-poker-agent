@@ -377,9 +377,11 @@ class TestReplay(TestCase):
             request.return_value = dict(retrospective_only=True, template=template)
             self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             request.assert_called_once_with("replay_test_frame", job_id=str(key), **args)
+            template["teacher_in_context"] = True
             template["sent"] = dict(match="target_missing", recommendation="other_point")
             self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             template["route"] = "route_unavailable"
+            template["teacher_in_context"] = False
             self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             for name in ("original", "proposal", "sent"):
                 template[name]["recommendation"] = "route_unavailable"
@@ -396,6 +398,7 @@ class TestReplay(TestCase):
         invalid = [None, {"error": "PRIVATE"}, dict(reply, retrospective_only=1), dict(reply, jpeg="PRIVATE")]
         missing = dict(row, recommendation="route_unavailable")
         for change in (dict(route="PRIVATE"), dict(route="route_unavailable", sent=missing), dict(original=None),
+                       dict(teacher_in_context=0), dict(teacher_in_context=None),
                        dict(route="route_unavailable", original=missing, proposal=missing),
                        dict(original=missing, proposal=missing, sent=missing),
                        dict(text="PRIVATE"), dict(proposal=dict(row, match=["other_point"])),

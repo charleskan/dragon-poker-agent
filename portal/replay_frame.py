@@ -356,11 +356,12 @@ def replay_template(job, quest, raw, *, teacher, tap, proposal, sent):
         goal = V08Route.shared_key
         memory = Memory(job.tenant, {}, quest, goals=V08Route.goals(job.detail))
         memory.refresh(verified_before=job.created)
-        context = set(memory._context(goal, vector, page=True)[2])
+        teacher_context = memory._context(goal, menu_vector(before), page=True)[2]
         now = timezone.now()
-        key = _teacher_key(memory, teacher, context, now)
+        key = _teacher_key(memory, teacher, teacher_context, now)
         if key is None:
             return
+        context = set(memory._context(goal, vector, page=True)[2])
         route = memory._route(goal, context, now)
         if route and route != {key}:
             return
@@ -374,7 +375,7 @@ def replay_template(job, quest, raw, *, teacher, tap, proposal, sent):
         if not (0 <= left <= x < right <= 540 and 96 <= top <= y < bottom <= 1176):
             return
         gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
-        result = dict(route="unique" if route else "route_unavailable")
+        result = dict(route="unique" if route else "route_unavailable", teacher_in_context=key in context)
         for name, source in (("original", None), ("proposal", before), ("sent", delivered)):
             candidate = edge
             if source is not None:

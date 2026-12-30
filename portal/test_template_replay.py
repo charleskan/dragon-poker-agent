@@ -51,8 +51,19 @@ class TestTemplateReplay(TestCase):
         miss = dict(match="target_missing", recommendation="miss")
         hit = dict(match="same_point", recommendation="same_point")
         self.assertEqual(result, dict(retrospective_only=True, template=dict(
-            route="unique", original=miss, proposal=miss, sent=hit)))
+            route="unique", teacher_in_context=True, original=miss, proposal=miss, sent=hit)))
         self.assertEqual(rows, (list(VisualTransition.objects.values()), list(Knowledge.objects.values())))
+
+    def test_unrelated_student_page_still_runs_the_three_recommendations(self):
+        blank = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        with patch.object(Memory, "recommend", autospec=True, side_effect=Memory.recommend) as recommend:
+            result = replay_template(self.job, self.quest, blank, teacher=self.teacher, tap=dict(x=248, y=594),
+                                     proposal=self.proposal, sent=self.sent)["template"]
+        self.assertIs(result["teacher_in_context"], False)
+        self.assertEqual(result["route"], "route_unavailable")
+        self.assertEqual(recommend.call_count, 3)
+        for name in ("original", "proposal", "sent"):
+            self.assertEqual(result[name], dict(match="target_missing", recommendation="miss"))
 
     def test_missing_route_checks_current_fallback_for_each_template(self):
         with (patch.object(Memory, "_route", return_value=set()),

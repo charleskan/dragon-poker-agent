@@ -968,7 +968,8 @@ def _replay_template(data):
     if type(data) is not dict or data.keys() != {"retrospective_only", "template"} or data["retrospective_only"] is not True:
         return invalid
     template = data["template"]
-    if (type(template) is not dict or template.keys() != {"route", "original", "proposal", "sent"}
+    if (type(template) is not dict or template.keys() - {"teacher_in_context"} != {"route", "original", "proposal", "sent"}
+            or type(template.get("teacher_in_context", False)) is not bool
             or template["route"] not in ("unique", "route_unavailable")):
         return invalid
     unavailable = 0
