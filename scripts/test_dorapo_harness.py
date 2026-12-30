@@ -18,7 +18,9 @@ class TestTransfer(TestCase):
             checks = [dict(center=False, crop1=True, wing_far=False, band_ok=True, frame_japanese=False,
                            band_inside=True, button_ok=False, crop_conflict=True, wing_detached=False, glyph_pair=True,
                            frame_numeric_or_jp=False, crop_marks=True, crop_danger=False, frame_rim=True,
-                           frame_pair=True, frame_print=True, frame_control=False, frame_opposed=False)]
+                           frame_pair=True, frame_print=True, frame_control=False, frame_opposed=False,
+                           frame_ordered_ok=True, frame_other_letter=False, frame_other_text=False,
+                           frame_other_symbol=False, frame_layout=True)]
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)]):

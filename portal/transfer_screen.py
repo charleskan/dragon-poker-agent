@@ -23,6 +23,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_marks", "frame_letters", "frame_numeric_or_jp", "frame_danger",
     "crop_marks", "crop_letters", "crop_numeric_or_jp", "crop_danger",
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
+    "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -55,6 +56,7 @@ SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行�
 BUTTON_CONTROL = re.compile(r"yes|no|cancel|close|back|はい|戻る|閉じる|次へ|決定|同意|[xyn×✕]", re.I)
 BRACKET_OK = frozenset(("(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"))
 PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
+PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
 IME = {
     "com.google.android.inputmethod.latin",
     "com.android.inputmethod.latin",
@@ -292,10 +294,10 @@ def button_text_issue(row):
         return "row_control"
 
 
-def button_row(crop):
+def button_row(crop, *, psm=7):
     large = cv.resize(crop, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC)
     result = subprocess.run(
-        ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "tsv"],
+        ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(psm), "tsv"],
         input=cv.imencode(".png", large)[1].tobytes(),
         capture_output=True, timeout=1.8, check=True,
         env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"},
@@ -320,27 +322,42 @@ def covers_glyphs(glyphs, left, top, right, bottom):
                                     and 2*(bottom-top) >= b-v for u, v, r, b in glyphs)
 
 
+def word_location(words, start, top, bounds, glyphs, checks, prefix):
+    checks[prefix + "_single"] = len(words) == 1
+    if len(words) != 1:
+        return ()
+    word, u, v, w, h = words[0]
+    l, t = start+u, top+v
+    r, b = l+w, t+h
+    checks[prefix + "_ok"] = word == "OK"
+    checks[prefix + "_inside"] = bool(bounds and bounds[0] <= l < r <= bounds[2] and bounds[1] <= t < b <= bounds[3])
+    checks[prefix + "_covers"] = covers_glyphs(glyphs, l, t, r, b)
+    checks[prefix + "_center"] = len(glyphs) == 2 and bool(
+        (glyphs[0][0]+glyphs[0][2])/2 <= l+w/2 <= (glyphs[1][0]+glyphs[1][2])/2
+        and all(y1 <= t+h/2 < y2 for _, y1, _, y2 in glyphs))
+    if all(checks[prefix + key] for key in ("_ok", "_inside", "_covers", "_center")):
+        return l, t, r, b
+    return ()
+
+
 def check_button_row(image, panel, box, bounds, glyphs, checks):
     p, q, pw, ph = panel[1]
     _, y, _, h = box
     start, top = p+6, max(q+6, y-h//2-h//3)
     end = min(q+ph-6, y-h//2+h+h//3)
     words = button_row(image[top:end, start:p+pw-6])
-    checks["band_single"] = len(words) == 1
-    if not checks["band_single"]:
-        return ()
-    word, u, v, w, h = words[0]
-    l, t = start+u, top+v
-    r, b = l+w, t+h
-    checks["band_ok"] = word == "OK"
-    checks["band_inside"] = bool(bounds and bounds[0] <= l < r <= bounds[2] and bounds[1] <= t < b <= bounds[3])
-    checks["band_covers"] = covers_glyphs(glyphs, l, t, r, b)
-    checks["band_center"] = len(glyphs) == 2 and bool(
-        (glyphs[0][0]+glyphs[0][2])/2 <= l+w/2 <= (glyphs[1][0]+glyphs[1][2])/2
-        and all(y1 <= t+h/2 < y2 for _, y1, _, y2 in glyphs))
-    if checks["band_ok"] and checks["band_inside"] and checks["band_covers"] and checks["band_center"]:
-        return l, t, r, b
-    return ()
+    return word_location(words, start, top, bounds, glyphs, checks, "band")
+
+
+def check_button_word(image, face, glyphs, checks):
+    left, top, right, bottom = face
+    y1 = min(g[1] for g in glyphs)
+    y2 = max(g[3] for g in glyphs)
+    pad = (y2-y1)//2
+    x1, x2 = max(left+1, glyphs[0][0]-pad), min(right-1, glyphs[1][2]+pad)
+    y1, y2 = max(top+1, y1-pad), min(bottom-1, y2+pad)
+    words = button_row(image[y1:y2, x1:x2], psm=8)
+    return word_location(words, x1, y1, (x1, y1, x2, y2), glyphs, checks, "button")
 
 
 def panel_button(image, panel, box, band, checks):
@@ -355,7 +372,7 @@ def panel_button(image, panel, box, band, checks):
             if rw >= .75*w and rh >= .75*h and abs(start+u+rw//2-x) <= w//8]
     checks["red"] = len(main) == 1
     if not checks["red"]:
-        return "button_conflict", [], ()
+        return "button_conflict", [], (), ()
     left, width = map(int, main[0])
     right = left+width
     gray = cv.cvtColor(strip, cv.COLOR_BGR2GRAY)
@@ -432,7 +449,7 @@ def panel_button(image, panel, box, band, checks):
         reason = "button_conflict"
     if checks["red"] and not checks["wings"]:
         reason = "panel_wing"
-    return reason, glyphs, bounds
+    return reason, glyphs, bounds, (start+left, top, start+right, top+h)
 
 
 def panel_command(word):
@@ -452,30 +469,36 @@ def frame_button(band, bounds, glyphs, checks):
     r = band[0]
     word = unicode_normalize("NFKC", r["text"])
     upper = word.upper()
+    letters = "".join(re.findall(r"[A-Za-z]", word))
+    marks = [c for c in word if not c.isalnum()]
     l, t, right, bottom = r["x"], r["y"], r["x"]+r["w"], r["y"]+r["h"]
     checks.update(frame_ok=word == "OK", frame_bracket=word in BRACKET_OK,
                   frame_case=upper != word and (upper == "OK" or upper in BRACKET_OK),
                   frame_extra="OK" in upper and upper != "OK" and upper not in BRACKET_OK,
                   frame_ascii=r["text"].isascii(), frame_japanese=bool(re.search(r"[ぁ-ヿ一-鿿]", word)),
+                  frame_ordered_ok=letters == "OK", frame_other_letter=any(c not in "OKok" for c in letters),
+                  frame_other_text=any(c.isnumeric() or not c.isascii() and c.isalpha() for c in word),
+                  frame_other_symbol=any(c not in PANEL_LAYOUT for c in marks),
+                  frame_layout=any(c in PANEL_LAYOUT for c in marks),
                   frame_covers=covers_glyphs(glyphs, l, t, right, bottom))
     if not bounds:
         return False
     a, b, c, d = bounds
     checks["frame_button"] = bool(a <= l < right <= c and b <= t < bottom <= d)
     checks["frame_marks"] = not any(c.isalnum() for c in word)
-    checks["frame_letters"] = bool(re.search(r"[A-Za-z]", word))
+    checks["frame_letters"] = bool(letters)
     checks["frame_numeric_or_jp"] = checks["frame_japanese"] or any(c.isnumeric() for c in word)
     checks["frame_danger"] = panel_control(word)
     plain = upper.strip("-=─━_―·•.。|")
     decoration = bool(word) and all(c in PANEL_MARKS for c in word)
-    letters = re.findall(r"[A-Za-z]", word)
     checks["frame_pair"] = len(letters) == 2
     checks["frame_print"] = bool(letters) and checks["frame_ascii"] and all(c.isalpha() or c in PANEL_MARKS for c in word)
     checks["frame_control"] = checks["frame_danger"]
     known = plain == "OK" or plain in BRACKET_OK or decoration
-    fragment = checks["frame_print"] and "".join(letters).upper() in ("O", "K")
-    checks["frame_opposed"] = checks["frame_control"] or not (known or fragment)
-    checks["frame_conflict"] = checks["frame_opposed"] or not (known or checks.get("frame_rim", False))
+    fragment = checks["frame_print"] and letters.upper() in ("O", "K")
+    layout = checks["frame_layout"] and "".join(c for c in word if c not in PANEL_LAYOUT) in ("", "O", "K", "OK")
+    checks["frame_opposed"] = checks["frame_control"] or not (known or fragment or layout)
+    checks["frame_conflict"] = checks["frame_opposed"] or not (known or fragment and checks.get("frame_rim", False))
     return checks["frame_button"] and checks["frame_covers"] and not checks["frame_conflict"]
 
 
@@ -590,7 +613,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                    and panel_command(r["text"]) for r in rows):
                 checks["frame_control"] = True
                 return reject(probe, "panel_control")
-        shape, glyphs, bounds = panel_button(image, panel, boxes[0], band, checks) if panel else (None, [], ())
+        shape, glyphs, bounds, face = panel_button(image, panel, boxes[0], band, checks) if panel else (None, [], (), ())
         same_ok = frame_button(band, bounds, glyphs, checks)
         issue = panel_text(panel, boxes[0], band, glyphs, same_ok, checks)
         reason = shape or issue
@@ -598,10 +621,20 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             return reject(probe, reason)
         if panel:
             location = check_button_row(image, panel, boxes[0], bounds, glyphs, checks)
+            proof = ()
+            if (reason == "button_text" and checks.get("frame_rim") and checks["frame_button"]
+                    and checks["frame_covers"]):
+                word = check_button_word(image, face, glyphs, checks)
+                if not checks["frame_opposed"]:
+                    if not location or not word:
+                        return reject(probe, "band_conflict" if not location else "button_read")
+                    checks.update(frame_conflict=False, text=True)
+                    proof = (word,)
+                    reason = None
             if reason or not location:
                 return reject(probe, reason or "band_conflict")
             return Page("complete", (x, y), completion=phrase, completion_box=boxes[0],
-                        completion_panel=(*panel, bounds, tuple(glyphs), location))
+                        completion_panel=(*panel, bounds, tuple(glyphs), location, *proof))
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
     first = line(ink, "eng", scale=6)
