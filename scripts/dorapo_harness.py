@@ -735,6 +735,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                     and (stats["code"] != 0 or stats["fresh"] >= 2
                          and min(stats["span_ms"], stats["pts_span_ms"]) > (0 if live else 180000))):
                 result[key] = stats
+                reason = data.get("live_video_stop")
+                if live and data.get("result") == "incomplete" and reason in (
+                        "menu_changed", "menu_expired", "proposal_expired", "stopped_or_sequence",
+                        "stream_interrupted", "stream_closed", "decision_stopped", "menu_unknown"):
+                    result["live_video_stop"] = reason
             if data.get("neutral_return_reconnect") is True:
                 result["neutral_return_reconnect"] = True
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)

@@ -443,9 +443,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if not same_menu(menu_pixels(frame.image), menu_pixels(current.image)):
                 raise NavigationIncomplete("選單已變更，沒有操作。")
         now = time.monotonic()
-        if (latest.error or not session.frames or not frame.captured <= captured <= now
-                or now - captured > window.max_age or not 0 <= now - session.frames[-1].at <= MENU_MAX_AGE):
+        if latest.error or not frame.captured <= captured <= now or now - captured > window.max_age:
             raise NavigationIncomplete("選單畫面已過期，沒有操作。")
+        if not session.frames or not 0 <= now - session.frames[-1].at <= MENU_MAX_AGE:
+            raise NavigationIncomplete("選單提案已過期，沒有操作。")
         verify_menu_input()
 
     def verify_shortage_input():

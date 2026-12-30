@@ -97,6 +97,18 @@ TRANSFER_CHECK_REASONS = {
 }
 
 
+LIVE_VIDEO_STOPS = {
+    "選單已變更，沒有操作。": "menu_changed",
+    "選單畫面已過期，沒有操作。": "menu_expired",
+    "選單提案已過期，沒有操作。": "proposal_expired",
+    "任務已停止或手機操作序號已變更。": "stopped_or_sequence",
+    "串流已中斷，未再次操作。": "stream_interrupted",
+    "串流未能正常運作，已確認關閉。": "stream_closed",
+    "Agent 回報無法完成目前目標。": "decision_stopped",
+    "未能辨認目前遊戲選單，沒有操作。": "menu_unknown",
+}
+
+
 def _label(text):
     if type(text) is str and len(text) <= 128 and (text in LABELS or PROGRESS_LINE.fullmatch(text)):
         return text
@@ -1147,6 +1159,9 @@ def tools(*, test=False):
                     stats = job.detail.get("liveVideoStats")
                     if valid_live_video_stats(stats):
                         result["live_video_stats"] = stats
+                        message = job.detail.get("message")
+                        if job.result == "incomplete" and type(message) is str and message in LIVE_VIDEO_STOPS:
+                            result["live_video_stop"] = LIVE_VIDEO_STOPS[message]
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
                 if result.get("count") == 1:
                     result.update(_counts(usage.get("1"), ("neutral_request_ms", "neutral_frame_ms")))

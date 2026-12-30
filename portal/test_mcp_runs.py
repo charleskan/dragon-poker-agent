@@ -1765,6 +1765,34 @@ class TestRunTransport(TransactionTestCase):
                 job.save()
                 self.assertNotIn("live_video_stats", self.call("get_job_log", **inspect))
 
+    def test_live_video_stop_only_maps_exact_messages_for_inspected_incomplete_runs(self):
+        args, _ = self.verified_test_phone()
+        key = self.call("start_test_run", **args, live_video=True)["job_id"]
+        job = Job.objects.get(pk=key)
+        inspect = dict(job_id=key, inspect_frames=True)
+        stats = dict(code=0, fresh=2, late=0, span_ms=190, pts_span_ms=180, gap_ms=190, lag_ms=10, first_ms=50)
+        detail = dict(job.detail, liveVideoStats=stats, message="選單已變更，沒有操作。")
+        job.detail, job.result = detail, "incomplete"
+        job.save()
+        self.assertNotIn("live_video_stop", self.call("get_job_log", **inspect))
+        job.active, job.options = False, {}
+        for message, expected in ((detail["message"], "menu_changed"), ("選單畫面已過期，沒有操作。", "menu_expired"),
+                                  ("串流已中斷，未再次操作。", "stream_interrupted"), ("選單提案已過期，沒有操作。", "proposal_expired")):
+            job.detail = dict(detail, message=message)
+            job.save()
+            self.assertEqual(self.call("get_job_log", **inspect)["live_video_stop"], expected)
+        self.assertNotIn("live_video_stop", self.call("get_job_log", job_id=key))
+        self.assertNotIn("live_video_stop", self.call("get_job_log", **inspect, metadata_only=True))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.assertNotIn("live_video_stop", self.rpc("/mcp", read, "get_job_log", **inspect).text)
+        for outcome, change in (("success", {}), ("incomplete", dict(count=2)), ("incomplete", dict(liveVideo=False)),
+                                ("incomplete", dict(message=detail["message"] + " PRIVATE")), ("incomplete", dict(message="PRIVATE"))):
+            job.result, job.detail = outcome, detail | change
+            job.save()
+            result = self.call("get_job_log", **inspect)
+            self.assertNotIn("live_video_stop", result)
+            self.assertNotIn("PRIVATE", str(result))
+
     def test_seek_shortage_binds_the_nonce_and_only_marks_closed_granted_runs(self):
         args, retry = self.verified_test_phone()
         for value in (1, "true", 0, None):
