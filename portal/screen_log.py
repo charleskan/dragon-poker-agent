@@ -1,4 +1,5 @@
 from collections import deque
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -18,6 +19,7 @@ MAX_IMAGE_BYTES = 512 * 1024
 MAX_DECISIONS = 50
 MAX_REUSE = 128
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
+NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
@@ -375,7 +377,7 @@ class ScreenLog:
 
     def flush_selections(self):
         from .diagnostic_image import image_safety
-        from .vmos_panels import caption_views, unopposed_caption
+        from .vmos_panels import caption_hud, caption_match, caption_views, unopposed_caption
 
         sealed, self._neutral_caption = self._neutral_caption, None
         caption, self._caption = self._caption, None
@@ -395,19 +397,21 @@ class ScreenLog:
             rejection = {}
             safety = image_safety(caption[1], caption=True, rejection=rejection)
             if safety in ("safe", "hud_unreadable") or self.trace_selection is True:
-                a, b = caption_views(caption[2], exact=True)
-                if a == b == "defeat":
-                    status = "defeat"
+                status, matched = caption_match(*caption_views(caption[2], exact=True))
+                if status == "defeat":
                     matched = not self._saw_clear
-                elif a in ("DUNGEONCLEAR", "QUESTCLEAR") and b in ("DUNGEONCLEAR", "QUESTCLEAR"):
-                    status = "clear"
-                    matched = a == b and self.trace_selection is True
+                elif status == "clear":
+                    matched = matched and self.trace_selection is True
         trace = self.trace_selection is True and status in ("clear", "defeat")
         if self.trace_selection is True:
             row = self.usage.setdefault("1", {})
             row.update({"neutral_caption_" + status: 1, "neutral_review_gap": int(gap)})
             if trace:
                 row["neutral_reject_error"] = 1
+                if caption is not None:
+                    label = rejection.get("reason", safety) if safety == "blocked" else safety
+                    if label in NEUTRAL_SAFETY:
+                        row["neutral_safety_" + label] = 1
             if play_gap is not None:
                 row["neutral_play_gap"] = int(play_gap)
             if caption is not None:
@@ -430,6 +434,10 @@ class ScreenLog:
             row.pop("neutral_reject_error")
             if reason:
                 row["neutral_reject_" + reason] = 1
+            elif reason is None and status == "clear" and play_gap is False:
+                with suppress(Exception):
+                    if caption_hud(caption[1], safety) is True:
+                        row["neutral_clear_qualified"] = 1
         if reason is None:
             return status
 

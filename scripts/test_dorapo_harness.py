@@ -5,6 +5,36 @@ from uuid import uuid4
 from scripts import dorapo_harness as harness
 
 
+class TestReplay(TestCase):
+    def test_inspected_clear_qualification_needs_continuous_verified_play(self):
+        row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                   sent=1, verified=1, neutral_caption="clear", neutral_clear_shadow=True, neutral_play_gap=False,
+                   neutral_safety="hud_unreadable", neutral_clear_qualified=True)
+        with patch.object(harness, "request") as request:
+            request.return_value = row
+            key = uuid4()
+            self.assertNotIn("neutral_safety", harness.dorapo_job(key))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual(result["neutral_safety"], "hud_unreadable")
+            self.assertIs(result["neutral_clear_qualified"], True)
+            for change in (dict(verified=True), dict(sent=2), dict(neutral_play_gap=0), dict(neutral_safety="blocked"),
+                           dict(neutral_clear_shadow=False), dict(neutral_clear_qualified=1), dict(neutral_caption="defeat")):
+                request.return_value = row | change
+                self.assertNotIn("neutral_clear_qualified", harness.dorapo_job(key, inspect_frames=True))
+
+    def test_caption_qualification_only_passes_explicit_booleans(self):
+        row = dict.fromkeys("gray contrast angled_gray angled_contrast verdict".split(), "unknown")
+        row["elapsed_ms"] = 1
+        with patch.object(harness, "request", return_value={"outcome": row}):
+            for value in (True, False, None, 1, "false"):
+                row["caption_qualified"] = value
+                outcome = harness.dorapo_replay(uuid4(), 1, inspect_outcome=True)["outcome"]
+                if type(value) is bool:
+                    self.assertIs(outcome["caption_qualified"], value)
+                else:
+                    self.assertNotIn("caption_qualified", outcome)
+
+
 class TestCostBound(TestCase):
     def setUp(self):
         self.logs = {}

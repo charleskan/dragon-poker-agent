@@ -358,6 +358,7 @@ class ScreenLogTests(TestCase):
                 self.assertNotIn("neutral_play_gap", usage)
                 self.assertEqual(sensitive.call_count, int(not missing))
                 self.assertEqual(read.call_count, int(not missing))
+                self.assertEqual(usage.get("neutral_safety_blocked"), None if missing else 1)
                 self.assertEqual(usage["neutral_caption_no_candidate" if missing else "neutral_caption_sensitive"], 1)
         self.assertFalse(self.job.screen_incidents.exists())
 
@@ -402,6 +403,11 @@ class ScreenLogTests(TestCase):
                 log.failed = case == "failed"
                 self.assertEqual(log.flush_selections(), "defeat" if case in ("ordinary", "missing_hud", "new_play") else None)
                 self.assertIsNone(log.flush_selections())
+                usage = log.snapshot()["1"]
+                label = "hud_unreadable" if case == "missing_hud" else case
+                self.assertEqual({k: v for k, v in usage.items() if k.startswith("neutral_safety_")},
+                                 {"neutral_safety_" + label: 1} if log.trace_selection else {})
+                self.assertNotIn("neutral_clear_qualified", usage)
                 if log.trace_selection:
                     self.assertEqual(log.snapshot()["1"]["neutral_caption_sensitive"], 1)
                     self.ocr.assert_called_once()
@@ -416,7 +422,7 @@ class ScreenLogTests(TestCase):
 
         flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
         rejected = dict(mixed="words", conflict="direction", angled="direction", after_ack="observation", blocked="blocked")
-        for case in ("DUNGEONCLEAR", "QUESTCLEAR", *rejected):
+        for case in ("DUNGEONCLEAR", "QUESTCLEAR", "weak", "hud_error", *rejected):
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = log.review_outcome = True
             log.start_round(1)
@@ -424,18 +430,29 @@ class ScreenLogTests(TestCase):
             views = (word, "QUESTCLEAR" if case == "mixed" else word)
             other = ("unknown", "defeat" if case == "conflict" else "unknown")
             safety = "blocked" if case in ("mixed", "blocked") else "hud_unreadable"
+            if case == "DUNGEONCLEAR":
+                safety = "safe"
             with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch.object(log, "_store_caption"),
+                  patch("drapo.skills.SkillReader") as reader,
                   patch("portal.diagnostic_image.image_safety", return_value=safety),
                   patch("portal.vmos_panels.seen", return_value=True),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1., angled if case == "angled" else flat)]),
                   patch("portal.vmos_panels.caption_views", side_effect=[views, other])):
+                hud = reader.return_value.battle_indicators
+                hud.return_value = dict(sp_label=.99, cpu_seats=2 if case == "QUESTCLEAR" else 1)
+                if case == "hud_error":
+                    hud.side_effect = ValueError()
                 log.observe_clear(1, played=True, epoch=1)
                 log.observe_clear(2, self.public, epoch=1)
                 log.seal_caption(log.caption_at_review(1), True)
                 if case == "after_ack":
                     log.observe_clear(None)
-                self.assertEqual(log.flush_selections(), "clear" if case == word else None)
+                self.assertEqual(log.flush_selections(), None if case in rejected else "clear")
                 usage = log.snapshot()["1"]
+                self.assertEqual(usage["neutral_safety_" + safety], 1)
+                self.assertEqual(usage.get("neutral_clear_qualified"), 1 if case == word else None)
+                self.assertEqual(hud.call_count, int(case in ("QUESTCLEAR", "weak", "hud_error")))
                 self.assertEqual(usage["neutral_caption_clear"], 1)
                 self.assertEqual({k: v for k, v in usage.items() if k.startswith("neutral_reject_")},
                                  {"neutral_reject_" + rejected[case]: 1} if case in rejected else {})
@@ -451,6 +468,7 @@ class ScreenLogTests(TestCase):
             band, word = (angled, "defeat") if case == "defeat" else (flat, "DUNGEONCLEAR")
             with (self.subTest(case=case), self.assertNumQueries(0),
                   patch("portal.diagnostic_image.image_safety", return_value="hud_unreadable"),
+                  patch("drapo.skills.SkillReader") as reader,
                   patch("portal.vmos_panels.seen", return_value=False),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
                   patch("portal.vmos_panels.caption_views", side_effect=[(word, word), ("unknown", "unknown")])):
@@ -460,6 +478,8 @@ class ScreenLogTests(TestCase):
                 log.observe_clear(2, self.public, epoch=2)
                 log.seal_caption(log.caption_at_review(3 if case == "late_review" else 2), True)
                 self.assertEqual(log.flush_selections(), "clear" if case == "window" else None)
+                self.assertNotIn("neutral_clear_qualified", log.snapshot()["1"])
+                reader.assert_not_called()
                 self.assertEqual(log.snapshot()["1"].get("neutral_play_gap"), None if case == "missing_epoch" else 1)
                 self.assertEqual(log.snapshot()["1"].get("neutral_reject_gap"),
                                  1 if case in ("defeat", "missing_epoch", "reconnect") else None)

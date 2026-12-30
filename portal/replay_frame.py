@@ -57,7 +57,7 @@ def _current_button(tenant, image):
 
 
 def replay_outcome(raw, tenant):
-    from .vmos_panels import caption_bands, caption_candidate, caption_views, reward_evidence, seen
+    from .vmos_panels import caption_bands, caption_candidate, caption_views, qualified_caption, reward_evidence, seen
 
     start = monotonic()
     try:
@@ -67,13 +67,20 @@ def replay_outcome(raw, tenant):
     if color is None or color.shape != (1200, 540, 3):
         return None
     bands = tuple(caption_bands(cv.cvtColor(color, cv.COLOR_BGR2GRAY)))
-    flat, angled = map(caption_views, bands)
+    extra = dict(caption_direction="none", caption_qualified=False)
+    best = max(caption_candidate(color), key=lambda item: item[0], default=None)
+    if best is None:
+        flat, angled = map(caption_views, bands)
+    else:
+        try:
+            flat, angled = (caption_views(band, strict=True) for band in bands)
+        except Exception:
+            extra["caption_qualified"] = None
+            flat, angled = map(caption_views, bands)
     words = set(flat + angled) - {"unknown"}
     verdict = "unknown"
     if len(words) == 1 and any(a == b and a in words for a, b in (flat, angled)):
         verdict = words.pop()
-    extra = dict(caption_direction="none")
-    best = max(caption_candidate(color), key=lambda item: item[0], default=None)
     if best is not None:
         score, band = best
         straight = band.shape == bands[0].shape
@@ -85,12 +92,13 @@ def replay_outcome(raw, tenant):
             try:
                 rejection = {}
                 safety = image_safety(color, caption=True, rejection=rejection)
-                if safety == "blocked":
-                    safety = rejection.get("reason", safety)
-                if safety in ("safe", "hud_unreadable", "fields", "sensitive", "symbol_only", "unreadable", "blocked"):
-                    extra["caption_safety"] = safety
+                label = rejection.get("reason", safety) if safety == "blocked" else safety
+                if label in ("safe", "hud_unreadable", "fields", "sensitive", "symbol_only", "unreadable", "blocked"):
+                    extra["caption_safety"] = label
+                if extra["caption_qualified"] is not None:
+                    extra["caption_qualified"] = qualified_caption(color, band, extra["caption_verdict"], safety)
             except Exception:
-                pass
+                extra["caption_qualified"] = None
     began = monotonic()
     rewards = reward_evidence(color)
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))

@@ -139,6 +139,14 @@ def caption_views(band, *, strict=False, exact=False):
     return read(gray), read(contrast)
 
 
+def caption_match(a, b):
+    if a == b == "defeat":
+        return "defeat", True
+    if a in ("DUNGEONCLEAR", "QUESTCLEAR") and b in ("DUNGEONCLEAR", "QUESTCLEAR"):
+        return "clear", a == b
+    return "unknown", False
+
+
 def unopposed_caption(image, band, status):
     flat, angled = caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY))
     source, other = (flat, angled) if status == "clear" else (angled, flat)
@@ -146,6 +154,27 @@ def unopposed_caption(image, band, status):
         return False
     a, b = caption_views(other, strict=True)
     return a in ("unknown", status) and b in ("unknown", status)
+
+
+def qualified_caption(image, band, status, safety):
+    if safety != "safe" and not (safety == "hud_unreadable" and status == "clear"):
+        return False
+    if caption_match(*caption_views(band, strict=True, exact=True)) != (status, True):
+        return False
+    if unopposed_caption(image, band, status) is not True:
+        return False
+    return caption_hud(image, safety)
+
+
+def caption_hud(image, safety):
+    if safety == "safe":
+        return True
+    if safety != "hud_unreadable":
+        return False
+    from drapo.skills import SkillReader
+    from drapo.stream_menu import ScreenObserver
+
+    return ScreenObserver.strong_hud(SkillReader().battle_indicators, image)
 
 
 def seen(im, name):

@@ -493,8 +493,10 @@ class TestRunTransport(TransactionTestCase):
 
     def test_clear_shadow_only_for_an_inspected_closed_single_unknown_result(self):
         key = "neutral_clear_shadow"
-        row = dict(neutral_caption_clear=1, neutral_clear_shadow=1)
-        detail = dict(id="grass", count=1, done=1, victories=0, outcome_unknown=True, usage={"1": row})
+        strict = "neutral_clear_qualified"
+        row = dict(neutral_caption_clear=1, neutral_clear_shadow=1, neutral_play_gap=0,
+                   neutral_safety_safe=1, neutral_clear_qualified=1)
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail=detail)
         self.grant.job_ids = [str(job.pk)]
         self.grant.save()
@@ -503,21 +505,36 @@ class TestRunTransport(TransactionTestCase):
         job.active = False
         job.result = "success"
         job.save()
-        self.assertNotIn(key, self.call("get_job_log", **args))
+        basic = self.call("get_job_log", **args)
+        self.assertFalse({key, strict, "neutral_safety"} & basic.keys())
         data = self.call("get_job_log", inspect_frames=True, **args)
         self.assertIs(data[key], True)
+        self.assertIs(data[strict], True)
+        self.assertEqual(data["neutral_safety"], "safe")
         self.assertIs(data["outcome_unknown"], True)
         self.assertEqual(data["victories"], 0)
+        for change in (dict(sent=0, verified=0), dict(verified=1), dict(sent=True, verified=1),
+                       dict(usage={"1": dict(row, neutral_play_gap=1)}),
+                       dict(usage={"1": dict(row, neutral_clear_qualified=True)}),
+                       dict(usage={"1": dict(row, neutral_safety_hud_unreadable=1)})):
+            job.detail = dict(detail, **change)
+            job.save()
+            data = self.call("get_job_log", inspect_frames=True, **args)
+            self.assertIs(data[key], True)
+            self.assertNotIn(strict, data)
+            if "neutral_safety_hud_unreadable" in job.detail["usage"]["1"]:
+                self.assertNotIn("neutral_safety", data)
         for change in (dict(count=2), dict(done=0), dict(victories=1), dict(victories=False), dict(outcome_unknown=False),
                        dict(usage={"1": dict(row, neutral_caption_defeat=1)}),
                        dict(usage={"1": dict(row, neutral_clear_shadow=True)})):
             job.detail = dict(detail, **change)
             job.save()
-            self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+            data = self.call("get_job_log", inspect_frames=True, **args)
+            self.assertFalse({key, strict} & data.keys())
 
     def test_one_neutral_rejection_is_scoped_to_an_inspected_unknown_single(self):
         key = "neutral_rejection"
-        row = dict(neutral_caption_defeat=1, neutral_reject_blocked=1)
+        row = dict(neutral_caption_defeat=1, neutral_reject_blocked=1, neutral_safety_blocked=1)
         detail = dict(id="grass", count=1, done=1, victories=0, outcome_unknown=True, usage={"1": row})
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail=detail)
         args = dict(job_id=str(job.pk), inspect_frames=True)
@@ -527,7 +544,9 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn(key, self.call("get_job_log", **args))
         job.active, job.result = False, "success"
         job.save()
-        self.assertEqual(self.call("get_job_log", **args)[key], "blocked")
+        blocked = self.call("get_job_log", **args)
+        self.assertEqual(blocked[key], "blocked")
+        self.assertEqual(blocked["neutral_safety"], "blocked")
         self.assertNotIn(key, self.call("get_job_log", job_id=str(job.pk)))
         read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
         data = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
@@ -626,6 +645,7 @@ class TestRunTransport(TransactionTestCase):
                 self.assertIs(data["outcome"].pop("next_after_results_current_only"), False)
                 self.assertEqual(data["outcome"].pop("next_after_results_position"), "unavailable")
                 self.assertEqual(data["outcome"].pop("caption_direction"), "none")
+                self.assertIs(data["outcome"].pop("caption_qualified"), False)
                 self.assertEqual(data, dict(outcome=dict(gray=gray, contrast=contrast, angled_gray=angled_gray,
                                                         angled_contrast=angled_contrast, verdict=verdict)))
             result.created = job.created - timedelta(seconds=1)
@@ -635,6 +655,7 @@ class TestRunTransport(TransactionTestCase):
             job.save()
             self.call("replay_test_frame", job_id=str(job.pk), incident_id=loss.pk, inspect_outcome=True, error=True)
             self.assertEqual(read.call_count, 16)
+            self.assertFalse(any(c.kwargs.get("strict") for c in read.call_args_list))
             safety.assert_not_called()
 
     def test_current_button_uses_only_own_active_templates_and_same_edge_for_next_menu(self):
@@ -707,10 +728,13 @@ class TestRunTransport(TransactionTestCase):
               patch("portal.vmos_panels._reward_deltas", return_value=None),
               patch("portal.replay_frame._current_button") as button,
               patch("drapo.linux_ocr.single_line") as read):
-            read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 5
+            defeat = ("GAME OVER", .9)
+            views = [None, None, defeat, defeat]
+            read.side_effect = views * 3 + [defeat, defeat, None, None] + views * 2
             recognize.side_effect = [[dict(text="CPU!"), dict(text="@"), dict(text="!")], [dict(text="CPU user@example.com")],
                                      [dict(text="CPU")], ValueError("private")]
             safety = iter(("symbol_only", "sensitive", "safe", None, None))
+            qualified = iter((False, False, True, None, False))
             for score, direction, verdict, seen, position in ((.8, "angled", "defeat", False, "shifted"),
                                                               (.8, "angled", "defeat", False, None),
                                                               (.8, "angled", "defeat", True, "central"),
@@ -719,6 +743,7 @@ class TestRunTransport(TransactionTestCase):
                 button.return_value = ("next_menu", position, None if position else "geometry")
                 candidates.return_value = [(.7, flat), (score, angled)]
                 row = replay_outcome(raw, self.t)
+                self.assertIs(row["caption_qualified"], next(qualified))
                 expected = next(safety)
                 if expected is None:
                     self.assertNotIn("caption_safety", row)
@@ -735,9 +760,65 @@ class TestRunTransport(TransactionTestCase):
                 self.assertEqual(row.get("alternate_next_rejection"), None if seen or position else "geometry")
                 self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
                                  (direction, score, verdict))
-            self.assertEqual(read.call_count, 20)
+            self.assertEqual(read.call_count, 24)
             self.assertEqual(recognize.call_count, 4)
             self.assertEqual(button.call_count, 5)
+
+    def test_caption_qualification_requires_same_words_pixels_and_strict_opposite_read(self):
+        import cv2 as cv
+        import numpy as np
+        from .replay_frame import replay_outcome
+
+        raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        flat, angled = np.zeros((50, 444), np.uint8), np.zeros((88, 472), np.uint8)
+        win, quest, loss = ("DUNGEON CLEAR!", .9), ("QUEST CLEAR", .9), ("GAME OVER", .9)
+        for case, expected in (("safe", True), ("strong", True), ("weak", False), ("missing_hud_loss", False),
+                               ("mixed", False), ("wrong_pixels", False), ("opposed", False), ("timeout", None)):
+            defeat = case == "missing_hud_loss"
+            verdict = "defeat" if defeat else "clear"
+            safety = "hud_unreadable" if case in ("strong", "weak", "missing_hud_loss") else "safe"
+            word = quest if case == "strong" else win
+            views = [None, None, loss, loss] if defeat else [word, quest if case == "mixed" else word, None, None]
+            band = angled if defeat else flat + int(case == "wrong_pixels")
+            opposite = {"opposed": loss, "timeout": ValueError("private")}.get(case)
+            with (self.subTest(case=case), patch("portal.diagnostic_image.image_safety", return_value=safety),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(.8, band)]),
+                  patch("drapo.skills.SkillReader") as reader,
+                  patch("drapo.linux_ocr.single_line", side_effect=views + views[:2] + [None, opposite]) as read):
+                reader.return_value.battle_indicators.return_value = dict(sp_label=.99, cpu_seats=1 if case == "weak" else 2)
+                row = replay_outcome(raw, self.t)
+                self.assertEqual((row["verdict"], row["caption_verdict"], row["caption_safety"]), (verdict, verdict, safety))
+                self.assertIs(row["caption_qualified"], expected)
+                self.assertEqual(read.call_count, 4 if defeat else 6 if case in ("mixed", "wrong_pixels") else 8)
+                for call in read.call_args_list:
+                    self.assertIs(call.kwargs["strict"], True)
+                self.assertNotIn("private", json.dumps(row))
+
+    def test_caption_initial_timeout_preserves_loose_verdict_without_qualifying_empty_reads(self):
+        from subprocess import TimeoutExpired
+        import cv2 as cv
+        import numpy as np
+        from .replay_frame import replay_outcome
+
+        raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
+        flat = np.zeros((50, 444), np.uint8)
+        clear = ("DUNGEON CLEAR", .9)
+        with (patch("portal.vmos_panels.caption_candidate", return_value=[(.8, flat)]),
+              patch("portal.diagnostic_image.image_safety", return_value="safe"),
+              patch("drapo.linux_ocr.single_line") as read):
+            read.side_effect = [TimeoutExpired("private", 1), clear, clear, None, None]
+            row = replay_outcome(raw, self.t)
+            self.assertEqual((row["gray"], row["contrast"], row["verdict"], row["caption_verdict"]), ("clear",) * 4)
+            self.assertEqual(row["caption_safety"], "safe")
+            self.assertIsNone(row["caption_qualified"])
+            self.assertNotIn("private", json.dumps(row))
+            self.assertEqual([c.kwargs.get("strict", False) for c in read.call_args_list], [True] + [False] * 4)
+            read.reset_mock()
+            read.side_effect = [None] * 4
+            row = replay_outcome(raw, self.t)
+            self.assertEqual(row["caption_verdict"], "unknown")
+            self.assertIs(row["caption_qualified"], False)
+            self.assertEqual([c.kwargs.get("strict") for c in read.call_args_list], [True] * 4)
 
     def test_non_reward_button_is_only_a_current_location(self):
         import cv2 as cv

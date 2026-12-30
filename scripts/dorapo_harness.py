@@ -577,6 +577,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             for key in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                 if type(data.get(key)) is bool:
                     result[key] = data[key]
+            if (data.get("action") == "run" and data.get("active") is False and data["neutral_caption"] in ("clear", "defeat")
+                    and type(data.get("count")) is int and data["count"] == 1
+                    and data.get("neutral_safety") in ("safe", "hud_unreadable", "blocked", "fields", "sensitive",
+                                                       "symbol_only", "unreadable")):
+                result["neutral_safety"] = data["neutral_safety"]
+                if (result.get("neutral_clear_shadow") is True and result.get("neutral_play_gap") is False
+                        and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0
+                        and result["neutral_safety"] in ("safe", "hud_unreadable") and data.get("neutral_clear_qualified") is True):
+                    result["neutral_clear_qualified"] = True
         if type(data.get("caption_id")) is int and type(data.get("caption_gap")) is bool:
             result.update(caption_id=data["caption_id"], caption_gap=data["caption_gap"])
         rows = [r for r in data.get("incidents", []) if type(r.get("black_playfield")) is bool and type(r.get("incident_id")) is int]
@@ -709,7 +718,7 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
                 or any(row.get(key) not in ("clear", "defeat", "unknown") for key in keys.split())):
             return {"error": "outcome_unavailable"}
         summary = fields(row, keys + " elapsed_ms")
-        for name in ("results_seen", "alternate_next_current_only", "central_next_current_only",
+        for name in ("caption_qualified", "results_seen", "alternate_next_current_only", "central_next_current_only",
                      "next_after_results_current_only"):
             if type(row.get(name)) is bool:
                 summary[name] = row[name]
