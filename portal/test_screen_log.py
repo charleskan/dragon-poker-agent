@@ -241,6 +241,7 @@ class ScreenLogTests(TestCase):
             log.trace_selection = True
             log.start_round(1)
             with (self.subTest(status=status), self.assertNumQueries(0),
+                  patch("portal.diagnostic_image.sensitive", return_value=True),
                   patch("portal.vmos_panels.caption_candidate", side_effect=[[(1., band)], [(2., band.copy())]]),
                   patch("portal.vmos_panels.caption_views", return_value=views) as read):
                 log.observe_clear(1, played=True, epoch=1)
@@ -288,6 +289,52 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
         np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
 
+    def failed_caption(self, *, sealed=True, sensitive=False, stopped=False):
+        self.job.options = {"testRun": True}
+        self.job.save()
+        log = self.log
+        log.trace_selection = True
+        log.start_round(1)
+        band = np.full((50, 444), 72, np.uint8)
+        with patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]):
+            log.observe_clear(1, played=True, epoch=1)
+            log.observe_clear(2, self.public, epoch=1)
+        if sealed:
+            log.seal_caption(log.caption_at_review(1), True)
+        log.remember(np.zeros_like(self.public))
+        log.failure("results", "menu_unverified")
+        if stopped:
+            self.job.stop = "stop"
+            self.job.save(update_fields=["stop"])
+        with (patch("portal.diagnostic_image.sensitive", return_value=sensitive) as check,
+              patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat"))):
+            log.flush_selections()
+            log.flush_selections()
+        self.assertEqual(check.call_count, int(sealed))
+        if sealed:
+            self.assertTrue(check.call_args.kwargs["caption"])
+            np.testing.assert_array_equal(check.call_args.args[0], self.public)
+        self.assertTrue(log.failed)
+        last = self.job.screen_incidents.get(phase="results")
+        self.assertEqual(last.decisions[-1]["reason"], "menu_unverified")
+        self.assertFalse(cv.imdecode(np.frombuffer(last.screenshot, np.uint8), cv.IMREAD_COLOR).any())
+        return self.job.screen_incidents.filter(phase="caption")
+
+    def test_failed_return_retains_sealed_band_beside_final_frame(self):
+        row = self.failed_caption().get()
+        self.assertEqual(row.decisions, [{"gap": False}])
+        self.assertEqual(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED).shape, (50, 444))
+
+    def test_failed_return_keeps_sensitive_band_private(self):
+        self.assertFalse(self.failed_caption(sensitive=True).exists())
+        self.assertEqual(self.log.snapshot()["1"]["neutral_caption_sensitive"], 1)
+
+    def test_failed_return_respects_revocation(self):
+        self.assertFalse(self.failed_caption(stopped=True).exists())
+
+    def test_failed_return_skips_unsealed_caption(self):
+        self.assertFalse(self.failed_caption(sealed=False).exists())
+
     def test_neutral_caption_absent_or_sensitive_never_uses_another_frame(self):
         band = np.zeros((50, 444), np.uint8)
         for missing in (True, False):
@@ -325,6 +372,7 @@ class ScreenLogTests(TestCase):
             log.trace_selection = True
             log.start_round(1)
             with (self.subTest(reset=reset, status=status), self.assertNumQueries(0),
+                  patch("portal.diagnostic_image.sensitive", return_value=True),
                   patch("portal.vmos_panels.caption_candidate", side_effect=[before, after]),
                   patch("portal.vmos_panels.caption_views", return_value=("clear", "clear")) as read):
                 log.observe_clear(1, played=True, epoch=1)

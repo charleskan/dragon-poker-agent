@@ -21,10 +21,10 @@ NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "ga
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
-              "transition_deferred", "transition_settled", "transition_expired",
+              "transition_deferred", "transition_settled", "transition_expired", "nav_strokes_deferred",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
-              "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_wait_identity", "nav_menu_wait_header",
+              "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_motion_confirmed", "nav_menu_wait_identity", "nav_menu_wait_header",
               "nav_menu_reject", "nav_menu_reject_changed", "nav_menu_reject_expired", "nav_menu_reject_target",
               "nav_discard_board_done", "nav_discard_board_pending",
               "nav_discard_marker_done", "nav_discard_marker_pending",
@@ -397,7 +397,7 @@ class ScreenLog:
                     data = None
                 ScreenIncident.objects.create(job_id=self.job_id, phase="selection", created=captured,
                                               screenshot=data, decisions=rows)
-        if caption and not self.failed:
+        if caption and (neutral or not self.failed):
             from .diagnostic_image import sensitive
             _, image, band, captured, gap = caption
             if sensitive(image, caption=True):

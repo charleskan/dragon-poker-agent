@@ -362,7 +362,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
         from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
-        from portal.settlement import confirm_return_menu, same_next_page
+        from portal.settlement import confirm_return_menu, next_page_point
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -388,6 +388,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
     entry_session = None
+    first_next = None
     first_board = None
     victory=False
     unreadable=0
@@ -866,13 +867,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if proposal.choice == 'tap':
                         if (not runs.returning or session.neutral_epoch != window.epoch or menu_step.check_menu
                                 or session.review_source != "local" or proposal is not session.learned
-                                or not session.frames or not session.pending or proposal.points != session.pending.points):
+                                or not session.frames or not session.pending or not first_next or first_next[0] != seq):
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
                         check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
                         if check.startswith("wait"):
                             continue
                         session.neutral_epoch = None
-                        if check != "confirmed" or not same_next_page(session, frame.image):
+                        if check != "confirmed" or next_page_point(session, frame.image, learning.memory) != proposal.points:
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
                     elif proposal.choice == 'wait':
                         session.neutral_waits += 1
@@ -893,8 +894,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             or same_menu(session.before.image, session.frames[-1].image)
                             or same_menu(menu_pixels(session.before.image), menu_pixels(session.frames[-1].image))):
                         raise NavigationIncomplete("沒有確認結算已離開。")
+                    neutral_finish = (runs.returning and session.neutral_return and not learning.loss_return
+                                      and proposal.choice == "finish" and not getattr(proposal, "points", ())
+                                      and runs.started == runs.limit == 1 and getattr(screen_log, "round", None) == "1")
                     check = observer.menu_check(window, frame.image, identity, battle_indicators,
-                                                session.frames[-1], returning=True)
+                                                session.frames[-1], returning=True, neutral_finish=neutral_finish)
+                    if check == "motion_confirmed":
+                        nav_count("nav_menu_motion_confirmed")
+                        check = "confirmed"
                     nav_count("nav_menu_" + check)
                     if check.startswith("wait"):
                         continue
@@ -993,6 +1000,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     action = menu_step.action(decision)
                     seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
+                    if session.neutral_return and session.phase == "loss_return":
+                        learning.memory.count("neutral_next_sent")
+                        if (clear_probe and runs.started == runs.limit == 1 and seq == first_next[0] + 1
+                                and type(getattr(screen_log, "usage", None)) is dict):
+                            screen_log.usage.setdefault("1", {}).update(
+                                neutral_from_x=first_next[1], neutral_from_y=first_next[2],
+                                neutral_to_x=action["x"] // 2, neutral_to_y=action["y"] // 2, neutral_next_seq=seq)
+                        first_next = None
                     if (menu_step.review_caption is not None and session.phase == "results"
                             and decision.choice == "tap" and session.result_tap == "neutral"):
                         with suppress(Exception):
@@ -1000,8 +1015,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 screen_log.seal_caption(menu_step.review_caption, menu_step.review_epoch != window.epoch)
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
-                        if session.phase == "loss_return":
-                            learning.memory.count("neutral_next_sent")
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
                         pending = watching = None
@@ -1018,6 +1031,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 window.reset(time.monotonic())
                 if (session.neutral_return and session.phase == "results" and not alternate_next
                         and identity and identity.owns(frame.image)):
+                    first_next = (seq, action["x"] // 2, action["y"] // 2)
                     session.neutral_epoch = -1
                 gate.previous = gate.last_y = None
                 continue

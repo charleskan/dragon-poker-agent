@@ -26,6 +26,50 @@ class MenuEvidence(SimpleTestCase):
     def tap(self, x):
         self.session.acknowledge(RecoveryDecision("tap", None, None, None, points=(x, 500)))
 
+    def strokes_miss(self, *args, target_gates, **kwargs):
+        self.memory.last_miss = "target_missing"
+        target_gates.add("strokes")
+
+    def test_strokes_defers_once_even_with_duplicate_or_reconnect(self):
+        self.memory.recommend.side_effect = self.strokes_miss
+        self.assertEqual(self.see(self.a), "wait")
+        self.now -= 1
+        self.assertEqual(self.see(self.a), "wait")
+        self.assertEqual(self.memory.recommend.call_count, 1)
+        self.session.discard_frames()
+        self.assertEqual(self.see(self.a), "unknown")
+        with patch("portal.vmos_unknown.recover", return_value=RecoveryDecision("stop", None, None, None)) as model:
+            self.assertEqual(self.session.recovery()().choice, "stop")
+            self.assertEqual(model.call_args.kwargs["target_gate"], "strokes")
+        self.memory.count.assert_called_once_with("nav_strokes_deferred")
+
+    def test_strokes_next_frame_can_replay(self):
+        self.memory.recommend.side_effect = self.strokes_miss
+        self.assertEqual(self.see(self.a), "wait")
+        key = ("scope", "cue", "tap", "battle")
+        self.memory.recommend.side_effect = None
+        self.memory.recommend.return_value = ("tap", "battle", None, (100, 500), key)
+        self.assertEqual(self.see(self.b), "unknown")
+        self.assertEqual(self.session.review().points, (100, 500))
+        self.assertEqual(self.session.replay, key)
+
+    def test_strokes_miss_does_not_defer_a_conflicting_replay(self):
+        self.see(self.a)
+        self.tap(100)
+        key = ("scope", "cue", "tap", "battle")
+
+        def recommend(scope, *args, **kwargs):
+            if scope == "shared":
+                return self.strokes_miss(*args, **kwargs)
+            return "tap", "battle", None, (100, 500), key
+
+        self.memory.recommend.side_effect = recommend
+        with patch.object(self.session, "_persistent_target", return_value=True):
+            step = self.session.read(self.b, goal="Enter", options={}, seq=2, at=2, phase="event_run",
+                                     reader=None, rows=[], memory=self.memory, shared_key="shared")
+        self.assertEqual((step.choice, self.session.target_gate), ("unknown", "strokes"))
+        self.memory.count.assert_not_called()
+
     def test_delayed_destination_preserves_both_inputs_through_wait_and_finish(self):
         self.see(self.a)
         self.tap(100)

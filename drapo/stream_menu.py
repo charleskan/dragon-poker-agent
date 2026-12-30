@@ -45,8 +45,10 @@ class ScreenObserver:
     PROBE_INTERVAL = .25
 
     @classmethod
-    def menu_check(cls, window, image, identity, hud, prior, *, returning=False):
+    def menu_check(cls, window, image, identity, hud, prior, *, returning=False, neutral_finish=False):
+        import cv2 as cv
         from portal.menu_session import MENU_MAX_AGE
+        from portal.visual_memory import embedding, menu_vector, similar
         from portal.vmos_hud import battle_hud, menu_header, read_stats
 
         if identity is None or image.shape != (1200, 540, 3):
@@ -61,7 +63,6 @@ class ScreenObserver:
                 if not returning:
                     return "reject_changed"
                 from portal.jev_menu import menu_image
-                from portal.visual_memory import menu_vector, similar
                 if not similar(menu_vector(prior.image), menu_vector(menu_image(image)), whole=True):
                     return "reject_changed"
         indicators = hud(image)
@@ -69,14 +70,25 @@ class ScreenObserver:
             return "reject"
         if last.at - window.items[0].at < cls.SETTLE:
             return "wait_window"
-        if not all(f.sequence == last.sequence and f.cue == "unknown" and same_menu(f.pixels, last.pixels)
-                   for f in window.items):
+        if not all(f.sequence == last.sequence and f.cue == "unknown" for f in window.items):
             return "wait_motion"
+        latest = None
+        for frame in window.items:
+            if same_menu(frame.pixels, last.pixels):
+                continue
+            if not (returning and neutral_finish and prior is not None):
+                return "wait_motion"
+            if cv.absdiff(frame.pixels, last.pixels).mean() > 2:
+                return "wait_motion"
+            if latest is None:
+                latest = embedding([last.pixels])
+            if not similar(embedding([frame.pixels]), latest, whole=True):
+                return "wait_motion"
         if not identity.owns(image):
             return "wait_identity"
         if not menu_header(read_stats(image), indicators):
             return "wait_header"
-        return "confirmed"
+        return "motion_confirmed" if latest is not None else "confirmed"
 
     def __init__(self, previous=None, *, hud_until=None):
         self.anchor = None

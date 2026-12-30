@@ -850,6 +850,16 @@ def tools(*, test=False):
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
+                steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
+                                                  "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))
+                if (result.get("count") == 1 and len(steps) == 7 and steps["neutral_next_sent"] == 1
+                        and steps["neutral_next_returned"] <= 1 and steps["neutral_next_seq"] >= 2
+                        and max(steps["neutral_from_x"], steps["neutral_to_x"]) < 540
+                        and max(steps["neutral_from_y"], steps["neutral_to_y"]) < 1200):
+                    result["neutral_next_receipt"] = dict(
+                        from_x=steps["neutral_from_x"], from_y=steps["neutral_from_y"],
+                        to_x=steps["neutral_to_x"], to_y=steps["neutral_to_y"],
+                        ack_seq=steps["neutral_next_seq"], returned=bool(steps["neutral_next_returned"]))
                 labels = _counts(usage.get("1"), ("neutral_caption_" + name for name in NEUTRAL_CAPTIONS))
                 if len(labels) == 1 and next(iter(labels.values())) == 1:
                     result["neutral_caption"] = next(iter(labels)).removeprefix("neutral_caption_")

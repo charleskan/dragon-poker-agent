@@ -129,6 +129,7 @@ class MenuSession:
         self.frames = FrameWindow()
         self.log = None
         self.tier_attempted = False
+        self.strokes_deferred = False
         self.progress()
 
     @property
@@ -447,6 +448,11 @@ class MenuSession:
                         self.replay = ("tier_rule", rule["key"], rule["ref"])
                         self.learned = RecoveryDecision("tap", None, None, None, points=rule["points"], target="$difficulty")
                         return Decision("unknown", 0, 0, None)
+                if (phase == "event_run" and reader is None and not conflict and not self.retry
+                        and not self.strokes_deferred and self.lookup_miss == "target_missing" and self.target_gate == "strokes"):
+                    self.strokes_deferred = True
+                    memory.count("nav_strokes_deferred")
+                    return WAIT
         if reader is None or self.review_source == "model" or self.misses and self.duplicates:
             return self._handoff(image)
         decision = reader(image, goal=goal, options=options, last_action=self.last_action,

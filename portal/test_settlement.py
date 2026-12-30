@@ -173,25 +173,48 @@ class SettlementReplay(TestCase):
         self.assertTrue(session.neutral_return)
         self.assertFalse(session.win_confirmed)
         self.assertFalse(route.memory.changes)
-        from .settlement import same_next_page
+        from .settlement import next_page_point
         from .vmos_panels import BOXES, crop, feature
         before = session.before.image
         refs = [feature(crop(before, box)) for box in BOXES["results"]]
         followup = before.copy()
         followup[120:720] = 0
         with patch("portal.vmos_panels.patterns", return_value={"results": refs}):
-            self.assertTrue(same_next_page(session, followup))
-            self.assertFalse(same_next_page(session, before))
+            self.assertEqual(next_page_point(session, followup, route.memory), session.pending.points)
+            self.assertIsNone(next_page_point(session, before, route.memory))
             for top, bottom in ((120, 220), (500, 600)):
                 mixed = followup.copy()
                 mixed[top:bottom] = before[top:bottom]
-                self.assertFalse(same_next_page(session, mixed))
+                self.assertIsNone(next_page_point(session, mixed, route.memory))
             other = followup.copy()
             other[730:980] = 0
-            self.assertFalse(same_next_page(session, other))
+            self.assertIsNone(next_page_point(session, other, route.memory))
             duplicate = followup.copy()
             duplicate[300:360, 205:335] = before[1092:1152, 205:335]
-            self.assertFalse(same_next_page(session, duplicate))
+            self.assertIsNone(next_page_point(session, duplicate, route.memory))
+            moved = followup.copy()
+            moved[1092:1152] = 0
+            moved[1092:1152, 340:470] = before[1092:1152, 205:335]
+            memory = route.memory
+            memory.signature = b"role"
+            self.assertIsNone(next_page_point(session, moved, memory))
+            key = (memory._scopes(route.results_key)[0], "next", "tap", "menu")
+            memory._store_edge(key, session.pending.edge.copy())
+            memory._record(key, b"", None)
+            self.assertEqual(next_page_point(session, moved, memory), (750, 935))
+            for top, bottom in ((120, 220), (500, 600)):
+                mixed = moved.copy()
+                mixed[top:bottom] = before[top:bottom]
+                self.assertIsNone(next_page_point(session, mixed, memory))
+            for top, bottom in ((820, 980), (1092, 1152)):
+                hidden = moved.copy()
+                hidden[top:bottom] = 0
+                self.assertIsNone(next_page_point(session, hidden, memory))
+            duplicate = moved.copy()
+            duplicate[1092:1152, 50:180] = before[1092:1152, 205:335]
+            self.assertIsNone(next_page_point(session, duplicate, memory))
+            memory.borrowed[key] = 1
+            self.assertIsNone(next_page_point(session, moved, memory))
 
     def alternate_fixture(self):
         from .targets import describe

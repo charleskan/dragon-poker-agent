@@ -369,6 +369,33 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual((group["victories"], group["missing_wins"], group["known_micro_usd"]), (1, 1, 10000))
         self.assertIsNone(group["usd_per_win"])
 
+    def test_neutral_next_receipt_requires_one_closed_inspected_run_with_a_single_ack(self):
+        step = dict(neutral_from_x=270, neutral_from_y=1129, neutral_to_x=396, neutral_to_y=1129,
+                    neutral_next_seq=8, neutral_next_sent=1, neutral_next_returned=0)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run",
+                                 detail={"id": "grass", "count": 1, "usage": {"1": step}})
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk))
+        key = "neutral_next_receipt"
+        self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+        job.active = False
+        job.save()
+        self.assertNotIn(key, self.call("get_job_log", **args))
+        self.assertEqual(self.call("get_job_log", inspect_frames=True, **args)[key],
+                         dict(from_x=270, from_y=1129, to_x=396, to_y=1129, ack_seq=8, returned=False))
+        step["neutral_next_returned"] = 1
+        job.save()
+        self.assertIs(self.call("get_job_log", inspect_frames=True, **args)[key]["returned"], True)
+        for field, value in (("neutral_to_x", 540), ("neutral_next_sent", 2), ("neutral_next_seq", True)):
+            original, step[field] = step[field], value
+            job.save()
+            self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+            step[field] = original
+        job.detail["count"] = 2
+        job.save()
+        self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+
     def test_caption_is_isolated_from_normal_history_and_replay(self):
         usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1, "neutral_review_gap": 0}}
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", detail={"id": "grass", "usage": usage})

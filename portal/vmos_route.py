@@ -8,7 +8,7 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import (RETURN_GOAL, RETURN_MENU, alternate_next, result_tap_matches, return_menu_match, same_next_page,
+from .settlement import (RETURN_GOAL, RETURN_MENU, alternate_next, next_page_point, result_tap_matches, return_menu_match,
                          terminal_tap, verified_return)
 from .sync import Snapshot
 from .vmos_hud import read_stats
@@ -135,7 +135,7 @@ class V08Route(CloudRoute):
         if returning and session.pending and self.screen_log is not None:
             self.screen_log.known()
         reuse_next = (session.neutral_return and session.neutral_epoch is not None and not self.recheck_return
-                      and self.identity and self.identity.owns(frame.image) and same_next_page(session, frame.image))
+                      and self.identity and self.identity.owns(frame.image) and next_page_point(session, frame.image, self.memory))
         step = session.read(normalize(frame.image), goal=goal, phase=phase, memory_key=key, options={},
                             shared_key=self.shared_key if phase == "event_run" else None,
                             seq=frame.number, at=frame.captured, rows=[], reader=None,
@@ -144,7 +144,7 @@ class V08Route(CloudRoute):
         if session.neutral_return and session.neutral_epoch is not None:
             session.log = self.screen_log
             if step.choice != "wait" and reuse_next:
-                session.learned = RecoveryDecision("tap", None, None, None, points=session.pending.points, target="次へ")
+                session.learned = RecoveryDecision("tap", None, None, None, points=reuse_next, target="次へ")
                 return session.recovery()
             session.neutral_epoch = None
         if step.choice != "wait":

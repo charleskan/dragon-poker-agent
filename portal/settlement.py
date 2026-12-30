@@ -165,21 +165,33 @@ def model_button_matches(before, current, decision):
         locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), button) == decision.points for image in (before, current)))
 
 
-def same_next_page(session, image):
+def next_page_point(session, image, memory):
     from .menu_session import RESULTS_GOAL, _same_tap
     from .vmos_observer import same_menu
-    from .vmos_panels import BOXES, crop, feature, patterns, same
+    from .vmos_panels import BOXES, crop, feature, patterns, same, seen
 
     step = session.pending
     if (image.shape != (1200, 540, 3) or not session.neutral_return or not step or step.source != RESULTS_GOAL or not session.before
-            or not step.edge or step.edge.get("target") != "次へ" or step.replay is not None):
-        return False
+            or step.action != "tap" or not step.edge or step.edge.get("target") != "次へ" or step.replay is not None):
+        return
     boxes, refs = BOXES["results"], patterns()["results"]
     before = session.before.image
-    if not same_menu(before[800:1176], image[800:1176]) or same_menu(before, image):
-        return False
+    if same_menu(before, image):
+        return
     matched = [same(feature(crop(image, box)), ref) for box, ref in zip(boxes, refs)]
-    return matched == [False, True, False] and _same_tap(step, image)
+    if matched == [False, True, False] and same_menu(before[800:1176], image[800:1176]) and _same_tap(step, image):
+        return step.points
+    if (matched != [False, False, False] or not step.edge.get("template") or not central_next_point(step.points)
+            or not seen(before, "results") or not same_menu(before[800:1080], image[800:1080])):
+        return
+    point = locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), step.edge)
+    _, top, _, height = boxes[1]
+    if not point or central_next_point(point) or not top <= point[1]*1.2 < top + height:
+        return
+    anchor = alternate_next(memory, image)
+    if (anchor and not central_next_point(anchor[1]) and contains(bounds(*anchor), point)
+            and contains(bounds(step.edge, point), anchor[1])):
+        return point
 
 
 def model_tap_matches(before, current, decision, confirmed):

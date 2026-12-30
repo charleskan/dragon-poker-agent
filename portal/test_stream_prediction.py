@@ -15,6 +15,55 @@ from .test_vmos_play_menu import OfflineStream, tool
 
 
 class PredictionObserver(SimpleTestCase):
+    def test_only_neutral_finish_tolerates_small_motion_in_the_same_menu(self):
+        from drapo.window import menu_pixels
+        from portal.visual_memory import embedding
+
+        image = np.random.default_rng(4).integers(20, 175, (1200, 540, 3), dtype=np.uint8)
+        pixels = menu_pixels(image)
+        blink = pixels.copy()
+        blink[80:88, 44:52] += 48
+        frames = [SimpleNamespace(at=i*.4, pixels=p, sequence=1, cue="unknown")
+                  for i, p in enumerate((blink, blink, pixels))]
+        identity = Mock()
+        identity.owns.return_value = True
+        args = (SimpleNamespace(items=frames), image, identity, lambda _: dict(sp_label=0, cpu_seats=0),
+                SimpleNamespace(at=0, image=image))
+        stats = self.enterContext(patch("portal.vmos_hud.read_stats", return_value={"stp": 1, "capacity": 2}))
+        check = ScreenObserver.menu_check
+        self.assertEqual(check(*args), "wait_motion")
+        self.assertEqual(check(*args, returning=True), "wait_motion")
+        self.assertEqual(check(*args, neutral_finish=True), "wait_motion")
+
+        def finish():
+            return check(*args, returning=True, neutral_finish=True)
+
+        with patch("portal.visual_memory.embedding", wraps=embedding) as encode:
+            self.assertEqual(finish(), "motion_confirmed")
+            self.assertEqual(encode.call_count, 3)
+        with patch("portal.visual_memory.similar", return_value=False):
+            self.assertEqual(finish(), "wait_motion")
+        identity.owns.return_value = False
+        self.assertEqual(finish(), "wait_identity")
+        identity.owns.return_value = True
+        stats.return_value = {}
+        self.assertEqual(finish(), "wait_header")
+        stats.return_value = {"stp": 1, "capacity": 2}
+        frames[1].sequence = 2
+        self.assertEqual(finish(), "wait_motion")
+        frames[1].sequence, frames[1].cue = 1, "hand"
+        self.assertEqual(finish(), "wait_motion")
+        frames[1].cue = "unknown"
+        with patch("portal.visual_memory.embedding") as encode:
+            frames[0].pixels = pixels + 3
+            self.assertEqual(finish(), "wait_motion")
+            frames[0].pixels = pixels.copy()
+            frames[0].pixels[60:130, 10:96] = 255
+            self.assertEqual(finish(), "wait_motion")
+            encode.assert_not_called()
+        frames[0].pixels = frames[1].pixels = pixels
+        self.assertEqual(finish(), "confirmed")
+
     def setUp(self):
         self.memory = Mock(edges={"prior": {"duration_ms": 12000}})
         self.session = MenuSession(clock=lambda: 2.)

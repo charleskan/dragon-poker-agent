@@ -23,11 +23,11 @@ RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_lea
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
-              "transition_deferred transition_settled transition_expired "
+              "transition_deferred transition_settled transition_expired nav_strokes_deferred "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_menu_reject_expired nav_menu_reject_target nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
-              "nav_discard_reconnect_done nav_discard_reconnect_pending nav_live_tap_rejected nav_menu_confirmed")
+              "nav_discard_reconnect_done nav_discard_reconnect_pending nav_live_tap_rejected nav_menu_confirmed nav_menu_motion_confirmed")
 
 
 @contextmanager
@@ -498,6 +498,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
+        step = data.get("neutral_next_receipt")
+        if (isinstance(step, dict) and type(step.get("returned")) is bool
+                and type(step.get("ack_seq")) is int and 2 <= step["ack_seq"] < 2**31
+                and all(type(step.get(k)) is int and 0 <= step[k] < limit for k, limit in
+                        (("from_x", 540), ("from_y", 1200), ("to_x", 540), ("to_y", 1200)))):
+            result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
         if data.get("neutral_caption") in ("clear", "defeat", "unknown", "no_play", "no_candidate",
                                            "gap_before_review", "gap_after_review"):
             result["neutral_caption"] = data["neutral_caption"]

@@ -338,7 +338,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def neutral_play(self, followup, *answers, runs=2):
+    async def neutral_play(self, followup, *answers, runs=2, live=None):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
@@ -352,20 +352,35 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
         actions = [tool("tap", 500, 300), tap, *answers]
-        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed"),
+        point = tap.points if followup is True else followup
+        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed") as check,
               patch("portal.settlement.neutral_tap_matches", return_value=True),
-              patch("portal.vmos_route.same_next_page", return_value=followup),
-              patch("portal.settlement.same_next_page", return_value=followup),
+              patch("portal.vmos_route.next_page_point", return_value=point),
+              patch("portal.settlement.next_page_point", return_value=live or point),
               patch("drapo.vision_agent.recover", side_effect=actions)):
+            self.menu_check = check
             return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance)
 
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
+        self.log.round = "1"
         self.assertEqual(await self.neutral_play(False, tool("finish")), 1)
+        self.assertFalse(self.menu_check.call_args.kwargs["neutral_finish"])
         self.assertEqual(self.phone.act.call_count, 3)
         self.assertEqual([e["results"] for e in self.events if e.get("outcome_unknown") and e.get("returned")], [1])
         self.assertFalse(any({"victory", "defeat", "loss_returned"} & e.keys() for e in self.events))
         self.memory.learn.assert_called_once()
         self.assertEqual(self.memory.learn.call_args.args[3], "battle")
+
+    async def test_only_original_single_finish_can_use_motion_without_tracing(self):
+        self.log.trace_selection = False
+        self.log.round = "1"
+        self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1), 1)
+        self.assertEqual([c.kwargs.get("neutral_finish", False) for c in self.menu_check.call_args_list], [False, True])
+
+    async def test_resumed_batch_last_finish_keeps_strict_motion(self):
+        self.log.round = "2"
+        self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1), 1)
+        self.assertFalse(self.menu_check.call_args.kwargs["neutral_finish"])
 
     async def test_neutral_reuses_one_local_next_and_verifies_return_without_a_win(self):
         self.log.trace_selection = True
@@ -379,6 +394,24 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
         self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
         self.memory.learn.assert_called_once()
+
+    async def test_shifted_next_records_only_the_acknowledged_device_points(self):
+        self.log.trace_selection = True
+        self.log.usage = {}
+        self.assertEqual(await self.neutral_play((735, 940), tool("finish"), runs=1), 1)
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
+        self.assertEqual(self.log.usage["1"], dict(neutral_from_x=270, neutral_from_y=1122,
+                                                 neutral_to_x=397, neutral_to_y=1128, neutral_next_seq=11))
+        self.memory.count.assert_any_call("neutral_next_returned")
+        self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+        self.memory.learn.assert_called_once()
+
+    async def test_shifted_next_cannot_move_again_while_pending(self):
+        with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
+            await self.neutral_play((735, 940), live=(760, 940))
+        self.assertEqual(self.phone.act.call_count, 3)
+        self.assertFalse(any(e.get("returned") for e in self.events))
 
     async def test_neutral_stops_on_repeated_wait_without_resending(self):
         with self.assertRaisesRegex(NavigationIncomplete, "沒有進展"):
