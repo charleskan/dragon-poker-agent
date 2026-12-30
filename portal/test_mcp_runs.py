@@ -19,6 +19,48 @@ ORIGIN = "https://testserver"
 
 
 class ConfirmationTrace(SimpleTestCase):
+    def test_tick_evidence_only_follows_the_sent_four_card_hand(self):
+        trace, detail = PlayTrace(0, 0), {}
+        hand = ["A", "2", "3", "4"]
+        timing = dict(cue_ticks=0, commit_ticks=7, input_start_ms=0, input_ack_ms=120)
+        sent = dict(sent=True, hand=hand, field=[], enabled=[1, 2, 3, 4], pick=dict(slot=2, rank="2"), reason="rank",
+                    **timing)
+        ticks = dict(tick_samples=1, tick_min=0, tick_drop_ms=500)
+        seen = dict(play="seen_on_field", hand=hand, slot=2, after_ack_ms=500, raw="private", **ticks)
+        for event in (seen, dict(seen, play="unverified"), dict(seen, slot=3), dict(seen, hand=hand[::-1])):
+            trace.record(detail, sent)
+            trace.record(detail, event)
+        trace.record(detail, dict(sent, enabled=[], reason="recovery_agent"))
+        trace.record(detail, seen)
+        rows = safe_plays(detail["plays"])
+        self.assertEqual(rows, detail["plays"])
+        for row in rows[:2]:
+            self.assertEqual({k: row[k] for k in timing | ticks}, timing | ticks)
+            self.assertNotIn("raw", row)
+        for row in rows[2:]:
+            self.assertTrue(ticks.keys().isdisjoint(row))
+        self.assertTrue(timing.keys().isdisjoint(rows[-1]))
+
+    def test_invalid_tick_values_do_not_change_the_original_receipt(self):
+        old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[],
+                   enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
+        for bad in (dict(cue_ticks=True, commit_ticks=8), dict(cue_ticks=-1, commit_ticks="7"),
+                    dict(input_start_ms=3, input_ack_ms=2), dict(input_start_ms=False, input_ack_ms=1),
+                    dict(input_start_ms=0), dict(input_ack_ms=2)):
+            self.assertEqual(safe_plays([old | bad]), [old])
+        timed = dict(old, input_start_ms=0, input_ack_ms=0)
+        zero = dict(timed, tick_samples=0)
+        self.assertEqual(safe_plays([dict(zero, tick_min=0, tick_drop_ms=0)]), [zero])
+        for bad in (dict(tick_samples=True), dict(tick_samples=-1), dict(tick_samples=2, tick_min=False),
+                    dict(tick_samples=2, tick_min=8), dict(tick_samples=2)):
+            self.assertEqual(safe_plays([timed | bad]), [timed])
+        base = dict(timed, tick_samples=2, tick_min=2)
+        for change in (dict(tick_samples=1), dict(commit_ticks=2), dict(outcome="unknown")):
+            self.assertNotIn("tick_drop_ms", safe_plays([dict(base | change, tick_drop_ms=10000)])[0])
+        for drop in (-1, True, 10001):
+            self.assertEqual(safe_plays([dict(base, tick_drop_ms=drop)]), [base])
+        self.assertEqual(safe_plays([dict(base, tick_drop_ms=10000)])[0]["tick_drop_ms"], 10000)
+
     def test_changed_hand_closes_unverified_before_same_slot_is_played_again(self):
         trace, detail = PlayTrace(0, 0), {}
         hand = ["A", "2", "3", "4"]

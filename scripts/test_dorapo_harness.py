@@ -334,6 +334,29 @@ class TestTransfer(TestCase):
 
 
 class TestReplay(TestCase):
+    def test_play_pages_can_shrink_without_losing_evidence(self):
+        key = uuid4()
+        rows = [dict(seq=i) for i in range(1, 65)]
+        with patch.object(harness, "request", return_value=dict(plays=rows)) as request:
+            for page, size in ((12, 6), (65, 1), (0, 1), (True, 1), (1, False), (1, 0), (1, 7)):
+                self.assertEqual(harness.dorapo_plays(key, page, size), {"error": "invalid_page"})
+            request.assert_not_called()
+            self.assertEqual(harness.dorapo_plays(key, 11)["plays"], rows[60:])
+            self.assertEqual(harness.dorapo_plays(key, 64, 1)["plays"], rows[-1:])
+            heavy = dict(round=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=["5"], enabled=[1, 2, 3, 4],
+                         strategy="tactics", reason="rank", outcome="unverified", confirmation_reason="no_confirmation",
+                         confirmation_attempts=24, after_ack_ms=10000, max_observation_gap_ms=1200,
+                         confirmation_stage="field_incomplete", confirmation_stages=[0, 0, 24, 0],
+                         same_board_frames=8, changed_board_frames=2, deadline_no_board=True, confirmation_reconnected=False,
+                         team="mixed", skills=["unknown"]*4, cpu_only=False, protected=[], fusion_target=False,
+                         cue_ticks=6, commit_ticks=5, input_start_ms=50, input_ack_ms=220,
+                         tick_samples=8, tick_min=0, tick_drop_ms=600)
+            rows[:6] = [row | heavy for row in rows[:6]]
+            self.assertEqual(harness.dorapo_plays(key), dict(error="summary_too_large", suggested_page_size=3,
+                                                            restart_page=1))
+            self.assertEqual([r for page in (1, 2) for r in harness.dorapo_plays(key, page, 3)["plays"]], rows[:6])
+            request.assert_called_with("get_job_log", job_id=str(key), inspect_frames=True, metadata_only=True)
+
     def test_template_replay_only_sends_two_distinct_incidents_and_the_job(self):
         key = uuid4()
         args = dict(incident_id=5, reference_incident_id=3, inspect_template=True)

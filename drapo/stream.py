@@ -25,6 +25,10 @@ class _LiveHandExpired(Exception):
     pass
 
 
+def _valid_ticks(value):
+    return type(value) is int and 0 <= value <= 7
+
+
 class _PendingPlay:
     def __init__(self, board, slot, hand, at, connection=0):
         from .vision import CONFIRMATION_STAGES
@@ -39,8 +43,27 @@ class _PendingPlay:
         self.stages = [0] * len(CONFIRMATION_STAGES)
         self.same_board_frames = self.changed_board_frames = 0
         self.max_gap = 0.
+        self.tick_stats = {}
 
-    def observe(self, at):
+    def measure_input(self, info, at, start, cue, commit):
+        info["input_start_ms"] = max(0, round(1000 * (start - at)))
+        info["input_ack_ms"] = max(info["input_start_ms"], round(1000 * (self.sent_at - at)))
+        if _valid_ticks(cue):
+            info["cue_ticks"] = cue
+        if _valid_ticks(commit):
+            info["commit_ticks"] = commit
+        self.tick_base = info.get("commit_ticks")
+        self.tick_stats["tick_samples"] = 0
+
+    def observe(self, at, value=None):
+        stats = self.tick_stats
+        if stats and self.last < at <= self.sent_at + 10 and _valid_ticks(value):
+            stats["tick_samples"] += 1
+            stats["tick_min"] = min(stats.get("tick_min", value), value)
+            if self.tick_base is None:
+                self.tick_base = value
+            elif value < self.tick_base and "tick_drop_ms" not in stats:
+                stats["tick_drop_ms"] = round(1000 * (at - self.sent_at))
         if at >= self.last:
             self.max_gap = max(self.max_gap, at - self.last)
             self.last = at
@@ -531,7 +554,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
               confirmation_stage=CONFIRMATION_STAGES[pending.stage-1] if pending.stage else None,
               same_board_frames=pending.same_board_frames, changed_board_frames=pending.changed_board_frames,
               confirmation_stages=pending.stages, deadline_no_board=no_board,
-              confirmation_reconnected=pending.connection != restarts, reason=reason)
+              confirmation_reconnected=pending.connection != restarts, reason=reason, **pending.tick_stats)
         pending = None
         if assist:
             assist.result(False)
@@ -906,15 +929,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if pending:
                 prior,slot,sent_at=pending.board,pending.slot,pending.sent_at
                 usable = not router or bool(window.items)
-                if usable or at-sent_at>10:
-                    pending.observe(at)
                 expired = False
+                tick_sample = None
                 if board and at > sent_at:
                     if confirm_same(prior, None, board, None):
                         pending.same_board_frames += 1
-                        expired = bool(skills and skills.ticks(frame.image, board) == 0)
+                        value = skills.ticks(frame.image, board) if skills else None
+                        expired = bool(value == 0)
+                        if usable and pending.connection == restarts and tick < deadline and 0 <= tick - at <= window.max_age:
+                            tick_sample = value
                     else:
                         pending.changed_board_frames += 1
+                if usable or at-sent_at>10:
+                    pending.observe(at, tick_sample)
                 if at-sent_at>10 or expired:
                     unverified('timer_elapsed' if expired else 'no_confirmation', at, usable and not board)
                 elif usable and at>=sent_at and not board and pending.played(reader,frame.image):
@@ -922,8 +949,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     played_slot=slot
                     if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
+                    stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
-                          after_ack_ms=round(1000*(at-sent_at)))
+                          after_ack_ms=round(1000*(at-sent_at)), **stats)
                     pending = locked_hand = None
                     if assist:
                         assist.result(True,image=frame.image,anchor=prior.y,window=window,
@@ -1438,6 +1466,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if late or finished():
                         raise RuntimeError("Live action expired before input")
 
+                input_start = time.monotonic() if board and len(board.enabled) == 4 and sp_end is None else None
                 try:
                     seq=await guarded_input(phone,info['action'],replace(frame, captured=last_frame) if live_hand else frame,
                                             before_input=verify_action if guarded else None)
@@ -1461,6 +1490,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if assist:
                     assist.result(False)
                 record_play(board, info['pick']['slot'], info.get('hand'))
+                if input_start is not None:
+                    pending.measure_input(info, at, input_start, ticks, remaining)
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)

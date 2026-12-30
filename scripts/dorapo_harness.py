@@ -855,18 +855,25 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                             "retained_target_gates", "retained_stp", "retained_clear", "navigation_motion"))
 
 
-@server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
-def dorapo_plays(job_id: UUID, page: StrictInt = 1) -> dict:
-    if not 1 <= page <= 11:
+@server.tool(description="Read 1–6 retained card choices per page. Restart at page 1 after changing page_size. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
+def dorapo_plays(job_id: UUID, page: StrictInt = 1, page_size: StrictInt = 6) -> dict:
+    project_path()
+    from portal.plays import MAX_PLAYS
+
+    if (type(page_size) is not int or not 1 <= page_size <= 6 or type(page) is not int
+            or not 0 <= (page - 1) * page_size < MAX_PLAYS):
         return {"error": "invalid_page"}
     data = request("get_job_log", job_id=str(job_id), inspect_frames=True, metadata_only=True)
     result = job(data)
     rows = data.get("plays")
     if not isinstance(rows, list):
         return dict(result, evidence="unavailable")
-    start = (page - 1) * 6
-    return bounded(dict(result, page=page, retained=len(rows), plays_truncated=data.get("plays_truncated"),
-                        plays=rows[start:start + 6]))
+    start = (page - 1) * page_size
+    result = bounded(dict(result, page=page, retained=len(rows), plays_truncated=data.get("plays_truncated"),
+                          plays=rows[start:start + page_size]))
+    if result.get("error") == "summary_too_large" and page_size > 1:
+        result.update(suggested_page_size=page_size // 2, restart_page=1)
+    return result
 
 
 @server.tool(description="Read unique granted tiers, visible STP and clears. Optional marker and hand detection describe the retained JPEG, not subsequent live frames.")

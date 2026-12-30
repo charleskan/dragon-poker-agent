@@ -65,6 +65,30 @@ def _confirmation(row, reason):
     return {}
 
 
+def _input_timing(row):
+    result = {k: row[k] for k in ("cue_ticks", "commit_ticks") if type(row.get(k)) is int and 0 <= row[k] <= 7}
+    start, ack = row.get("input_start_ms"), row.get("input_ack_ms")
+    if type(start) is int and type(ack) is int and 0 <= start <= ack <= 2**31 - 1:
+        result.update(input_start_ms=start, input_ack_ms=ack)
+    return result
+
+
+def _tick_observations(row, play):
+    samples, minimum, drop = row.get("tick_samples"), row.get("tick_min"), row.get("tick_drop_ms")
+    if "input_ack_ms" not in play or type(samples) is not int or not 0 <= samples <= 2**31 - 1:
+        return {}
+    if not samples:
+        return {"tick_samples": 0}
+    if type(minimum) is not int or not 0 <= minimum <= 7:
+        return {}
+    result = dict(tick_samples=samples, tick_min=minimum)
+    elapsed = row.get("after_ack_ms", 10000)
+    if (type(drop) is int and type(elapsed) is int and 0 <= drop <= min(elapsed, 10000)
+            and minimum < play.get("commit_ticks", 7) and ("commit_ticks" in play or samples >= 2)):
+        result["tick_drop_ms"] = drop
+    return result
+
+
 def safe_plays(rows):
     if type(rows) is not list:
         return []
@@ -74,6 +98,10 @@ def safe_plays(rows):
             continue
         item = {k: row[k] for k in ("round", "seq", "hand", "field", "enabled", "slot", "rank",
                                     "strategy", "reason", "outcome")}
+        if row["strategy"] in ("policy", "tactics"):
+            item.update(_input_timing(row))
+            if row["outcome"] in ("seen_on_field", "unverified"):
+                item.update(_tick_observations(row, item))
         if row["outcome"] == "unverified":
             item.update(_confirmation(row, row.get("confirmation_reason")))
         if row.get("team") in ("cpu", "mixed", "human"):
@@ -112,8 +140,10 @@ class PlayTrace:
             slot = data.get("slot")
             if self.pending and type(slot) is int and self.pending["slot"] == slot:
                 self.pending["outcome"] = data["play"]
-                if data["play"] == "unverified" and data.get("hand") == self.pending["hand"]:
-                    self.pending.update(_confirmation(data, data.get("reason")))
+                if data.get("hand") == self.pending["hand"]:
+                    self.pending.update(_tick_observations(data, self.pending))
+                    if data["play"] == "unverified":
+                        self.pending.update(_confirmation(data, data.get("reason")))
             self.pending = None
             self.slots.clear()
         if not data.get("sent") or "pick" not in data:
@@ -157,6 +187,8 @@ class PlayTrace:
         row = dict(round=self.round, seq=self.seq, hand=data["hand"], field=data["field"], enabled=enabled,
                    slot=pick["slot"], rank=pick["rank"], strategy=strategy, reason=reason, outcome="unknown",
                    team=data.get("team", self.team) if strategy != "recovery_agent" else None)
+        if data.get("sent") is True and strategy in ("policy", "tactics"):
+            row.update(_input_timing(data))
         if situation := data.get("situation"):
             row.update(skills=list(situation["skills"]), protected=list(situation["protected"]),
                        cpu_only=situation["cpu_only"], low_hp=situation["low_hp"], fusion_target=situation["fusion_target"])

@@ -322,7 +322,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 ack = fault == "ack"
                 self.assertEqual(await self.live_card(.01 if ack else .36, fault=fault), ([3], int(ack), 0, 0))
 
-    async def play_sequence(self, *samples):
+    async def play_sequence(self, *samples, ticks=None):
         from drapo.semantic import Router
         from portal.plays import PlayTrace, safe_plays
 
@@ -338,6 +338,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         phone.call.return_value = {"data": {"foreground": True}}
         phone.act.side_effect = lambda action, frame: {"seq": frame.seq + 1}
         events, detail, trace = [], {}, PlayTrace(0, 0)
+        skills = Mock()
+        skills.ticks.side_effect = lambda *_: ticks[source.number - 1]
 
         async def get(last, timeout):
             sample = next(frames, stop)
@@ -360,15 +362,39 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
 
         source.get = get
         args = SimpleNamespace(calibrated=route, visual_route=route, router=Router(), identity=Mock(), screen_log=log,
-                               seconds=30, idle=30, limit=8, team="mixed", execute=True, report=report)
+                               seconds=30, idle=30, limit=8, team="mixed", execute=True, report=report,
+                               grassland=ticks is not None)
         with (patch("drapo.stream.time", SimpleNamespace(monotonic=lambda: source.now)),
               patch("drapo.stream.as_frame", side_effect=lambda _, w, h, seq: Frame(BLACK, PACKAGE, w, h, seq)),
+              patch("drapo.skills.SkillReader", return_value=skills),
               patch("drapo.vision.Reader", return_value=reader)):
             await process(phone, source, FIRST, args, stop, reopen=AsyncMock(return_value=source))
         rows = safe_plays(detail["plays"])
         self.assertEqual(phone.act.call_count, len(rows))
         self.assertEqual(events[-1]["confirmed_cards"], sum(r["outcome"] == "seen_on_field" for r in rows))
         return rows, log.counts.get("same_hand_blocked", 0)
+
+    async def test_countdown_on_same_board_uses_commit_or_first_valid_sample(self):
+        for commit, end, drop in ((6, "seen", 100), (None, "timeout", 300)):
+            rows, _ = await self.play_sequence(BOARD, BOARD, BOARD, BOARD, OTHER, BOARD, BOARD, BOARD, BOARD, end,
+                                               ticks=(7, 7, commit, 5, 1, 4, True, 8, 3))
+            row, = rows
+            self.assertEqual(row["cue_ticks"], 7)
+            self.assertEqual(row.get("commit_ticks"), commit)
+            self.assertEqual("commit_ticks" in row, commit is not None)
+            self.assertEqual(row["outcome"], "seen_on_field" if end == "seen" else "unverified")
+            self.assertEqual((row["tick_samples"], row["tick_min"], row["tick_drop_ms"]), (3, 3, drop))
+
+    def test_countdown_ignores_duplicate_and_expired_observations(self):
+        from drapo.stream import _PendingPlay
+
+        play = _PendingPlay(BOARD, 2, None, 10.)
+        play.observe(10., 3)
+        self.assertEqual(play.tick_stats, {})
+        play.measure_input({}, 9., 9.5, 7, 6)
+        for at, value in ((10., 5), (10.1, 6), (10.1, 5), (10.05, 4), (20., 0), (20.1, 0)):
+            play.observe(at, value)
+        self.assertEqual(play.tick_stats, dict(tick_samples=2, tick_min=0, tick_drop_ms=10000))
 
     async def test_same_hand_does_not_rearm_on_blanks_field_enabled_timeout_or_reconnect(self):
         guided = Board(BOARD.field, BOARD.hand, BOARD.y, .97, (1, 3, 4))
@@ -450,6 +476,10 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 await process(phone, source, FIRST, args, stop)
             sent, = [e for e in events if "pick" in e]
             missed, = [e for e in events if e.get("play") == "unverified"]
+            self.assertEqual((sent["input_start_ms"], sent["input_ack_ms"]), (100, 800))
+            self.assertFalse({"cue_ticks", "commit_ticks"} & sent.keys())
+            self.assertEqual(missed["tick_samples"], 0)
+            self.assertFalse({"tick_min", "tick_drop_ms"} & missed.keys())
             self.assertEqual(missed["confirmation_stage"], "other_hand_unverified")
             trace, detail = PlayTrace(0, 0), {}
             trace.record(detail, sent)
@@ -510,6 +540,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(missed["confirmation_stages"], [0, 0, 0, 0])
             self.assertIs(missed["deadline_no_board"], False)
             self.assertIs(missed["confirmation_reconnected"], True)
+            self.assertEqual(missed["tick_samples"], 0)
+            self.assertFalse({"tick_min", "tick_drop_ms"} & missed.keys())
             reader.played.assert_not_called()
             phone.act.assert_called_once()
 
