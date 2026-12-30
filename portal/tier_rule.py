@@ -104,7 +104,7 @@ def _catalogue(tenant, quest):
     return tiers, names, ranks
 
 
-def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats):
+def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, stats, *, rule=None):
     from drapo.linux_ocr import read
     from drapo.registration import clean
     from drapo.vision_agent import RecoveryDecision
@@ -118,44 +118,58 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
         return "stage"
 
     def decode(data):
+        if rule is not None:
+            return data
         frame = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
         if frame is not None and frame.shape == (1200, 540, 3) and identity.owns(frame):
             return frame
 
     def page(frame, prefix):
         crop = frame[185:1098, 252:]
-        labels, costs = [], []
+        labels, costs, locks = [], [], []
+        if rule is not None and monotonic() + 8 >= rule["deadline"]:
+            raise ValueError
         for row in read(cv.imencode(".png", crop)[1].tobytes()):
             text = clean(row["text"])
             y = 185 + row["y"] * len(crop) / 1200
-            if text in names.values():
+            bottom = y + row["h"] * len(crop) / 1200
+            if rule is not None and text not in names.values() and re.search(r"未[解開]放|ロック|LOCK|挑戦不可", text, re.I):
+                locks.append((y, bottom))
+            if text in names.values() or rule is not None and ("【" in text or "】" in text):
                 x = 252 + row["x"] * crop.shape[1] / 540
-                labels.append((text, (x, y, x + row["w"] * crop.shape[1] / 540, y + row["h"] * len(crop) / 1200)))
+                labels.append((text, (x, y, x + row["w"] * crop.shape[1] / 540, bottom)))
             elif match := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", text):
-                costs.append((int(match[1]), y))
-        found = {}
+                costs.append((int(match[1]), y, bottom))
+        found, spans = {}, {}
         for q in tiers:
             boxes = [box for text, box in labels if text == names[q.key]]
             if len(boxes) != 1:
                 continue
-            prices = [n for n, top in costs if 35 < top - boxes[0][1] < 66]
-            if prices == [q.stp] and sum(n == q.stp for n, _ in costs) == 1:
-                found[q.key] = boxes[0]
+            top = boxes[0][1]
+            prices = [c for c in costs if 35 < c[1] - top < 66]
+            if len(prices) != 1 or prices[0][0] != q.stp or sum(n == q.stp for n, *_ in costs) != 1:
+                continue
+            _, price_y, bottom = prices[0]
+            if rule is not None and (sum(35 < price_y - box[1] < 66 for _, box in labels) != 1
+                                     or any(y < bottom and end > top for y, end in locks)):
+                continue
+            found[q.key] = boxes[0]
+            spans[q.key] = (int(top), int(np.ceil(bottom)))
         for name, items in (("labels", labels), ("costs", costs), ("paired", found)):
             stats[prefix + name] = len(items)
-        return found
+        return found, labels, spans
 
     frame = decode(raw)
     if frame is None:
         return "role"
-    current = page(frame, "")
+    current, labels, spans = page(frame, "")
     teacher = None
     if reference:
         try:
             teacher = decode(sample)
         except (TypeError, ValueError, cv.error):
             return "unavailable" if source in current and quest.key in current else "row_mismatch"
-        if teacher is not None:
+        if teacher is not None and rule is None:
             try:
                 stats.update(page_same=bool(same_menu(menu_pixels(teacher), menu_pixels(frame))),
                              page_similar=similar(menu_vector(teacher), menu_vector(frame), whole=True))
@@ -169,7 +183,7 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
         return "row_mismatch"
     if teacher is None:
         return "reference_role"
-    earlier = page(teacher, "reference_")
+    earlier, old_labels, _ = page(teacher, "reference_")
     if not {source, quest.key} <= earlier.keys():
         return "row_mismatch"
     x, y = tap["x"], tap["y"]
@@ -188,6 +202,15 @@ def _named_geometry(quest, tiers, names, identity, raw, reference, sample, tap, 
     stats["target_inside"] = hits(point) == [quest.key]
     if not stats["target_inside"]:
         return "target_point"
+    if rule is not None:
+        if not stats["old_point_on_source"] or not stats["gesture_on_target"]:
+            return "target_point"
+        for boxes, pos in ((old_labels, (x, y)), (labels, (x, y)), (labels, point), (labels, (action["x"], action["y"]))):
+            if sum(contains(box, pos) for _, box in boxes) != 1:
+                return "row_mismatch"
+        start = min(spans[source][0], spans[quest.key][0])
+        end = max(spans[source][1], spans[quest.key][1])
+        rule.update(points=points, preview=menu_pixels(frame), named=(start, end, frame[start:end, 252:].copy()))
     stats["candidates"] = 1
 
 
@@ -377,6 +400,52 @@ def current_reference(grant, quest, *, job_id=None):
             return source[0].pk
 
 
+def _named_proposal(session, image, deadline):
+    from drapo.registration import clean
+    from .visual_memory import menu_vector, similar
+    from .vmos_route import V08Identity
+
+    memory, log = session.memory, session.log
+    quest = memory.quest
+    if (getattr(log, "trace_selection", False) is not True or log.round != "1"
+            or session.phase != "event_run" or quest.unlock or "【" not in quest.difficulty):
+        return
+    identity = V08Identity(memory.signature)
+    if image.shape != (1200, 540, 3) or not identity.owns(image):
+        return
+    cached = getattr(session, "named_teacher", None)
+    if cached is None:
+        session.tier_attempted = True
+        job, grant = _authorized(log, memory)
+        if any(row.get("access") == "locked" and clean(row["name"]) == clean(quest.difficulty)
+               for report in job.tenant.activities.get("observations", []) if report["title"] == quest.jp
+               for row in report["levels"]):
+            return
+        tiers, names, _ = _catalogue(job.tenant, quest)
+        source = _source(memory, grant, tiers, names, job.created)
+        if not source:
+            memory.count("tier_no_source")
+            return
+        ref, tap, key = source
+        teacher = cv.imdecode(np.frombuffer(ref.screenshot, np.uint8), cv.IMREAD_COLOR)
+        if teacher is None or teacher.shape != image.shape or not identity.owns(teacher):
+            return
+        cached = session.named_teacher = (quest, tiers, names, ref, tap, key, teacher, menu_vector(teacher), grant.digest)
+        session.tier_attempted = False
+    target, tiers, names, ref, tap, key, teacher, vector, digest = cached
+    if target != quest or not similar(vector, menu_vector(image), whole=True):
+        return
+    session.tier_attempted = True
+    session.named_teacher = None
+    _, grant = _authorized(log, memory)
+    if grant.digest != digest or str(ref.job_id) not in grant.job_ids:
+        return
+    rule = dict(key=key, ref=ref.pk, log=log, deadline=deadline, grant=digest, teacher_job=str(ref.job_id))
+    if not _named_geometry(quest, tiers, names, identity, image, ref, teacher, tap, {}, rule=rule) and monotonic() < deadline:
+        return rule
+    memory.count("tier_mismatch")
+
+
 def propose(session, image):
     from .menu_session import MENU_MAX_AGE
 
@@ -384,11 +453,15 @@ def propose(session, image):
     miss = "tier_no_source"
     try:
         quest = memory.quest
-        if (session.tier_attempted or not quest or not quest.vmos_event or "★" not in quest.difficulty
-                or not hints_enabled() or not memory.game or not memory.version or not badge_rows(image)):
+        if (session.tier_attempted or not quest or not quest.vmos_event
+                or not hints_enabled() or not memory.game or not memory.version):
+            return
+        deadline = min(session.until, session.frames[-1].at + MENU_MAX_AGE)
+        if "★" not in quest.difficulty:
+            return _named_proposal(session, image, deadline)
+        if not badge_rows(image):
             return
         session.tier_attempted = True
-        deadline = min(session.until, session.frames[-1].at + MENU_MAX_AGE)
         job, grant = _authorized(session.log, memory)
         tiers, names, _ = _catalogue(job.tenant, quest)
         source = _source(memory, grant, tiers, names, job.created)
@@ -417,24 +490,36 @@ def recheck(rule, image, memory):
     try:
         if monotonic() >= rule["deadline"]:
             return reject("deadline")
-        checks = _stability(rule, image, V08Identity(memory.signature))
-        for key in ("role", "badges", "focus"):
-            if not checks[key]:
-                return reject(key)
-        if not checks["body"]:
-            rule.update(stable_list=checks["stable_list"], stable_preview=checks["stable_preview"],
-                        stable_table=checks["stable_table"])
-            if checks["stable_preview"] is not True or checks["stable_table"] is not True:
+        identity = V08Identity(memory.signature)
+        table_match = False
+        if "named" in rule:
+            start, end, rows = rule["named"]
+            if not identity.owns(image):
+                return reject("role")
+            if not same_menu(rows, image[start:end, 252:]):
+                return reject("focus")
+            if not same_menu(rule["preview"], menu_pixels(image)):
                 return reject("body")
+        else:
+            checks = _stability(rule, image, identity)
+            for key in ("role", "badges", "focus"):
+                if not checks[key]:
+                    return reject(key)
+            if not checks["body"]:
+                rule.update(stable_list=checks["stable_list"], stable_preview=checks["stable_preview"],
+                            stable_table=checks["stable_table"])
+                if checks["stable_preview"] is not True or checks["stable_table"] is not True:
+                    return reject("body")
+                table_match = True
         try:
             _, grant = _authorized(rule["log"], memory)
         except (ValueError, ObjectDoesNotExist):
             return reject("auth")
-        if grant.digest != rule["grant"]:
+        if grant.digest != rule["grant"] or "teacher_job" in rule and rule["teacher_job"] not in grant.job_ids:
             return reject("auth")
         if not monotonic() < rule["deadline"]:
             return reject("deadline")
-        if not checks["body"]:
+        if table_match:
             rule["table_match"] = True
         return True
     except Exception:

@@ -365,7 +365,7 @@ class ScreenLogTests(TestCase):
         from .vmos_panels import caption_bands
 
         flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
-        protected = {"sensitive": "ログイン", "unreadable": "?!"}
+        protected = {"sensitive": ("ログイン",), "unreadable": ("?!",), "symbol_only": ("CPU!", "@", "!")}
         for case in ("ordinary", "missing_hud", "blocked", *protected, "clear", "mixed", "flat", "conflict",
                      "hand", "after_ack", "before_review", "reconnect", "unsealed", "unverified", "failed",
                      "new_play", "seen_clear", "earlier_error"):
@@ -374,7 +374,8 @@ class ScreenLogTests(TestCase):
             log.trace_selection = case == "missing_hud" or case in protected
             log.start_round(1)
             self.ocr.reset_mock()
-            self.ocr.return_value = [dict(text={"missing_hud": "GAME OVER", "blocked": "ログイン", **protected}.get(case, "CPU"))]
+            texts = {"missing_hud": ("GAME OVER",), "blocked": ("ログイン",), **protected}.get(case, ("CPU",))
+            self.ocr.return_value = [dict(text=text) for text in texts]
             views = {"clear": ("QUESTCLEAR", "QUESTCLEAR"), "mixed": ("defeat", "unknown")}.get(case, ("defeat", "defeat"))
             other = ("unknown", "clear" if case == "conflict" else "unknown")
             with (self.subTest(case=case), self.assertNumQueries(0),

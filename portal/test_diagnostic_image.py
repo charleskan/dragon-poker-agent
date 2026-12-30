@@ -67,6 +67,17 @@ class DiagnosticImageTests(TestCase):
         self.image[444:478, 110:400] = 255
         self.assertTrue(sensitive(self.image, caption=True))
 
+    def test_isolated_symbol_is_still_blocked_and_never_overrides_other_protection(self):
+        symbol = ("CPU!", "@", "!")
+        for lines in (symbol, ("CPU", "@"), ("CPU!", "@", "b"), ("a@",), ("@b",), ("a", "@", "example.com"),
+                      symbol + ("@",), symbol + ("チャット",), symbol + ("購入",), symbol + ("別の端末",),
+                      ("パス", "@", "ワード")):
+            with self.subTest(lines=lines):
+                self.read.reset_mock()
+                self.read.return_value = [dict(text=t) for t in lines]
+                self.assert_caption_blocked("symbol_only" if lines == symbol else "sensitive")
+                self.read.assert_called_once()
+
     def test_caption_missing_hud_never_overrides_protected_or_unreadable_content(self):
         for text in ("", "?!", "別の端末", "パスワード", "ログイン", "チャット", "test@example.com"):
             self.read.return_value = [dict(text=text)]

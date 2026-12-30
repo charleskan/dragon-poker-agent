@@ -80,6 +80,17 @@ def replay_outcome(raw, tenant):
         a, b = flat if straight else angled
         extra.update(caption_direction="flat" if straight else "angled", caption_score=round(float(score), 6),
                      caption_verdict=verdict if a == b == verdict else "unknown")
+        if extra["caption_verdict"] in ("clear", "defeat"):
+            from .diagnostic_image import image_safety
+            try:
+                rejection = {}
+                safety = image_safety(color, caption=True, rejection=rejection)
+                if safety == "blocked":
+                    safety = rejection.get("reason", safety)
+                if safety in ("safe", "hud_unreadable", "fields", "sensitive", "symbol_only", "unreadable", "blocked"):
+                    extra["caption_safety"] = safety
+            except Exception:
+                pass
     began = monotonic()
     rewards = reward_evidence(color)
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))

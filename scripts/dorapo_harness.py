@@ -516,7 +516,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 result["neutral_clear_shadow"] = True
             elif (data["neutral_caption"] in ("clear", "defeat") and data.get("outcome_unknown") is True
                   and data.get("neutral_rejection") in ("conflict", "words", "observation", "gap", "blocked",
-                                                       "fields", "sensitive", "unreadable", "direction", "error", "runner")):
+                                                       "fields", "sensitive", "symbol_only", "unreadable", "direction", "error", "runner")):
                 result["neutral_rejection"] = data["neutral_rejection"]
             for key in ("neutral_review_gap", "neutral_play_gap", "neutral_caption_sensitive"):
                 if type(data.get(key)) is bool:
@@ -662,6 +662,9 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
         elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)
               and -1 <= row["caption_score"] <= 2 and row.get("caption_verdict") in ("clear", "defeat", "unknown")):
             summary.update(fields(row, "caption_direction caption_score caption_verdict"))
+            if (row["caption_verdict"] in ("clear", "defeat") and row.get("caption_safety") in
+                    ("safe", "hud_unreadable", "fields", "sensitive", "symbol_only", "unreadable", "blocked")):
+                summary["caption_safety"] = row["caption_safety"]
         if row.get("button_current_only") in ("unavailable", "missing", "ambiguous", "other", "next", "next_menu"):
             summary["button_current_only"] = row["button_current_only"]
         if row.get("alternate_next_rejection") in ("disabled", "other_label", "blank_label", "other_destination",

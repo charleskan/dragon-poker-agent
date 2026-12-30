@@ -3,10 +3,24 @@ import re
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CREDENTIALS, SESSION_CONFLICT, UNSAFE, protected_game
 from .transfer_screen import CONTEXT, TITLE, rectangles
+from .transfer_screen import UNSAFE as ACCOUNT_UNSAFE
 
 
 def sensitive(image, *, caption=False):
     return image_safety(image, caption=caption) != "safe"
+
+
+def _protected(rows, full):
+    return (protected_game(rows) or SESSION_CONFLICT.search(full) or UNSAFE.search(full)
+            or re.search(r"チャット|メッセージ|入力|ログイン|フレンド|chat|message|login", full, re.I))
+
+
+def _isolated_symbol(labels, full):
+    if full.count("@") != 1 or "@" not in labels or not re.search(r"(?<![\w.+%-])@(?![\w.+%-])", full):
+        return False
+    text = full.replace("@", "")
+    return not (_protected([{"text": text}], text) or CONTEXT.search(text) or ACCOUNT_UNSAFE.search(text)
+                or re.search(r"[●•*]{4,}", text))
 
 
 def image_safety(image, *, caption=False, rejection=None):
@@ -36,9 +50,9 @@ def image_safety(image, *, caption=False, rejection=None):
         full = "".join(labels)
         if not any(c.isalnum() for c in full):
             return blocked("unreadable")
-        if (protected_game(recognized)
-                or SESSION_CONFLICT.search(full) or UNSAFE.search(full)
-                or re.search(r"チャット|メッセージ|入力|ログイン|フレンド|chat|message|login", full, re.I)):
+        if _protected(recognized, full):
+            if rejection is not None and _isolated_symbol(labels, full):
+                return blocked("symbol_only")
             return blocked("sensitive")
 
     text = "".join(label for label in labels if not TITLE.fullmatch(label)

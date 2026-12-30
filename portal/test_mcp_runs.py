@@ -446,7 +446,7 @@ class TestRunTransport(TransactionTestCase):
         data = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
         self.assertFalse(data.get("isError"))
         self.assertNotIn(key, json.loads(data["content"][0]["text"]))
-        for name in ("fields", "sensitive", "unreadable", "error"):
+        for name in ("fields", "sensitive", "symbol_only", "unreadable", "error"):
             job.detail = dict(detail, usage={"1": {"neutral_caption_clear": 1, "neutral_reject_" + name: 1}})
             job.save()
             self.assertEqual(self.call("get_job_log", **args)[key], name)
@@ -507,7 +507,8 @@ class TestRunTransport(TransactionTestCase):
                               for p in ("results", "loss_return", "event_run")]
         job.save()
         args = dict(job_id=str(job.pk), incident_id=result.pk)
-        with patch("drapo.linux_ocr.single_line") as read:
+        with (patch("drapo.linux_ocr.single_line") as read,
+              patch("portal.diagnostic_image.image_safety") as safety):
             self.call("replay_test_frame", **args, inspect_outcome=True, error=True)
             self.grant.job_ids = [str(job.pk)]
             self.grant.save()
@@ -547,6 +548,7 @@ class TestRunTransport(TransactionTestCase):
             job.save()
             self.call("replay_test_frame", job_id=str(job.pk), incident_id=loss.pk, inspect_outcome=True, error=True)
             self.assertEqual(read.call_count, 16)
+            safety.assert_not_called()
 
     def test_current_button_uses_only_own_active_templates_and_same_edge_for_next_menu(self):
         import numpy as np
@@ -613,11 +615,15 @@ class TestRunTransport(TransactionTestCase):
         raw = cv.imencode(".jpg", np.zeros((1200, 540, 3), np.uint8))[1].tobytes()
         flat, angled = np.zeros((50, 444), np.uint8), np.zeros((88, 472), np.uint8)
         with (patch("portal.vmos_panels.caption_candidate") as candidates,
+              patch("portal.diagnostic_image.recognize") as recognize,
               patch("portal.vmos_panels.same", side_effect=[True, True, True, False] * 2 + [True] * 15),
               patch("portal.vmos_panels._reward_deltas", return_value=None),
               patch("portal.replay_frame._current_button") as button,
               patch("drapo.linux_ocr.single_line") as read):
             read.side_effect = [None, None, ("GAME OVER", .9), ("GAME OVER", .9)] * 5
+            recognize.side_effect = [[dict(text="CPU!"), dict(text="@"), dict(text="!")], [dict(text="CPU user@example.com")],
+                                     [dict(text="CPU")], ValueError("private")]
+            safety = iter(("symbol_only", "sensitive", "safe", None, None))
             for score, direction, verdict, seen, position in ((.8, "angled", "defeat", False, "shifted"),
                                                               (.8, "angled", "defeat", False, None),
                                                               (.8, "angled", "defeat", True, "central"),
@@ -626,6 +632,13 @@ class TestRunTransport(TransactionTestCase):
                 button.return_value = ("next_menu", position, None if position else "geometry")
                 candidates.return_value = [(.7, flat), (score, angled)]
                 row = replay_outcome(raw, self.t)
+                expected = next(safety)
+                if expected is None:
+                    self.assertNotIn("caption_safety", row)
+                else:
+                    self.assertEqual(row["caption_safety"], expected)
+                self.assertNotIn("example.com", json.dumps(row))
+                self.assertNotIn("private", json.dumps(row))
                 self.assertTrue(row["rewards"]["panel"])
                 self.assertIs(row["results_seen"], seen)
                 self.assertIs(row["alternate_next_current_only"], bool(position) and not seen)
@@ -636,6 +649,7 @@ class TestRunTransport(TransactionTestCase):
                 self.assertEqual((row["caption_direction"], row["caption_score"], row["caption_verdict"]),
                                  (direction, score, verdict))
             self.assertEqual(read.call_count, 20)
+            self.assertEqual(recognize.call_count, 4)
             self.assertEqual(button.call_count, 5)
 
     def test_non_reward_button_is_only_a_current_location(self):

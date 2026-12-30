@@ -168,6 +168,11 @@ class TierRule(TestCase):
             self.assertNotIn("stability", result)
         self.assertNotIn("stability", compare(raw, rule={}))
 
+    def named_rows(self):
+        first = dict(x=60, y=140, w=250, h=24, text="A【上級】")
+        other = dict(first, y=290, text="A【鬼級】")
+        return [first, dict(first, y=200, text="STP最大8消費"), other, dict(other, y=350, text="STP9消費")]
+
     def test_named_geometry_is_retrospective_and_requires_a_unique_pair(self):
         data = [dict(jp="Event", level=f"A【{name}】", cost=i+8, row=i, until=None)
                 for i, name in enumerate(("上級", "鬼級"))]
@@ -181,9 +186,8 @@ class TierRule(TestCase):
             return compare_tiers(tenant, target, raw, ref.created, reference=ref,
                                  sample=ref.screenshot, tap=ref.decisions[0])["comparison"]
 
-        first = dict(x=60, y=140, w=250, h=24, text="A【上級】")
-        other = dict(first, y=290, text="A【鬼級】")
-        rows = [first, dict(first, y=200, text="STP最大8消費"), other, dict(other, y=350, text="STP9消費")]
+        rows = self.named_rows()
+        first, _, other, _ = rows
         self.ocr.return_value = rows
         result = compare()
         self.assertTrue(result["geometry_only"] and result["source_inside"] and result["target_inside"])
@@ -224,16 +228,17 @@ class TierRule(TestCase):
         rule = propose(self.session, self.image)
         self.assertEqual((rule["ref"], rule["key"]), (ref.pk, self.token))
 
-    def test_named_reference_is_model_only_from_another_job_and_never_live(self):
+    def named_catalogue(self, prefix="A"):
         tenant = self.grant.tenant
-        def catalogue(prefix):
-            data = [dict(jp="Event", level=name, cost=i+8, row=i, until=None)
-                    for i, name in enumerate(("A【上級】", prefix + "【鬼級】"))]
-            events = {event_key(d, vmos=True): d for d in data}
-            tenant.activities = dict(events=events, keys=list(events), build="42")
-            return tuple(event_quests(tenant.activities, vmos=True))
+        data = [dict(jp="Event", level=name, cost=i+8, row=i, until=None)
+                for i, name in enumerate(("A【上級】", prefix + "【鬼級】"))]
+        events = {event_key(d, vmos=True): d for d in data}
+        tenant.activities = dict(events=events, keys=list(events), build="42")
+        return tuple(event_quests(tenant.activities, vmos=True))
 
-        source, target = catalogue("A")
+    def named_session(self):
+        source, target = self.named_catalogue()
+        self.grant.tenant.save(update_fields=["activities"])
         self.memory.quest = target
         scope = self.memory._scopes(V08Route.shared_key, quest=source)[0]
         VisualTransition.objects.filter(pk=self.edge.pk).update(scope=scope)
@@ -247,6 +252,18 @@ class TierRule(TestCase):
             ref.job.detail["id"] = source.key
             ref.job.detail["reuse_trace"][0]["key"] = trace.reuse_trace[0]["key"]
             Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
+        Job.objects.filter(pk=self.session.log.job_id).update(detail=dict(id=target.key, count=1, done=0))
+        self.session.phase = "event_run"
+        self.session.log.start_round(1)
+        self.session.log.trace_selection = True
+        self.ocr.return_value = self.named_rows()
+        self.image = cv.imdecode(np.frombuffer(self.refs[0].screenshot, np.uint8), cv.IMREAD_COLOR)
+        return trace.reuse_trace[0]["key"]
+
+    def test_named_reference_is_model_only_from_another_job_and_not_live_without_trace(self):
+        self.named_session()
+        self.session.log.trace_selection = False
+        target = self.memory.quest
         teacher, sample = self.refs[0], self.refs[-1]
         self.assertEqual(current_reference(self.grant, target, job_id=sample.job_id), teacher.pk)
         self.assertIsNone(current_reference(self.grant, target, job_id=teacher.job_id))
@@ -254,11 +271,71 @@ class TierRule(TestCase):
         self.assertIsNone(propose(self.session, self.image))
         self.assertFalse(self.session.tier_attempted)
         for prefix in ("B", ""):
-            _, other = catalogue(prefix)
+            _, other = self.named_catalogue(prefix)
             self.assertIsNone(current_reference(self.grant, other, job_id=sample.job_id))
-        catalogue("A")
+        self.named_catalogue()
         ScreenIncident.objects.filter(pk=teacher.pk).update(screenshot=None)
         self.assertIsNone(current_reference(self.grant, target, job_id=sample.job_id))
+        self.ocr.assert_not_called()
+
+    def test_named_teacher_waits_for_page_then_reads_once_and_rechecks_live(self):
+        key = self.named_session()
+        other = np.full_like(self.image, 255)
+        self.assertIsNone(propose(self.session, other))
+        with self.assertNumQueries(0):
+            self.assertIsNone(propose(self.session, other))
+        self.assertFalse(self.session.tier_attempted)
+        self.ocr.assert_not_called()
+        rule = propose(self.session, self.image)
+        self.assertEqual((rule["ref"], rule["key"], rule["points"]), (self.refs[0].pk, key, (700, 345)))
+        self.assertIsNone(propose(self.session, self.image))
+        self.assertTrue(recheck(rule, self.image, self.memory))
+        for y in (300, 410, 455):
+            changed = self.image.copy()
+            changed[y:y+10, 340:380] = 255
+            self.assertFalse(recheck(rule, changed, self.memory))
+            self.assertEqual(rule["rejection"], "focus")
+        moved = self.image.copy()
+        moved[600:700, 20:120] = 255
+        self.assertFalse(recheck(rule, moved, self.memory))
+        self.assertEqual(rule["rejection"], "body")
+        self.identity.owns.return_value = False
+        self.assertFalse(recheck(rule, self.image, self.memory))
+        self.assertEqual(rule["rejection"], "role")
+        self.identity.owns.return_value = True
+        self.assertFalse(recheck(dict(rule, deadline=0), self.image, self.memory))
+        self.grant.job_ids.remove(str(self.refs[0].job_id))
+        self.grant.save()
+        self.assertFalse(recheck(rule, self.image, self.memory))
+        self.assertEqual(rule["rejection"], "auth")
+        self.assertEqual(self.ocr.call_count, 2)
+
+    def test_named_ambiguous_or_moved_rows_do_not_issue_a_rule(self):
+        self.named_session()
+        rows = self.named_rows()
+        first, price, other, cost = rows
+        for bad in (rows + [other], rows + [dict(cost, y=500)], rows + [dict(other, text="B【鬼級】")],
+                    rows + [dict(other, y=248, h=80, text="B【初級】")], rows + [dict(other, y=315, text="ロック")],
+                    rows + [dict(other, y=289, text="ロック")],
+                    [dict(first, w=160), price, other, cost], [first, price, dict(other, y=294, h=12), cost],
+                    [dict(first, y=290), dict(price, y=350), dict(other, y=140), dict(cost, y=200)]):
+            with self.subTest(rows=bad):
+                session = SimpleNamespace(**vars(self.session))
+                self.ocr.reset_mock()
+                self.ocr.side_effect = [bad, rows]
+                self.assertIsNone(propose(session, self.image))
+                self.assertTrue(session.tier_attempted)
+                reads = self.ocr.call_count
+                self.assertIn(reads, (1, 2))
+                self.assertIsNone(propose(session, self.image))
+                self.assertEqual(self.ocr.call_count, reads)
+
+    def test_named_locked_target_does_not_consume_ocr(self):
+        self.named_session()
+        tenant = self.grant.tenant
+        tenant.activities["observations"] = [dict(title="Event", levels=[dict(name="A【鬼級】", access="locked")])]
+        tenant.save(update_fields=["activities"])
+        self.assertIsNone(propose(self.session, self.image))
         self.ocr.assert_not_called()
 
     def test_latest_model_can_have_a_different_key_and_position(self):
