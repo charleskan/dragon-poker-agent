@@ -256,6 +256,43 @@ class ScreenLogTests(TestCase):
                 self.assertEqual(read.call_count, int(views is not None))
                 self.assertEqual(log.snapshot()["1"]["neutral_caption_" + status], 1)
 
+    def test_neutral_caption_tracks_the_latest_window_after_a_gap(self):
+        old, new = np.zeros((50, 444), np.uint8), np.ones((50, 444), np.uint8)
+        for before, reset, after, status in (
+                ([], "disconnect", [], "no_candidate"),
+                ([(2., old)], "disconnect", [], "gap_before_review"),
+                ([], "disconnect", [(1., new)], "clear"),
+                ([(2., old)], "epoch", [(1., new)], "clear"),
+                ([(2., old)], "hand", [(1., new)], "no_play"),
+                ([(2., old)], "played", [], "no_candidate")):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = True
+            log.start_round(1)
+            with (self.subTest(reset=reset, status=status), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.caption_candidate", side_effect=[before, after]),
+                  patch("portal.vmos_panels.caption_views", return_value=("clear", "clear")) as read):
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                if reset == "disconnect":
+                    log.observe_clear(None)
+                    log.remember(None)
+                elif reset in ("hand", "played"):
+                    log.observe_clear(3, played=reset == "played", epoch=2)
+                log.observe_clear(4, self.public, epoch=2)
+                log.observe_clear(5, review_epoch=2, epoch=2)
+                read.assert_not_called()
+                log.failed = True
+                log.flush_selections()
+                if status == "clear":
+                    read.assert_called_once()
+                    self.assertIs(read.call_args.args[0], new)
+                else:
+                    read.assert_not_called()
+                usage = log.snapshot()["1"]
+                self.assertEqual(usage["neutral_caption_" + status], 1)
+                if reset == "disconnect":
+                    self.assertEqual((usage["clear_gaps"], usage["clear_gap_samples"]), (1, 1))
+
     def test_meter_counts_resent_frames_across_rounds_but_not_omitted_frames(self):
         log = self.log
         log.decision(model=MODEL, action="wait", outcome="waiting", input_tokens=800,

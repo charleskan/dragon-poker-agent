@@ -636,6 +636,9 @@ def dorapo_replay(job_id: UUID, incident_id: int, compare_stage_id: str | None =
             summary.update(fields(row, "caption_direction caption_score caption_verdict"))
         if row.get("button_current_only") in ("unavailable", "missing", "ambiguous", "other", "next", "next_menu"):
             summary["button_current_only"] = row["button_current_only"]
+        if row.get("alternate_next_rejection") in ("disabled", "other_label", "blank_label", "other_destination",
+                                                   "geometry", "intermediate_only"):
+            summary["alternate_next_rejection"] = row["alternate_next_rejection"]
         rewards = row.get("rewards")
         if (isinstance(rewards, dict) and type(rewards.get("panel")) is bool
                 and type(rewards.get("elapsed_ms")) is int and rewards["elapsed_ms"] >= 0):

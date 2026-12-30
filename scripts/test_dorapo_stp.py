@@ -4,12 +4,62 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 import numpy as np
 
 from scripts import dorapo_stp as stp
+
+
+class TestRefillRead(TestCase):
+    def setUp(self):
+        self.state = dict(stage="level", cost=30, sent=["tier"], device="original")
+        self.result = {}
+        self.phone = Mock(device="original")
+        self.phone.frame.side_effect = [np.full((1200, 540), i, np.uint8) for i in (1, 2, 2)]
+        self.verify = Mock()
+        self.balance = self.enterContext(patch.object(stp, "balance", return_value=dict(stp=5, maximum=100, stones=20)))
+        self.choose = self.enterContext(patch.object(stp, "choose", return_value=("intro", "ok")))
+        self.save = self.enterContext(patch.object(stp, "save"))
+        self.enterContext(patch.object(stp, "matches", return_value=True))
+
+    def advance(self):
+        stp.advance(self.phone, dict(id="level", stp=30), [], self.result, self.state, None, True, self.verify)
+
+    def test_retry_intro_uses_new_frame_then_verifies_once(self):
+        def choose(frame, base, stage, stages, state):
+            if frame[0, 0] == 1:
+                state["subtitle"] = "discard"
+                raise stp.Halt("unrecognized_intro")
+            self.assertNotIn("subtitle", state)
+            return "intro", "ok"
+
+        self.choose.side_effect = choose
+        self.advance()
+        self.assertEqual(self.result["read_retries"], [dict(sent=1, phase="choose", reason="unrecognized_intro")])
+        self.assertEqual(self.phone.frame.call_count, 3)
+        self.verify.assert_called_once_with()
+        self.phone.touch.assert_called_once_with("ok")
+
+    def test_retry_exhausted_before_dispatch(self):
+        self.choose.side_effect = stp.Halt("unrecognized_intro")
+        self.balance.side_effect = [self.balance.return_value, subprocess.TimeoutExpired("ocr", 10)]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.advance()
+        self.assertNotIn("current", self.result)
+        self.assertEqual(self.phone.frame.call_count, 2)
+        self.save.assert_not_called()
+        self.phone.touch.assert_not_called()
+
+    def test_balance_retry_does_not_retry_dispatch(self):
+        self.balance.side_effect = [subprocess.TimeoutExpired("ocr", 10), self.balance.return_value, self.balance.return_value]
+        self.phone.touch.side_effect = subprocess.TimeoutExpired("dispatch", 10)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.advance()
+        self.assertEqual(self.result["read_retries"], [dict(sent=1, phase="balance", reason="TimeoutExpired")])
+        self.assertTrue(self.state["uncertain"])
+        self.phone.touch.assert_called_once_with("ok")
 
 
 class TestClosedRefill(TestCase):
@@ -73,14 +123,26 @@ class TestClosedRefill(TestCase):
         self.assertEqual((receipt["status"], receipt["outcome_unknown"], receipt["victories"]), ("recovered", True, 0))
         self.phone.assert_not_called()
 
+    def test_unknown_return_timeout_requires_matching_live_reads(self):
+        self.loss_menu()
+        self.run["outcome_unknown"] = True
+        timeout = subprocess.TimeoutExpired("ocr", 10)
+        self.balance.side_effect = [timeout, self.after, dict(self.after, stones=19)]
+        self.assertEqual(self.recover()["status"], "check_balance")
+        self.assertNotIn("after", json.loads(self.path.read_text()))
+        self.balance.side_effect = [timeout, self.after, self.after]
+        receipt = self.recover()
+        self.assertEqual((receipt["status"], receipt["after_source"], receipt["outcome_unknown"]),
+                         ("recovered", "live_original", True))
+        self.assertEqual(self.recover()["observed_at"], receipt["observed_at"])
+        self.assertEqual(self.phone.return_value.method_calls, [call.frame(inspect=True)] * 4)
+
     def test_loss_return_receipt_uses_only_completed_resume(self):
         from scripts import dorapo_harness as harness
 
         last = self.loss_menu()
         with self.assertRaisesRegex(stp.Halt, "no_menu_reference"):
             stp.menu_frame(self.request, self.run)
-        self.assertEqual(self.recover()["status"], "stp_unclear")
-        self.assertNotIn("after", json.loads(self.path.read_text()))
         self.balance.side_effect = [self.after]
         receipt = self.recover()
         self.assertEqual((receipt["status"], receipt["after_source"], receipt["observed_at"]),

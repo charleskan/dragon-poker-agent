@@ -189,6 +189,7 @@ class ScreenLog:
         self._clear_gap = False
         self._clear_hit = False
         self._caption = None
+        self._caption_epoch = None
         self._caption_open = False
         self._neutral_caption = None
         self.round = "0"
@@ -257,25 +258,25 @@ class ScreenLog:
             if self._neutral_caption is None:
                 if not self._caption_open:
                     self._neutral_caption = "no_play"
-                elif self._clear_gap:
-                    self._neutral_caption = "gap_before_review"
+                elif self._caption_epoch is None:
+                    self._neutral_caption = "no_candidate"
                 elif epoch != review_epoch:
                     self._neutral_caption = "gap_after_review"
-                elif self._caption is None:
-                    self._neutral_caption = "no_candidate"
-                elif self._caption_epoch != review_epoch:
+                elif self._caption is None or self._caption_epoch != review_epoch:
                     self._neutral_caption = "gap_before_review"
                 else:
                     self._neutral_caption = self._caption[2]
             return
         if image is None and at is not None and not played:
             self._caption = None
+            self._caption_epoch = None
             self._caption_open = False
             return
         row = self.usage.setdefault(self.round, {})
         if played or at is None:
             self._caption = None
             if played:
+                self._caption_epoch = None
                 self._caption_open = True
             if self._clear_hit:
                 key = "clear_before_play" if played else "clear_before_gap"
@@ -300,7 +301,7 @@ class ScreenLog:
         if self._caption_open:
             from .vmos_panels import caption_candidate
             for score, band in caption_candidate(image):
-                if self._caption is None or score > self._caption[0]:
+                if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
                     self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
                     self._caption_epoch = epoch
         if self._clear_gap:

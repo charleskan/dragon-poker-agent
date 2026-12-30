@@ -556,7 +556,7 @@ def outcome(call, result, state, path):
             after = balance(menu)
             source, observed = "retained_menu", run["incidents"][0]["created"]
         except (Halt, subprocess.TimeoutExpired) as exc:
-            if run["incidents"][0]["phase"] == "loss_return" or isinstance(exc, Halt) and str(exc) != "stp_unclear":
+            if isinstance(exc, Halt) and str(exc) != "stp_unclear":
                 raise
             after, observed = _live_after(call, path.parent, state, original, run, before, menu)
             source = "live_original"
@@ -589,11 +589,27 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     previous = state["sent"][-1] if state["sent"] else None
     require(state["stage"] == stage["id"] and state["cost"] == stage["stp"]
             and state["device"] == phone.device, "stage_changed")
-    frame = phone.frame()
-    current = balance(frame)
-    result["current"] = current
-    require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
-    step, row = choose(frame, phone.base, stage, stages, state)
+    for attempt in range(2):
+        result.pop("current", None)
+        result.pop("view", None)
+        frame = phone.frame()
+        candidate = state.copy()
+        phase = "balance"
+        try:
+            current = balance(frame)
+            result["current"] = current
+            require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
+            phase = "choose"
+            step, row = choose(frame, phone.base, stage, stages, candidate)
+        except (subprocess.TimeoutExpired, Halt) as exc:
+            if (attempt or state.get("attaching") or previous in ("free", "ticket", "stone")
+                    or isinstance(exc, Halt) and str(exc) != "unrecognized_intro"):
+                raise
+            reason = str(exc) if isinstance(exc, Halt) else "TimeoutExpired"
+            result.setdefault("read_retries", []).append(dict(sent=len(state["sent"]), phase=phase, reason=reason))
+        else:
+            state.update(candidate)
+            break
     result["view"] = step
     allowed = {None: ("tier", "intro", "shortage", "decline"), "decline": ("cancel", "tier"), "cancel": ("tier",),
                "tier": ("intro", "shortage"),

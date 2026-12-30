@@ -17,6 +17,23 @@ from .vmos_observer import same_menu
 from .vmos_route import V08Route
 
 
+def _alternate_rejection(matches, shared):
+    import re
+    from .settlement import next_consensus
+
+    labels = {edge["target"] for edge, _, _ in matches}
+    if labels - {"次へ", ""}:
+        return "other_label"
+    if "" in labels:
+        return "blank_label"
+    others = {dest for _, _, dest in matches if dest != "menu"}
+    if any(not re.fullmatch(r"#[0-9a-f]{23}", dest) for dest in others):
+        return "other_destination"
+    if others and next_consensus([m for m in matches if m[2] == "menu"], shared):
+        return "intermediate_only"
+    return "geometry"
+
+
 def _current_button(tenant, image):
     from types import SimpleNamespace
     from .game_memory import game_version, hints_enabled
@@ -26,7 +43,7 @@ def _current_button(tenant, image):
     version = game_version(tenant)
     if (tenant.provider != "vmos" or not tenant.enabled or tenant.removing or not version
             or not tenant.signature or not V08Identity(tenant.signature).owns(image)):
-        return "unavailable", False
+        return "unavailable", False, None
     context = SimpleNamespace(version=version, signature=tenant.signature, quest=None, game=True)
     scopes = Memory._scopes(context, V08Route.results_key)
     rows = VisualTransition.active(tenant, version=version).filter(
@@ -41,12 +58,17 @@ def _current_button(tenant, image):
         candidates.append((info, row.successor))
     matches, shared = result_buttons(menu_image(image), candidates)
     if matches == []:
-        return "missing", False
+        return "missing", False, None
     if not shared:
-        return "ambiguous", False
+        return "ambiguous", False, None
     destinations = {dest for info, point, dest in matches if point in shared and info["target"] == "次へ"}
     status = "next_menu" if "menu" in destinations else "next" if destinations else "other"
-    return status, hints_enabled() and bool(next_consensus(matches, shared))
+    enabled = hints_enabled()
+    consensus = enabled and bool(next_consensus(matches, shared))
+    reason = None
+    if status == "next_menu" and not consensus:
+        reason = _alternate_rejection(matches, shared) if enabled else "disabled"
+    return status, consensus, reason
 
 
 def replay_outcome(raw, tenant):
@@ -65,25 +87,27 @@ def replay_outcome(raw, tenant):
     verdict = "unknown"
     if len(words) == 1 and any(a == b and a in words for a, b in (flat, angled)):
         verdict = words.pop()
-    caption = dict(caption_direction="none")
+    extra = dict(caption_direction="none")
     best = max(caption_candidate(color), key=lambda item: item[0], default=None)
     if best is not None:
         score, band = best
         straight = band.shape == bands[0].shape
         a, b = flat if straight else angled
-        caption.update(caption_direction="flat" if straight else "angled", caption_score=round(float(score), 6),
-                       caption_verdict=verdict if a == b == verdict else "unknown")
+        extra.update(caption_direction="flat" if straight else "angled", caption_score=round(float(score), 6),
+                     caption_verdict=verdict if a == b == verdict else "unknown")
     began = monotonic()
     rewards = reward_evidence(color)
     rewards["elapsed_ms"] = round(1000*(monotonic()-began))
     single = seen(color, "results")
     try:
-        button, consensus = _current_button(tenant, color) if rewards["panel"] else ("unavailable", False)
+        button, consensus, reason = _current_button(tenant, color) if rewards["panel"] else ("unavailable", False, None)
     except Exception:
-        button, consensus = "unavailable", False
+        button, consensus, reason = "unavailable", False, None
+    if reason and not single:
+        extra["alternate_next_rejection"] = reason
     return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],
                 verdict=verdict, rewards=rewards, results_seen=single, button_current_only=button,
-                alternate_next_current_only=consensus and not single, **caption,
+                alternate_next_current_only=consensus and not single, **extra,
                 elapsed_ms=round(1000*(monotonic()-start)))
 
 
