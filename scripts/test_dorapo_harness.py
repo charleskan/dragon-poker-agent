@@ -437,6 +437,24 @@ class TestReplay(TestCase):
                 request.return_value = dict(retrospective_only=True, tiers=tiers)
                 self.assertEqual(harness.dorapo_replay(uuid4(), 5, inspect_tiers=True), {"error": "tiers_unavailable"})
 
+    def test_tier_checks_are_a_single_whitelisted_pair_on_inspected_unknown_runs(self):
+        pair = dict(tier_return_matched=1, tier_counter_readable=1)
+        data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2,
+                    victories=0, outcome_unknown=True, neutral_return_reconnect=True, usage={"1": pair})
+        key = uuid4()
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key)["rounds"]["1"]))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual(result["rounds"]["1"], pair | {"micro_usd": 0})
+            self.assertTrue(pair.keys().isdisjoint(result["usage"]))
+            invalid = (dict(tier_counter_readable=1), dict(pair, tier_return_matched=True),
+                       dict(pair, tier_counter_readable=1.0), dict(pair, tier_counter_conflict=1),
+                       dict(tier_return_PRIVATE=1, tier_counter_readable=1))
+            for change in (dict(active=True), dict(verified=1), dict(count=2), dict(outcome_unknown=False),
+                           *(dict(usage={"1": row}) for row in invalid)):
+                request.return_value = data | change
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], {"micro_usd": 0})
+
     def test_paired_source_requires_explicit_committed_result(self):
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2, victories=0)
         key = uuid4()

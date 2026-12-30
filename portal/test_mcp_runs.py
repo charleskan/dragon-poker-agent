@@ -671,6 +671,31 @@ class TestRunTransport(TransactionTestCase):
             self.call("replay_test_frame", error=True, **args)
             ordinary.assert_not_called()
 
+    def test_template_tap_accepts_only_complete_earlier_local_replays_before_the_model(self):
+        from .mcp_server import _template_tap
+
+        _, _, proposal, sent, _ = self.template_inspection()
+        model, ack = proposal.decisions
+        prefix = []
+        for i in range(3):
+            start = proposal.created - timedelta(seconds=6 - 2*i)
+            tap = dict(model="local", action="tap", called=False, frame_ids=[500+i], frame_ages_ms=[0])
+            prefix.extend([dict(tap, outcome="proposed", reason="memory_hit", timestamp=start.isoformat()),
+                           dict(tap, outcome="acknowledged", timestamp=(start + timedelta(seconds=1)).isoformat())])
+        proposal.decisions = prefix + [model, ack]
+        self.assertEqual(_template_tap(proposal, sent), sent.decisions[0])
+        for i, change in ((0, dict(called=0)), (1, dict(called=True)), (0, dict(model=model["model"])),
+                          (2, dict(reason="")), (3, dict(action="back")), (3, dict(frame_ids=[500])),
+                          (2, dict(timestamp=prefix[1]["timestamp"])), (5, dict(timestamp=proposal.created.isoformat())),
+                          (7, dict(called=True))):
+            proposal.decisions = prefix + [model, ack]
+            proposal.decisions[i] = dict(proposal.decisions[i], **change)
+            self.assertIsNone(_template_tap(proposal, sent))
+        for rows in (prefix[1:], prefix[2:4]+prefix, [None, None],
+                     [dict(d, frame_ids=model["frame_ids"]) for d in prefix[:2]]):
+            proposal.decisions = rows + [model, ack]
+            self.assertIsNone(_template_tap(proposal, sent))
+
     def test_template_inspection_rejects_conflicting_options_scope_and_receipts(self):
         args, quest, proposal, sent, target = self.template_inspection()
         model, ack = proposal.decisions
@@ -1041,6 +1066,39 @@ class TestRunTransport(TransactionTestCase):
         job.detail = dict(count=1, done=1, sent=2, verified=2, victories=1, usage={"1": {"neutral_pair_clear": 1}})
         job.save()
         self.assertTrue({"outcome_source", "neutral_pair"}.isdisjoint(self.call("get_job_log", **args)))
+
+    def test_tier_checks_only_expose_one_complete_pair_on_verified_unknown_runs(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        pair = dict(tier_return_matched=1, tier_counter_readable=1)
+        detail = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": pair})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertNotIn("tier_return_", str(self.call("get_job_log", **args)))
+        job.active = False
+        job.save()
+        self.assertNotIn("tier_counter_", str(self.call("get_job_log", job_id=str(job.pk))))
+        for metrics in (pair, dict(tier_return_ambiguous=1, tier_counter_no_glyph=1)):
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual(data["usage"]["1"], metrics)
+            self.assertTrue(metrics.keys().isdisjoint(data["usage_total"]))
+            self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
+        job.detail = dict(detail, usage={"1": dict(pair, neutral_return_reconnect=1)})
+        job.save()
+        data = self.call("get_job_log", **args)
+        self.assertEqual(data["usage"]["1"], pair)
+        self.assertIs(data["neutral_return_reconnect"], True)
+        invalid = (dict(tier_return_matched=1), dict(pair, tier_return_matched=True), dict(pair, tier_counter_readable=1.0),
+                   dict(pair, tier_counter_conflict=1), dict(pair, tier_return_PRIVATE=1))
+        for change in (dict(verified=1), dict(outcome_unknown=False), dict(count=2), dict(routes={"agentInputs": 1}),
+                       *(dict(usage={"1": row}) for row in invalid)):
+            job.detail = detail | change
+            job.save()
+            self.assertEqual(self.call("get_job_log", **args)["usage"]["1"], {})
 
     def test_gap_pair_only_describes_one_pre_review_reconnect_on_a_verified_unknown_run(self):
         row = dict(clear_gaps=1, neutral_play_gap=1, neutral_caption_unknown=1)

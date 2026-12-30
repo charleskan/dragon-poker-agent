@@ -1,4 +1,5 @@
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -67,6 +68,7 @@ class Step:
     detour: bool = False
     origin: str | None = None
     selection: tuple | None = field(default=None, compare=False, repr=False)
+    tap_ack: tuple | None = field(default=None, compare=False, repr=False)
 
 
 def _same_tap(step, image):
@@ -558,8 +560,9 @@ class MenuSession:
             self.completed.append((step, None))
         if not self.completed:
             return False
-        if (cue == "battle" and self.phase == "event_run" and not self.selection_incomplete
-                and getattr(self.log, "trace_selection", False) is True):
+        trace_selection = (cue == "battle" and self.phase == "event_run"
+                           and getattr(self.log, "trace_selection", False) is True)
+        if trace_selection and not self.selection_incomplete:
             try:
                 self.log.record_selections([s.selection for s, _ in self.completed if s.selection and not s.detour])
             except Exception:
@@ -607,6 +610,10 @@ class MenuSession:
             self._local(prior.action, "verified", writer=writer)
         if flush:
             flush()
+        if trace_selection and not self.selection_incomplete:
+            with suppress(Exception):
+                from .tier_prefix import capture_prefix
+                self.log.tier_prefix = capture_prefix(self.completed, self.memory, self.shared_key)
         self.completed.clear()
         self.before = None
         self.last_input = None
@@ -858,6 +865,8 @@ class MenuSession:
                 receipt.update(source="rule", source_key=step.replay[1], reference_id=step.replay[2])
             captured = datetime.now(UTC) - timedelta(seconds=max(0, self.clock() - frame.captured))
             self.pending = replace(step, selection=(tags, receipt, frame.image, captured))
+        elif getattr(self.log, "trace_selection", False) is True:
+            self.pending = replace(step, tap_ack=(seq, edge))
 
     def acknowledge(self, decision):
         from .targets import describe, infer_button

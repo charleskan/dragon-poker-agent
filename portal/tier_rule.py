@@ -1,5 +1,6 @@
 import json
 import re
+from itertools import combinations
 from subprocess import CalledProcessError, TimeoutExpired
 from time import monotonic
 
@@ -15,6 +16,9 @@ from .scan_stars import badge_rows
 from .targets import binding, digest
 from .tier_counts import count_bands
 from .vmos_observer import same_menu
+
+
+SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
 
 
 def _ocr_line(line):
@@ -68,6 +72,10 @@ def _read_counters(bands):
 
 
 def inspect_tier_counts(image, point):
+    return _inspect_tier_counts(image, point, None)
+
+
+def _inspect_tier_counts(image, point, glyphs):
     from drapo.linux_ocr import read
     from drapo.registration import valid_level
 
@@ -137,9 +145,36 @@ def inspect_tier_counts(image, point):
     if (type(point) is tuple and len(point) == 2 and all(type(v) is int for v in point)
             and 273 <= point[0] < 531):
         selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098]
+    if glyphs is not None:
+        glyphs.extend(bands.get(y) for y in anchors)
     return [dict(row=i, stp=value(costs, y, 5, 36), clears=value(counts, y, 36, 72),
                  selected=y == selected[0] if len(selected) == 1 else None)
             for i, y in enumerate(anchors, 1)]
+
+
+def read_selected_counter(image, point):
+    glyphs = []
+    rows = _inspect_tier_counts(image, point, glyphs)
+    selected = [i for i, row in enumerate(rows) if row["selected"] is True]
+    if len(selected) != 1:
+        return "no_selection"
+    target = selected[0]
+    if glyphs[target] is None:
+        return "no_glyph"
+    if rows[target]["clears"] is None:
+        return "unreadable"
+    result = "readable"
+    items = [(i, row["clears"], glyphs[i]) for i, row in enumerate(rows)
+             if glyphs[i] is not None and row["clears"] is not None]
+    for (i, n, a), (j, m, b) in combinations(items, 2):
+        if n == m or a.shape != b.shape:
+            continue
+        if (np.array_equal(a > 0, b > 0) or np.ptp(a) and np.ptp(b)
+                and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94):
+            if target in (i, j):
+                return "conflict"
+            result = "other_conflict"
+    return result
 
 
 def _tier_regions(before, after, old_y, new_y, x, dy):

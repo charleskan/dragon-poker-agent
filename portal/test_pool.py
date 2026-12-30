@@ -647,6 +647,78 @@ class PoolTest(TestCase):
         self.assertEqual(self.cloud.submissions, orders)
         self.assertEqual(start().pk, job.pk)
 
+    def test_execute_tier_preflight_accepts_a_reused_automatic_pool_slot(self):
+        self.link(self.t)
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=self.t.pool["grant"],
+                                stage_ids=["grass"], rounds=1, job_ids=[])
+        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+        grant.job_ids.append(str(task.pk))
+        job, rental = self.claim()
+        self.assertEqual(task.pk, job.pk)
+        self.assertNotIn("sameSlot", job.options)
+        slot, runner = job.options["slot"], rental.runner
+        runner.updates = Mock()
+        runner.updates.get.return_value = ("end", {}, {}, {})
+        with (patch("portal.jobs.Thread"), patch("portal.jobs.persist"), patch("portal.jobs.close_old_connections"),
+              patch("django.db.connections.close_all")):
+            for opts, lease, pin, enabled in (
+                    ({}, {}, None, True), ({"sameSlot": slot}, {}, slot, True),
+                    ({"sameSlot": slot}, {}, None, False), ({}, {}, slot, False),
+                    ({"slot": str(uuid4())}, {}, None, False), ({"rentVmos": True}, {}, None, False),
+                    ({"vmosTransfer": True}, {}, None, False), ({"upgrade": True}, {}, None, False),
+                    ({}, {"assigned": "other"}, None, False), ({}, {"verified": False}, None, False)):
+                with self.subTest(opts=opts, lease=lease, pin=pin), patch.dict(job.options, opts), patch.dict(rental.lease, lease):
+                    runner.same_slot = pin
+                    jobs.execute(job, runner, job.detail)
+                    self.assertIs(runner.tier_preflight, enabled)
+
+    def test_tier_precheck_only_records_two_enums_for_a_complete_unresolved_return(self):
+        from .screen_log import ScreenLog
+
+        runner = jobs.Runner(self.t, "run")
+        runner.job_id, runner.execution = uuid4(), "run"
+        runner.neutral_returned = runner.pool_closed = True
+        runner.neutral_conflict = runner.loss_returned = False
+        original, returned, prefix = object(), object(), object()
+        for case in ("ok", "gap", "other_device", "incomplete", "unverified", "truncated", "operator",
+                     "late_transfer", "conflict", "judged", "wrong_role", "stale", "bad_counter", "bad_entry", "stop"):
+            runner.tier_preflight = case != "other_device"
+            runner.vmos_transfer = case == "late_transfer"
+            runner.operator_receipt = {} if case == "operator" else None
+            runner.current = dict(count=1, done=1, sent=1, verified=int(case != "incomplete"), outcome_unknown=True,
+                                  plays_truncated=case == "truncated",
+                                  plays=[dict(round=1, seq=1, outcome="unknown" if case == "unverified" else "seen_on_field")])
+            runner.screen_log = log = ScreenLog(runner.job_id, runner.execution)
+            log.trace_selection = True
+            log.start_round(1)
+            log.remember(returned if case != "stale" else object())
+            log.tier_veto = case == "conflict"
+            if case == "judged":
+                log.pair_decision = "clear"
+            if case == "stop":
+                runner.stop.set()
+            initial = {"neutral_return_reconnect": 1} if case == "gap" else {}
+            log.usage["1"] = initial.copy()
+            identity = SimpleNamespace(owns=Mock(return_value=case != "wrong_role"))
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.tier_rule.read_selected_counter",
+                        return_value="unexpected" if case == "bad_counter" else "readable") as read,
+                  patch("portal.tier_prefix.match_return",
+                        return_value=True if case == "bad_entry" else "matched") as match):
+                for _ in range(2):
+                    runner._tier_precheck(log, (original, (170, 440), prefix, returned), identity)
+                if case in ("ok", "gap"):
+                    read.assert_called_once_with(original, (170, 440))
+                    match.assert_called_once_with(prefix, returned)
+                    initial.update(tier_counter_readable=1, tier_return_matched=1)
+                elif case not in ("bad_counter", "bad_entry"):
+                    read.assert_not_called()
+                    match.assert_not_called()
+                self.assertEqual(log.usage["1"], initial)
+                self.assertIs(runner.current["outcome_unknown"], True)
+                self.assertNotIn("outcome_source", runner.current)
+                self.assertIsNone(log.pair_source)
+
     def test_paired_result_is_counted_once_only_on_verified_pool_close(self):
         self.link(self.t)
         grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=None,

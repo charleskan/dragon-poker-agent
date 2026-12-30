@@ -234,6 +234,8 @@ def _jpeg(preview):
 class ScreenLog:
     trace_selection = False
     review_outcome = False
+    tier_prefix = None
+    tier_veto = False
 
     def __init__(self, job_id, execution):
         try:
@@ -307,6 +309,8 @@ class ScreenLog:
 
     def start_round(self, number):
         self.snapshot()
+        self.tier_prefix = None
+        self.tier_veto = False
         self._gap_ticket = None
         self._selection_seq = None
         self._opposed.clear()
@@ -572,7 +576,26 @@ class ScreenLog:
             if type(seq) is int and seq > 0:
                 self._selection_seq = seq
 
+    def tier_sample(self):
+        if (self.trace_selection is not True or self.round != "1" or self._latest is None
+                or self._selection_seq is None or "clear" in self._opposed):
+            return
+        picks = [(row, image) for rows, image, _ in self._pending_selections
+                 for row in rows if row["target"] == "$difficulty"]
+        if len(picks) != 1:
+            return
+        row, image = picks[0]
+        if not all(type(row.get(k)) is int for k in ("frame", "seq", "x", "y", "count")):
+            return
+        x, y = row["x"], row["y"]
+        prefix = self.tier_prefix
+        if (row["count"] == 1 and row["seq"] == self._selection_seq and row["frame"] > 0
+                and 0 <= x < 540 and 0 <= y < 1200
+                and (prefix is None or (prefix.seq, prefix.x, prefix.y) == (row["seq"], x, y))):
+            return image, (x, y), prefix, self._latest
+
     def flush_selections(self):
+        self.tier_prefix = None
         from .diagnostic_image import image_safety
         from .vmos_panels import caption_hud, caption_match, caption_views, unopposed_caption
 
@@ -728,6 +751,11 @@ class ScreenLog:
                         and permitted and matched and status == decision and decision in ("clear", "defeat")
                         and decision not in self._opposed):
                     self.pair_decision, self.pair_source = decision, source
+        self.tier_veto = (status == "defeat" or reason in ("conflict", "direction")
+                          or caption is not None and rejection.get("local_reason") in (
+                              "defeat", "transaction", "fields", "prompt")
+                          or any(v in ("defeat", "direction", "conflict", "hard")
+                                 for v in (self.paired_caption, self.paired_block, self.gap_pair, self.gap_block)))
         if reason is None and not (status == "defeat" and self.paired_caption == "blocked"):
             return status
 

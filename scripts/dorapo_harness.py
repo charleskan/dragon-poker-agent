@@ -754,6 +754,18 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                              "neutral_return_reconnect", "neutral_clear_shadow", "neutral_local_shadow", "operatorReceipt"}.intersection(data)):
                 result["outcome_source"] = data["outcome_source"]
             verified = unknown and complete
+            if (verified and inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}
+                    and "outcome_source" not in data):
+                row = data["usage"]["1"]
+                entries = [k for k in row if k.startswith("tier_return_")]
+                counters = [k for k in row if k.startswith("tier_counter_")]
+                if (len(entries) == len(counters) == 1
+                        and entries[0].removeprefix("tier_return_") in (
+                            "missing", "sequence", "entrance", "event", "template", "changed", "ambiguous", "matched")
+                        and counters[0].removeprefix("tier_counter_") in (
+                            "readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
+                        and all(type(row[k]) is int and row[k] == 1 for k in (entries[0], counters[0]))):
+                    rounds["1"].update({entries[0]: 1, counters[0]: 1})
             if verified and "neutral_return_reconnect" not in data:
                 pairs = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
                 blocks = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",

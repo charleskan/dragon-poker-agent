@@ -453,6 +453,33 @@ class Runner(Panel):
                     and all(type(current.get(k)) is int for k in ("count", "done", "sent", "verified"))
                     and type(current.get("victories", 0)) is int and current["sent"] == current["verified"])
 
+    def _tier_precheck(self, log, sample, identity):
+        from .tier_prefix import RETURN_MATCHES, match_return
+        from .tier_rule import SELECTED_COUNTERS, read_selected_counter
+
+        data = self.current
+        plays = data.get("plays", ())
+        if (getattr(self, "tier_preflight", False) is not True or not self._verified_return(log)
+                or getattr(self, "vmos_transfer", False) or getattr(self, "upgrade", False)
+                or log.tier_veto is not False or log.pair_decision is not None
+                or self.pool_closed is not True or self.stop.is_set() or self.finish.is_set()
+                or data["count"] != 1 or data["done"] != 1 or data.get("victories", 0) != 0
+                or data.get("outcome_unknown") is not True or "outcome_source" in data
+                or data.get("plays_truncated", False) is not False or not len(plays) == data["verified"] > 0
+                or not all(type(p.get("round")) is int and type(p.get("seq")) is int
+                           and p["round"] == 1 and p["seq"] == i and p.get("outcome") == "seen_on_field"
+                           for i, p in enumerate(plays, 1))):
+            return
+        image, point, prefix, returned = sample
+        if (returned is not log._latest or identity.owns(returned) is not True
+                or any(k.startswith(("tier_counter_", "tier_return_")) for k in log.usage.get("1", {}))):
+            return
+        counter = read_selected_counter(image, point)
+        entry = match_return(prefix, returned)
+        if (type(counter) is str and counter in SELECTED_COUNTERS and type(entry) is str and entry in RETURN_MATCHES
+                and not self.stop.is_set() and not self.finish.is_set()):
+            log.usage.setdefault("1", {}).update({"tier_counter_" + counter: 1, "tier_return_" + entry: 1})
+
     def _paired_result(self, log, verdict):
         from .screen_log import NEUTRAL_RESOURCE_BLOCKS
 
@@ -604,10 +631,14 @@ class Runner(Panel):
             logdir = t.folder / "runs"
             logdir.mkdir(mode=0o700, exist_ok=True)
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
-                verdict = reviewed = review_log = None
+                verdict = reviewed = review_log = tier_sample = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
+                        if (getattr(self, "tier_preflight", False) is True and self.neutral_returned
+                                and self.current is not None and self.current.get("id") == args.quest):
+                            with suppress(Exception):
+                                tier_sample = args.screen_log.tier_sample()
                     finally:
                         flush = getattr(getattr(args, "screen_log", None), "flush_selections", None)
                         if flush:
@@ -724,6 +755,10 @@ class Runner(Panel):
                         self.screen_log.usage.setdefault("1", {}).update(paired)
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
+                if tier_sample is not None and review_log is not None and type(completed) is int and completed == 1:
+                    with suppress(Exception):
+                        self._tier_precheck(review_log, tier_sample, args.identity)
+                    tier_sample = None
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
@@ -1034,6 +1069,21 @@ def _single_run_allowed(job, seconds, **checks):
                 and _single_run_slot(slot, t) and slot.expires > until)
 
 
+def _tier_reused_slot(job, runner):
+    opts, tenant = job.options, getattr(runner, "tenant", None)
+    slot = opts.get("slot")
+    if (not tenant or not opts.get("pool") or type(slot) is not str or not slot
+            or opts.get("rentVmos") is not False or opts.get("vmosTransfer") is not False or opts.get("upgrade")
+            or getattr(runner, "same_slot", None) != opts.get("sameSlot")
+            or "sameSlot" in opts and opts["sameSlot"] != slot):
+        return False
+    lease = tenant.handover.get("vmos") or {}
+    return bool(tenant.provider == "vmos" and tenant.pk == job.tenant_id and tenant.device and tenant.signature
+                and tenant.pool.get("bound") and tenant.pool.get("grant") == opts["pool"]
+                and lease.get("verified") is True and lease.get("assigned") == tenant.device
+                and lease.get("order") == "dp" + slot.replace("-", ""))
+
+
 def execute(job, runner, choice):
     close_old_connections()
     runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
@@ -1044,6 +1094,8 @@ def execute(job, runner, choice):
         pinned_run = (settings.CLOUD and runner.trace_selection and not runner.round_offset
                       and job.options.get("slot") == job.options.get("sameSlot")
                       and job.options.get("rentVmos") is False and job.options.get("vmosTransfer") is False)
+        runner.tier_preflight = (settings.CLOUD and runner.trace_selection and not runner.round_offset
+                                 and _tier_reused_slot(job, runner))
         if pinned_run and matches_video_request(job, True):
             worker_until = getattr(runner, "worker_until", None)
             runner.video_probe = True

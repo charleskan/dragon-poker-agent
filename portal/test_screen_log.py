@@ -62,6 +62,37 @@ class ScreenLogTests(TestCase):
             image = cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_COLOR)
             self.assertGreater(image.mean(), 170)
 
+    def test_tier_sample_uses_the_unique_original_selection_and_does_not_survive_flush(self):
+        from .tier_prefix import TierPrefix
+
+        for case in ("ok", "missing", "duplicate", "bad_seq", "bad_point", "invalid", "opposed", "no_return"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = True
+            log.start_round(1)
+            pick = dict(frame=3, seq=4, x=True if case == "invalid" else 170, y=440)
+            step = (("$difficulty", "row_context"), pick, self.public, timezone.now())
+            log.record_selections([step, step] if case == "duplicate" else [step])
+            if case != "missing":
+                log.tier_prefix = TierPrefix(5 if case == "bad_seq" else 4, 171 if case == "bad_point" else 170, 440)
+            if case == "opposed":
+                log.decision(model=MODEL, action="defeat", outcome="proposed")
+            returned = self.public.copy()
+            if case != "no_return":
+                log.remember(returned)
+            with self.subTest(case=case), patch.object(log, "_authorized", return_value=False):
+                sample = log.tier_sample()
+                if case in ("ok", "missing"):
+                    image, point, prefix, last = sample
+                    self.assertIs(image, log._pending_selections[0][1])
+                    self.assertEqual(point, (170, 440))
+                    self.assertIs(prefix, log.tier_prefix)
+                    self.assertIs(last, returned)
+                else:
+                    self.assertIsNone(sample)
+                self.assertIsNone(log.flush_selections())
+                self.assertIsNone(log.tier_prefix)
+                self.assertIsNone(log.tier_sample())
+
     def test_selection_flush_discards_revoked_execution_and_never_retries(self):
         log = self.log
         log.start_round(1)
@@ -443,10 +474,12 @@ class ScreenLogTests(TestCase):
                     self.assertEqual(verdict, "defeat")
                 if case in ("loss_hard", "loss_split"):
                     self.assertIsNone(verdict)
+                    self.assertTrue(log.tier_veto)
                     self.assertEqual(log.paired_caption, "blocked")
                     self.assertEqual(log.paired_block, "hard" if case == "loss_hard" else "resource_numbers")
                 if case in ("win_proposal", "win_box", "peer_clear", "blocked_conflict"):
                     self.assertIsNone(verdict)
+                    self.assertTrue(log.tier_veto)
                     self.assertEqual(log.usage["1"]["neutral_reject_conflict"], 1)
                 if case in ("stale", "new_hand", "sealed_hand", "backward_frame", "backward_time", "no_battle"):
                     self.assertEqual(log.paired_caption, "clear")

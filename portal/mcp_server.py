@@ -350,19 +350,32 @@ def _template_tap(proposal, selection):
             or taps[0]["source"] != "model" or taps[0]["count"] != 1):
         return
     records = proposal.decisions
-    if proposal.attempts != 1 or type(records) is not list or len(records) != 2:
+    if proposal.attempts != 1 or type(records) is not list or len(records) < 2 or len(records) % 2:
         return
     decisions = recent_decisions(records)
-    if len(decisions) != 2:
+    if len(decisions) != len(records):
         return
-    model, ack = decisions
+    model, ack = decisions[-2:]
     if (model["model"] != MODEL or model["action"] != "tap" or model["outcome"] != "proposed"
             or not model["called"] or model.get("target_box_supplied") is not True
             or ack["model"] != "local" or ack["action"] != "tap" or ack["outcome"] != "acknowledged"
-            or records[1].get("called") is not False or ack.get("template_source") != "model"
+            or records[-1].get("called") is not False or ack.get("template_source") != "model"
             or not model.get("frame_ids") or model["frame_ids"] != ack.get("frame_ids")
             or not 0 < model["frame_ids"][-1] < taps[0]["frame"] or not model["timestamp"] or not ack["timestamp"]):
         return
+    before, frame = proposal.created, min(model["frame_ids"])
+    for i in range(len(records) - 4, -1, -2):
+        hit, done = decisions[i:i+2]
+        ids = hit.get("frame_ids", [])
+        if (hit["reason"] != "memory_hit" or hit["outcome"] != "proposed" or done["outcome"] != "acknowledged"
+                or any(d["model"] != "local" or d["action"] != "tap" or not d["timestamp"] for d in (hit, done))
+                or records[i].get("called") is not False or records[i+1].get("called") is not False
+                or len(ids) != 1 or ids != done.get("frame_ids") or not 0 < ids[0] < frame):
+            return
+        started = datetime.fromisoformat(hit["timestamp"])
+        if not selection.job.created <= started < datetime.fromisoformat(done["timestamp"]) < before:
+            return
+        before, frame = started, ids[0]
     if (proposal.created <= datetime.fromisoformat(model["timestamp"]) <= selection.created
             <= datetime.fromisoformat(ack["timestamp"]) <= selection.job.updated):
         return taps[0]
@@ -1182,12 +1195,21 @@ def tools(*, test=False):
                         result["neutral_return_reconnect"] = True
                     row = usage.get("1")
                     routes = job.detail.get("routes", {})
-                    if (type(row) is dict and usage.keys() <= {"0", "1"} and result["result"] == "success"
-                            and result.get("done") == 1 and result.get("sent", 0) == result.get("verified", 0) > 0
-                            and result.get("outcome_unknown") is True and result.get("victories") == 0
-                            and "neutral_return_reconnect" not in row and "operatorReceipt" not in job.detail
-                            and type(routes) is dict
-                            and type(inputs := routes.get("agentInputs", 0)) is int and inputs == 0):
+                    verified_unknown = (type(row) is dict and usage.keys() <= {"0", "1"} and result["result"] == "success"
+                                        and result.get("done") == 1 and result.get("sent", 0) == result.get("verified", 0) > 0
+                                        and result.get("outcome_unknown") is True and result.get("victories") == 0
+                                        and "operatorReceipt" not in job.detail and type(routes) is dict
+                                        and type(inputs := routes.get("agentInputs", 0)) is int and inputs == 0)
+                    if (verified_unknown and any(k.startswith("tier_return_") for k in row)
+                            and job.tenant.provider == "vmos" and not job.stop and not job.command
+                            and "outcome_source" not in job.detail):
+                        from .tier_prefix import RETURN_MATCHES
+                        from .tier_rule import SELECTED_COUNTERS
+                        match = _neutral_mark(row, "tier_return_", RETURN_MATCHES)
+                        counter = _neutral_mark(row, "tier_counter_", SELECTED_COUNTERS)
+                        if match and counter:
+                            result["usage"]["1"].update({"tier_return_" + match: 1, "tier_counter_" + counter: 1})
+                    if verified_unknown and "neutral_return_reconnect" not in row:
                         if any(k.startswith(("gap_pair_", "gap_block_")) for k in row):
                             label = _neutral_mark(row, "gap_pair_", NEUTRAL_PAIRS)
                             block = _neutral_mark(row, "gap_block_", NEUTRAL_PAIR_BLOCKS)
