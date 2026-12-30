@@ -174,9 +174,12 @@ class TestRankedPrice(TestCase):
         save = self.enterContext(patch.object(stp, "save"))
         full = dict(self.price, text="STP最大1］4消失全3戦")
         live = [[self.heading, full], [self.crop], [self.red], [self.red]]
+        fragments = [[self.heading, dict(full, text="STP最大1】4所費全3戦")],
+                     [dict(self.crop, text="STP最大］ロ4消費")], [self.red], [self.price]]
         prior = [[self.heading, self.price], [self.crop], [self.red]]
         conflict = [dict(self.red, text="STP最大124消費")]
         self.assertEqual(self.tiers([full], [self.crop], [self.red]), [])
+        self.assertEqual(self.tiers(fragments[0][1:], fragments[1], fragments[2]), [])
         for reads, enabled, error in (
             (live + live[:2], True, "unconfirmed_price"),
             (live + [[dict(self.heading, y=508), self.price], *prior[1:]], True, "unconfirmed_price"),
@@ -184,8 +187,20 @@ class TestRankedPrice(TestCase):
             (live + prior + live[:2] + [conflict], True, "ambiguous_tier"),
             (live + prior + live[:3] + [conflict], True, "ambiguous_tier"),
             (live + prior + live, True, None),
+            (fragments + fragments[:2], True, "unconfirmed_price"),
+            (fragments + prior, False, "inspect_only"),
+            (fragments + prior + live, True, "screen_changed"),
+            (fragments + prior + fragments[:2] + [conflict], True, "ambiguous_tier"),
+            (fragments + prior + fragments[:3] + [[dict(self.price, text="STP最大14消費")]], True, "ambiguous_tier"),
+            (fragments + prior + fragments[:3] + [[dict(self.price, text="STP最大114消費全4戦")]], True, "ambiguous_tier"),
+            (fragments[:2] + [[dict(self.red, text="STP最大114消費全03戦")], [self.price]], True, "ambiguous_tier"),
+            (fragments + prior + fragments[:3] + [[self.price]*2], True, "ambiguous_tier"),
+            (fragments + prior + fragments[:3] + [[dict(self.price, x=310)]], True, "ambiguous_tier"),
+            (fragments + prior + fragments, True, None),
         ):
             self.read.reset_mock()
+            phone.touch.reset_mock()
+            save.reset_mock()
             self.read.side_effect = reads
             state = dict(stage=self.stage["id"], cost=114, device="original", sent=[])
             if error:
@@ -197,14 +212,36 @@ class TestRankedPrice(TestCase):
             else:
                 stp.advance(phone, self.stage, [self.stage], {}, state, None, enabled, verify)
                 self.assertEqual(self.read.call_count, 11)
+                if reads[0] == fragments[0]:
+                    self.assertEqual(self.read.call_args.args[0].shape, (1200, 540))
                 phone.touch.assert_called_once()
                 self.assertEqual(state["sent"], ["tier"])
 
+    def test_fragment_positions_cannot_override_price_or_hide_risk(self):
+        full, crop = "STP最大7】56費（全2戦）", "STP最大］ロ56消費"
+        self.assertTrue(stp._consistent_fragments(full, crop, "7856"))
+        self.assertTrue(stp._consistent_fragments("STP最大2」8費", "STP最大］ロ8消費", "238"))
+        for field in ("］ロ5", "］ロ556", "］ロ57", "］ロ５6", "］二56", "］円56", "］金56", "］石56",
+                      "］-56", "］+56", "］.56", "］ 56", "］］56", "］ロロ6", "］￥56"):
+            with self.subTest(field=field):
+                self.assertFalse(stp._consistent_fragments(full, f"STP最大{field}消費", "7856"))
+        for field in ("7】66費", "7】56払費", "7】56円費", "7】56入費", "7】56三費", "7】56費全2回",
+                      "7】56費全0戦", "7】56費全2戦追加", "7】56費STP最大7856消費"):
+            with self.subTest(field=field):
+                self.assertFalse(stp._consistent_fragments("STP最大" + field, crop, "7856"))
+        self.assertFalse(stp._consistent_fragments("STP最大7ロ56費", "STP最大7856消費", "7856"))
+        self.assertFalse(stp._consistent_fragments("STP最大7】56費", "STP最大］ロ56費", "7856"))
+        self.assertFalse(stp._consistent_fragments("STP最大】ロ費", "STP最大7］消費", "78"))
+
     def test_malformed_amount_is_not_treated_as_absent_when_there_is_a_conflict_or_sign(self):
-        for text in ("STP最大14消費", "STP最大-14失", "STP最大￥14失", "STP最大1 14失", "STP最大1.14失"):
+        for text in ("STP最大14消費", "STP最大-14失", "STP最大￥14失", "STP最大1 14失", "STP最大1.14失",
+                     "STP最大124所費全3戦", "STP最大124費"):
             self.read.side_effect = [[self.crop], [self.red], [self.red]]
             lines = [self.heading, dict(self.price, text=text)]
             self.assertEqual(stp.tier_hits(self.frame, [self.stage], lines, for_stage=self.stage["id"]), [])
+        self.read.side_effect = [[self.crop], [self.red], [self.red]]
+        lines = [self.heading, dict(self.price, text="STP最大1］4所費全3戦")]
+        self.assertEqual(len(stp.tier_hits(self.frame, [self.stage], lines, for_stage=self.stage["id"])), 1)
 
 
 class TestNamedTiers(TestCase):

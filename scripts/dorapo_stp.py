@@ -175,12 +175,45 @@ def _price_slot(lines, anchor, *, cropped=False):
     return slot
 
 
+def _consistent_fragments(full, crop, price, *clear):
+    def missing_letter(c):
+        return (category(c) == "Lo" and not c.isnumeric() and ("ぁ" <= c <= "ヺ" or "一" <= c <= "鿿")
+                and c not in "元円圓銭石龍竜万千億兆有償購入払還売買換費金額返戻課料代替取引消使用支出加減不足無料券点枚全戦")
+
+    battles = {m[1] for text in (full, crop, *clear) if (m := re.search(r"全([0-9]+)戦", text))}
+    if len(battles) > 1 or any(n.startswith("0") for n in battles):
+        return False
+    seen = set()
+    letter = False
+    bracket = False
+    for text, cropped in ((full, False), (crop, True)):
+        m = re.fullmatch(rf"STP\s*最大\s*(.{{{len(price)}}})\s*(.?費)" + _BATTLES, text)
+        if not m:
+            return False
+        if m[2] != "消費" and (cropped or m[2] != "費" and not missing_letter(m[2][0])):
+            return False
+        digits = closing = False
+        for i, c in enumerate(m[1]):
+            if c == price[i]:
+                digits = True
+                seen.add(i)
+            elif category(c) == "Pe" and not closing:
+                closing = bracket = True
+            elif not letter and missing_letter(c):
+                letter = True
+            else:
+                return False
+        if not digits:
+            return False
+    return bracket and len(seen) >= max(1, len(price)-1)
+
+
 def _red_price(frame, anchor, full, crop, red, zoom=None):
     if len(full) != 1 or len(crop) != 1:
         return
     complete = _PRICE.fullmatch(full[0][0])
     damaged = _DAMAGED_PRICE.fullmatch(crop[0][0])
-    if not damaged:
+    if not damaged and (zoom is None or complete):
         return
     b, g, r = cv.split(frame[anchor+5:anchor+36, 321:383])
     if np.count_nonzero((r >= 130) & (cv.subtract(r, cv.max(b, g)) >= 42)) < 8:
@@ -188,22 +221,35 @@ def _red_price(frame, anchor, full, crop, red, zoom=None):
     median = []
     if not complete:
         text = full[0][0]
-        if (zoom is None or not text.startswith("STP") or re.search(r"消費|円|\d\s+\d|\d$", text)
+        if (zoom is None or not text.startswith("STP") or damaged and "消費" in text
+                or re.search(r"円|\d\s+\d|\d$", text)
                 or any(category(c) in ("Sc", "Sm", "Pd", "Po") for c in text)):
             return
         median = _price_slot(read(cv.medianBlur(zoom, 3)), anchor, cropped=True)
         if len(median) != 1 or not (complete := _PRICE.fullmatch(median[0][0])):
             return
-    if complete[1][1:] != damaged[1]:
-        return
-    channel = _price_slot(red(), anchor, cropped=True)
+        if damaged:
+            amount = re.fullmatch(r"STP\s*(?:最大)?\s*([0-9]+)\s*([^\d\s]?)費" + _BATTLES, text)
+            if (amount and amount[1] != complete[1]
+                    and (not amount[2] or category(amount[2]) == "Lo" and not amount[2].isnumeric())):
+                return
+    if damaged:
+        if complete[1][1:] != damaged[1]:
+            return
+        channel = _price_slot(red(), anchor, cropped=True)
+    else:
+        channel = _price_slot(read(frame[:, :, 2]), anchor)
     if len(channel) != 1:
         return
     check = _PRICE.fullmatch(channel[0][0])
     if not check or check[1] != complete[1]:
         return
+    if not damaged and not _consistent_fragments(full[0][0], crop[0][0], check[1], check[0], complete[0]):
+        return
     _, xs, ys = zip(full[0], crop[0], channel[0], *median)
     if 272 <= min(xs) <= max(xs) < 419 and max(xs)-min(xs) <= 8 and max(ys)-min(ys) <= 5:
+        if not damaged:
+            return anchor, complete[1], xs, ys, "full_red"
         return anchor, complete[1], xs, ys
 
 
