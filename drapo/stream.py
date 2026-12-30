@@ -386,7 +386,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
     def observe_clear(at, image=None, *, played=False):
         try:
-            clear_probe(at, image, played=played, epoch=window.epoch)
+            clear_probe(at, image, played=played, epoch=window.epoch, frame_number=number,
+                        seq=seq, connection=restarts)
         except Exception:
             pass
 
@@ -1000,6 +1001,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = None
                         continue
                     verify_menu_input()
+                    if single_finish and neutral and session.pending.source in (RESULTS_GOAL, "loss_return"):
+                        with suppress(Exception):
+                            screen_log.note_pair_return(seq - int(session.pending.source == "loss_return"), restarts)
                     if single_finish and neutral and central_proof:
                         first_seq, connection, key, source, vector = central_proof
                         if restarts == connection and neutral_ack_matches(session, first_seq):
@@ -1109,7 +1113,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         with suppress(Exception):
                             if identity.owns(frame.image):
                                 sealed = screen_log.seal_caption(menu_step.review_caption,
-                                                                 menu_step.review_epoch != window.epoch)
+                                                                 menu_step.review_epoch != window.epoch,
+                                                                 seq=seq, connection=restarts)
                                 if sealed is True:
                                     sealed_seq = seq
                     await asyncio.to_thread(session.acknowledge, decision)

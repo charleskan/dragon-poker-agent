@@ -121,6 +121,24 @@ class TestReplay(TestCase):
                 request.return_value = dict(retrospective_only=True, tiers=tiers)
                 self.assertEqual(harness.dorapo_replay(uuid4(), 5, inspect_tiers=True), {"error": "tiers_unavailable"})
 
+    def test_neutral_pair_only_for_inspected_verified_unknown_rounds_without_reconnect(self):
+        row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                   sent=1, verified=1, neutral_pair="clear")
+        key = uuid4()
+        with patch.object(harness, "request", return_value=row) as request:
+            self.assertNotIn("neutral_pair", harness.dorapo_job(key))
+            for label in ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired"):
+                request.return_value = row | dict(neutral_pair=label)
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual(result["neutral_pair"], label)
+                self.assertEqual((result["victories"], result["outcome_unknown"]), (0, True))
+            for change in (dict(action="sync"), dict(active=True), dict(count=True), dict(count=2), dict(done=0),
+                           dict(result="incomplete"), dict(verified=True), dict(sent=2), dict(sent=0, verified=0),
+                           dict(victories=False), dict(victories=1), dict(outcome_unknown=False),
+                           dict(neutral_return_reconnect=True), dict(neutral_pair="raw"), dict(neutral_pair=["clear"])):
+                request.return_value = row | change
+                self.assertNotIn("neutral_pair", harness.dorapo_job(key, inspect_frames=True))
+
     def test_private_diagnostic_only_for_verified_unknown_rounds_without_shadow(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                    sent=1, verified=1, neutral_caption="defeat", neutral_private_kind="digits", neutral_private_hud=False)

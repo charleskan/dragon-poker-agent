@@ -442,7 +442,7 @@ class Runner(Panel):
             phase = self.current.get("scanStage") or self.current["phase"]
             log.failure(phase, reason)
 
-    def _local_clear(self, log, verdict):
+    def _neutral_shadows(self, log, verdict):
         current = self.current
         if (not current or self.neutral_returned is not True or self.neutral_conflict or self.loss_returned
                 or getattr(self, "pool_conflict", False) or getattr(self, "operator_receipt", None) is not None
@@ -453,11 +453,19 @@ class Runner(Panel):
                 or any(type(current.get(k)) is not int for k in ("count", "done", "sent", "verified"))
                 or type(current.get("victories", 0)) is not int
                 or current["sent"] != current["verified"]):
-            return
+            return None, None
         row = log.usage.get("1", {})
-        if (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
-                and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row)):
-            return row
+        local = (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
+                 and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row))
+        from .screen_log import NEUTRAL_PAIRS
+        pair = getattr(log, "paired_caption", None)
+        if (type(pair) is not str or pair not in NEUTRAL_PAIRS or log.review_outcome is not True
+                or "neutral_return_reconnect" in row or {"neutral_caption_clear", "neutral_caption_defeat"} <= row.keys()):
+            pair = None
+        elif (pair == "defeat" and (verdict == "clear" or "neutral_caption_clear" in row)
+              or pair == "clear" and "neutral_caption_defeat" in row):
+            pair = "conflict"
+        return row if local else None, pair
 
     def live(self, key, count, sp, when):
         if settings.TESTING:
@@ -546,7 +554,7 @@ class Runner(Panel):
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
                 verdict = None
                 reviewed = None
-                local_clear = None
+                local_clear = paired = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
@@ -559,7 +567,7 @@ class Runner(Panel):
                                         and self.screen_log.trace_selection is True):
                                     reviewed = self.screen_log.usage.setdefault("1", {})
                                     reviewed["neutral_reject_runner"] = 1
-                                local_clear = self._local_clear(args.screen_log, verdict)
+                                local_clear, paired = self._neutral_shadows(args.screen_log, verdict)
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -638,7 +646,7 @@ class Runner(Panel):
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
-                if ((type(verdict) is str or local_clear is not None) and self.neutral_returned is True
+                if ((type(verdict) is str or local_clear is not None or paired is not None) and self.neutral_returned is True
                         and self.action == "run" and t.provider == "vmos"
                         and completed == count == self.current.get("count") == 1 and not getattr(self, "round_offset", 0)
                         and self.current.get("outcome_unknown") is True and self.current.get("victories", 0) == 0
@@ -651,8 +659,11 @@ class Runner(Panel):
                         self.reason = "戰敗後已回到選單，沒有再進場"
                     elif verdict == "clear" and self.screen_log.trace_selection is True:
                         self.screen_log.usage.setdefault("1", {})["neutral_clear_shadow"] = 1
-                    if local_clear is not None and type(completed) is int and type(count) is int:
-                        local_clear["neutral_local_shadow"] = 1
+                    if type(completed) is int and type(count) is int:
+                        if local_clear is not None:
+                            local_clear["neutral_local_shadow"] = 1
+                        if paired is not None:
+                            self.screen_log.usage.setdefault("1", {})["neutral_pair_" + paired] = 1
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason

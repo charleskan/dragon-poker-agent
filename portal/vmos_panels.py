@@ -147,11 +147,13 @@ def caption_match(a, b):
     return "unknown", False
 
 
-def unopposed_caption(image, band, status):
+def unopposed_caption(image, band, status, *, word=None):
     flat, angled = caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY))
     source, other = (flat, angled) if status == "clear" else (angled, flat)
     if not np.array_equal(band, source):
         return False
+    if word is not None:
+        return all(view in ("unknown", word) for view in caption_views(other, strict=True, exact=True))
     a, b = caption_views(other, strict=True)
     return a in ("unknown", status) and b in ("unknown", status)
 
@@ -171,10 +173,43 @@ def caption_hud(image, safety):
         return True
     if safety != "hud_unreadable":
         return False
+    return _strong_caption_hud(image)
+
+
+def _strong_caption_hud(image):
     from drapo.skills import SkillReader
     from drapo.stream_menu import ScreenObserver
 
     return ScreenObserver.strong_hud(SkillReader().battle_indicators, image)
+
+
+def paired_caption(image, band, image2, band2, *, first_risk=None):
+    from .diagnostic_image import paired_veto
+
+    if image is image2:
+        return "unknown"
+    word = None
+    try:
+        for frame, region in ((image, band), (image2, band2)):
+            if (not isinstance(frame, np.ndarray) or frame.shape != (1200, 540, 3) or frame.dtype != np.uint8
+                    or not isinstance(region, np.ndarray) or region.ndim != 2 or region.dtype != np.uint8):
+                return "unknown"
+            a, b = caption_views(region, strict=True, exact=True)
+            status, matched = caption_match(a, b)
+            if not matched:
+                if a == b == "unknown":
+                    return "unknown"
+                return "words" if "unknown" in (a, b) else "conflict"
+            if word is not None and word != a:
+                return "conflict"
+            word = a
+            if unopposed_caption(frame, region, status, word=word) is not True:
+                return "direction"
+            if _strong_caption_hud(frame) is not True:
+                return "hud"
+        return paired_veto(image, word, first_risk) or paired_veto(image2, word) or status
+    except (OSError, ValueError, cv.error, subprocess.SubprocessError):
+        return "unknown"
 
 
 def seen(im, name):

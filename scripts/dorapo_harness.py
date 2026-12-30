@@ -638,6 +638,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)
             verified = (unknown and data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
                         and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0)
+            if (verified and "neutral_return_reconnect" not in data and data.get("neutral_pair") in (
+                    "clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")):
+                result["neutral_pair"] = data["neutral_pair"]
             if (verified and data.get("neutral_caption") in ("clear", "defeat")
                     and "neutral_local_shadow" not in data and "neutral_clear_shadow" not in data
                     and data.get("neutral_private_kind") in ("digits", "symbol", "other")):

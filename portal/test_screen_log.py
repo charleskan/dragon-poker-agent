@@ -318,6 +318,112 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
         np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
 
+    def paired_log(self):
+        log = ScreenLog(self.job.pk, self.job.execution)
+        log.trace_selection = log.review_outcome = True
+        log.start_round(1)
+        log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=1)
+        return log
+
+    def test_pair_keeps_only_the_reviewed_neighbor_and_does_not_change_the_verdict(self):
+        flat = np.full((50, 444), 17, np.uint8)
+        peer = np.full_like(flat, 29)
+        later = np.full_like(flat, 80)
+        for first, result in ((True, "clear"), (False, "defeat"), (True, ValueError), (False, "invalid")):
+            log = self.paired_log()
+            bands = [[(3 if first else 1, flat)], [(2, peer)], [(5, later)]]
+            with (self.subTest(first=first, result=result), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", side_effect=bands),
+                  patch("portal.vmos_panels.caption_views", return_value=("unknown", "unknown")),
+                  patch("portal.diagnostic_image.image_safety", return_value="hud_unreadable"),
+                  patch("portal.vmos_panels.paired_caption", side_effect=[result]) as paired):
+                log.observe_clear(1.5, self.public, frame_number=18, seq=4, connection=1, epoch=2)
+                log.observe_clear(2., self.public+1, frame_number=26, seq=4, connection=1, epoch=2)
+                snapshot = log.caption_at_review(2)
+                log.observe_clear(2.5, self.public+2, frame_number=33, seq=4, connection=1, epoch=3)
+                log.seal_caption(snapshot, True, seq=5, connection=1)
+                log.note_pair_return(5, 1)
+                paired.assert_not_called()
+                self.assertIsNone(log.flush_selections())
+                self.assertIsNone(log.flush_selections())
+                paired.assert_called_once()
+                a, band, b, other = paired.call_args.args
+                self.assertIs(band, flat if first else peer)
+                self.assertIs(other, peer if first else flat)
+                self.assertEqual((a[0, 0, 0], b[0, 0, 0]), (180, 181) if first else (181, 180))
+                self.assertEqual(log.paired_caption, result if result in ("clear", "defeat") else "unknown")
+                self.assertEqual(log.snapshot()["1"]["neutral_caption_unknown"], 1)
+                self.assertFalse(any(k.startswith("neutral_pair_") for k in log.snapshot()["1"]))
+
+    def test_pair_never_bridges_missing_samples_or_crosses_plays_connections_or_acks(self):
+        flat = np.zeros((50, 444), np.uint8)
+        angled = np.zeros((88, 472), np.uint8)
+        unpaired = ("single", "same_number", "same_time", "intervening", "direction", "epoch", "late_peer")
+        for case in (*unpaired, "seq", "connection", "ack", "return", "hand", "reconnect", "after", "unreturned",
+                     "new_play", "snapshot", "round"):
+            log = self.paired_log()
+            source = dict(seq=4, connection=1, epoch=1)
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(2, flat)]) as candidate,
+                  patch("portal.vmos_panels.caption_views", return_value=("unknown", "unknown")),
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked"),
+                  patch("portal.vmos_panels.paired_caption") as paired):
+                log.observe_clear(1.5, self.public, frame_number=16, **source)
+                if case == "late_peer":
+                    snapshot = log.caption_at_review(1)
+                if case == "intervening":
+                    candidate.return_value = []
+                    log.observe_clear(2., self.public, frame_number=18, **source)
+                if case in source:
+                    source[case] += 1
+                candidate.return_value = [(1, angled if case == "direction" else flat)]
+                if case != "single":
+                    log.observe_clear(1.5 if case == "same_time" else 2.5, self.public,
+                                      frame_number=16 if case == "same_number" else 21, **source)
+                if case != "late_peer":
+                    snapshot = log.caption_at_review(source["epoch"])
+                if case in ("hand", "new_play"):
+                    log.observe_clear(3., played=case == "new_play", frame_number=22, **source)
+                if case == "reconnect":
+                    log.observe_clear(None)
+                if case == "snapshot":
+                    snapshot = tuple(list(snapshot))
+                log.seal_caption(snapshot, False, seq=6 if case == "ack" else 5, connection=1)
+                if case == "after":
+                    log.note_return_reconnect()
+                    log.observe_clear(None)
+                if case == "round":
+                    log.start_round(2)
+                if case != "unreturned":
+                    log.note_pair_return(6 if case == "return" else 5, 1)
+                log.flush_selections()
+                paired.assert_not_called()
+                self.assertEqual(log.paired_caption, "unpaired" if case in unpaired else None)
+
+    def test_pair_carries_original_safety_and_clear_conflict_without_replacing_old_defeat(self):
+        band = np.zeros((88, 472), np.uint8)
+        for case in ("clear_hit", "blocked", "reader_error"):
+            log = self.paired_log()
+            with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption"),
+                  patch("portal.vmos_panels.seen", return_value=case == "clear_hit"),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+                  patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat")),
+                  patch("portal.vmos_panels.unopposed_caption", return_value=True),
+                  patch("portal.diagnostic_image.image_safety", return_value="blocked" if case == "blocked" else "safe"),
+                  patch("portal.vmos_panels.paired_caption", side_effect=OSError) as paired):
+                for n in (11, 12):
+                    log.observe_clear(n, self.public, frame_number=n, seq=4, connection=1, epoch=1)
+                log.seal_caption(log.caption_at_review(1), False, seq=5, connection=1)
+                log.note_pair_return(5, 1)
+                self.assertEqual(log.flush_selections(), "defeat" if case == "reader_error" else None)
+                risk = paired.call_args.kwargs["first_risk"]
+                self.assertEqual(risk.get("blocked", False), case == "blocked")
+                self.assertEqual(risk["saw_clear"], case == "clear_hit")
+                self.assertIs(risk["saw_defeat"], True)
+                self.assertEqual(log.paired_caption, "unknown")
+
     def failed_caption(self, *, sealed=True, sensitive=False, stopped=False):
         self.job.options = {"testRun": True}
         self.job.save()

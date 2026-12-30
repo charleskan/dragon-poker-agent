@@ -735,6 +735,47 @@ class TestRunTransport(TransactionTestCase):
             data = self.call("get_job_log", inspect_frames=True, **args)
             self.assertFalse({key, strict} & data.keys())
 
+    def test_neutral_pair_only_exposes_one_class_on_a_verified_unknown_test_run(self):
+        row = dict(neutral_pair_clear=1)
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertNotIn("neutral_pair", self.call("get_job_log", **args))
+        job.active = False
+        job.save()
+        self.assertNotIn("neutral_pair", self.call("get_job_log", job_id=str(job.pk)))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        plain = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertNotIn("neutral_pair", plain["content"][0]["text"])
+        for label in ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired"):
+            metrics = {"neutral_pair_" + label: 1}
+            job.detail = dict(detail, usage={"0": {}, "1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual(data["neutral_pair"], label)
+            self.assertEqual((data["outcome_unknown"], data["victories"]), (True, 0))
+            self.assertNotIn("neutral_pair_", str(data))
+        for change in (dict(count=2), dict(done=0), dict(sent=0, verified=0), dict(verified=1),
+                       dict(sent=True, verified=1), dict(victories=1), dict(outcome_unknown=False),
+                       dict(operatorReceipt={}), dict(routes={"agentInputs": 1}), dict(usage={"1": row, "2": {}})):
+            job.detail = dict(detail, **change)
+            job.save()
+            self.assertNotIn("neutral_pair", self.call("get_job_log", **args))
+        for metrics in (dict(row, neutral_pair_clear=True), dict(row, neutral_pair_clear=1.0),
+                        dict(row, neutral_pair_clear=2), dict(row, neutral_pair_defeat=1),
+                        dict(row, neutral_pair_PRIVATE=0), dict(neutral_pair_PRIVATE=1),
+                        dict(row, neutral_return_reconnect=1)):
+            job.detail = dict(detail, usage={"1": metrics})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertNotIn("neutral_pair", str(data))
+            self.assertNotIn("PRIVATE", str(data))
+        job.result, job.detail = "incomplete", detail
+        job.save()
+        self.assertNotIn("neutral_pair", self.call("get_job_log", **args))
+
     def test_local_clear_shadow_and_return_reconnect_are_scoped_independent_diagnostics(self):
         row = dict(neutral_caption_clear=1, neutral_safety_sensitive=1, neutral_reject_gap=1,
                    neutral_clear_local=1, neutral_local_shadow=1, neutral_return_reconnect=1)

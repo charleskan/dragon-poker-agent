@@ -166,6 +166,7 @@ class SharedV08Controller(SimpleTestCase):
 
                 def review():
                     log = runner.screen_log
+                    log.paired_caption = "clear"
                     row = log.usage.setdefault("1", {})
                     row["neutral_caption_clear"] = 1
                     if case != "missing":
@@ -190,9 +191,51 @@ class SharedV08Controller(SimpleTestCase):
                 self.assertEqual(row.get("neutral_local_shadow"), 1 if case in ("local", "reconnect", "clear") else None)
                 self.assertEqual(row.get("neutral_clear_shadow"), 1 if case == "clear" else None)
                 self.assertEqual(row.get("neutral_return_reconnect"), 1 if case == "reconnect" else None)
+                self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_pair_")},
+                                 {"neutral_pair_clear": 1} if case in ("local", "clear", "missing", "bool") else {})
                 self.assertIs(runner.loss_returned, case == "defeat")
                 self.assertIs(runner.current.get("outcome_unknown"), None if case == "defeat" else True)
                 self.assertEqual(runner.current["victories"], int(case == "victory"))
+
+    def test_paired_caption_reports_one_diagnostic_without_deciding_the_outcome(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        labels = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
+        cases = [(label, "unknown", label) for label in labels]
+        cases.extend([("defeat", "clear", "conflict"), ("clear", "defeat", "conflict"),
+                      (None, "clear", None), (True, "unknown", None), ("PRIVATE", "unknown", None)])
+        for pair, caption, expected in cases:
+            with (self.subTest(pair=pair, caption=caption), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+                  patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
+                  patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
+                  patch("portal.screen_log.ScreenLog.flush_selections") as flush):
+                runner = Runner(self.tenant, "run")
+                runner.job_id, runner.execution, runner.trace_selection = uuid4(), "worker", True
+                runner.update, runner.set_device = Mock(), Mock()
+                runner.current = dict(count=1, done=0, sent=2, verified=2, victories=0)
+
+                def complete(args, stop):
+                    runner.report(round_start=1)
+                    runner.report(returned="menu", results=1, outcome_unknown=True)
+                    return 1
+
+                def review():
+                    log = runner.screen_log
+                    log.paired_caption = pair
+                    log.usage.setdefault("1", {})["neutral_caption_" + caption] = 1
+                    return "clear" if caption == "clear" else None
+
+                run.side_effect, flush.side_effect = complete, review
+                result, reason = runner.live("grass", 1, "off", uuid4().hex)
+                row = runner.screen_log.snapshot()["1"]
+                self.assertEqual({k: v for k, v in row.items() if k.startswith("neutral_pair_")},
+                                 {"neutral_pair_" + expected: 1} if expected else {})
+                self.assertEqual(row.get("neutral_clear_shadow"), 1 if caption == "clear" else None)
+                self.assertEqual(row["neutral_caption_" + caption], 1)
+                self.assertEqual(result, "success")
+                self.assertIn("勝負未確認", reason)
+                self.assertIs(runner.current.get("outcome_unknown"), True)
+                self.assertIs(runner.loss_returned, False)
+                self.assertEqual(runner.current["victories"], 0)
 
     def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)

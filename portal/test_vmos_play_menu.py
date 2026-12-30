@@ -400,6 +400,19 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         confirm.assert_called_once()
         self.assertEqual(confirm.call_args.args[2:4], ("key", "model"))
 
+    async def test_pair_uses_verified_hand_sequence_and_original_next_ack_after_followup(self):
+        self.log.trace_selection = self.log.review_outcome = True
+        self.log.round = "1"
+        self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1, played=True), 1)
+        samples = self.log.observe_clear.call_args_list
+        confirmed = next(call for call in samples if call.kwargs["played"])
+        self.assertEqual((confirmed.kwargs["seq"], confirmed.kwargs["connection"]), (9, 0))
+        self.assertGreater(confirmed.kwargs["frame_number"], 0)
+        self.assertEqual(self.log.seal_caption.call_args.kwargs, dict(seq=10, connection=0))
+        self.log.note_pair_return.assert_called_once_with(10, 0)
+        self.assertEqual(self.phone.act.call_count, 4)
+        self.assertTrue(next(e["outcome_unknown"] for e in self.events if e.get("returned")))
+
     async def test_central_teacher_rejects_reconnect_after_ack(self):
         from drapo.stream import VideoLost
         confirm = self.central_teacher()

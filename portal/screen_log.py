@@ -22,6 +22,7 @@ MAX_REUSE = 128
 JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
 JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
+NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")
@@ -215,6 +216,7 @@ class ScreenLog:
         self._play_epoch = None
         self._caption_open = False
         self._neutral_caption = None
+        self._reset_pair()
         self._local_review = True
         self._return_pending = False
         self.round = "0"
@@ -263,6 +265,7 @@ class ScreenLog:
 
     def start_round(self, number):
         self.snapshot()
+        self._reset_pair()
         self._battle_at = None
         self.round = str(number)
         self.baseline = self.counts.copy()
@@ -280,19 +283,42 @@ class ScreenLog:
     def _observing(self):
         return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
 
+    def _reset_pair(self):
+        self._pair_play = self._pair_best = self._pair_peer = self._pair_review = self._pair_sealed = None
+        self.paired_caption = None
+
+    def _pair_sample(self, prior, bands, image, epoch, frame_number, at):
+        last = self._pair_best
+        adjacent = last is not None and last[0] == epoch and last[1] < frame_number and last[2] < at
+        if self._caption is not prior:
+            self._pair_best = epoch, frame_number, at
+            self._pair_peer = prior[1:3] if adjacent and prior[2].shape == self._caption[2].shape else None
+        else:
+            self._pair_best = None
+            if adjacent and self._pair_peer is None:
+                for band in bands:
+                    if band.shape == prior[2].shape:
+                        self._pair_peer = image.copy(), band
+                        break
+
     def caption_at_review(self, epoch):
+        self._pair_review = None
         if not self._observing():
             return
         if not self._caption_open:
             return "no_play", None
         play_gap = self._play_epoch != epoch if self._play_epoch is not None and epoch is not None else None
         if self._caption_epoch is None:
-            return "no_candidate", play_gap
-        if self._caption is None or self._caption_epoch != epoch:
-            return "gap_before_review", play_gap
-        return self._caption, play_gap
+            snapshot = "no_candidate", play_gap
+        elif self._caption is None or self._caption_epoch != epoch:
+            snapshot = "gap_before_review", play_gap
+        else:
+            snapshot = self._caption, play_gap
+        if self._pair_play is not None and type(play_gap) is bool:
+            self._pair_review = snapshot, self._pair_peer if type(snapshot[0]) is tuple else None
+        return snapshot
 
-    def seal_caption(self, snapshot, gap):
+    def seal_caption(self, snapshot, gap, *, seq=None, connection=None):
         if self._observing() and self._neutral_caption is None and snapshot is not None:
             self._neutral_caption = (*snapshot, gap)
             self._caption = None
@@ -300,7 +326,19 @@ class ScreenLog:
             self._local_review = (self._local_review and self.trace_selection is True and self.review_outcome is True
                                   and self.failed is False and self._caption_open and type(play_gap) is bool
                                   and self._clear_gap is False and type(candidate) is tuple and candidate[4] is False)
+            if (self._pair_review is not None and self._pair_review[0] is snapshot
+                    and type(seq) is int and type(connection) is int and self._pair_play[:2] == (seq-1, connection)
+                    and self._caption_open and self.failed is False and self._clear_gap is False
+                    and self.trace_selection is True and self.review_outcome is True):
+                self._pair_sealed = seq, connection, self._pair_review[1]
+            self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
             return self._local_review
+
+    def note_pair_return(self, first_seq, connection):
+        if (type(first_seq) is int and type(connection) is int
+                and self._pair_sealed is not None and self._pair_sealed[:2] == (first_seq, connection)
+                and self.failed is False and self.review_outcome is True and self._observing()):
+            self.paired_caption = "unpaired"
 
     def note_return_reconnect(self):
         if self._neutral_caption is not None and self._local_review and not self._return_pending and self.failed is False:
@@ -308,7 +346,16 @@ class ScreenLog:
         else:
             self._local_review = False
 
-    def observe_clear(self, at, image=None, *, played=False, epoch=None):
+    def observe_clear(self, at, image=None, *, played=False, epoch=None, frame_number=None, seq=None, connection=None):
+        tracked = (self.trace_selection is True and self.review_outcome is True and self.round == "1"
+                   and type(at) in (int, float)
+                   and all(type(n) is int and n >= 0 for n in (epoch, frame_number, seq, connection)))
+        if at is None or image is None or played or self._neutral_caption is not None:
+            self._reset_pair()
+        elif self._pair_play is not None and (
+                not tracked or self._pair_play[:2] != (seq, connection)
+                or frame_number <= self._pair_play[2] or at <= self._pair_play[3]):
+            self._reset_pair()
         if self._neutral_caption is not None:
             self.review_outcome = False
             if self._local_review and self._return_pending and at is None and image is None and not played:
@@ -327,6 +374,8 @@ class ScreenLog:
         if played or at is None:
             self._caption = None
             if played:
+                if tracked:
+                    self._pair_play = seq, connection, frame_number, at
                 self._play_epoch = epoch
                 self._caption_epoch = None
                 self._caption_open = True
@@ -348,10 +397,18 @@ class ScreenLog:
                 raise ValueError
             hit = seen(image, "clear")
             if self._caption_open and self._neutral_caption is None:
+                prior = self._caption
+                bands = []
                 for score, band in caption_candidate(image):
                     if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
                         self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
                         self._caption_epoch = epoch
+                    bands.append(band)
+                if self._pair_play is not None:
+                    try:
+                        self._pair_sample(prior, bands, image, epoch, frame_number, at)
+                    except Exception:
+                        self._reset_pair()
         except Exception:
             self.review_outcome = False
             row["clear_errors"] = row.get("clear_errors", 0) + 1
@@ -374,6 +431,7 @@ class ScreenLog:
         if image is not None:
             self.failed = False
         else:
+            self._reset_pair()
             self._caption = None
             self._recent.clear()
         if phase:
@@ -413,6 +471,8 @@ class ScreenLog:
 
         sealed, self._neutral_caption = self._neutral_caption, None
         caption, self._caption = self._caption, None
+        pair, self._pair_sealed = self._pair_sealed, None
+        self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
         self._flush_selections()
         if not self._observing():
             return
@@ -426,9 +486,11 @@ class ScreenLog:
         matched = False
         safety = "blocked"
         private_kind = None
+        pair_risk = {} if self.paired_caption == "unpaired" and pair and pair[2] else None
         if caption is not None:
             rejection = {}
-            safety = image_safety(caption[1], caption=True, rejection=rejection)
+            safety = image_safety(caption[1], caption=True, rejection=rejection,
+                                  **({"pair_risk": pair_risk} if pair_risk is not None else {}))
             local = (self._local_review and not self._return_pending and self.failed is False and self._caption_open
                      and (self.review_outcome is True or self.usage.get("1", {}).get("neutral_return_reconnect") == 1))
             local_safe = rejection.get("local_safe") is True and rejection.get("local_reason") is None and (
@@ -510,6 +572,17 @@ class ScreenLog:
                         if type(strong) is bool:
                             issue = None if strong else "hud"
                 row["neutral_local_reject_" + issue if issue else "neutral_clear_local"] = 1
+        if pair_risk is not None and caption is not None and local:
+            prior = rejection.get("local_reason")
+            if safety not in ("safe", "hud_unreadable") or prior in ("fields", "unreadable", "transaction", "prompt"):
+                pair_risk["blocked"] = True
+            pair_risk.update(saw_clear=self._saw_clear or status == "clear",
+                             saw_defeat=status == "defeat" or prior == "defeat")
+            self.paired_caption = "unknown"
+            with suppress(Exception):
+                from .vmos_panels import paired_caption
+                outcome = paired_caption(*caption[1:3], *pair[2], first_risk=pair_risk)
+                self.paired_caption = _enum(outcome, NEUTRAL_PAIRS, "unknown")
         if reason is None:
             return status
 
