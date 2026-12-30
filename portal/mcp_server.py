@@ -1097,7 +1097,7 @@ def tools(*, test=False):
         close_old_connections()
         try:
             jobs = _jobs(request, job_id)
-            job = jobs.only("action", "active", "result", "created", "updated", "detail", "options").first()
+            job = jobs.only("action", "active", "result", "created", "updated", "detail", "options", "stop", "command").first()
             if not job:
                 raise HTTPException(404, "Unknown job")
             path = ()
@@ -1149,6 +1149,19 @@ def tools(*, test=False):
                     and job.tenant.provider == "vmos"):
                 result["seek_shortage"] = True
             if closed_run and not metadata_only and result.get("count") == 1 and job.tenant.provider == "vmos":
+                if job.detail.get("outcome_source") == "paired_caption":
+                    routes = job.detail.get("routes", {})
+                    usage = job.detail.get("usage", {})
+                    opposite = "neutral_caption_defeat" if result.get("victories") else "neutral_caption_clear"
+                    if (job.result == "success" and not job.stop and not job.command and result.get("done") == 1
+                            and result.get("sent", 0) == result.get("verified", 0) > 0 and result.get("victories") in (0, 1)
+                            and not {"operatorReceipt", "outcome_unknown"}.intersection(job.detail)
+                            and type(routes) is dict and type(inputs := routes.get("agentInputs", 0)) is int and inputs == 0
+                            and type(usage) is dict and usage.keys() <= {"0", "1"} and type(row := usage.get("1", {})) is dict
+                            and opposite not in row and "neutral_return_reconnect" not in row
+                            and not any(k.startswith(("neutral_pair_", "neutral_block_", "neutral_resource_", "gap_pair_",
+                                                      "gap_block_", "neutral_clear_shadow", "neutral_local_shadow")) for k in row)):
+                        result["outcome_source"] = "paired_caption"
                 if _matches_run_modes(job, video_probe=True):
                     from .vmos_runtime import valid_video_stats
                     stats = job.detail.get("videoStats")

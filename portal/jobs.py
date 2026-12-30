@@ -443,17 +443,37 @@ class Runner(Panel):
             phase = self.current.get("scanStage") or self.current["phase"]
             log.failure(phase, reason)
 
-    def _neutral_shadows(self, log, verdict):
+    def _verified_return(self, log):
         current = self.current
-        if (not current or self.neutral_returned is not True or self.neutral_conflict or self.loss_returned
-                or getattr(self, "pool_conflict", False) or getattr(self, "operator_receipt", None) is not None
-                or self.router.counts.get("agentInputs") or log is not self.screen_log or log.failed is not False
-                or log.trace_selection is not True or log.round != "1" or set(log.usage) - {"0", "1"}
-                or not log.job_id or log.job_id != self.job_id or not log.execution or log.execution != self.execution
-                or verdict is not None and (type(verdict) is not str or verdict != "clear")
-                or any(type(current.get(k)) is not int for k in ("count", "done", "sent", "verified"))
-                or type(current.get("victories", 0)) is not int
-                or current["sent"] != current["verified"]):
+        return bool(current and self.neutral_returned is True and not self.neutral_conflict and not self.loss_returned
+                    and not getattr(self, "pool_conflict", False) and getattr(self, "operator_receipt", None) is None
+                    and not self.router.counts.get("agentInputs") and log is self.screen_log and log.failed is False
+                    and log.trace_selection is True and log.round == "1" and set(log.usage) <= {"0", "1"}
+                    and log.job_id and log.job_id == self.job_id and log.execution and log.execution == self.execution
+                    and all(type(current.get(k)) is int for k in ("count", "done", "sent", "verified"))
+                    and type(current.get("victories", 0)) is int and current["sent"] == current["verified"])
+
+    def _paired_result(self, log, verdict):
+        decision = getattr(log, "pair_decision", None)
+        pair = getattr(log, "paired_caption", None)
+        if (type(decision) is not str or decision not in ("clear", "defeat")
+                or type(pair) is not str or pair != decision
+                or verdict is not None and (type(verdict) is not str or verdict != decision)
+                or not self._verified_return(log) or log.review_outcome is not True
+                or getattr(self, "trace_selection", False) is not True or "outcome_source" in self.current
+                or type(self.router.counts.get("agentInputs", 0)) is not int
+                or getattr(log, "gap_pair", None) is not None or getattr(log, "gap_block", None) is not None
+                or getattr(log, "paired_block", None) is not None or getattr(log, "paired_resource", None) is not None):
+            return
+        row = log.usage.get("1", {})
+        opposite = "neutral_caption_defeat" if decision == "clear" else "neutral_caption_clear"
+        if (opposite not in row and "neutral_return_reconnect" not in row
+                and not any(k.startswith(("neutral_pair_", "neutral_block_", "neutral_resource_", "gap_pair_",
+                                          "gap_block_", "neutral_clear_shadow", "neutral_local_shadow")) for k in row)):
+            return decision
+
+    def _neutral_shadows(self, log, verdict):
+        if not self._verified_return(log) or verdict is not None and (type(verdict) is not str or verdict != "clear"):
             return None, None
         row = log.usage.get("1", {})
         local = (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
@@ -574,9 +594,7 @@ class Runner(Panel):
             logdir = t.folder / "runs"
             logdir.mkdir(mode=0o700, exist_ok=True)
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
-                verdict = None
-                reviewed = None
-                local_clear = paired = None
+                verdict = reviewed = review_log = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
@@ -589,7 +607,7 @@ class Runner(Panel):
                                         and self.screen_log.trace_selection is True):
                                     reviewed = self.screen_log.usage.setdefault("1", {})
                                     reviewed["neutral_reject_runner"] = 1
-                                local_clear, paired = self._neutral_shadows(args.screen_log, verdict)
+                                review_log = args.screen_log
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -668,24 +686,32 @@ class Runner(Panel):
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
-                if ((type(verdict) is str or local_clear is not None or paired is not None) and self.neutral_returned is True
+                decision = local_clear = paired = None
+                if review_log is not None and type(completed) is int and type(count) is int:
+                    with suppress(Exception):
+                        decision = self._paired_result(review_log, verdict)
+                        if decision is None:
+                            local_clear, paired = self._neutral_shadows(review_log, verdict)
+                if ((decision is not None or type(verdict) is str or local_clear is not None or paired is not None)
+                        and self.neutral_returned is True
                         and self.action == "run" and t.provider == "vmos"
                         and completed == count == self.current.get("count") == 1 and not getattr(self, "round_offset", 0)
                         and self.current.get("outcome_unknown") is True and self.current.get("victories", 0) == 0
                         and self.current.get("verified", 0) > 0 and not self.stop.is_set() and not self.finish.is_set()):
-                    if verdict == "defeat":
+                    if decision is not None:
+                        self.current["outcome_source"] = "paired_caption"
+                    if decision is not None or verdict == "defeat":
                         self.current.pop("outcome_unknown")
-                        self.current["victories"] = 0
+                        self.current["victories"] = int(decision == "clear")
                         self.neutral_returned = False
-                        self.loss_returned = True
-                        self.reason = "戰敗後已回到選單，沒有再進場"
+                        self.loss_returned = decision != "clear"
+                        self.reason = "戰敗後已回到選單，沒有再進場" if self.loss_returned else "已通關並回到選單"
                     elif verdict == "clear" and self.screen_log.trace_selection is True:
                         self.screen_log.usage.setdefault("1", {})["neutral_clear_shadow"] = 1
-                    if type(completed) is int and type(count) is int:
-                        if local_clear is not None:
-                            local_clear["neutral_local_shadow"] = 1
-                        if paired is not None:
-                            self.screen_log.usage.setdefault("1", {}).update(paired)
+                    if local_clear is not None:
+                        local_clear["neutral_local_shadow"] = 1
+                    if paired is not None:
+                        self.screen_log.usage.setdefault("1", {}).update(paired)
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason
@@ -798,6 +824,13 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 t.activities = runner.activities
             t.preferences = checked_preferences(runner, t.profile, runner.activities)
             again = pool.finish(current, t, runner, data, device)
+            if (data.get("outcome_source") == "paired_caption"
+                    and (again or current.stop or current.command or current.options.get("testRun") is not True
+                         or data.get("result") != "success" or data["done"] != 1 or data["count"] != 1)):
+                data.pop("outcome_source")
+                data.update(victories=before.get("victories", 0), outcome_unknown=True)
+                if data.get("result") == "success":
+                    data["message"] = "已回到選單，勝負未確認，沒有再進場"
             if again and _trace_plays(job) and data["requestedAction"] == "run":
                 current.options["tracePlays"] = True
             current.active = again

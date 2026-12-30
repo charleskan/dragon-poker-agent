@@ -981,6 +981,46 @@ class TestRunTransport(TransactionTestCase):
             self.assertNotIn("video_stats", result)
             self.assertNotIn("PRIVATE", str(result))
 
+    def test_paired_source_only_for_committed_closed_single_run(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        detail = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_source="paired_caption")
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertNotIn("outcome_source", self.call("get_job_log", **args))
+        job.active = False
+        for wins in (0, 1):
+            job.detail = dict(detail, victories=wins)
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertEqual((data["outcome_source"], data["victories"]), ("paired_caption", wins))
+            self.assertNotIn("neutral_pair", data)
+        job.detail = dict(detail, retryOf=str(uuid4()))
+        job.save()
+        self.assertEqual(self.call("get_job_log", **args)["outcome_source"], "paired_caption")
+        self.assertNotIn("outcome_source", self.call("get_job_log", job_id=str(job.pk)))
+        self.assertNotIn("outcome_source", self.call("get_job_log", **args, metadata_only=True))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        self.assertNotIn("outcome_source", self.rpc("/mcp", read, "get_job_log", **args).text)
+        job.result = "incomplete"
+        job.save()
+        self.assertNotIn("outcome_source", self.call("get_job_log", **args))
+        job.result = "success"
+        for change in (dict(verified=1), dict(count=2), dict(victories=True), dict(outcome_unknown=True),
+                       dict(operatorReceipt={}), dict(routes={"agentInputs": 1}), dict(usage={"1": {"neutral_caption_clear": 1}}),
+                       dict(victories=1, usage={"1": {"neutral_caption_defeat": 1}}), dict(usage={"1": {"gap_block_hard": 1}}),
+                       dict(usage={"1": {"neutral_block_hard": 1}}), dict(usage={"1": {"neutral_resource_token": 1}}),
+                       dict(outcome_source="PRIVATE"), dict(usage={"1": {"gap_pair_clear": 1}}),
+                       dict(usage={"1": {"neutral_clear_shadow": 1}})):
+            job.detail = detail | change
+            job.save()
+            self.assertNotIn("outcome_source", self.call("get_job_log", **args))
+        job.detail = dict(count=1, done=1, sent=2, verified=2, victories=1, usage={"1": {"neutral_pair_clear": 1}})
+        job.save()
+        self.assertTrue({"outcome_source", "neutral_pair"}.isdisjoint(self.call("get_job_log", **args)))
+
     def test_gap_pair_only_describes_one_pre_review_reconnect_on_a_verified_unknown_run(self):
         row = dict(clear_gaps=1, neutral_play_gap=1, neutral_caption_unknown=1)
         detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)

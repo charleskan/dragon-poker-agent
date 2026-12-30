@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2 as cv
@@ -327,6 +328,105 @@ class ScreenLogTests(TestCase):
         log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
         return log
 
+    def test_pair_decision_requires_a_verified_selection_and_an_unbroken_final_hand(self):
+        from drapo.registration import Unrecognized
+        from .menu_session import MenuSession, Step
+        from .vmos_panels import caption_bands
+
+        for case in ("clear", "defeat", "reverified", "window_reset", "save_error", "no_battle", "no_selection", "duplicate",
+                     "late_selection", "wrong_return", "new_hand", "sealed_hand", "return_gap", "resume",
+                     "stale", "backward_frame", "backward_time", "loss_proposal", "win_proposal", "win_box", "no_win_box",
+                     "peer_clear", "blocked_conflict",
+                     "clear_seen", "blocked", "sensitive_peer", "missing", "ocr_error", "weak_hud"):
+            loss = case in ("defeat", "win_proposal", "win_box", "no_win_box", "clear_seen", "peer_clear", "blocked_conflict")
+            word = "GAME OVER" if loss else "DUNGEON CLEAR"
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            session = MenuSession(clock=lambda: 1.)
+            session.log, session.phase, session.memory = log, "event_run", None
+            session.pending = Step("event_run", "tap", b"tier")
+            session.note_selection(SimpleNamespace(target="" if case == "no_selection" else "$difficulty"),
+                                   SimpleNamespace(image=self.public, number=2, captured=.5),
+                                   dict(x=540, y=720), 4 if case == "late_selection" else 2)
+            if case == "duplicate":
+                session.completed.append((session.pending, None))
+            if case != "no_battle":
+                self.assertTrue(session.observed("battle"))
+            if case in ("win_proposal", "loss_proposal", "win_box", "no_win_box"):
+                action = {"win_proposal": "victory", "loss_proposal": "defeat"}.get(case, "tap")
+                log.decision(model=MODEL, phase="results", action=action, outcome="proposed",
+                             win_box_supplied=case == "win_box")
+
+            def candidate(frame):
+                bands = tuple(caption_bands(cv.cvtColor(frame, cv.COLOR_BGR2GRAY)))
+                return [(int(frame[0, 0, 0]) if case == "window_reset" else 1, bands[int(loss)])]
+
+            def read(view, **kwargs):
+                return (word, .99) if view.shape[0] == (88 if loss else 50) else None
+
+            safe = [dict(text="CPU")]
+            first = [dict(text="CPU"), dict(text="@12345678", x=12, y=1044, w=114, h=16)] if case == "blocked" else safe
+            second = {"peer_clear": [dict(text="QUEST CLEAR")],
+                      "blocked_conflict": [dict(text="QUEST CLEAR"), dict(text="購入")],
+                      "sensitive_peer": [dict(text="購入")], "missing": Unrecognized("unavailable"),
+                      "ocr_error": OSError()}.get(case, first)
+            self.ocr.side_effect = [first, second]
+            error = OSError() if case == "save_error" else None
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch.object(log, "_flush_selections", side_effect=error),
+                  patch.object(log, "_store_caption", side_effect=error),
+                  patch("portal.vmos_panels.seen", return_value=case == "clear_seen"),
+                  patch("portal.vmos_panels.caption_candidate", side_effect=candidate),
+                  patch("portal.vmos_panels._strong_caption_hud", side_effect=[True, case != "weak_hud"]),
+                  patch("drapo.linux_ocr.single_line", side_effect=read)):
+                log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=0)
+                connection = int(case in ("resume", "reverified"))
+                if connection:
+                    ticket = log.gap_ticket(4, 0)
+                    log.observe_clear(None)
+                    log.remember(None)
+                    if case == "resume":
+                        log.resume_gap(ticket, 1)
+                    else:
+                        log.observe_clear(2., played=True, epoch=2, frame_number=1, seq=4, connection=1)
+                source = dict(epoch=2 if connection or case == "window_reset" else 1, seq=4, connection=connection)
+                log.observe_clear(3., self.public, frame_number=15, **source)
+                if case in ("backward_frame", "backward_time"):
+                    log.observe_clear(2.9 if case == "backward_time" else 3.1, self.public,
+                                      frame_number=14 if case == "backward_frame" else 16, **source)
+                log.observe_clear(4.1 if case == "stale" else 4., self.public + 1, frame_number=21, **source)
+                if case == "new_hand":
+                    log.invalidate_pair()
+                log.seal_caption(log.caption_at_review(source["epoch"]), True, seq=5, connection=connection)
+                if case == "sealed_hand":
+                    log.invalidate_pair()
+                if case == "return_gap":
+                    log.note_return_reconnect()
+                    log.observe_clear(None)
+                log.note_pair_return(6 if case == "wrong_return" else 5, connection)
+                self.assertIsNone(log.pair_decision)
+                verdict = log.flush_selections()
+                expected = {"clear": "clear", "defeat": "defeat", "no_win_box": "defeat", "reverified": "clear",
+                            "window_reset": "clear", "save_error": "clear"}
+                self.assertEqual(log.pair_decision, expected.get(case))
+                if case in ("defeat", "no_win_box"):
+                    self.assertEqual(verdict, "defeat")
+                if case in ("win_proposal", "win_box", "peer_clear", "blocked_conflict"):
+                    self.assertIsNone(verdict)
+                    self.assertEqual(log.usage["1"]["neutral_reject_conflict"], 1)
+                if case in ("stale", "new_hand", "sealed_hand", "backward_frame", "backward_time", "no_battle"):
+                    self.assertEqual(log.paired_caption, "clear")
+                if case == "blocked":
+                    self.assertEqual((log.paired_caption, log.paired_block), ("blocked", "resource_mixed"))
+                if case == "resume":
+                    self.assertEqual(log.gap_pair, "clear")
+                if case == "clear":
+                    log.decision(model=MODEL, phase="results", action="defeat", outcome="proposed")
+                    self.assertIsNone(log.pair_decision)
+                log.invalidate_pair()
+                self.assertIsNone(log.pair_decision)
+
     def test_resource_check_is_local_to_an_already_blocked_pair_and_its_play(self):
         frame = self.public.copy()
         frame[1040:1086] = 25
@@ -567,25 +667,26 @@ class ScreenLogTests(TestCase):
 
     def test_pair_carries_original_safety_and_clear_conflict_without_replacing_old_defeat(self):
         band = np.zeros((88, 472), np.uint8)
-        for case in ("clear_hit", "blocked", "reader_error"):
+        for case in ("clear_hit", "blocked", "reader_error", "clear", "direction", "conflict", "words"):
             log = self.paired_log()
+            result = case if case in ("clear", "direction", "conflict", "words") else OSError()
             with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption"),
                   patch("portal.vmos_panels.seen", return_value=case == "clear_hit"),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
                   patch("portal.vmos_panels.caption_views", return_value=("defeat", "defeat")),
                   patch("portal.vmos_panels.unopposed_caption", return_value=True),
                   patch("portal.diagnostic_image.image_safety", return_value="blocked" if case == "blocked" else "safe"),
-                  patch("portal.vmos_panels.paired_caption", side_effect=OSError) as paired):
+                  patch("portal.vmos_panels.paired_caption", side_effect=[result]) as paired):
                 for n in (11, 12):
                     log.observe_clear(n, self.public, frame_number=n, seq=4, connection=1, epoch=1)
                 log.seal_caption(log.caption_at_review(1), False, seq=5, connection=1)
                 log.note_pair_return(5, 1)
-                self.assertEqual(log.flush_selections(), "defeat" if case == "reader_error" else None)
+                self.assertEqual(log.flush_selections(), "defeat" if case in ("reader_error", "words") else None)
                 risk = paired.call_args.kwargs["first_risk"]
                 self.assertEqual(risk.get("blocked", False), case == "blocked")
                 self.assertEqual(risk["saw_clear"], case == "clear_hit")
                 self.assertIs(risk["saw_defeat"], True)
-                self.assertEqual(log.paired_caption, "unknown")
+                self.assertEqual(log.paired_caption, result if isinstance(result, str) else "unknown")
 
     def failed_caption(self, *, sealed=True, sensitive=False, stopped=False):
         self.job.options = {"testRun": True}

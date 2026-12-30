@@ -745,8 +745,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if data.get("neutral_return_reconnect") is True:
                 result["neutral_return_reconnect"] = True
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)
-            verified = (unknown and data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
+            complete = (data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
                         and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0)
+            if (inspect_frames is True and complete and data.get("outcome_source") == "paired_caption"
+                    and type(data.get("victories")) is int and data["victories"] in (0, 1) and not review
+                    and data.get("neutral_caption") != ("defeat" if data["victories"] else "clear")
+                    and not {"outcome_unknown", "neutral_pair", "neutral_block", "neutral_resource", "gap_pair", "gap_block",
+                             "neutral_return_reconnect", "neutral_clear_shadow", "neutral_local_shadow", "operatorReceipt"}.intersection(data)):
+                result["outcome_source"] = "paired_caption"
+            verified = unknown and complete
             if verified and "neutral_return_reconnect" not in data:
                 pairs = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
                 blocks = ("conflict", "hard", "masked", "other", "missing", "numbers", "joined", "symbol", "mixed",

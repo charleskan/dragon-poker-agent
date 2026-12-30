@@ -437,6 +437,24 @@ class TestReplay(TestCase):
                 request.return_value = dict(retrospective_only=True, tiers=tiers)
                 self.assertEqual(harness.dorapo_replay(uuid4(), 5, inspect_tiers=True), {"error": "tiers_unavailable"})
 
+    def test_paired_source_requires_explicit_committed_result(self):
+        data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2, victories=0)
+        key = uuid4()
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertNotIn("outcome_source", harness.dorapo_job(key, inspect_frames=True))
+            for wins in (0, 1):
+                request.return_value = dict(data, victories=wins, outcome_source="paired_caption")
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual((result["outcome_source"], result["victories"]), ("paired_caption", wins))
+            request.return_value = dict(data, outcome_source="paired_caption", retryOf=str(uuid4()))
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["outcome_source"], "paired_caption")
+            self.assertNotIn("outcome_source", harness.dorapo_job(key))
+            for change in (dict(active=True), dict(result="incomplete"), dict(verified=1), dict(victories=True),
+                           dict(outcome_unknown=True), dict(neutral_pair="clear"), dict(outcome_source="PRIVATE"),
+                           dict(neutral_caption="clear"), dict(victories=1, neutral_caption="defeat"), dict(gap_block="hard")):
+                request.return_value = dict(data, outcome_source="paired_caption") | change
+                self.assertNotIn("outcome_source", harness.dorapo_job(key, inspect_frames=True))
+
     def test_gap_pair_never_becomes_a_neutral_pair_or_an_outcome(self):
         data = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                     sent=2, verified=2, neutral_play_gap=True, usage={"1": {"clear_gaps": 1}}, gap_pair="clear")

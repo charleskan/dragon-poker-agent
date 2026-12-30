@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 import json
+from math import isfinite
 from subprocess import SubprocessError
 from uuid import UUID
 
@@ -257,6 +258,8 @@ class ScreenLog:
         self._caption_open = False
         self._neutral_caption = None
         self._gap_ticket = None
+        self._selection_seq = None
+        self._opposed = set()
         self._reset_pair()
         self._local_review = True
         self._return_pending = False
@@ -307,6 +310,8 @@ class ScreenLog:
     def start_round(self, number):
         self.snapshot()
         self._gap_ticket = None
+        self._selection_seq = None
+        self._opposed.clear()
         self._reset_pair()
         self._battle_at = None
         self.round = str(number)
@@ -325,7 +330,13 @@ class ScreenLog:
     def _observing(self):
         return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
 
+    def invalidate_pair(self):
+        self.pair_decision = self._pair_last = None
+        self._pair_returned = False
+
     def _reset_pair(self):
+        self.invalidate_pair()
+        self._pair_fresh = False
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = self._pair_sealed = None
         self._pair_anchor = self.paired_resource = None
         self.paired_caption = None
@@ -362,12 +373,14 @@ class ScreenLog:
         if self._caption is not prior:
             self._pair_best = epoch, frame_number, at
             self._pair_peer = prior[1:3] if adjacent and prior[2].shape == self._caption[2].shape else None
+            self._pair_fresh = self._pair_peer is not None and at - last[2] <= 1
         else:
             self._pair_best = None
             if adjacent and self._pair_peer is None:
                 for band in bands:
                     if band.shape == prior[2].shape:
                         self._pair_peer = image.copy(), band
+                        self._pair_fresh = at - last[2] <= 1
                         break
 
     def caption_at_review(self, epoch):
@@ -384,7 +397,7 @@ class ScreenLog:
         else:
             snapshot = self._caption, play_gap
         if self._pair_play is not None and type(play_gap) is bool:
-            self._pair_review = snapshot, self._pair_peer if type(snapshot[0]) is tuple else None
+            self._pair_review = snapshot, self._pair_peer if type(snapshot[0]) is tuple else None, self._pair_fresh
         return snapshot
 
     def seal_caption(self, snapshot, gap, *, seq=None, connection=None):
@@ -402,20 +415,25 @@ class ScreenLog:
                          and play_gap is True and type(candidate) is tuple and candidate[4] is True))
                     and self.trace_selection is True and self.review_outcome is True):
                 self._pair_sealed = seq, connection, self._pair_review[1]
+                if not self._pair_review[2]:
+                    self.invalidate_pair()
             self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
             return self._local_review
 
     def note_pair_return(self, first_seq, connection):
+        self._pair_returned = False
         if (type(first_seq) is int and type(connection) is int
                 and self._pair_sealed is not None and self._pair_sealed[:2] == (first_seq, connection)
                 and self.failed is False and self.review_outcome is True and self._observing()):
             if self._clear_gap:
                 self.gap_pair = "unpaired"
             else:
+                self._pair_returned = self._pair_last is not None
                 self.paired_caption = "unpaired"
                 self.paired_block = None
 
     def note_return_reconnect(self):
+        self.invalidate_pair()
         if self._neutral_caption is not None and self._local_review and not self._return_pending and self.failed is False:
             self._return_pending = True
         else:
@@ -433,6 +451,11 @@ class ScreenLog:
                 not tracked or self._pair_play[:2] != (seq, connection)
                 or frame_number <= self._pair_play[2] or at <= self._pair_play[3]):
             self._reset_pair()
+        elif self._pair_last is not None:
+            if frame_number <= self._pair_last[0] or not isfinite(at) or at <= self._pair_last[1]:
+                self.invalidate_pair()
+            else:
+                self._pair_last = frame_number, at
         if self._neutral_caption is not None:
             self.review_outcome = False
             if self._local_review and self._return_pending and at is None and image is None and not played:
@@ -453,6 +476,8 @@ class ScreenLog:
             if played:
                 if tracked:
                     self._pair_play = seq, connection, frame_number, at
+                    if self._selection_seq is not None and self._selection_seq < seq and isfinite(at):
+                        self._pair_last = frame_number, at
                     with suppress(Exception):
                         self._pair_anchor = _resource_anchor(self._latest)
                 self._play_epoch = epoch
@@ -489,6 +514,7 @@ class ScreenLog:
                     except Exception:
                         self._reset_pair()
         except Exception:
+            self.invalidate_pair()
             self.review_outcome = False
             row["clear_errors"] = row.get("clear_errors", 0) + 1
             return
@@ -543,6 +569,10 @@ class ScreenLog:
             rows = [dict(receipt, round=1, target=k, count=counts[k]) for k in tags if last.get(k) == i]
             pending.append((rows, image.copy(), captured))
         self._pending_selections = pending
+        if counts.get("$difficulty") == 1:
+            seq = steps[last["$difficulty"]][1].get("seq")
+            if type(seq) is int and seq > 0:
+                self._selection_seq = seq
 
     def flush_selections(self):
         from .diagnostic_image import image_safety
@@ -553,7 +583,9 @@ class ScreenLog:
         pair, self._pair_sealed = self._pair_sealed, None
         anchor, self._pair_anchor = self._pair_anchor, None
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
-        self._flush_selections()
+        self.pair_decision = None
+        with suppress(Exception):
+            self._flush_selections()
         if not self._observing():
             return
         if sealed is None:
@@ -588,7 +620,7 @@ class ScreenLog:
                 if matched and rejection.get("local_reason") == "private":
                     private_kind = _enum(rejection.get("private_kind"), NEUTRAL_PRIVATE_KINDS, "other")
                 if status == "defeat":
-                    matched = not self._saw_clear
+                    matched = not self._saw_clear and "defeat" not in self._opposed
                 elif status == "clear":
                     matched = matched and self.trace_selection is True
         trace = self.trace_selection is True and status in ("clear", "defeat")
@@ -605,7 +637,8 @@ class ScreenLog:
                 row["neutral_play_gap"] = int(play_gap)
             if caption is not None:
                 if safety == "safe":
-                    self._store_caption(caption)
+                    with suppress(Exception):
+                        self._store_caption(caption)
                 else:
                     row["neutral_caption_sensitive"] = 1
         if not matched:
@@ -672,6 +705,16 @@ class ScreenLog:
                 self.gap_pair, self.gap_block = label, block
             else:
                 self.paired_caption, self.paired_block = label, block
+                if (status == "defeat" and reason is None and (label in ("clear", "conflict", "direction")
+                        or block == "conflict" or pair_risk.get("loss") is False)):
+                    reason = "conflict"
+                    if trace:
+                        row["neutral_reject_conflict"] = 1
+                if (self._pair_returned and self.review_outcome is True and self._clear_gap is False
+                        and matched and status == label and label in ("clear", "defeat")
+                        and label not in self._opposed and reason in (None, "gap")
+                        and safety in ("safe", "hud_unreadable")):
+                    self.pair_decision = label
                 if label == "blocked" and block in NEUTRAL_RESOURCE_BLOCKS:
                     with suppress(Exception):
                         self.paired_resource = _resource_check(blocked.get("resource_check"), anchor,
@@ -734,6 +777,7 @@ class ScreenLog:
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
+        self.invalidate_pair()
         self.failed = True
         self._local_review = False
         try:
@@ -756,6 +800,13 @@ class ScreenLog:
                  frame_ids=None, frame_ages_ms=None, duplicates=None, span_ms=None, input_tokens=None, cost=None, phase=None,
                  http_status=None, provider_code=None, provider_message=None, memory_miss=None, target_gate=None,
                  target_box_supplied=None, win_box_supplied=None, template_source=None, _verified=None):
+        if self.round == "1":
+            if action == "defeat":
+                self._opposed.add("clear")
+            if action == "victory" or win_box_supplied is True:
+                self._opposed.add("defeat")
+            if self.pair_decision in self._opposed:
+                self.invalidate_pair()
         entry = sanitize_decision(dict(model=model, action=action, outcome=outcome, reason=reason,
                                        confidence=confidence, elapsed_ms=elapsed_ms, called=called,
                                        frame_ids=frame_ids, frame_ages_ms=frame_ages_ms, duplicates=duplicates,

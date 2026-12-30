@@ -647,6 +647,30 @@ class PoolTest(TestCase):
         self.assertEqual(self.cloud.submissions, orders)
         self.assertEqual(start().pk, job.pk)
 
+    def test_paired_result_is_counted_once_only_on_verified_pool_close(self):
+        self.link(self.t)
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=None,
+                                stage_ids=["grass"], rounds=2, job_ids=[])
+        for closed in (True, False):
+            with self.subTest(closed=closed):
+                task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+                grant.job_ids.append(str(task.pk))
+                job, rental = self.claim()
+                rental.runner.same_slot = job.options["sameSlot"]
+                rental.prepare()
+                rental.runner.pool_closed = closed
+                summary = dict(job.detail, result="success", phase="off", done=1, sent=2, verified=2,
+                               victories=1, outcome_source="paired_caption")
+                for _ in range(2):
+                    jobs.persist(job, rental.runner, "end", summary, {"state": "leased"}, rental.t.profile)
+                job.refresh_from_db()
+                self.assertFalse(job.active)
+                self.assertEqual(job.result, "success" if closed else "incomplete")
+                self.assertEqual(job.detail["done"], 1)
+                self.assertEqual(job.detail["victories"], int(closed))
+                self.assertEqual(job.detail.get("outcome_source"), "paired_caption" if closed else None)
+                self.assertIs(job.detail.get("outcome_unknown"), None if closed else True)
+
     def test_mcp_dispatch_consent_replaces_expired_phone_once(self):
         self.link(self.t)
         PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))

@@ -438,6 +438,35 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 else:
                     log.resume_gap.assert_not_called()
 
+    async def test_changed_rank_invalidates_the_last_verified_pair_even_on_rejected_frames(self):
+        from portal.menu_session import MenuSession
+
+        changed = Board(BOARD.field, (1, 7, 10, 13), BOARD.y, .97)
+        partial = Board(BOARD.field, (3, 0, 10, 13), BOARD.y, .97)
+        for gap in ((), (VideoLost,)):
+            for prior, sample, invalid in ((BOARD, OTHER, False), (BOARD, partial, False),
+                                           (BOARD, "stale_hand", False), (changed, "stale_hand", True),
+                                           (BOARD, changed, True)):
+                log = Mock(trace_selection=True, review_outcome=True, round="1", counts={})
+                log.gap_ticket.return_value = 82
+
+                def setup(args, phone, reopen, skills):
+                    args.pool_guard = True
+                    args.screen_log = phone.screen_log = log
+                    phone.sequence = 82
+                    route = args.visual_route
+                    route.agent_navigation, route.menu_session, route.loss_return = True, MenuSession(), False
+
+                with (self.subTest(gap=gap, prior=prior, sample=sample),
+                      patch.dict("sys.modules", {"portal.settlement": Mock()})):
+                    await self.play_sequence(prior, prior, prior, "seen", *gap, sample, setup=setup)
+                    self.assertEqual(log.invalidate_pair.call_count, int(invalid))
+                    self.assertEqual(sum(c.kwargs["played"] for c in log.observe_clear.call_args_list), 1)
+                    if gap:
+                        log.resume_gap.assert_called_once_with(82, 1)
+                    if sample == "stale_hand":
+                        self.assertEqual(log.counts["nav_window_rejected"], 1)
+
     async def test_marker_probe_requires_two_independent_frames_and_an_ack(self):
         from drapo.tactics import Situation
         from portal.menu_session import MenuSession

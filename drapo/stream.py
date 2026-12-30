@@ -453,7 +453,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     sealed_seq = None
     central_proof = None
     first_board = None
-    battle_seq = verified_seq = None
+    battle_seq = verified_seq = verified_hand = None
     resumed_gap = False
     victory=False
     unreadable=0
@@ -618,13 +618,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             assist.result(False)
 
     def read(video,at,n):
-        nonlocal cue, first_board, verified_seq, resumed_gap
+        nonlocal cue, first_board, verified_seq, verified_hand, resumed_gap
         cue = None
         frame = _game_frame(video, initial, seq, screen_log)
         try:
             board=reader.read(frame.image)
             if board:
                 verified_seq = None
+                if verified_hand is not None and _hand_changed(verified_hand, board.hand):
+                    with suppress(Exception):
+                        screen_log.invalidate_pair()
+                        verified_hand = None
                 if resumed_gap:
                     resumed_gap = False
                     with suppress(Exception):
@@ -1027,6 +1031,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
                         verified_seq = seq
+                        verified_hand = prior.hand
                     stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)), **stats)

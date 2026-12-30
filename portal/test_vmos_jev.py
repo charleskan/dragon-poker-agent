@@ -127,6 +127,89 @@ class SharedV08Controller(SimpleTestCase):
                 else:
                     self.assertIs(runner.current["outcome_unknown"], True)
 
+    def test_only_a_fresh_pair_decision_can_set_the_returned_round_outcome(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        for case in ("clear", "defeat", "agree", "shadow", "resource", "gap", "legacy_loss", "opposed",
+                     "opposite_caption", "opposite_pair", "private", "error", "wrong_job", "wrong_execution",
+                     "untraced", "missing_review", "unverified", "manual", "no_return", "conflict", "stopped",
+                     "finishing", "incomplete", "bool", "reconnect", "failed", "missing_pair"):
+            with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+                  patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
+                  patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
+                  patch("portal.screen_log.ScreenLog.flush_selections") as flush):
+                runner = Runner(self.tenant, "run")
+                runner.job_id, runner.execution = uuid4(), "worker"
+                runner.trace_selection = case != "untraced"
+                runner.update, runner.set_device, runner._failure = Mock(), Mock(), Mock()
+                runner.current = dict(count=1, done=0, sent=2, verified=1 if case == "unverified" else 2,
+                                      phase="battle", victories=0)
+                runner.reason = ""
+
+                def complete(args, stop):
+                    runner.report(round_start=1)
+                    runner.report(page="depart", started=1)
+                    if case == "manual":
+                        runner.router.counts["agentInputs"] = 1
+                    if case == "conflict":
+                        runner.report(play="unverified")
+                    runner.report(returned="other" if case == "no_return" else "menu", results=1, outcome_unknown=True)
+                    if case == "stopped":
+                        stop.set()
+                    if case == "finishing":
+                        runner.finish.set()
+                    return int(case != "incomplete")
+
+                def review():
+                    log = runner.screen_log
+                    log.pair_decision = {"shadow": None, "private": "PRIVATE", "bool": True}.get(
+                        case, "defeat" if case in ("defeat", "opposed") else "clear")
+                    log.paired_caption = None if case == "missing_pair" else log.pair_decision
+                    row = log.usage.setdefault("1", {})
+                    if case == "shadow":
+                        log.paired_caption = "clear"
+                        row.update(neutral_clear_local=1, neutral_caption_clear=1)
+                    elif case == "resource":
+                        log.paired_caption, log.paired_block, log.paired_resource = "blocked", "resource_mixed", "aligned"
+                    elif case == "gap":
+                        log.gap_pair = "clear"
+                        row.update(clear_gaps=1, neutral_play_gap=1)
+                    elif case == "legacy_loss":
+                        log.pair_decision = log.paired_caption = None
+                        return "defeat"
+                    elif case in ("agree", "opposed"):
+                        return "clear"
+                    elif case == "opposite_caption":
+                        row["neutral_caption_defeat"] = 1
+                    elif case == "opposite_pair":
+                        log.paired_caption = "defeat"
+                    elif case == "error":
+                        raise RuntimeError
+                    elif case == "wrong_job":
+                        log.job_id = uuid4()
+                    elif case == "wrong_execution":
+                        log.execution = "other"
+                    elif case == "missing_review":
+                        log.review_outcome = False
+                    elif case == "reconnect":
+                        row["neutral_return_reconnect"] = 1
+                    elif case == "failed":
+                        log.failed = True
+
+                run.side_effect, flush.side_effect = complete, review
+                result, message = runner.live("grass", 1, "off", uuid4().hex)
+                flush.assert_called_once_with()
+                confirmed = case in ("clear", "defeat", "agree")
+                self.assertEqual(runner.current.get("outcome_source"), "paired_caption" if confirmed else None)
+                self.assertEqual(runner.current["victories"], int(case in ("clear", "agree")))
+                self.assertIs(runner.loss_returned, case in ("defeat", "legacy_loss"))
+                self.assertIs(runner.current.get("outcome_unknown"), None if confirmed or case == "legacy_loss" else True)
+                if confirmed:
+                    self.assertEqual(result, "success")
+                    self.assertIn("戰敗" if case == "defeat" else "通關", message)
+                    row = runner.screen_log.snapshot()["1"]
+                    self.assertFalse(any(k.startswith(("neutral_pair_", "gap_pair_", "neutral_clear_shadow",
+                                                       "neutral_local_shadow", "neutral_reject_runner")) for k in row))
+
     def test_local_clear_shadow_requires_one_complete_unassisted_neutral_return(self):
         self.tenant.device, self.tenant.label = "phone-a", "offline"
         for case in ("local", "reconnect", "clear", "defeat", "untraced", "other_job", "other_execution",
