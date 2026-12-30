@@ -850,6 +850,8 @@ def tools(*, test=False):
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
+                if result.get("count") == 1:
+                    result.update(_counts(usage.get("1"), ("neutral_request_ms", "neutral_frame_ms")))
                 steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
                                                   "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))
                 if (result.get("count") == 1 and len(steps) == 7 and steps["neutral_next_sent"] == 1

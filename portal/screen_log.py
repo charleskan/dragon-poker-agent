@@ -22,6 +22,7 @@ SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "ti
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
               "transition_deferred", "transition_settled", "transition_expired", "nav_strokes_deferred",
+              "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
               "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_motion_confirmed", "nav_menu_wait_identity", "nav_menu_wait_header",
@@ -32,6 +33,7 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
 REPLAY_KEYS = ("graph_predictions", "graph_hits", "adaptive_hits", "result_replays", "transfer_replays", "transfer_success",
                "same_event_replays", "same_event_success", "loss_menu_learned", "loss_menu_replayed",
                "win_menu_learned", "win_menu_replayed", "neutral_next_sent", "neutral_next_returned",
+               "neutral_tap_learned", "neutral_tap_replayed",
                "tier_no_source", "tier_mismatch",
                "tier_stale", "tier_sent", "tier_reject_precondition", "tier_reject_deadline", "tier_reject_role",
                "tier_reject_badges", "tier_reject_focus", "tier_reject_body", "tier_reject_auth", "tier_reject_error",
@@ -475,7 +477,7 @@ class ScreenLog:
             settlement = phase in ("results", "loss_return")
             kind = "wait" if action == "wait" else "outcome" if settlement else "navigation"
             row = self.usage.setdefault(self.round, {})
-            if settlement and self.review_motion is not None:
+            if (settlement or phase == "event_run") and type(self.review_motion) is bool:
                 entry["review_motion"] = self.review_motion
             cost_key = kind + "_micro_usd"
             if "cost" in entry:

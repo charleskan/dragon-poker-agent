@@ -361,8 +361,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .stream_menu import ScreenObserver, MenuStep
         from .window import menu_pixels
         from portal.vmos_observer import same_menu
-        from portal.menu_session import MENU_MAX_AGE, MenuSession, NavigationIncomplete
-        from portal.settlement import confirm_return_menu, next_page_point
+        from portal.menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
+        from portal.settlement import confirm_neutral_next, confirm_return_menu, next_page_point
         observer = ScreenObserver()
         battle_indicators = (skills or SkillReader()).battle_indicators
     outcome_task=None
@@ -389,6 +389,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     finish=getattr(args,'finish_round',None)
     entry_session = None
     first_next = None
+    central_proof = None
     first_board = None
     victory=False
     unreadable=0
@@ -476,6 +477,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     nav_count("nav_window_rejected")
                 window.reset()
                 return frame,None,marker,None
+            if menu_step and getattr(menu_step, "next_timing", None):
+                row, source_at = menu_step.next_timing
+                row.setdefault("neutral_frame_ms", round(1000 * (at - source_at)))
+                menu_step.next_timing = None
             if navigating and not board and marker >= .58 and not runs.in_battle and entry_session is None:
                 nav_count("nav_weak_marker_no_hand" if marker < .66 else "nav_strong_marker_no_hand")
             board,page=router.playing(board,page,can_play)
@@ -847,12 +852,31 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                  battle=in_round, hud=battle_indicators):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
-                    if screen_log is not None and in_round:
-                        screen_log.review_motion = observer.motion
+                    checked = time.monotonic()
+                    if screen_log is not None:
+                        if in_round or runs.returning:
+                            screen_log.review_motion = observer.motion
+                        else:
+                            screen_log.review_motion = None
+                            with suppress(Exception):
+                                facts = window.facts()
+                                if (facts["frames"] >= 2 and window.items[-1].number == frame.number
+                                        and window.items[-2].sequence == window.items[-1].sequence == frame.seq):
+                                    screen_log.review_motion = facts["motion"] == "moving"
+                    session.single_battle = (runs.in_battle and runs.started == runs.limit == 1
+                                             and getattr(screen_log, "round", None) == "1")
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
-                    if request and not stop.is_set() and not finished() and time.monotonic() < deadline:
+                    if request and not stop.is_set() and not finished() and (requested := time.monotonic()) < deadline:
                         menu_step = MenuStep(seq, request)
                         menu_step.review_caption = None
+                        menu_step.next_epoch = window.epoch
+                        if (session.neutral_return and session.review_source == "local" and session.learned
+                                and session.learned.choice == "tap" and clear_probe and runs.started == runs.limit == 1
+                                and getattr(screen_log, "round", None) == "1" and type(screen_log.usage) is dict):
+                            row = screen_log.usage.setdefault("1", {})
+                            if "neutral_request_ms" not in row:
+                                row["neutral_request_ms"] = round(1000 * (requested - at))
+                                menu_step.next_timing = (row, at)
                         if clear_probe and runs.started == runs.limit == 1 and session.phase == "results":
                             with suppress(Exception):
                                 if identity.owns(frame.image):
@@ -868,12 +892,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         if (not runs.returning or session.neutral_epoch != window.epoch or menu_step.check_menu
                                 or session.review_source != "local" or proposal is not session.learned
                                 or not session.frames or not session.pending or not first_next or first_next[0] != seq):
+                            if session.review_source == "local":
+                                nav_count("nav_next_gap" if menu_step.next_epoch != window.epoch else "nav_next_guard")
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
                         check = observer.menu_check(window, frame.image, identity, battle_indicators, session.frames[-1])
                         if check.startswith("wait"):
                             continue
                         session.neutral_epoch = None
                         if check != "confirmed" or next_page_point(session, frame.image, learning.memory) != proposal.points:
+                            nav_count("nav_next_menu" if check != "confirmed" else "nav_next_point")
                             raise NavigationIncomplete("未能核對結算續頁，沒有操作。")
                     elif proposal.choice == 'wait':
                         session.neutral_waits += 1
@@ -914,6 +941,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = None
                         continue
                     verify_menu_input()
+                    if neutral_finish and central_proof:
+                        first_seq, connection, key, source, vector = central_proof
+                        expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
+                        if restarts == connection and seq == expected.get(session.pending.source):
+                            confirm_neutral_next(learning.memory, screen_log, key, source, vector)
                     if learning.loss_return or (runs.in_battle and learning.battle_seen and entry_session is None
                                                 and runs.started == runs.finished + 1):
                         confirm_return_menu(learning.memory, session)
@@ -991,6 +1023,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             or entry_session is not None or runs.started != runs.finished + 1 or menu_step.check_menu):
                         raise NavigationIncomplete("未能確認當局已入戰或已結算，沒有操作。")
                     if decision.choice == "tap" and (session.replay is not None or getattr(session, "phase", None) == "results"):
+                        if session.central_next and not identity.owns(frame.image):
+                            session.central_next = None
                         decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
                         if decision is None:
                             nav_count("nav_live_tap_rejected")
@@ -1000,6 +1034,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     action = menu_step.action(decision)
                     seq = await guarded_input(phone, action, frame,
                                               before_input=verify_menu_input)
+                    if session.result_tap == "neutral" and session.central_next:
+                        central_proof = (seq, restarts, session.central_next[0], session.review_source, session.vector)
                     if session.neutral_return and session.phase == "loss_return":
                         learning.memory.count("neutral_next_sent")
                         if (clear_probe and runs.started == runs.limit == 1 and seq == first_next[0] + 1

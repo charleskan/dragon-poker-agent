@@ -1,5 +1,6 @@
 from hashlib import sha256
 import re
+from struct import pack
 
 import cv2 as cv
 from django.utils import timezone
@@ -10,6 +11,7 @@ from .visual_memory import similar
 
 RETURN_GOAL = "results:return-v2"
 RETURN_MENU = "loss_return:menu-v1"
+NEUTRAL_NEXT = "loss_return:neutral-next-v1"
 
 
 def _same_view(left, right):
@@ -89,7 +91,11 @@ def result_buttons(image, candidates):
     return matches, common_taps([(edge, p) for edge, p, _ in matches])
 
 
-def alternate_next(memory, image):
+def _button_cue(edge):
+    return sha256(edge["template"] + pack(">dd", *edge["offset"])).hexdigest()[:24]
+
+
+def alternate_next(memory, image, *, central=False):
     from .game_memory import hints_enabled
     from .menu_session import RESULTS_GOAL
 
@@ -99,8 +105,63 @@ def alternate_next(memory, image):
     candidates = ((edge, key[3]) for key, edge in memory.edges.items()
                   if key[2] == "tap" and key not in memory.borrowed
                   and memory._active_edge(RESULTS_GOAL, key, now) and not memory.history[key].streak)
-    match, _ = next_consensus(*result_buttons(image, candidates))
+    matches, shared = result_buttons(image, candidates)
+    if central and matches:
+        matches.sort(key=lambda item: _button_cue(item[0]))
+    match, _ = next_consensus(matches, shared)
     return match
+
+
+def central_next(memory, image):
+    from .vmos_panels import seen
+
+    if not seen(image, "results"):
+        return
+    match = alternate_next(memory, image, central=True)
+    if not match or not central_next_point(match[1]):
+        return
+    edge, point = match
+    key = (memory._scopes(NEUTRAL_NEXT)[1], _button_cue(edge), "tap", "advanced")
+    return key, RecoveryDecision("tap", None, None, None, points=point, target="次へ",
+                                 target_box=tuple(map(round, bounds(edge, point))))
+
+
+def taught_next(memory, key):
+    from .models import VisualTransition
+
+    history = memory.history.get(key)
+    now = timezone.now()
+    return (history and history.successes and not history.streak and key not in memory.borrowed
+            and key in memory.confirmed and memory.outcomes.get(key) is not False
+            and history.verified > now - VisualTransition.FRESH_FOR
+            and (not history.expires_at or history.expires_at > now))
+
+
+def central_matches(session, decision, current):
+    from .vmos_panels import BOXES
+
+    key, anchor = session.central_next
+    left, top, right, bottom = decision.target_box
+    _, y, _, height = BOXES["results"][1]
+    return (right - left <= 500 and top*1.2 >= y - height and bottom*1.2 <= y + 2*height
+            and contains(decision.target_box, anchor.points) and contains(anchor.target_box, decision.points)
+            and central_next(session.memory, current) == session.central_next
+            and (session.review_source == "model" or taught_next(session.memory, key)))
+
+
+def confirm_neutral_next(memory, log, key, source, vector):
+    if not memory.signature or not memory.version or key[0] != memory._scopes(NEUTRAL_NEXT)[1]:
+        return
+    if source == "model" and any(vector):
+        memory._record(key, vector, None)
+        memory.count("neutral_tap_learned")
+        kind = "model_verified"
+    elif source == "local" and taught_next(memory, key):
+        memory.count("neutral_tap_replayed")
+        kind = "replay_verified"
+    else:
+        return
+    log.record_reuse(memory, key, kind, "tap")
 
 
 def next_consensus(matches, shared):

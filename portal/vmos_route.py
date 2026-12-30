@@ -8,8 +8,8 @@ from .identity import Identity
 from .menus import normalize
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import (RETURN_GOAL, RETURN_MENU, alternate_next, next_page_point, result_tap_matches, return_menu_match,
-                         terminal_tap, verified_return)
+from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next, central_next, next_page_point,
+                         result_tap_matches, return_menu_match, taught_next, terminal_tap, verified_return)
 from .sync import Snapshot
 from .vmos_hud import read_stats
 from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
@@ -80,7 +80,7 @@ class V08Route(CloudRoute):
 
     @classmethod
     def goals(cls, groups):
-        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL, RETURN_MENU)
+        return ("login", cls.loadout_key(groups), cls.shared_key, cls.results_key, RETURN_GOAL, RETURN_MENU, NEUTRAL_NEXT)
 
     def checkpoint(self, stop):
         if self.screen_log is None:
@@ -190,4 +190,11 @@ class V08Route(CloudRoute):
                             session, cv.cvtColor(session.frames[-1].image, cv.COLOR_BGR2GRAY), tap.points)):
                         session.learned = session.replay = None
                         session._handoff(frame.image)
+                if (session.single_battle and self.battle_seen and not session.win_confirmed and not session.learned
+                        and not session.pending and not session.stale_result and not session.central_attempted
+                        and self.memory.signature and self.identity and self.identity.owns(frame.image)):
+                    session.central_next = central_next(self.memory, screen)
+                    if session.central_next and taught_next(self.memory, session.central_next[0]):
+                        session.central_attempted = True
+                        session.learned = session.central_next[1]
             return session.recovery()

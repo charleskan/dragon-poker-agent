@@ -371,18 +371,23 @@ class TestRunTransport(TransactionTestCase):
 
     def test_neutral_next_receipt_requires_one_closed_inspected_run_with_a_single_ack(self):
         step = dict(neutral_from_x=270, neutral_from_y=1129, neutral_to_x=396, neutral_to_y=1129,
-                    neutral_next_seq=8, neutral_next_sent=1, neutral_next_returned=0)
+                    neutral_next_seq=8, neutral_next_sent=1, neutral_next_returned=0,
+                    neutral_request_ms=600, neutral_frame_ms=850)
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run",
                                  detail={"id": "grass", "count": 1, "usage": {"1": step}})
         self.grant.job_ids = [str(job.pk)]
         self.grant.save()
         args = dict(job_id=str(job.pk))
         key = "neutral_next_receipt"
-        self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+        active = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertNotIn(key, active)
+        self.assertNotIn("neutral_request_ms", active)
         job.active = False
         job.save()
         self.assertNotIn(key, self.call("get_job_log", **args))
-        self.assertEqual(self.call("get_job_log", inspect_frames=True, **args)[key],
+        closed = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertEqual((closed["neutral_request_ms"], closed["neutral_frame_ms"]), (600, 850))
+        self.assertEqual(closed[key],
                          dict(from_x=270, from_y=1129, to_x=396, to_y=1129, ack_seq=8, returned=False))
         step["neutral_next_returned"] = 1
         job.save()
@@ -394,7 +399,9 @@ class TestRunTransport(TransactionTestCase):
             step[field] = original
         job.detail["count"] = 2
         job.save()
-        self.assertNotIn(key, self.call("get_job_log", inspect_frames=True, **args))
+        multi = self.call("get_job_log", inspect_frames=True, **args)
+        self.assertNotIn(key, multi)
+        self.assertNotIn("neutral_request_ms", multi)
 
     def test_caption_is_isolated_from_normal_history_and_replay(self):
         usage = {"1": {"neutral_caption_clear": 1, "neutral_caption_private": 1, "neutral_review_gap": 0}}

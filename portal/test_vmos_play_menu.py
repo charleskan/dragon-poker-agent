@@ -100,6 +100,25 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         reader.played.assert_called_once()
         self.assertEqual(self.events[-1]["confirmed_cards"], 1)
 
+    async def test_entry_review_motion_needs_two_frames(self):
+        self.log.review_motion = True
+        with (patch("drapo.stream_menu.ScreenObserver.review", return_value=True),
+              patch("drapo.vision_agent.recover", return_value=tool("stop")),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream()
+        self.assertIsNone(self.log.review_motion)
+
+    async def test_entry_review_motion_tracks_the_sent_frame(self):
+        def review(*args, **kwargs):
+            self.frame.image = np.full_like(self.frame.image, 80)
+            return self.number > 1
+
+        with (patch("drapo.stream_menu.ScreenObserver.review", side_effect=review),
+              patch("drapo.vision_agent.recover", return_value=tool("stop")),
+              self.assertRaises(NavigationIncomplete)):
+            await self.run_stream()
+        self.assertIs(self.log.review_motion, True)
+
     async def test_unknown_stp_and_deadline_defer_to_game(self):
         self.select(Quest("scan-test", "魔法祭", "魔法祭", 0, None, "初級", vmos_event=True))
         with patch("drapo.vision_agent.recover", return_value=tool("stop")) as model, self.assertRaises(NavigationIncomplete):
@@ -108,6 +127,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertIn("Check STP in the game", goal)
         self.assertIn("Prefer Dungeon and adventure menus", goal)
         self.assertNotIn("None STP", goal)
+        self.assertIs(self.log.review_motion, False)
         self.phone.act.assert_not_called()
 
     async def test_agent_directly_selects_level_groups_and_departure_beyond_old_limits(self):
@@ -338,7 +358,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
         self.assertFalse(any("victory" in e for e in self.events))
 
-    async def neutral_play(self, followup, *answers, runs=2, live=None):
+    async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed"):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
@@ -353,13 +373,48 @@ class PlayMenus(OfflineStream, SimpleTestCase):
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
         actions = [tool("tap", 500, 300), tap, *answers]
         point = tap.points if followup is True else followup
-        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value="confirmed") as check,
+        with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value=menu_result) as check,
               patch("portal.settlement.neutral_tap_matches", return_value=True),
               patch("portal.vmos_route.next_page_point", return_value=point),
               patch("portal.settlement.next_page_point", return_value=live or point),
               patch("drapo.vision_agent.recover", side_effect=actions)):
             self.menu_check = check
-            return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance)
+            return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance, reopen=reopen)
+
+    def central_teacher(self):
+        self.log.round = "1"
+        self.memory.signature = b"role"
+        self.memory._context.return_value = (None, None, ())
+        self.enterContext(patch("portal.vmos_route.central_next", return_value=("key", None)))
+        self.enterContext(patch("portal.vmos_route.taught_next", return_value=False))
+        self.enterContext(patch("portal.settlement.central_matches", return_value=True))
+        return self.enterContext(patch("portal.settlement.confirm_neutral_next"))
+
+    async def test_central_teacher_requires_verified_return_after_both_acks(self):
+        confirm = self.central_teacher()
+        self.assertEqual(await self.neutral_play((735, 940), tool("finish"), runs=1), 1)
+        self.assertEqual(self.phone.act.call_count, 4)
+        confirm.assert_called_once()
+        self.assertEqual(confirm.call_args.args[2:4], ("key", "model"))
+
+    async def test_central_teacher_rejects_reconnect_after_ack(self):
+        from drapo.stream import VideoLost
+        confirm = self.central_teacher()
+        original = self.get
+
+        async def disconnect(*args):
+            if self.phone.act.call_count == 3:
+                self.get = original
+                raise VideoLost()
+            return await original(*args)
+
+        async def reopen():
+            return self
+
+        self.get = disconnect
+        self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1, reopen=reopen), 1)
+        self.assertTrue(any("reconnect" in e for e in self.events))
+        confirm.assert_not_called()
 
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):
         self.log.round = "1"
@@ -408,10 +463,38 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_called_once()
 
     async def test_shifted_next_cannot_move_again_while_pending(self):
+        self.log.counts = {}
         with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
             await self.neutral_play((735, 940), live=(760, 940))
+        self.assertEqual(self.log.counts["nav_next_point"], 1)
         self.assertEqual(self.phone.act.call_count, 3)
         self.assertFalse(any(e.get("returned") for e in self.events))
+
+    async def test_followup_menu_rejection_is_not_a_point_failure(self):
+        self.log.counts = {}
+        with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
+            await self.neutral_play(True, menu_result="reject_changed")
+        self.assertEqual(self.log.counts["nav_next_menu"], 1)
+        self.assertNotIn("nav_next_point", self.log.counts)
+        self.assertEqual(self.phone.act.call_count, 3)
+
+    async def test_followup_gap_uses_first_accepted_frame_without_retrying(self):
+        self.log.trace_selection, self.log.round = True, "1"
+        self.log.counts, self.log.usage = {}, {}
+        request = self.route.request
+
+        def slow_request(*args):
+            proposal = request(*args)
+            if proposal and self.route.menu_session.neutral_return:
+                self.now += .6
+            return proposal
+
+        with patch.object(self.route, "request", side_effect=slow_request), self.assertRaisesRegex(NavigationIncomplete, "續頁"):
+            await self.neutral_play(True, runs=1)
+        self.assertEqual(self.log.counts["nav_next_gap"], 1)
+        self.assertEqual(self.log.usage["1"]["neutral_request_ms"], 600)
+        self.assertEqual(self.log.usage["1"]["neutral_frame_ms"], 850)
+        self.assertEqual(self.phone.act.call_count, 3)
 
     async def test_neutral_stops_on_repeated_wait_without_resending(self):
         with self.assertRaisesRegex(NavigationIncomplete, "沒有進展"):

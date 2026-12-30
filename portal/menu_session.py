@@ -129,6 +129,7 @@ class MenuSession:
         self.frames = FrameWindow()
         self.log = None
         self.tier_attempted = False
+        self.single_battle = self.central_attempted = False
         self.strokes_deferred = False
         self.progress()
 
@@ -171,6 +172,7 @@ class MenuSession:
     def discard_frames(self, *, preserve_wait=False):
         self.frames.clear()
         self.neutral_epoch = None
+        self.central_next = None
         self.alternate_next = None
         self.tier_rule = None
         self.predicted = None
@@ -322,6 +324,7 @@ class MenuSession:
             self.review_source = "model"
         self.frames.observe(safe, seq, at)
         self.goal, self.phase = goal, phase
+        self.central_next = None
         self.alternate_next = None
         self.last_action = previous_action
         self.memory = memory
@@ -640,8 +643,9 @@ class MenuSession:
                         return RecoveryDecision("stop", None, None, None)
                 if self.win_confirmed or win or (self.review_source == "local" and decision is self.learned and self.replay):
                     self.result_tap = "win"
-                elif (self.review_source == "model" and not self.replay and decision.target == "次へ"
-                      and decision.target_box):
+                elif (not self.replay and decision.target == "次へ" and decision.target_box
+                      and (self.review_source == "model" or self.review_source == "local" and self.central_next
+                           and decision is self.learned is self.central_next[1])):
                     self.result_tap = "neutral"
                 else:
                     return RecoveryDecision("stop", None, None, None)
@@ -788,12 +792,18 @@ class MenuSession:
             if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
                 return None
             if self.replay is None:
-                from .settlement import alternate_tap_matches, model_tap_matches, neutral_tap_matches
+                from .settlement import alternate_tap_matches, central_matches, model_tap_matches, neutral_tap_matches
                 before, safe = self.frames[-1].image, menu_image(normalize(image))
                 if self.result_tap == "neutral":
                     if self.alternate_next:
                         return decision if alternate_tap_matches(self, before, safe, decision) else None
-                    return decision if neutral_tap_matches(before, safe, decision) else None
+                    if not neutral_tap_matches(before, safe, decision):
+                        return None
+                    if self.central_next and not central_matches(self, decision, safe):
+                        self.central_next = None
+                    if self.review_source == "local" and not self.central_next:
+                        return None
+                    return decision
                 if same_menu(before, safe) or model_tap_matches(before, safe, decision, self.win_confirmed):
                     return decision
                 return None
@@ -867,7 +877,8 @@ class MenuSession:
             elif isinstance(decision, RecoveryDecision):
                 image = self.frames[-1].image
                 edge = describe(decision, image)
-                source = "model" if edge.get("template") else "none"
+                if not self.central_next or self.review_source != "local":
+                    source = "model" if edge.get("template") else "none"
                 if self.teach_row:
                     import cv2 as cv
                     from .targets import row_example

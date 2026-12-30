@@ -18,12 +18,13 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
-               "neutral_next_sent neutral_next_returned "
+               "neutral_next_sent neutral_next_returned neutral_tap_learned neutral_tap_replayed "
                "tier_no_source tier_mismatch tier_stale tier_sent tier_reject_precondition tier_reject_deadline "
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
               "transition_deferred transition_settled transition_expired nav_strokes_deferred "
+              "nav_next_gap nav_next_guard nav_next_menu nav_next_point "
               "hud_waits hud_hands hud_resumed hud_expiries nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
               "nav_menu_reject_expired nav_menu_reject_target nav_discard_board_done nav_discard_board_pending nav_discard_marker_done nav_discard_marker_pending "
@@ -468,8 +469,8 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
               "wait_expired", "similar_page", "unchanged", "loop", "repeat_pending")
     usage.update({k: v for k, v in fields(totals, " ".join("nav_miss_" + s for s in misses)).items() if v})
     if data.get("action") == "run":
-        usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions "
-                            + RESULT_KEYS + DEFER_KEYS))
+        usage.update(fields(totals, "transfer_replays transfer_success same_event_replays same_event_success graph_hits graph_predictions"))
+        usage.update({k: v for k, v in fields(totals, RESULT_KEYS + DEFER_KEYS).items() if v})
         if totals.get("clear_samples") or totals.get("clear_errors") or totals.get("clear_gaps"):
             usage.update(fields(totals, "clear_samples clear_hits clear_segments_hit clear_before_play clear_before_gap clear_gaps clear_errors clear_gap_samples clear_gap_hits"))
     if data.get("action") == "events":
@@ -498,6 +499,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
+        for name in ("neutral_request_ms", "neutral_frame_ms"):
+            if type(data.get(name)) is int and 0 <= data[name] < 2**31:
+                result[name] = data[name]
         step = data.get("neutral_next_receipt")
         if (isinstance(step, dict) and type(step.get("returned")) is bool
                 and type(step.get("ack_seq")) is int and 2 <= step["ack_seq"] < 2**31
@@ -521,6 +525,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 if not decision.get("called") or decision.get("model") != "google/gemini-4-neon":
                     continue
                 action, miss = decision.get("action"), decision.get("memory_miss")
+                ids = decision.get("frame_ids")
+                if (row.get("phase") == "event_run" and len(result.get("navigation_motion", ())) < 12
+                        and type(decision.get("review_motion")) is bool
+                        and isinstance(ids, list) and ids and type(ids[-1]) is int and 0 <= ids[-1] < 2**53):
+                    result.setdefault("navigation_motion", []).append([index, ids[-1], decision["review_motion"]])
                 if action in ("tap", "swipe", "back", "wait", "stop", "finish", "record_event", "screenshot", "victory", "defeat"):
                     calls.setdefault(action, []).append(index)
                 if miss in misses:
@@ -569,7 +578,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["battle_indicators"] = [fields(r, "incident_id sp_label cpu_seats") for r in rows
                                            if r.get("sp_label", 0) >= .90 or r.get("cpu_seats")][:8]
     return bounded(result, ("retained_calls", "retained_star_rows", "retained_misses", "battle_indicators", "rounds",
-                            "retained_target_gates", "retained_stp", "retained_clear"))
+                            "retained_target_gates", "retained_stp", "retained_clear", "navigation_motion"))
 
 
 @server.tool(description="Read up to six retained card choices per page. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")

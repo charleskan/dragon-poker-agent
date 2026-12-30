@@ -1,6 +1,6 @@
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from django.test import TestCase
@@ -215,6 +215,68 @@ class SettlementReplay(TestCase):
             self.assertIsNone(next_page_point(session, duplicate, memory))
             memory.borrowed[key] = 1
             self.assertIsNone(next_page_point(session, moved, memory))
+
+    def test_private_central_teacher_survives_reload_without_teaching_victory(self):
+        from .settlement import central_next, confirm_neutral_next
+        from .targets import describe
+        from .visual_memory import menu_vector
+        from .vmos_panels import BOXES, crop, feature
+
+        self.tenant.signature = b"role"
+        route = self.route()
+        tap = replace(self.tap, points=(500, 935), target="次へ", win_box=(), target_box=(380, 910, 620, 960))
+        refs = [feature(crop(self.unknown, box)) for box in BOXES["results"]]
+        self.enterContext(patch("portal.vmos_panels.patterns", return_value={"results": refs}))
+        self.enterContext(patch.object(Memory, "recommend", return_value=None))
+        scope = route.memory._scopes(route.results_key)[0]
+        for i in (0, 10):
+            anchor = (scope, str(i), "tap", "menu")
+            route.memory._store_edge(anchor, describe(replace(tap, points=(500+i, 935)), self.unknown))
+            route.memory._record(anchor, menu_vector(self.unknown), None)
+        route.identity = SimpleNamespace(owns=lambda image: True)
+        session = route.menu_session
+        session.single_battle = True
+        with patch("drapo.vision_agent.recover", return_value=tap) as model:
+            self.assertEqual(self.read(route, self.unknown, 1), tap)
+            model.assert_called_once()
+        self.assertIs(session.live_tap(tap, self.unknown), tap)
+        key, local = session.central_next
+        self.assertFalse(key[0].startswith("g:"))
+        self.assertEqual(key[2:], ("tap", "advanced"))
+        self.assertNotIn(key, route.memory.confirmed)
+        log = Mock()
+        confirm_neutral_next(route.memory, log, key, "model", session.vector)
+        log.record_reuse.assert_called_once_with(route.memory, key, "model_verified", "tap")
+        route.memory.flush()
+        for stale in (True, False):
+            route = self.route()
+            route.identity = SimpleNamespace(owns=lambda image: True)
+            session = route.menu_session
+            session.single_battle = True
+            with patch("drapo.vision_agent.recover", side_effect=AssertionError("unexpected model")):
+                decision = self.read(route, self.unknown, 1)
+            self.assertEqual(decision, local)
+            self.assertIsNone(session.replay)
+            self.assertEqual(session.result_tap, "neutral")
+            self.assertNotIn(key, route.memory.edges)
+            if stale:
+                route.memory.history[key].streak = 1
+                self.assertIsNone(session.live_tap(decision, self.unknown))
+                with patch("drapo.vision_agent.recover", return_value=tap) as model:
+                    self.read(route, self.unknown, 2)
+                    model.assert_called_once()
+            else:
+                self.assertIs(session.live_tap(decision, self.unknown), decision)
+                session.acknowledge(decision)
+                self.assertTrue(session.neutral_return)
+                self.assertFalse(session.win_confirmed)
+                confirm_neutral_next(route.memory, log, key, "local", session.vector)
+                log.record_reuse.assert_called_with(route.memory, key, "replay_verified", "tap")
+                self.assertFalse(route.memory.changes)
+        self.tenant.signature = b"other"
+        other = self.route()
+        self.assertNotIn(key, other.memory.confirmed)
+        self.assertNotEqual(central_next(other.memory, self.unknown)[0], key)
 
     def alternate_fixture(self):
         from .targets import describe

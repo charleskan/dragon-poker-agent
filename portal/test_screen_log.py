@@ -131,14 +131,16 @@ class ScreenLogTests(TestCase):
         log.unknown("results", self.public)
         log.decision(model=MODEL, action="tap", phase="event_run", outcome="proposed", cost=.001)
         log.review_motion = True
+        log.decision(model=MODEL, action="tap", phase="event_run", outcome="proposed", cost=.001)
         log.decision(model=MODEL, action="wait", phase="results", outcome="waiting", cost=.002)
         log.review_motion = False
         log.decision(model=MODEL, action="victory", phase="results", outcome="proposed", cost=.004)
+        log.decision(model=MODEL, action="finish", phase="loss_return", outcome="proposed", cost=.001)
         row = log.snapshot()["0"]
-        self.assertEqual([row[k + "_micro_usd"] for k in ("navigation", "wait", "outcome")], [1000, 2000, 4000])
-        self.assertEqual(row["micro_usd"], 7000)
+        self.assertEqual([row[k + "_micro_usd"] for k in ("navigation", "wait", "outcome")], [2000, 2000, 5000])
+        self.assertEqual(row["micro_usd"], 9000)
         actions = recent_decisions(self.job.screen_incidents.get().decisions)
-        self.assertEqual([d.get("review_motion") for d in actions], [None, True, False])
+        self.assertEqual([d.get("review_motion") for d in actions], [None, True, True, False, False])
 
     def test_prediction_counts_are_per_round_and_snapshots_are_idempotent(self):
         log = self.log
