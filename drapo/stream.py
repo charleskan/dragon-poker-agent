@@ -45,6 +45,8 @@ class _PendingPlay:
         self.max_gap = 0.
         self.tick_stats = {}
         self.next_marker = at
+        self.next_hand = at
+        self.hand_reads = 0
 
     def measure_input(self, info, at, start, cue, commit):
         info["input_start_ms"] = max(0, round(1000 * (start - at)))
@@ -86,9 +88,20 @@ class _PendingPlay:
             if _valid_ticks(value):
                 rows.append([ms, value])
 
-    def played(self, reader, image):
+    def played(self, reader, image, at=None):
         self.attempts += 1
-        confirmed = reader.played(image, self.board, self.slot)
+        rows = self.tick_stats.get("hand_after")
+        if (rows is not None and at is not None and self.hand_reads < 3 and not self.changed_board_frames
+                and self.next_hand <= at <= self.sent_at + 10
+                and (not rows or round(1000 * (at - self.sent_at)) >= rows[-1][0] + 500)):
+            self.next_hand = at + .5
+            self.hand_reads += 1
+            sample = {}
+            confirmed = reader.played(image, self.board, self.slot, observation=sample)
+            if sample.keys() == {"slot", "others", "field"}:
+                rows.append([round(1000 * (at - self.sent_at)), sample["slot"], sample["others"], sample["field"]])
+        else:
+            confirmed = reader.played(image, self.board, self.slot)
         if not confirmed and (stage := reader.detail.pop("confirmation_stage", 0)):
             self.stage = max(self.stage, stage)
             self.stages[stage-1] += 1
@@ -519,13 +532,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
         return session.pending and session.pending.action == "tap" and seq == expected.get(session.pending.source)
 
-    def add_marker_probe(first, prior, n, connection):
+    def start_probes(first, prior, n, connection):
         if (getattr(args, "pool_guard", False) is not True or hasattr(args, "live_source") or live_guarded(phone)
                 or phone.screen_log is not screen_log or screen_log.round != "1" or runs.started != 1 or runs.limit != 1
                 or not runs.in_battle or type(phone.sequence) is not int or phone.sequence != seq
                 or not first.seq == frame.seq == seq - 1 or connection != restarts or not (n < number and at < last_frame)
                 or first is frame or first.image is frame.image or board.enabled != (1, 2, 3, 4)
                 or not confirm_same(prior, None, board, None)):
+            return
+        pending.tick_stats["hand_after"] = []
+        if not skills:
             return
         samples = []
         for image, layout in ((first.image, prior), (frame.image, board)):
@@ -625,6 +641,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             board=reader.read(frame.image)
             if board:
                 verified_seq = None
+                if pending and pending.attempts:
+                    pending.next_hand = float("inf")
                 if verified_hand is not None and _hand_changed(verified_hand, board.hand):
                     with suppress(Exception):
                         screen_log.invalidate_pair()
@@ -647,6 +665,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                sequence=seq,cue=cue,key=key,pts=presentation(video)):
                 if navigating:
                     nav_count("nav_window_rejected")
+                if pending:
+                    pending.next_hand = float("inf")
                 if (board and pending and "marker_after" in pending.tick_stats
                         and _hand_changed(pending.board.hand, board.hand)):
                     pending.next_marker = float("inf")
@@ -1009,6 +1029,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if pending:
                 prior,slot,sent_at=pending.board,pending.slot,pending.sent_at
                 usable = not router or bool(window.items)
+                fresh = usable and pending.connection == restarts and tick < deadline and 0 <= tick - at <= window.max_age
                 expired = False
                 tick_sample = None
                 if board and at > sent_at:
@@ -1016,7 +1037,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         pending.same_board_frames += 1
                         value = skills.ticks(frame.image, board) if skills else None
                         expired = bool(value == 0)
-                        if usable and pending.connection == restarts and tick < deadline and 0 <= tick - at <= window.max_age:
+                        if fresh:
                             tick_sample = value
                             pending.observe_marker(at, skills, frame.image, board)
                     else:
@@ -1025,7 +1046,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     pending.observe(at, tick_sample)
                 if at-sent_at>10 or expired:
                     unverified('timer_elapsed' if expired else 'no_confirmation', at, usable and not board)
-                elif usable and at>=sent_at and not board and pending.played(reader,frame.image):
+                elif usable and at>=sent_at and not board and pending.played(reader,frame.image,at if fresh else None):
                     confirmed+=1
                     played_slot=slot
                     if clear_probe and runs.in_battle and pending.connection == restarts:
@@ -1367,7 +1388,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 last_progress=at
             situation=None
             if args.execute:
-                marker_cue = (frame, board, number, restarts) if navigating and trace_selection and skills and board else None
+                probe_cue = (frame, board, number, restarts) if navigating and trace_selection and board else None
                 check_stp=bool(runs.steps and page and page[0]==runs.steps[-2])
                 funds=None
                 if check_stp:
@@ -1576,10 +1597,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 record_play(board, info['pick']['slot'], info.get('hand'))
                 if input_start is not None:
                     pending.measure_input(info, at, input_start, ticks, remaining)
-                    if marker_cue is not None:
+                    if probe_cue is not None:
                         with suppress(Exception):
-                            add_marker_probe(*marker_cue)
-                        marker_cue = None
+                            start_probes(*probe_cue)
+                        probe_cue = None
                 if info.get('absolute_armed'):
                     from .sp_turn import AbsoluteWatch
                     watching=AbsoluteWatch(info['pick']['slot'],last_progress)

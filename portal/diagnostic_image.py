@@ -14,7 +14,10 @@ _DEFEAT = re.compile(r"全滅|敗北|負け|失敗|ゲームオーバー|game.?o
 _PROMPT = re.compile(
     r"復活|再挑戦|再戦|リトライ|もう一度|回復|次へ|戻る|閉じる|はい|いいえ|同意|確認|キャンセル|"
     r"出発|送信|申請|タップ|タッチ|メニュー|ダウンロード|エラー|retry|revive|continue|replay|next|tap|touch|ok|\?", re.I)
-_RESOURCE_SLOTS = ("coin", "coin_icon", "exp_left", "exp_right", "exp_ratio", "bag")
+_RESOURCE_SLOTS = {
+    "coin": (8, 1040, 132, 1066), "coin_icon": (8, 1040, 132, 1066), "bag": (446, 1040, 533, 1066),
+    "exp_left": (205, 1062, 295, 1085), "exp_right": (302, 1062, 386, 1085), "exp_ratio": (205, 1062, 386, 1085),
+}
 
 
 def sensitive(image, *, caption=False):
@@ -191,6 +194,26 @@ def _pair_risk(full, labels, protected):
     return risk
 
 
+def _resource_only(risk, labels, rows, slots):
+    areas = [_RESOURCE_SLOTS[k] for k in slots]
+    remaining = []
+    for label, row in zip(labels, rows):
+        if not label or re.search(r"@|\d{6,}", label):
+            continue
+        if {"x", "y", "w", "h"} <= row.keys():
+            x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+            if any(x < r and x+w > l and y < b and y+h > t for l, t, r, b in areas):
+                return False
+        remaining.append(label)
+    text = "".join(remaining)
+    if (not any(c.isalnum() for c in text) or any(re.fullmatch(r"(?:u?id|番号)[:#]?", s, re.I) for s in remaining)
+            or re.search(r"ホーム|ショップ|タイトル|お知らせ|ダンジョン選択|難易度選択|プレゼント|マイページ|"
+                         r"home|shop|lobby|signout|logout|username|not(?:gameover|defeat|victory|win)", text, re.I)):
+        return False
+    residual = _pair_risk(text, remaining, _protected([dict(text=text)], text))
+    return not residual.get("blocked") and all(not risk[k] or residual[k] for k in ("dungeon", "quest", "loss"))
+
+
 def _veto(risk, key):
     if risk.get("saw_clear" if key == "loss" else "saw_defeat") is True:
         return "conflict"
@@ -200,9 +223,10 @@ def _veto(risk, key):
         return "conflict"
 
 
-def paired_veto(image, image2, word, first, rejection):
+def paired_veto(image, image2, word, first, rejection, *, hud_status=None):
     if rejection is not None:
         rejection.pop("resource_check", None)
+        rejection.pop("hud_status", None)
     key = {"defeat": "loss", "DUNGEONCLEAR": "dungeon", "QUESTCLEAR": "quest"}[word]
     if first is None:
         first = {}
@@ -232,8 +256,13 @@ def paired_veto(image, image2, word, first, rejection):
                 slots = [{k for k in _RESOURCE_SLOTS if risk.get(k) is True} for risk in pair]
                 if not all(slots):
                     rejection["resource_check"] = "token"
+                elif slots[0] != slots[1]:
+                    rejection["resource_check"] = "position"
                 else:
-                    rejection["resource_check"] = "matched" if slots[0] == slots[1] else "position"
+                    rejection["resource_check"] = "matched"
+                    if (hud_status == ("defeat" if key == "loss" else "clear")
+                            and all(risk.get("resource_only") is True and risk.get(key) is True for risk in pair)):
+                        rejection["hud_status"] = hud_status
     return result
 
 
@@ -281,7 +310,10 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
                 if pair_risk.get("blocked") and not pair_risk.get("hard"):
                     pair_risk.update(_block_rows(full, labels, recognized))
                     if pair_risk.get("resource") is True:
-                        pair_risk.update(_resource_slots(labels, recognized))
+                        slots = _resource_slots(labels, recognized)
+                        pair_risk.update(slots)
+                        if slots and pair_risk.get("other") is True and not pair_risk.get("joined"):
+                            pair_risk["resource_only"] = _resource_only(pair_risk, labels, recognized, slots)
         if rejection is not None:
             reason = _local_reason(full, protected)
             rejection.update(local_safe=reason is None, local_reason=reason)

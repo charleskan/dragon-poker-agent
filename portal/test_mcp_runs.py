@@ -83,6 +83,27 @@ class ConfirmationTrace(SimpleTestCase):
             self.assertNotIn("marker_after", clean)
             self.assertEqual(clean["tick_samples"], 0)
 
+    def test_hand_after_is_independent_of_marker_and_confirmation(self):
+        trace, detail = PlayTrace(0, 0), {}
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=20, input_ack_ms=100)
+        after = [[0, "same", True, False], [500, "other", False, True], [10000, "unknown", None, False]]
+        seen = dict(play="seen_on_field", slot=2, hand=sent["hand"], after_ack_ms=10000, tick_samples=0, hand_after=after)
+        for event in (seen, dict(seen, play="unverified"), dict(seen, hand_after=[]),
+                      dict(seen, after_ack_ms=9999), dict(seen, slot=3), dict(seen, hand=sent["hand"][::-1])):
+            trace.record(detail, sent)
+            trace.record(detail, event)
+        rows = safe_plays(detail["plays"])
+        self.assertEqual([r.get("hand_after") for r in rows], [after, after, [], None, None, None])
+        for change in (dict(round=2), dict(input_ack_ms=True), dict(outcome="unknown")):
+            self.assertNotIn("hand_after", safe_plays([rows[0] | change])[0])
+        for bad in (after + [after[0]], [[0, "same", True, False, "raw"]], [[True, "same", True, False]],
+                    [[0, "private", True, False]], [[0, "same", 1, False]], [[0, "same", None, 0]],
+                    [after[0], [499, "other", False, True]], [[10001, "same", True, False]]):
+            clean = safe_plays([dict(rows[0], hand_after=bad)])[0]
+            self.assertNotIn("hand_after", clean)
+            self.assertEqual(clean["tick_samples"], 0)
+
     def test_invalid_tick_values_do_not_change_the_original_receipt(self):
         old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[],
                    enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
@@ -991,11 +1012,11 @@ class TestRunTransport(TransactionTestCase):
         args = dict(job_id=str(job.pk), inspect_frames=True)
         self.assertNotIn("outcome_source", self.call("get_job_log", **args))
         job.active = False
-        for wins in (0, 1):
-            job.detail = dict(detail, victories=wins)
+        for source, wins in (("paired_caption", 0), ("paired_caption", 1), ("paired_hud", 0), ("paired_hud", 1)):
+            job.detail = dict(detail, victories=wins, outcome_source=source)
             job.save()
             data = self.call("get_job_log", **args)
-            self.assertEqual((data["outcome_source"], data["victories"]), ("paired_caption", wins))
+            self.assertEqual((data["outcome_source"], data["victories"]), (source, wins))
             self.assertNotIn("neutral_pair", data)
         job.detail = dict(detail, retryOf=str(uuid4()))
         job.save()

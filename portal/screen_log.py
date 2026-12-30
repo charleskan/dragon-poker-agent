@@ -105,31 +105,29 @@ def _resource_anchor(image):
 
     if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
         return
-    coin = image[1042:1065, 9:31]
+    coin = image[1042:1065, 9:28]
     gold = cv.inRange(cv.cvtColor(coin, cv.COLOR_BGR2HSV), (12, 65, 95), (38, 255, 255))
     _, _, stats, _ = cv.connectedComponentsWithStats(gold)
     if not any(w >= coin.shape[1] // 2 and h >= coin.shape[0] // 2 and .1 < area / gold.size < .65
                for _, _, w, h, area in stats[1:]):
         return
-    parts = (coin, image[1042:1065, 31:130], image[1049:1086, 142:205],
-             image[1062:1085, 205:386], image[1042:1065, 409:445], image[1042:1065, 446:533])
-    features = tuple(map(feature, parts))
+    exp = image[1062:1085, 150:201]
+    bag = image[1042:1065, 409:445]
+    if (np.mean(cv.subtract(exp[:, :, 1], exp[:, :, 2]) > 40) < .05
+            or np.mean(cv.subtract(bag[:, :, 2], bag[:, :, 1]) > 40) < .05):
+        return
+    features = tuple(map(feature, (coin, exp, image[1049:1062, 150:386], bag)))
     if all(v[3] >= 12 and int(v[4], 16) for v in features):
         return features
 
 
-def _resource_check(check, anchor, first, second):
+def _resource_aligned(anchor, first, second):
     from .vmos_panels import same
 
-    if type(check) is not str or check != "matched":
-        return _enum(check, ("token", "position"), None)
-    if anchor:
-        for frame in (first, second):
-            current = _resource_anchor(frame)
-            if not current or not all(map(same, anchor, current)):
-                return "anchor"
-        return "aligned"
-    return "anchor"
+    if not anchor:
+        return False
+    a, b = _resource_anchor(first), _resource_anchor(second)
+    return bool(a and b and all(map(same, anchor, a)) and all(map(same, anchor, b)) and all(map(same, a, b)))
 
 
 def normalize_phase(phase):
@@ -331,7 +329,7 @@ class ScreenLog:
         return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
 
     def invalidate_pair(self):
-        self.pair_decision = self._pair_last = None
+        self.pair_decision = self.pair_source = self._pair_last = None
         self._pair_returned = False
 
     def _reset_pair(self):
@@ -583,7 +581,7 @@ class ScreenLog:
         pair, self._pair_sealed = self._pair_sealed, None
         anchor, self._pair_anchor = self._pair_anchor, None
         self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None
-        self.pair_decision = None
+        self.pair_decision = self.pair_source = None
         with suppress(Exception):
             self._flush_selections()
         if not self._observing():
@@ -710,16 +708,27 @@ class ScreenLog:
                     reason = "conflict"
                     if trace:
                         row["neutral_reject_conflict"] = 1
-                if (self._pair_returned and self.review_outcome is True and self._clear_gap is False
-                        and matched and status == label and label in ("clear", "defeat")
-                        and label not in self._opposed and reason in (None, "gap")
-                        and safety in ("safe", "hud_unreadable")):
-                    self.pair_decision = label
+                decision, source = label, "paired_caption"
+                permitted = safety in ("safe", "hud_unreadable") and reason in (None, "gap")
                 if label == "blocked" and block in NEUTRAL_RESOURCE_BLOCKS:
-                    with suppress(Exception):
-                        self.paired_resource = _resource_check(blocked.get("resource_check"), anchor,
-                                                               caption[1], pair[2][0])
-        if reason is None:
+                    check = _enum(blocked.get("resource_check"), ("matched", "token", "position"), None)
+                    if check == "matched":
+                        aligned = False
+                        with suppress(Exception):
+                            aligned = _resource_aligned(anchor, caption[1], pair[2][0])
+                        self.paired_resource = "aligned" if aligned else "anchor"
+                        if aligned and prior not in ("fields", "unreadable", "transaction", "prompt"):
+                            decision = _enum(blocked.get("hud_status"), ("clear", "defeat"), None)
+                            source = "paired_hud"
+                            permitted = permitted or (safety == "blocked" and rejection.get("reason") == "sensitive"
+                                                      and reason in ("sensitive", "gap"))
+                    else:
+                        self.paired_resource = check
+                if (self._pair_returned and self.review_outcome is True and self._clear_gap is False
+                        and permitted and matched and status == decision and decision in ("clear", "defeat")
+                        and decision not in self._opposed):
+                    self.pair_decision, self.pair_source = decision, source
+        if reason is None and not (status == "defeat" and self.paired_caption == "blocked"):
             return status
 
     def _flush_selections(self):

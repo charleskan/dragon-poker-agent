@@ -99,12 +99,30 @@ def _marker_after(row, play, elapsed):
     return {"marker_after": [pair.copy() for pair in after]}
 
 
+def _hand_after(after, elapsed):
+    if type(after) is not list or len(after) > 3 or type(elapsed) is not int or elapsed < 0:
+        return {}
+    previous = -500
+    for sample in after:
+        if type(sample) is not list or len(sample) != 4:
+            return {}
+        ms, slot, others, field = sample
+        if (type(ms) is not int or not previous + 500 <= ms <= min(elapsed, 10000)
+                or type(slot) is not str or slot not in ("same", "other", "unknown")
+                or others is not None and type(others) is not bool or type(field) is not bool):
+            return {}
+        previous = ms
+    return {"hand_after": [sample.copy() for sample in after]}
+
+
 def _tick_observations(row, play):
     samples, minimum, drop = row.get("tick_samples"), row.get("tick_min"), row.get("tick_drop_ms")
     if "input_ack_ms" not in play:
         return {}
     elapsed = row.get("after_ack_ms", 10000)
     result = _marker_after(row, play, elapsed)
+    if play.get("round") == 1 and "hand_after" in row:
+        result.update(_hand_after(row["hand_after"], elapsed))
     if type(samples) is not int or not 0 <= samples <= 2**31 - 1:
         return result
     if not samples:

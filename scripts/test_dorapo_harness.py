@@ -442,10 +442,10 @@ class TestReplay(TestCase):
         key = uuid4()
         with patch.object(harness, "request", return_value=data) as request:
             self.assertNotIn("outcome_source", harness.dorapo_job(key, inspect_frames=True))
-            for wins in (0, 1):
-                request.return_value = dict(data, victories=wins, outcome_source="paired_caption")
+            for source, wins in (("paired_caption", 0), ("paired_caption", 1), ("paired_hud", 0), ("paired_hud", 1)):
+                request.return_value = dict(data, victories=wins, outcome_source=source)
                 result = harness.dorapo_job(key, inspect_frames=True)
-                self.assertEqual((result["outcome_source"], result["victories"]), ("paired_caption", wins))
+                self.assertEqual((result["outcome_source"], result["victories"]), (source, wins))
             request.return_value = dict(data, outcome_source="paired_caption", retryOf=str(uuid4()))
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["outcome_source"], "paired_caption")
             self.assertNotIn("outcome_source", harness.dorapo_job(key))

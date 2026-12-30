@@ -187,7 +187,8 @@ def paired_caption(image, band, image2, band2, *, first_risk=None, rejection=Non
     from .diagnostic_image import paired_veto
 
     if rejection is not None:
-        rejection.pop("block", None)
+        for key in ("block", "resource_check", "hud_status"):
+            rejection.pop(key, None)
     if image is image2:
         return "unknown"
     word = None
@@ -209,7 +210,7 @@ def paired_caption(image, band, image2, band2, *, first_risk=None, rejection=Non
                 return "direction"
             if _strong_caption_hud(frame) is not True:
                 return "hud"
-        return paired_veto(image, image2, word, first_risk, rejection) or status
+        return paired_veto(image, image2, word, first_risk, rejection, hud_status=status) or status
     except (OSError, ValueError, cv.error, subprocess.SubprocessError):
         return "unknown"
 

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from unicodedata import category
 from urllib.parse import urlsplit
 
 import cv2 as cv
@@ -158,7 +159,55 @@ def _named_rows(stages, lines):
     return levels, joined
 
 
-def tier_hits(frame, stages, lines):
+_BATTLES = r"(?:\s*(?:全[0-9]+戦|\(全[0-9]+戦\)|（全[0-9]+戦）))?"
+_PRICE = re.compile(r"STP\s*(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費" + _BATTLES)
+_DAMAGED_PRICE = re.compile(r"STP\s*最大\s*[\]］]([0-9]{1,3})\s*消費" + _BATTLES)
+
+
+def _price_slot(lines, anchor, *, cropped=False):
+    slot = []
+    for row in lines:
+        x, y = row["x"], row["y"]
+        if cropped:
+            x, y = 272 + x*147/540, 185 + y*913/1200
+        if x > 244 and 5 < y-anchor < 36:
+            slot.append((row["text"].strip(), round(x), round(y)))
+    return slot
+
+
+def _red_price(frame, anchor, full, crop, red, zoom=None):
+    if len(full) != 1 or len(crop) != 1:
+        return
+    complete = _PRICE.fullmatch(full[0][0])
+    damaged = _DAMAGED_PRICE.fullmatch(crop[0][0])
+    if not damaged:
+        return
+    b, g, r = cv.split(frame[anchor+5:anchor+36, 321:383])
+    if np.count_nonzero((r >= 130) & (cv.subtract(r, cv.max(b, g)) >= 42)) < 8:
+        return
+    median = []
+    if not complete:
+        text = full[0][0]
+        if (zoom is None or not text.startswith("STP") or re.search(r"消費|円|\d\s+\d|\d$", text)
+                or any(category(c) in ("Sc", "Sm", "Pd", "Po") for c in text)):
+            return
+        median = _price_slot(read(cv.medianBlur(zoom, 3)), anchor, cropped=True)
+        if len(median) != 1 or not (complete := _PRICE.fullmatch(median[0][0])):
+            return
+    if complete[1][1:] != damaged[1]:
+        return
+    channel = _price_slot(red(), anchor, cropped=True)
+    if len(channel) != 1:
+        return
+    check = _PRICE.fullmatch(channel[0][0])
+    if not check or check[1] != complete[1]:
+        return
+    _, xs, ys = zip(full[0], crop[0], channel[0], *median)
+    if 272 <= min(xs) <= max(xs) < 419 and max(xs)-min(xs) <= 8 and max(ys)-min(ys) <= 5:
+        return anchor, complete[1], xs, ys
+
+
+def tier_hits(frame, stages, lines, *, for_stage=None):
     levels, joined = _named_rows(stages, lines)
     labels = [r for r in lines if 244 < r["x"] and 155 < r["y"] < 1098]
     rows = [(norm(r["text"]), r["y"]) for r in labels]
@@ -178,8 +227,17 @@ def tier_hits(frame, stages, lines):
                                    y=round(185 + r["y"] * len(crop) / 1200),
                                    w=round(r["w"] * 288 / 540), h=round(r["h"] * len(crop) / 1200)))
     strip = frame[185:1098, 272:419]
-    costs = read(cv.resize(strip, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+    price_zoom = cv.resize(strip, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
+    costs = read(price_zoom)
     amounts = rows + [(norm(r["text"]), r["y"] * len(strip) / 1200 + 185) for r in costs]
+    channel = None
+
+    def red():
+        nonlocal channel
+        if channel is None:
+            channel = read(cv.resize(strip[:, :, 2], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+        return channel
+
     hits = []
     headings = [(norm(r["text"]), r) for r in labels if norm(r["text"]) not in joined]
     headings.extend((name, r) for name, r in joined.items() if r is not None)
@@ -197,8 +255,28 @@ def tier_hits(frame, stages, lines):
         stage = candidates[0]
         item = dict(id=stage["id"], level=stage["level"][:80])
         anchor = cy if ranked else y + 30
-        prices = {int(m[1]) for s, y2 in amounts if 5 < y2 - anchor < 36
-                  and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", s))}
+        if ranked:
+            full = _price_slot(lines, cy)
+            crop = _price_slot(costs, cy, cropped=True)
+            prices = {int(m[1]) for s, _, _ in full + crop if (m := _PRICE.fullmatch(s))}
+            if prices and prices != {stage["stp"]} or not prices and for_stage is None:
+                continue
+            if not prices or any(not _PRICE.fullmatch(s) and re.search(r"STP|消費", norm(s)) for s, _, _ in full + crop):
+                if (for_stage is not None and stage["id"] != for_stage
+                        or sum(b == badge for _, b in badges) != 1
+                        or sum(16 < cy-r["y"] < 52 for _, r in headings) != 1
+                        or name != norm(stage["level"].rpartition(" ")[0])):
+                    continue
+                proof = _red_price(frame, cy, full, crop, red, None if prices else price_zoom)
+                if not proof or int(proof[1]) != stage["stp"]:
+                    continue
+                label = dict(label, price_check=(stage["id"], name, badge, proof))
+                if not prices:
+                    label["price_anchor"] = cy
+                    prices = {int(proof[1])}
+        else:
+            prices = {int(m[1]) for s, y2 in amounts if 5 < y2 - anchor < 36
+                      and (m := re.fullmatch(r"STP(?:最大)?([0-9]+)消費(?:全[0-9]+戦)?", s))}
         if prices == {stage["stp"]}:
             item["stp"] = stage["stp"]
         elif name in joined:
@@ -296,7 +374,7 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
     if not intro:
         require(retreat or matches(frame[266:1048, 266:526], base[266:1048, 266:526], .96), "unrecognized_view")
         if ranked:
-            hits = [r for v, r in tier_hits(frame, stages, rows) if v["id"] == stage["id"]
+            hits = [r for v, r in tier_hits(frame, stages, rows, for_stage=stage["id"]) if v["id"] == stage["id"]
                     and v.get("stars") == stars and v.get("stp") == stage["stp"] and norm(r["text"]) == norm(prefix)]
             require(len(hits) == 1, "ambiguous_tier")
             row = hits[0]
@@ -734,6 +812,13 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     require(step in allowed.get(previous, ()), "unexpected_transition")
     if state.get("seek_shortage") and previous is None:
         require(step == "shortage", "unexpected_transition")
+    if step == "tier" and "price_anchor" in row:
+        prefix, _, stars = stage["level"].rpartition(" ")
+        refs = [r for v, r in tier_hits(phone.base, stages, read(phone.base))
+                if v["id"] == stage["id"] and v.get("stp") == stage["stp"] and v.get("stars") == stars
+                and v.get("y") == row["price_anchor"] and norm(r["text"]) == norm(prefix)
+                and (r["x"], r["y"]) == (row["x"], row["y"]) and "price_check" in r]
+        require(len(refs) == 1, "unconfirmed_price")
     require(use_stone, "inspect_only")
     if step == "shortage":
         state["before"] = result["before"] = current
@@ -747,6 +832,10 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     start = time.monotonic()
     fresh = phone.frame()
     require(matches(frame[125:1070], fresh[125:1070], .98) and balance(fresh) == current, "screen_changed")
+    if step == "tier" and "price_check" in row:
+        again, target = choose(fresh, phone.base, stage, stages, state.copy())
+        require(again == "tier" and all(target.get(k) == row[k] for k in ("price_check", "x", "y", "w", "h")),
+                "screen_changed")
     require(time.monotonic() - start < 3, "screen_stale")
     state["sent"].append(step)
     state["uncertain"] = True

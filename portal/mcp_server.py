@@ -1149,7 +1149,7 @@ def tools(*, test=False):
                     and job.tenant.provider == "vmos"):
                 result["seek_shortage"] = True
             if closed_run and not metadata_only and result.get("count") == 1 and job.tenant.provider == "vmos":
-                if job.detail.get("outcome_source") == "paired_caption":
+                if job.detail.get("outcome_source") in ("paired_caption", "paired_hud"):
                     routes = job.detail.get("routes", {})
                     usage = job.detail.get("usage", {})
                     opposite = "neutral_caption_defeat" if result.get("victories") else "neutral_caption_clear"
@@ -1161,7 +1161,7 @@ def tools(*, test=False):
                             and opposite not in row and "neutral_return_reconnect" not in row
                             and not any(k.startswith(("neutral_pair_", "neutral_block_", "neutral_resource_", "gap_pair_",
                                                       "gap_block_", "neutral_clear_shadow", "neutral_local_shadow")) for k in row)):
-                        result["outcome_source"] = "paired_caption"
+                        result["outcome_source"] = job.detail["outcome_source"]
                 if _matches_run_modes(job, video_probe=True):
                     from .vmos_runtime import valid_video_stats
                     stats = job.detail.get("videoStats")

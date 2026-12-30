@@ -454,23 +454,33 @@ class Runner(Panel):
                     and type(current.get("victories", 0)) is int and current["sent"] == current["verified"])
 
     def _paired_result(self, log, verdict):
+        from .screen_log import NEUTRAL_RESOURCE_BLOCKS
+
         decision = getattr(log, "pair_decision", None)
+        source = getattr(log, "pair_source", None)
         pair = getattr(log, "paired_caption", None)
+        block = getattr(log, "paired_block", None)
+        resource = getattr(log, "paired_resource", None)
         if (type(decision) is not str or decision not in ("clear", "defeat")
-                or type(pair) is not str or pair != decision
+                or type(pair) is not str or type(source) is not str
                 or verdict is not None and (type(verdict) is not str or verdict != decision)
                 or not self._verified_return(log) or log.review_outcome is not True
                 or getattr(self, "trace_selection", False) is not True or "outcome_source" in self.current
                 or type(self.router.counts.get("agentInputs", 0)) is not int
-                or getattr(log, "gap_pair", None) is not None or getattr(log, "gap_block", None) is not None
-                or getattr(log, "paired_block", None) is not None or getattr(log, "paired_resource", None) is not None):
+                or getattr(log, "gap_pair", None) is not None or getattr(log, "gap_block", None) is not None):
+            return
+        if source == "paired_hud":
+            if (pair != "blocked" or type(block) is not str or block not in NEUTRAL_RESOURCE_BLOCKS
+                    or type(resource) is not str or resource != "aligned"):
+                return
+        elif source != "paired_caption" or pair != decision or block is not None or resource is not None:
             return
         row = log.usage.get("1", {})
         opposite = "neutral_caption_defeat" if decision == "clear" else "neutral_caption_clear"
         if (opposite not in row and "neutral_return_reconnect" not in row
                 and not any(k.startswith(("neutral_pair_", "neutral_block_", "neutral_resource_", "gap_pair_",
                                           "gap_block_", "neutral_clear_shadow", "neutral_local_shadow")) for k in row)):
-            return decision
+            return decision, source
 
     def _neutral_shadows(self, log, verdict):
         if not self._verified_return(log) or verdict is not None and (type(verdict) is not str or verdict != "clear"):
@@ -686,10 +696,10 @@ class Runner(Panel):
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
-                decision = local_clear = paired = None
+                decision = source = local_clear = paired = None
                 if review_log is not None and type(completed) is int and type(count) is int:
                     with suppress(Exception):
-                        decision = self._paired_result(review_log, verdict)
+                        decision, source = self._paired_result(review_log, verdict) or (None, None)
                         if decision is None:
                             local_clear, paired = self._neutral_shadows(review_log, verdict)
                 if ((decision is not None or type(verdict) is str or local_clear is not None or paired is not None)
@@ -699,7 +709,7 @@ class Runner(Panel):
                         and self.current.get("outcome_unknown") is True and self.current.get("victories", 0) == 0
                         and self.current.get("verified", 0) > 0 and not self.stop.is_set() and not self.finish.is_set()):
                     if decision is not None:
-                        self.current["outcome_source"] = "paired_caption"
+                        self.current["outcome_source"] = source
                     if decision is not None or verdict == "defeat":
                         self.current.pop("outcome_unknown")
                         self.current["victories"] = int(decision == "clear")
@@ -824,7 +834,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 t.activities = runner.activities
             t.preferences = checked_preferences(runner, t.profile, runner.activities)
             again = pool.finish(current, t, runner, data, device)
-            if (data.get("outcome_source") == "paired_caption"
+            if (data.get("outcome_source") in ("paired_caption", "paired_hud")
                     and (again or current.stop or current.command or current.options.get("testRun") is not True
                          or data.get("result") != "success" or data["done"] != 1 or data["count"] != 1)):
                 data.pop("outcome_source")

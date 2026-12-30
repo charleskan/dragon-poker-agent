@@ -322,7 +322,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 ack = fault == "ack"
                 self.assertEqual(await self.live_card(.01 if ack else .36, fault=fault), ([3], int(ack), 0, 0))
 
-    async def play_sequence(self, *samples, ticks=None, setup=None):
+    async def play_sequence(self, *samples, ticks=None, setup=None, played=None):
         from drapo.semantic import Router
         from portal.plays import PlayTrace, safe_plays
 
@@ -330,6 +330,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         source.now = 10.
         frames = iter(samples)
         reader = Mock(detail={})
+        reader.played.side_effect = played
         log = Mock(counts={})
         route = Mock(steps=(), agent_navigation=False)
         route.ready.return_value = False
@@ -562,6 +563,46 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("marker_after" in row, expected is not None)
                 self.assertEqual(row.get("marker_after"), expected)
                 self.assertEqual(counter.call_count, len(expected or []))
+
+    async def test_hand_after_observes_only_the_first_unbroken_transition_off_the_board(self):
+        from unittest.mock import DEFAULT
+        from portal.menu_session import MenuSession
+
+        def played(*args, observation=None):
+            if observation is not None:
+                observation.update(slot="unknown", others=None, field=False)
+            return DEFAULT
+
+        for tail, times in ((("seen",), [100]), ((BOARD, "seen"), [200]), ((None, BOARD, "timeout"), [100]),
+                            ((OTHER, "seen"), []), (("stale_hand", "seen"), []), ((VideoLost, "seen"), []),
+                            ((None, BOARD, None, None, None, None, "seen"), [100])):
+            def setup(args, phone, reopen, skills):
+                args.pool_guard = args.screen_log.trace_selection = True
+                phone.sequence, phone.screen_log = FIRST.seq + 1, args.screen_log
+                args.screen_log.round = "1"
+                args.visual_route.agent_navigation = True
+                args.visual_route.menu_session = MenuSession()
+                return iter((BLACK, BLACK.copy(), BLACK, *([BLACK] * len(tail))))
+
+            with self.subTest(tail=tail), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                rows, _ = await self.play_sequence(BOARD, BOARD, BOARD, *tail, setup=setup, played=played)
+                row, = rows
+                self.assertEqual(row["outcome"], "seen_on_field" if tail[-1] == "seen" else "unverified")
+                self.assertNotIn("marker_after", row)
+                self.assertEqual(row["hand_after"], [[ms, "unknown", None, False] for ms in times])
+
+    def test_hand_after_bounds_even_failed_reads_without_skipping_confirmation(self):
+        from drapo.stream import _PendingPlay
+
+        play = _PendingPlay(BOARD, 2, None, 10.)
+        play.tick_stats["hand_after"] = []
+        reader = Mock(detail={})
+        reader.played.return_value = False
+        for at in (10., 10.49, 10.5, 11., 11.5, 20.1):
+            self.assertFalse(play.played(reader, BLACK, at))
+        self.assertEqual(play.attempts, 6)
+        self.assertEqual([i for i, c in enumerate(reader.played.call_args_list) if c.kwargs], [0, 2, 3])
+        self.assertEqual(play.tick_stats["hand_after"], [])
 
     def test_marker_after_throttles_failed_reads_and_preserves_rises(self):
         from drapo.stream import _PendingPlay

@@ -132,7 +132,10 @@ class SharedV08Controller(SimpleTestCase):
         for case in ("clear", "defeat", "agree", "shadow", "resource", "gap", "legacy_loss", "opposed",
                      "opposite_caption", "opposite_pair", "private", "error", "wrong_job", "wrong_execution",
                      "untraced", "missing_review", "unverified", "manual", "no_return", "conflict", "stopped",
-                     "finishing", "incomplete", "bool", "reconnect", "failed", "missing_pair"):
+                     "finishing", "incomplete", "bool", "reconnect", "failed", "missing_pair", "missing_source",
+                     "invalid_source", "hud_clear", "hud_defeat", "hud_numbers", "hud_hard", "hud_missing_block",
+                     "hud_gap", "hud_shadow", "hud_wrong_pair", "hud_opposed", "hud_unverified", "hud_misaligned",
+                     "hud_missing_resource"):
             with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
                   patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
                   patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
@@ -141,7 +144,7 @@ class SharedV08Controller(SimpleTestCase):
                 runner.job_id, runner.execution = uuid4(), "worker"
                 runner.trace_selection = case != "untraced"
                 runner.update, runner.set_device, runner._failure = Mock(), Mock(), Mock()
-                runner.current = dict(count=1, done=0, sent=2, verified=1 if case == "unverified" else 2,
+                runner.current = dict(count=1, done=0, sent=2, verified=1 if case in ("unverified", "hud_unverified") else 2,
                                       phase="battle", victories=0)
                 runner.reason = ""
 
@@ -162,10 +165,23 @@ class SharedV08Controller(SimpleTestCase):
                 def review():
                     log = runner.screen_log
                     log.pair_decision = {"shadow": None, "private": "PRIVATE", "bool": True}.get(
-                        case, "defeat" if case in ("defeat", "opposed") else "clear")
+                        case, "defeat" if case in ("defeat", "opposed", "hud_defeat") else "clear")
                     log.paired_caption = None if case == "missing_pair" else log.pair_decision
+                    log.pair_source = {"missing_source": None, "invalid_source": "PRIVATE"}.get(case, "paired_caption")
                     row = log.usage.setdefault("1", {})
-                    if case == "shadow":
+                    if case.startswith("hud_"):
+                        log.pair_source = "paired_hud"
+                        log.paired_caption = "clear" if case == "hud_wrong_pair" else "blocked"
+                        log.paired_resource = {"hud_misaligned": "anchor", "hud_missing_resource": None}.get(case, "aligned")
+                        log.paired_block = {"hud_defeat": "resource_symbol", "hud_numbers": "resource_numbers",
+                                            "hud_hard": "hard", "hud_missing_block": None}.get(case, "resource_mixed")
+                        if case == "hud_gap":
+                            log.gap_pair = "blocked"
+                        elif case == "hud_shadow":
+                            log.pair_decision = None
+                        elif case == "hud_opposed":
+                            row["neutral_caption_defeat"] = 1
+                    elif case == "shadow":
                         log.paired_caption = "clear"
                         row.update(neutral_clear_local=1, neutral_caption_clear=1)
                     elif case == "resource":
@@ -174,7 +190,7 @@ class SharedV08Controller(SimpleTestCase):
                         log.gap_pair = "clear"
                         row.update(clear_gaps=1, neutral_play_gap=1)
                     elif case == "legacy_loss":
-                        log.pair_decision = log.paired_caption = None
+                        log.pair_source = log.pair_decision = log.paired_caption = None
                         return "defeat"
                     elif case in ("agree", "opposed"):
                         return "clear"
@@ -198,14 +214,15 @@ class SharedV08Controller(SimpleTestCase):
                 run.side_effect, flush.side_effect = complete, review
                 result, message = runner.live("grass", 1, "off", uuid4().hex)
                 flush.assert_called_once_with()
-                confirmed = case in ("clear", "defeat", "agree")
-                self.assertEqual(runner.current.get("outcome_source"), "paired_caption" if confirmed else None)
-                self.assertEqual(runner.current["victories"], int(case in ("clear", "agree")))
-                self.assertIs(runner.loss_returned, case in ("defeat", "legacy_loss"))
+                confirmed = case in ("clear", "defeat", "agree", "hud_clear", "hud_defeat", "hud_numbers")
+                source = "paired_hud" if case.startswith("hud_") else "paired_caption"
+                self.assertEqual(runner.current.get("outcome_source"), source if confirmed else None)
+                self.assertEqual(runner.current["victories"], int(case in ("clear", "agree", "hud_clear", "hud_numbers")))
+                self.assertIs(runner.loss_returned, case in ("defeat", "hud_defeat", "legacy_loss"))
                 self.assertIs(runner.current.get("outcome_unknown"), None if confirmed or case == "legacy_loss" else True)
                 if confirmed:
                     self.assertEqual(result, "success")
-                    self.assertIn("戰敗" if case == "defeat" else "通關", message)
+                    self.assertIn("戰敗" if case in ("defeat", "hud_defeat") else "通關", message)
                     row = runner.screen_log.snapshot()["1"]
                     self.assertFalse(any(k.startswith(("neutral_pair_", "gap_pair_", "neutral_clear_shadow",
                                                        "neutral_local_shadow", "neutral_reject_runner")) for k in row))

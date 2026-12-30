@@ -319,10 +319,12 @@ class ScreenLogTests(TestCase):
         self.assertEqual((row.phase, row.created, row.decisions), ("caption", captured, [{"gap": False}]))
         np.testing.assert_array_equal(cv.imdecode(np.frombuffer(row.screenshot, np.uint8), cv.IMREAD_UNCHANGED), band)
 
-    def paired_log(self, connection=1, image=None):
+    def paired_log(self, connection=1, image=None, *, selected=False):
         log = ScreenLog(self.job.pk, self.job.execution)
         log.trace_selection = log.review_outcome = True
         log.start_round(1)
+        if selected:
+            log.record_selections([(("$difficulty",), dict(seq=2), self.public, timezone.now())])
         if image is not None:
             log.remember(image, "battle")
         log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
@@ -336,9 +338,10 @@ class ScreenLogTests(TestCase):
         for case in ("clear", "defeat", "reverified", "window_reset", "save_error", "no_battle", "no_selection", "duplicate",
                      "late_selection", "wrong_return", "new_hand", "sealed_hand", "return_gap", "resume",
                      "stale", "backward_frame", "backward_time", "loss_proposal", "win_proposal", "win_box", "no_win_box",
-                     "peer_clear", "blocked_conflict",
+                     "peer_clear", "blocked_conflict", "loss_hard", "loss_split", "hud", "hud_loss", "hud_veto", "hud_opposed",
                      "clear_seen", "blocked", "sensitive_peer", "missing", "ocr_error", "weak_hud"):
-            loss = case in ("defeat", "win_proposal", "win_box", "no_win_box", "clear_seen", "peer_clear", "blocked_conflict")
+            loss = case in ("defeat", "win_proposal", "win_box", "no_win_box", "clear_seen", "peer_clear",
+                            "blocked_conflict", "loss_hard", "loss_split", "hud_loss")
             word = "GAME OVER" if loss else "DUNGEON CLEAR"
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = log.review_outcome = True
@@ -353,8 +356,8 @@ class ScreenLogTests(TestCase):
                 session.completed.append((session.pending, None))
             if case != "no_battle":
                 self.assertTrue(session.observed("battle"))
-            if case in ("win_proposal", "loss_proposal", "win_box", "no_win_box"):
-                action = {"win_proposal": "victory", "loss_proposal": "defeat"}.get(case, "tap")
+            if case in ("win_proposal", "loss_proposal", "win_box", "no_win_box", "hud_opposed"):
+                action = {"win_proposal": "victory", "loss_proposal": "defeat", "hud_opposed": "defeat"}.get(case, "tap")
                 log.decision(model=MODEL, phase="results", action=action, outcome="proposed",
                              win_box_supplied=case == "win_box")
 
@@ -369,13 +372,31 @@ class ScreenLogTests(TestCase):
             first = [dict(text="CPU"), dict(text="@12345678", x=12, y=1044, w=114, h=16)] if case == "blocked" else safe
             second = {"peer_clear": [dict(text="QUEST CLEAR")],
                       "blocked_conflict": [dict(text="QUEST CLEAR"), dict(text="購入")],
+                      "loss_hard": [dict(text="購入")],
                       "sensitive_peer": [dict(text="購入")], "missing": Unrecognized("unavailable"),
                       "ocr_error": OSError()}.get(case, first)
+            frame, peer = self.public, self.public + 1
+            if case.startswith("hud") or case == "loss_split":
+                frame = self.resource_frame()
+                log.remember(frame, "battle")
+                peer = frame.copy()
+                peer[1042:1065, 29:130] = 210
+                peer[1062:1085, 205:386] = 220
+                peer[1042:1065, 446:533] = 225
+                icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+                first = [*safe, icon]
+                second = [*safe, dict(icon, text="@87654321")]
+                if case == "hud_veto":
+                    second.append(dict(text="購入"))
+                if case == "loss_split":
+                    coin = dict(icon, text="12345678", x=30, w=96)
+                    first = [*safe, coin]
+                    second = [dict(text="CPU購"), dict(coin, text="87654321"), dict(text="入")]
             self.ocr.side_effect = [first, second]
             error = OSError() if case == "save_error" else None
             with (self.subTest(case=case), self.assertNumQueries(0),
                   patch.object(log, "_flush_selections", side_effect=error),
-                  patch.object(log, "_store_caption", side_effect=error),
+                  patch.object(log, "_store_caption", side_effect=error) as store,
                   patch("portal.vmos_panels.seen", return_value=case == "clear_seen"),
                   patch("portal.vmos_panels.caption_candidate", side_effect=candidate),
                   patch("portal.vmos_panels._strong_caption_hud", side_effect=[True, case != "weak_hud"]),
@@ -391,11 +412,11 @@ class ScreenLogTests(TestCase):
                     else:
                         log.observe_clear(2., played=True, epoch=2, frame_number=1, seq=4, connection=1)
                 source = dict(epoch=2 if connection or case == "window_reset" else 1, seq=4, connection=connection)
-                log.observe_clear(3., self.public, frame_number=15, **source)
+                log.observe_clear(3., frame, frame_number=15, **source)
                 if case in ("backward_frame", "backward_time"):
                     log.observe_clear(2.9 if case == "backward_time" else 3.1, self.public,
                                       frame_number=14 if case == "backward_frame" else 16, **source)
-                log.observe_clear(4.1 if case == "stale" else 4., self.public + 1, frame_number=21, **source)
+                log.observe_clear(4.1 if case == "stale" else 4., peer, frame_number=21, **source)
                 if case == "new_hand":
                     log.invalidate_pair()
                 log.seal_caption(log.caption_at_review(source["epoch"]), True, seq=5, connection=connection)
@@ -408,10 +429,22 @@ class ScreenLogTests(TestCase):
                 self.assertIsNone(log.pair_decision)
                 verdict = log.flush_selections()
                 expected = {"clear": "clear", "defeat": "defeat", "no_win_box": "defeat", "reverified": "clear",
-                            "window_reset": "clear", "save_error": "clear"}
+                            "window_reset": "clear", "save_error": "clear", "hud": "clear", "hud_loss": "defeat"}
                 self.assertEqual(log.pair_decision, expected.get(case))
+                self.assertEqual(log.pair_source, ("paired_hud" if case.startswith("hud") else "paired_caption")
+                                 if case in expected else None)
+                if case.startswith("hud"):
+                    store.assert_not_called()
+                    self.assertIsNone(verdict)
+                    self.assertEqual(log.paired_caption, "blocked")
+                    if case in expected:
+                        self.assertEqual((log.paired_block, log.paired_resource), ("resource_mixed", "aligned"))
                 if case in ("defeat", "no_win_box"):
                     self.assertEqual(verdict, "defeat")
+                if case in ("loss_hard", "loss_split"):
+                    self.assertIsNone(verdict)
+                    self.assertEqual(log.paired_caption, "blocked")
+                    self.assertEqual(log.paired_block, "hard" if case == "loss_hard" else "resource_numbers")
                 if case in ("win_proposal", "win_box", "peer_clear", "blocked_conflict"):
                     self.assertIsNone(verdict)
                     self.assertEqual(log.usage["1"]["neutral_reject_conflict"], 1)
@@ -421,29 +454,38 @@ class ScreenLogTests(TestCase):
                     self.assertEqual((log.paired_caption, log.paired_block), ("blocked", "resource_mixed"))
                 if case == "resume":
                     self.assertEqual(log.gap_pair, "clear")
-                if case == "clear":
+                if case in ("clear", "hud"):
                     log.decision(model=MODEL, phase="results", action="defeat", outcome="proposed")
                     self.assertIsNone(log.pair_decision)
+                    self.assertIsNone(log.pair_source)
                 log.invalidate_pair()
                 self.assertIsNone(log.pair_decision)
+                self.assertIsNone(log.pair_source)
 
-    def test_resource_check_is_local_to_an_already_blocked_pair_and_its_play(self):
+    def resource_frame(self):
         frame = self.public.copy()
         frame[1040:1086] = 25
         cv.ellipse(frame, (20, 1053), (6, 9), 30, 0, 360, (10, 190, 236), -1)
-        for left, right, top in ((33, 128, 1042), (145, 202, 1062), (208, 383, 1062),
-                                (412, 442, 1042), (449, 530, 1042)):
-            cv.rectangle(frame, (left, top + 3), (right, top + 18), (245, 245, 245), 2)
+        frame[1050:1053, 150:386] = 180
+        cv.rectangle(frame, (157, 1066), (193, 1080), (90, 238, 35), 2)
+        cv.rectangle(frame, (412, 1045), (442, 1060), (115, 42, 245), 2)
+        return frame
+
+    def test_resource_check_is_local_to_an_already_blocked_pair_and_its_play(self):
+        frame = self.resource_frame()
         band = np.zeros((50, 444), np.uint8)
-        for case, expected in (("same", "aligned"), ("missing", "anchor"), ("coin", "anchor"),
-                               ("first", "anchor"), ("second", "anchor"), ("token", "token"),
+        for case, expected in (("same", "aligned"), ("opposite", "aligned"), ("no_pick", "aligned"),
+                               ("missing", "anchor"), ("coin", "anchor"),
+                               ("first", "anchor"), ("exp", "anchor"), ("second", "anchor"), ("token", "token"),
                                ("position", "position"), ("invalid", None), ("hard", None), ("gap", None)):
-            log = self.paired_log(0, None if case == "missing" else frame)
+            log = self.paired_log(0, None if case == "missing" else frame, selected=case != "no_pick")
             first, second = frame.copy(), frame.copy()
             if case == "coin":
                 first[1042:1065, 9:31] = (180, 180, 180)
             if case == "first":
-                first[1062:1085, 205:386] = 0
+                first[1049:1062, 150:386] = 0
+            if case == "exp":
+                second[1062:1085, 150:201] = 0
             if case == "second":
                 second[1042:1065, 409:445] = 0
             block = "hard" if case == "hard" else "resource_mixed"
@@ -451,13 +493,20 @@ class ScreenLogTests(TestCase):
             def blocked(*args, rejection, **kwargs):
                 check = case if case in ("token", "position", "invalid") else "matched"
                 rejection.update(block=block, resource_check=check)
+                if case != "same":
+                    rejection["hud_status"] = "defeat" if case == "opposite" else "clear"
+                return "blocked"
+
+            def sensitive(*args, rejection, **kwargs):
+                rejection.update(reason="sensitive", local_reason="private")
                 return "blocked"
 
             with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption") as store,
+                  patch.object(log, "_flush_selections"), patch("portal.screen_log._strong_hud", return_value=True),
                   patch("portal.vmos_panels.seen", return_value=False),
                   patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
                   patch("portal.vmos_panels.caption_views", return_value=("DUNGEONCLEAR", "DUNGEONCLEAR")),
-                  patch("portal.diagnostic_image.image_safety", return_value="blocked"),
+                  patch("portal.diagnostic_image.image_safety", side_effect=sensitive),
                   patch("portal.vmos_panels.paired_caption", side_effect=blocked) as read):
                 connection = int(case == "gap")
                 if connection:
@@ -475,6 +524,8 @@ class ScreenLogTests(TestCase):
                 store.assert_not_called()
                 self.assertIsNone(log._pair_anchor)
                 self.assertEqual(log.paired_resource, expected)
+                self.assertIsNone(log.pair_decision)
+                self.assertIsNone(log.pair_source)
                 self.assertEqual((log.gap_pair, log.gap_block) if connection else (log.paired_caption, log.paired_block),
                                  ("blocked", block))
                 self.assertFalse(any("resource" in k for k in log.usage["1"]))

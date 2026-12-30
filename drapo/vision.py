@@ -121,7 +121,7 @@ class Reader:
                     gap = 0.
         return winner, round(p, 3), round(gap, 3)
 
-    def played(self, frame, previous, slot):
+    def played(self, frame, previous, slot, *, observation=None):
         if slot not in previous.enabled or len(previous.enabled)!=4:
             return False
         screen=normalize(frame)
@@ -130,31 +130,56 @@ class Reader:
             return False
         x=HAND_X[slot-1]
         area=screen[y+50:y+155,x-90:x+15]
+        confirmed = None
         if (area.max(axis=2)>110).mean()>.07:
             self.detail["confirmation_stage"] = 1
-            return False
-        pixels=ink(screen[y-207:y+225])
+            if observation is None:
+                return False
+            confirmed = False
+
         def verified(hit):
             return hit[1] >= .79 and hit[2] >= .041
-        for i,hx in enumerate(HAND_X,1):
-            if i==slot:
-                continue
-            hit=self.rank(pixels,hx,392,(22,16),18)
-            if not verified(hit) or hit[0]!=previous.hand[i-1]:
-                self.detail["confirmation_stage"] = 2
-                return False
-        selected = previous.hand[slot-1]
-        need=Counter(previous.field+(selected,))
-        self.detail["confirmation_stage"] = 3
-        for start in (96,160):
-            values=[self.rank(pixels,fx,38,(20,14),18) for fx in range(start,609,128)]
-            ranks=Counter(hit[0] for hit in values if verified(hit))
-            missing = need-ranks
-            if not missing:
-                return True
-            if len(missing) == 1 and missing[selected] == 1:
-                self.detail["confirmation_stage"] = 4
-        return False
+
+        try:
+            pixels=ink(screen[y-207:y+225])
+            others = True
+            for i,hx in enumerate(HAND_X,1):
+                if i==slot:
+                    continue
+                hit=self.rank(pixels,hx,392,(22,16),18)
+                known = verified(hit)
+                if not known or hit[0]!=previous.hand[i-1]:
+                    if confirmed is None:
+                        self.detail["confirmation_stage"] = 2
+                        if observation is None:
+                            return False
+                        confirmed = False
+                    if known:
+                        others = False
+                        break
+                    others = None
+            selected = previous.hand[slot-1]
+            need=Counter(previous.field+(selected,))
+            if confirmed is None:
+                self.detail["confirmation_stage"] = 3
+            for start in (96,160):
+                values=[self.rank(pixels,fx,38,(20,14),18) for fx in range(start,609,128)]
+                ranks=Counter(hit[0] for hit in values if verified(hit))
+                missing = need-ranks
+                if not missing:
+                    break
+                if confirmed is None and len(missing) == 1 and missing[selected] == 1:
+                    self.detail["confirmation_stage"] = 4
+            if confirmed is None:
+                confirmed = not missing
+            if observation is not None:
+                hit=self.rank(pixels,x,392,(22,16),18)
+                state = "unknown" if not verified(hit) else "same" if hit[0] == selected else "other"
+                observation.update(slot=state, others=others, field=not missing)
+        except Exception:
+            if confirmed is None:
+                raise
+        return confirmed
 
     def read(self, frame):
         self.detail = {}

@@ -207,18 +207,84 @@ class PairedCaptionTests(TestCase):
                 with self.subTest(block=block, check=check, first=first):
                     self.full.reset_mock()
                     self.full.side_effect = [[cpu, *first], [cpu, *second]]
-                    risk, rejection = {}, {"resource_check": "stale"}
+                    risk, rejection = {}, {"resource_check": "stale", "hud_status": "defeat"}
                     image_safety(self.a, caption=True, pair_risk=risk)
                     self.assertTrue(all(type(value) is bool for value in risk.values()))
                     self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "other",
                                                        "numbers", "symbol", "joined", "resource", "coin", "coin_icon",
-                                                       "exp_left", "exp_right", "exp_ratio", "bag"})
+                                                       "exp_left", "exp_right", "exp_ratio", "bag", "resource_only"})
                     self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
                     expected = {"block": block}
                     if check:
                         expected["resource_check"] = check
+                    if check == "matched":
+                        expected["hud_status"] = "clear"
                     self.assertEqual(rejection, expected)
                     self.assertEqual(self.full.call_count, 2)
+
+    def test_resource_direction_is_local_to_complete_strict_caption_reads(self):
+        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+        rejection = {}
+        for word, status in (("QUEST CLEAR", "clear"), ("GAME OVER", "defeat")):
+            with self.subTest(word=word):
+                self.full.reset_mock()
+                self.line.reset_mock()
+                self.hud.reset_mock()
+                self.full.side_effect = [[dict(text=word), icon], [dict(text=word), dict(icon, text="＠87654321")]]
+                risk, safety = {}, {}
+                self.assertEqual(image_safety(self.a, caption=True, pair_risk=risk, rejection=safety), "blocked")
+                self.assertEqual(safety["reason"], "sensitive")
+                self.assertNotIn("hud_status", safety)
+                self.assertEqual(self.read(word, first_risk=risk, rejection=rejection), "blocked")
+                self.assertEqual(rejection, dict(block="resource_mixed", resource_check="matched", hud_status=status))
+                self.assertEqual((self.line.call_count, self.hud.call_count, self.full.call_count), (8, 2, 2))
+        self.full.reset_mock()
+        for opts, result in ((dict(last="fragment"), "words"), (dict(second="QUEST CLEAR"), "conflict"),
+                             (dict(other="GAME OVER"), "direction"), ({}, "hud")):
+            rejection.update(block="resource_mixed", resource_check="matched", hud_status="clear")
+            if not opts:
+                self.hud.side_effect = (True, False)
+            self.assertEqual(self.read(rejection=rejection, **opts), result)
+            self.assertEqual(rejection, {})
+        self.full.assert_not_called()
+
+    def test_matching_slots_do_not_excuse_other_risks_or_unreadable_residue(self):
+        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+        cpu = dict(text="CPU")
+        clean = [cpu, icon]
+        for before, after in (("", ""), ("CPU", "HOME"), ("CPU", "ショップ"), ("CPU", "ID"),
+                              ("CPU購", "入"), ("CPU復", "活"), ("CPUログ", "イン"), ("CPUユー", "ザーID"),
+                              ("CPUGAME", "OVER"), ("CPU未", "クリア"), ("CPUチャ", "ット"),
+                              ("CPU", "購入"), ("CPU", "入力"), ("CPU", "別の端末"), ("CPU", "name@example.org")):
+            unsafe = [dict(text=before), icon, dict(text=after)]
+            for pages in ((clean, unsafe), (unsafe, clean)):
+                with self.subTest(before=before, after=after, first=pages[0]):
+                    self.full.side_effect = pages
+                    rejection = {}
+                    self.assertEqual(self.read(rejection=rejection), "blocked")
+                    self.assertNotIn("hud_status", rejection)
+        self.full.side_effect = [clean, clean, clean]
+        risk, rejection = {}, {}
+        image_safety(self.a, caption=True, pair_risk=risk)
+        self.assertIs(risk.pop("resource_only"), True)
+        self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
+        self.assertEqual(rejection, dict(block="resource_mixed", resource_check="matched"))
+        self.assertEqual(self.read(first_risk=dict(risk, resource_only=True, saw_defeat=True),
+                                   rejection=rejection), "conflict")
+        self.assertEqual(rejection, {})
+
+    def test_resource_control_must_not_share_its_area_with_other_text(self):
+        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+        for x in (1, 132):
+            other = dict(icon, text="ABC", x=x, w=11)
+            for pages in (([other, icon], [icon]), ([icon], [other, icon])):
+                self.full.side_effect = [[dict(text="CPU"), *page] for page in pages]
+                rejection = {}
+                self.assertEqual(self.read(rejection=rejection), "blocked")
+                expected = dict(block="resource_mixed", resource_check="matched")
+                if x == 132:
+                    expected["hud_status"] = "clear"
+                self.assertEqual(rejection, expected)
 
     def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):
         for labels in (("name", "@", "example.org"), ("パス", "チャット", "ワード"), ("ユーザーID",),

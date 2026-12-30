@@ -95,6 +95,118 @@ class TestRefillRecognition(TestCase):
             self.intro([deck, ok], {}, shift=20)
 
 
+class TestRankedPrice(TestCase):
+    def setUp(self):
+        self.frame = np.zeros((1200, 540, 3), np.uint8)
+        self.frame[550:555, 335:340, 2] = 220
+        self.stage = dict(id="rank", title="曜日", event=True, level="曜日 木曜限定 金★2銀★8", stp=114)
+        self.heading = dict(text="曜日 木曜限定", x=273, y=507, w=160, h=19)
+        self.price = dict(text="STP最大114消費（全3戦）", x=278, y=556)
+        self.red = dict(text="STP最大114消費", x=22, y=488)
+        self.crop = dict(self.red, text="STP最大］14消費")
+        self.read = self.enterContext(patch.object(stp, "read"))
+        self.badges = self.enterContext(patch.object(stp, "badge_rows", return_value=[(537, "金★2銀★8")]))
+
+    def tiers(self, full, crop, red):
+        self.read.side_effect = [crop, red]
+        return stp.visible_tiers(self.frame, [self.stage], [self.heading, *full])
+
+    def test_only_complete_independent_prices_supply_the_amount(self):
+        result = self.tiers([self.price], [self.crop], [self.red])
+        self.assertEqual(result, [dict(id="rank", level=self.stage["level"], stp=114, stars="金★2銀★8", y=537)])
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(self.read.call_args.args[0].shape, (1826, 294))
+        self.stage["stp"] = 86
+        full = dict(self.price, text="STP最大86消費")
+        red = dict(self.red, text="STP最大86消費")
+        self.assertEqual(self.tiers([full], [dict(self.crop, text="STP最大]6消費")], [red])[0]["stp"], 86)
+        self.read.reset_mock()
+        self.assertEqual(self.tiers([full], [red], [])[0]["stp"], 86)
+        self.assertEqual(self.read.call_count, 1)
+
+    def test_conflicts_and_damage_do_not_become_prices(self):
+        full, crop, red = self.price, self.crop, self.red
+        for value in ("14", "-14", "+14", "］1 4", "］1.4", "1 14", "］4", "］114", "］15", "］］14", "］14?", "!14"):
+            with self.subTest(value=value):
+                self.assertEqual(self.tiers([full], [dict(crop, text=f"STP最大{value}消費")], [red]), [])
+        for a, b, c in (([], [crop], [red]), ([full]*2, [crop], [red]), ([full], [crop]*2, [red]),
+                        ([full], [crop], []), ([full], [crop], [red]*2), ([full, self.heading], [crop], [red]),
+                        ([full], [crop], [dict(red, text="STP最大14消費")]), ([full], [crop], [dict(red, y=640)]),
+                        ([dict(full, x=255)], [crop], [red]), ([full], [crop], [dict(red, x=135)]),
+                        ([full, dict(full, text="遮蔽")], [crop], [red])):
+            self.assertEqual(self.tiers(a, b, c), [])
+        self.stage["stp"] = 48
+        self.assertEqual(self.tiers([dict(full, text="STP最大48消費")], [dict(crop, text="STP最大8消費")],
+                                    [dict(red, text="STP最大48消費")]), [])
+        self.stage["stp"] = 114
+        self.frame[:] = 0
+        self.assertEqual(self.tiers([full], [crop], [red]), [])
+
+    def test_rechecked_price_requires_the_same_fresh_row_before_dispatch(self):
+        phone, verify = Mock(device="original", base=self.frame), Mock()
+        phone.frame.return_value = self.frame
+        self.enterContext(patch.object(stp, "balance", return_value=dict(stp=62, maximum=832, stones=220)))
+        self.enterContext(patch.object(stp, "matches", return_value=True))
+        save = self.enterContext(patch.object(stp, "save"))
+        rows = [self.heading, self.price]
+        first = [rows, [self.crop], [self.red]]
+        for fresh, elapsed, error in (([dict(self.heading, x=275), self.price], 1, "screen_changed"),
+                                      (rows, 3, "screen_stale"), (rows, 1, None)):
+            state = dict(stage=self.stage["id"], cost=114, device="original", sent=[])
+            self.read.side_effect = first + [fresh, [self.crop], [self.red]]
+            with patch.object(stp.time, "monotonic", side_effect=[0, elapsed]):
+                if error:
+                    with self.assertRaisesRegex(stp.Halt, error):
+                        stp.advance(phone, self.stage, [self.stage], {}, state, None, True, verify)
+                    phone.touch.assert_not_called()
+                    save.assert_not_called()
+                    self.assertEqual(state["sent"], [])
+                else:
+                    stp.advance(phone, self.stage, [self.stage], {}, state, None, True, verify)
+                    phone.touch.assert_called_once()
+                    self.assertEqual(state["sent"], ["tier"])
+
+    def test_missing_price_needs_a_strict_reference_and_two_new_independent_reads(self):
+        phone, verify = Mock(device="original", base=self.frame), Mock()
+        phone.frame.return_value = self.frame
+        self.enterContext(patch.object(stp, "balance", return_value=dict(stp=62, maximum=832, stones=220)))
+        self.enterContext(patch.object(stp, "matches", return_value=True))
+        save = self.enterContext(patch.object(stp, "save"))
+        full = dict(self.price, text="STP最大1］4消失全3戦")
+        live = [[self.heading, full], [self.crop], [self.red], [self.red]]
+        prior = [[self.heading, self.price], [self.crop], [self.red]]
+        conflict = [dict(self.red, text="STP最大124消費")]
+        self.assertEqual(self.tiers([full], [self.crop], [self.red]), [])
+        for reads, enabled, error in (
+            (live + live[:2], True, "unconfirmed_price"),
+            (live + [[dict(self.heading, y=508), self.price], *prior[1:]], True, "unconfirmed_price"),
+            (live + prior, False, "inspect_only"),
+            (live + prior + live[:2] + [conflict], True, "ambiguous_tier"),
+            (live + prior + live[:3] + [conflict], True, "ambiguous_tier"),
+            (live + prior + live, True, None),
+        ):
+            self.read.reset_mock()
+            self.read.side_effect = reads
+            state = dict(stage=self.stage["id"], cost=114, device="original", sent=[])
+            if error:
+                with self.assertRaisesRegex(stp.Halt, error):
+                    stp.advance(phone, self.stage, [self.stage], {}, state, None, enabled, verify)
+                phone.touch.assert_not_called()
+                save.assert_not_called()
+                self.assertEqual(state["sent"], [])
+            else:
+                stp.advance(phone, self.stage, [self.stage], {}, state, None, enabled, verify)
+                self.assertEqual(self.read.call_count, 11)
+                phone.touch.assert_called_once()
+                self.assertEqual(state["sent"], ["tier"])
+
+    def test_malformed_amount_is_not_treated_as_absent_when_there_is_a_conflict_or_sign(self):
+        for text in ("STP最大14消費", "STP最大-14失", "STP最大￥14失", "STP最大1 14失", "STP最大1.14失"):
+            self.read.side_effect = [[self.crop], [self.red], [self.red]]
+            lines = [self.heading, dict(self.price, text=text)]
+            self.assertEqual(stp.tier_hits(self.frame, [self.stage], lines, for_stage=self.stage["id"]), [])
+
+
 class TestNamedTiers(TestCase):
     def setUp(self):
         self.frame = np.zeros((1200, 540, 3), np.uint8)
