@@ -736,7 +736,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
 
 
 def persist(job, runner, kind, detail, device, profile):
-    if settings.CLOUD and job.action in ("run", "events"):
+    if settings.CLOUD and (job.action in ("run", "events") or job.action == "sync" and job.options.get("testRun") is True):
         from .worker_version import worker_version
         version = worker_version()
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
@@ -1061,7 +1061,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
             if transfer is not None:
                 from .pool import transfer_retry_slot
                 if (not automatic_pool or automatic_pool != t.pool.get("grant") or retry_run or "recover" in data
-                        or grant.job_ids[-1:] != [transfer]):
+                        or transfer not in grant.job_ids):
                     raise Problem("未授權核對引繼原機。", 403)
                 recovery = transfer_retry_slot(t, request.user, transfer)
             if retry_run:

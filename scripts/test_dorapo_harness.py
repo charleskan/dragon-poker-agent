@@ -6,6 +6,18 @@ from scripts import dorapo_harness as harness
 
 
 class TestTransfer(TestCase):
+    def test_transfer_diagnostics_are_opt_in_and_enumerated(self):
+        row = dict(action="sync", active=False, transfer_check_reason="ocr_unavailable", transfer_ack="not_attempted")
+        with patch.object(harness, "request", return_value=row):
+            key = uuid4()
+            self.assertNotIn("transfer_ack", harness.dorapo_job(key))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual((result["transfer_check_reason"], result["transfer_ack"]), ("ocr_unavailable", "not_attempted"))
+            row["transfer_ack"] = "private"
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_ack"], "unknown")
+            row["transfer_check_reason"] = "private"
+            self.assertNotIn("transfer_check_reason", harness.dorapo_job(key, inspect_frames=True))
+
     def test_retry_transfer_is_exclusive_and_keeps_the_original_job_and_nonce(self):
         source, nonce = uuid4(), uuid4()
         with patch.object(harness, "exclusive") as lock, patch.object(harness, "_request", return_value={"action": "sync"}) as send:

@@ -22,6 +22,10 @@ def device_key(row):
     return "vmos-" + hashlib.sha256(json.dumps(list(map(str, values))).encode()).hexdigest()
 
 
+def device_digest(salt, key):
+    return hashlib.sha256(f"dorapo-device-v1:{salt}:{key}".encode("ascii")).hexdigest()
+
+
 def _one(items, description):
     matches = list(items)
     if len(matches) != 1:

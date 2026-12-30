@@ -17,7 +17,7 @@ from drapo.skills import SkillReader
 from drapo.stamina import text_lines
 from drapo.vision import Reader
 from portal.scan_stars import badge_rows
-from portal.vmos import Inventory, device_key
+from portal.vmos import Inventory, device_digest, device_key
 from portal.vmos_hud import menu_header, read_stats
 from scripts.vmos_preflight import load_keys
 
@@ -256,17 +256,31 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
     return ("cancel" if sent == ["decline"] else "intro"), original[target]
 
 
+def _matches_proof(scope, device):
+    proof = scope.get("device_proof")
+    require(isinstance(proof, dict) and proof.keys() == {"salt", "digest"}
+            and isinstance(proof["salt"], str) and re.fullmatch("[0-9a-f]{32}", proof["salt"])
+            and isinstance(proof["digest"], str) and re.fullmatch("[0-9a-f]{64}", proof["digest"]),
+            "invalid_device_proof")
+    return device_digest(proof["salt"], device) == proof["digest"]
+
+
 class Phone:
-    def __init__(self, directory, job, base):
+    def __init__(self, directory, job, base, scope):
         self.inventory = Inventory(*load_keys(directory / "vmos.env"))
         created = datetime.fromisoformat(job["created"].replace("Z", "+00:00")).timestamp() * 1000
-        pads = [p for p in self.api("userPadList") if p.get("countryCode") == "HK"
+        inventory = self.api("userPadList")
+        pads = [p for p in inventory if p.get("countryCode") == "HK"
                 and p.get("configName") == "V08" and p.get("androidVersion") == "13"
                 and p.get("status") == 1 and p.get("shareStatus") == "not_sharing"
                 and p.get("isTrialEquipment") is False and p["createTime"] <= created
                 and p["signExpirationTime"] > time.time() * 1000
                 and p["signExpirationTime"] - p["createTime"] == 86400000]
-        require(len(pads) == 1, "daily_phone_ambiguous")
+        if "device_proof" in scope:
+            pads = [p for p in pads if _matches_proof(scope, device_key(p))]
+            require(pads, "device_changed")
+        require(len(pads) == 1 and sum(p.get("padCode") == pads[0]["padCode"] for p in inventory) == 1,
+                "daily_phone_ambiguous")
         self.device = device_key(pads[0])
         self.code = pads[0]["padCode"]
         self.base = base
@@ -404,7 +418,7 @@ def live_view(call, directory, scope, latest):
             raise Halt("invalid_reference_time") from None
         require(all(t.tzinfo for t in times) and times[0] <= times[1] <= times[2], "invalid_reference_time")
         context["error_stage"] = "live"
-        phone = Phone(directory, ref, base)
+        phone = Phone(directory, ref, base, scope)
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
         current = observed_balance(frame) or checked_reading(frame)
@@ -518,6 +532,7 @@ def _live_after(call, directory, state, original, run, before, menu):
         recent = status.get("recent", [])
         require(status.get("blockers") == [] and recent and recent[0].get("job_id") == state["job_id"]
                 and recent[0].get("active") is False and recent[0].get("phase") == "off", "job_changed")
+        return scope
 
     require(run["result"] == "success" and run["done"] == 1 and run["phase"] == "off"
             and not state.get("uncertain") and not state.get("task") and state.get("device"), "resume_unconfirmed")
@@ -526,8 +541,8 @@ def _live_after(call, directory, state, original, run, before, menu):
     require(start <= end <= resumed <= captured <= closed <= datetime.now(timezone.utc), "invalid_reference_time")
     stones = read_stats(menu).get("stones")
     require(stones == state["before"]["stones"] - int(state["sent"][-1] == "stone"), "check_balance")
-    verify()
-    phone = Phone(directory, original, before)
+    scope = verify()
+    phone = Phone(directory, original, before, scope)
     require(phone.device == state["device"], "device_changed")
     first = phone.frame(inspect=True)
     captured_at = time.monotonic()
@@ -540,7 +555,9 @@ def _live_after(call, directory, state, original, run, before, menu):
         require(matches(frame[300:1070], menu[300:1070], .96), "screen_changed")
     after = balance(second)
     require(balance(first) == after and after["stones"] == stones, "check_balance")
-    verify()
+    latest = verify()
+    if "device_proof" in scope or "device_proof" in latest:
+        require(_matches_proof(latest, phone.device), "device_changed")
     require(after["stp"] - state["before"]["stp"] > ceil((observed - start).total_seconds() / 60),
             "natural_recovery_possible")
     return after, observed.isoformat()
@@ -687,7 +704,7 @@ def recover(call, directory, job_id, nonce, use_stone):
                         for row in visible_tiers(base, scope["stages"])), "need_full_stage_name")
         require(state.setdefault("stage", stage["id"]) == stage["id"]
                 and state.setdefault("cost", stage["stp"]) == stage["stp"], "stage_changed")
-        phone = Phone(directory, job, base)
+        phone = Phone(directory, job, base, scope)
         require(state.setdefault("device", phone.device) == phone.device, "device_changed")
         result["sent"] = state["sent"]
         for _ in range(7):

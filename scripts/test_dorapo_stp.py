@@ -12,6 +12,41 @@ import numpy as np
 from scripts import dorapo_stp as stp
 
 
+class TestPhoneProof(TestCase):
+    def setUp(self):
+        now = datetime.now(timezone.utc)
+        start = int(now.timestamp() * 1000) - 1000
+        self.job = dict(created=now.isoformat())
+        self.pad = dict(userId=1, equipmentId="first", padCode="one", countryCode="HK", configName="V08",
+                        androidVersion="13", status=1, shareStatus="not_sharing", isTrialEquipment=False,
+                        createTime=start, signExpirationTime=start + 86400000)
+        self.other = dict(self.pad, equipmentId="second", padCode="two")
+        salt = "a" * 32
+        self.proof = dict(salt=salt, digest=stp.device_digest(salt, stp.device_key(self.pad)))
+        self.enterContext(patch.object(stp, "load_keys", return_value=()))
+        self.enterContext(patch.object(stp, "Inventory"))
+        self.api = self.enterContext(patch.object(stp.Phone, "api"))
+
+    def test_only_matching_phone_gets_a_preview(self):
+        for pads, scope in (([self.other, self.pad], dict(device_proof=self.proof)), ([self.pad], {})):
+            self.api.side_effect = [pads, [dict(success=True, padCode="one", url="https://test.armcloud.net/view")]]
+            phone = stp.Phone(Path(), self.job, None, scope)
+            self.assertEqual(phone.device, stp.device_key(self.pad))
+            self.assertEqual(self.api.call_args.kwargs["padCodes"], ["one"])
+
+    def test_bad_proof_or_ambiguous_inventory_never_requests_preview(self):
+        for pads, scope in (([self.other, self.pad], {}), ([self.other], dict(device_proof=self.proof)),
+                            ([self.pad, self.pad], dict(device_proof=self.proof)),
+                            ([self.pad, dict(self.other, padCode="one")], dict(device_proof=self.proof)),
+                            ([self.pad], dict(device_proof=None)), ([self.pad], dict(device_proof={})),
+                            ([self.pad], dict(device_proof=dict(self.proof, salt="")))):
+            self.api.reset_mock()
+            self.api.return_value = pads
+            with self.assertRaises(stp.Halt):
+                stp.Phone(Path(), self.job, None, scope)
+            self.api.assert_called_once_with("userPadList")
+
+
 class TestRefillRecognition(TestCase):
     def setUp(self):
         self.frame = np.zeros((1200, 540, 3), np.uint8)
@@ -281,4 +316,14 @@ class TestClosedRefill(TestCase):
         self.original["created"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
         self.balance.side_effect = [stp.Halt("stp_unclear"), self.after, self.after]
         self.assertEqual(self.recover()["status"], "natural_recovery_possible")
+        self.assertNotIn("after", json.loads(self.path.read_text()))
+
+    def test_closing_proof_must_still_match_the_same_device(self):
+        def proof(key):
+            return dict(salt="a" * 32, digest=stp.device_digest("a" * 32, key))
+
+        self.scope["device_proof"] = proof("original")
+        self.balance.side_effect = [stp.Halt("stp_unclear"), self.after, self.after]
+        self.phone.return_value.frame.side_effect = lambda **kw: self.scope.update(device_proof=proof("other")) or self.frame
+        self.assertEqual(self.recover()["status"], "device_changed")
         self.assertNotIn("after", json.loads(self.path.read_text()))

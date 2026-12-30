@@ -67,9 +67,15 @@ def _transfer_grant(t, user, previous, current):
         return
     grant = MCPTestGrant.objects.filter(user=user, tenant=t, pool_grant=t.pool["grant"], sync_role=True).only(
         "job_ids", "expires", "all_stages", "stage_ids").first()
-    tail = [str(previous)] + ([str(current)] if current else [])
-    if grant and grant.job_ids[-len(tail):] == tail and (not grant.expires or grant.expires > timezone.now()):
-        return grant
+    if (not grant or grant.expires and grant.expires <= timezone.now()
+            or grant.job_ids.count(str(previous)) != 1 or current and grant.job_ids[-1] != str(current)):
+        return
+    tail = grant.job_ids[grant.job_ids.index(str(previous)):]
+    if current:
+        latest = t.jobs.order_by("-created").values_list("pk", flat=True)[:len(tail)]
+        if list(map(str, latest)) != tail[::-1]:
+            return
+    return grant, tail
 
 
 def granted(t, job, *, closing=False):
@@ -442,7 +448,17 @@ def scan_retry_slot(t, user, previous, current=None):
     return slot
 
 
-def transfer_retry_slot(t, user, previous, current=None):
+def transfer_not_attempted(job):
+    if job.action != "sync" or job.active or not job.detail.get("recheckTransfer"):
+        return False
+    try:
+        transfer_retry_slot(job.tenant, job.actor, job.detail["recheckTransfer"], inspect=job.pk)
+    except (RecoveryRequired, TypeError, ValueError, AttributeError, KeyError):
+        return False
+    return True
+
+
+def transfer_retry_slot(t, user, previous, current=None, *, inspect=None):
     from .identity import Identity
 
     denied = RecoveryRequired("未能核對已送出引繼的原機，沒有另租或重送。")
@@ -455,38 +471,65 @@ def transfer_retry_slot(t, user, previous, current=None):
         Identity(t.signature)
     except ValueError:
         raise denied from None
-    grant = _transfer_grant(t, user, previous, current)
-    if not grant:
+    allowed = _transfer_grant(t, user, previous, current)
+    if not allowed:
         raise denied
-    source = t.jobs.select_for_update().exclude(pk=current).first()
-    if (not source or str(source.pk) != str(previous) or source.actor_id != user.pk or not source.execution
-            or source.action != "run" or source.active or source.result != "incomplete" or source.stop or source.command):
+    grant, tail = allowed
+    jobs = t.jobs.order_by("-created")
+    slots = PoolSlot.objects.all()
+    if not inspect:
+        jobs, slots = jobs.select_for_update(), slots.select_for_update()
+    chain = list(jobs[:len(tail)])[::-1]
+    if ([str(j.pk) for j in chain] != tail or inspect and chain[-1].pk != inspect
+            or any(a.updated >= b.created for a, b in zip(chain, chain[1:]))):
+        raise denied
+    if current:
+        chain.pop()
+    if not chain or chain[0].action != "run" or inspect and len(chain) < 2:
+        raise denied
+    source, last = chain[0], chain[-1]
+    if any(j.actor_id != user.pk or j.execution in ("", "starting") or j.active or j.result != "incomplete"
+           or j.stop or j.command or j.detail.get("phase") != "paused" or j.updated < j.created
+           or any(type(j.detail.get(k, 0)) is not int or j.detail.get(k, 0) != 0
+                  for k in ("sent", "verified", "victories"))
+           or type(j.detail.get("done")) is not int or j.detail["done"] != 0 for j in chain):
+        raise denied
+    if any(j.action != "sync" or j.detail.get("recheckTransfer") != str(previous) for j in chain[1:]):
         raise denied
     data = source.detail
-    if (data.get("phase") != "paused" or type(data.get("count")) is not int or data["count"] != 1
-            or type(data.get("done")) is not int or data["done"] != 0
+    if (type(data.get("count")) is not int or data["count"] != 1
             or not data.get("id") or not (grant.all_stages or data["id"] in grant.stage_ids)
-            or any(type(data.get(k, 0)) is not int or data.get(k, 0) != 0 for k in ("sent", "verified", "victories"))
             or any(r.get("battle_ms") or r.get("outcome") for r in data.get("usage", {}).values())
-            or source.screen_incidents.filter(phase__in=("battle", "results", "selection", "loss_return")).exists()
-            or Audit.objects.filter(tenant=t, at__gte=source.created, event__in=("暫停自動管理", "恢復自動管理")).exists()):
+            or source.screen_incidents.filter(phase__in=("battle", "results", "selection", "loss_return")).exists()):
         raise denied
-    window = (source.created, source.updated)
-    slots = list(PoolSlot.objects.select_for_update().filter(
-        state="quarantined", sponsor=user, owner=None, job=None, tenant=None, updated__range=window)[:2])
+    slots = list(slots.filter(state="quarantined", sponsor=user, owner=None, job=None, tenant=None,
+                              updated__range=(last.created, last.updated))[:2])
     if (len(slots) != 1 or not _closed_assignment(slots[0], verified=False, confirmed=False)
             or slots[0].expires <= timezone.now() + timedelta(seconds=SETUP)
             or any(slots[0].receipt.get(k, False) is not False for k in ("transfer_ack_sent", "download_sent"))):
         raise denied
     slot = slots[0]
     assigned = ("分配位置，須先還原", "只核對已提交的原訂單，不再租機")
-    events = ("已核對並綁定 VMOS 子機", "VMOS 子機還原完成", "向日版遊戲送出一次 VMOS 引繼")
-    trail = list(Audit.objects.filter(tenant=t, who=user.username, at__range=window,
-                                      event__in=assigned + events + ("遊戲確認引繼完成",))
-                 .order_by("pk").values_list("event", "note"))
-    if (len(trail) != 4 or trail[0][0] not in assigned or trail[0][1] != slot.pk.hex[:6]
-            or tuple(event for event, _ in trail[1:]) != events):
+    events = ("已核對並綁定 VMOS 子機", "將已核對 VMOS 備份還原至本訂單子機", "VMOS 子機還原完成", "向日版遊戲送出一次 VMOS 引繼")
+    pinned = "接續原機，禁止新租及還原"
+    forbidden = ("準備確認一次已核對的遊戲引繼完成提示", "遊戲確認引繼完成", "確認一次已核對的遊戲資源下載",
+                 "已核對還原後的角色名牌", "已核對角色及自動引繼授權", "暫停自動管理", "恢復自動管理",
+                 "更新引繼資料及自動引繼授權", "刪除已保存的引繼資料", "保留原機並設定自動管理", "修改租戶")
+    trail = list(Audit.objects.filter(Q(event__in=assigned + events + (pinned,) + forbidden)
+                                      | Q(event__startswith="確認租用一部香港 VMOS"), tenant=t, at__gte=source.created)
+                 .order_by("pk").values_list("event", "note", "who", "at"))
+    if not trail or trail[0][0] not in assigned:
         raise denied
+    if trail[0][0] == assigned[0]:
+        events = (f"確認租用一部香港 VMOS V08 · US${slot.price/100:g} · {slot.days} 日 · 不續租", *events)
+    if tuple(row[0] for row in trail[1:]) != events + (pinned,) * (len(chain) - 1):
+        raise denied
+    for index, (event, note, who, at) in enumerate(trail):
+        j = chain[max(0, index - len(events))]
+        if who != user.username or not j.created <= at <= j.updated:
+            raise denied
+        if (index == 0 or event == pinned) and note != slot.pk.hex[:6]:
+            raise denied
     return slot
 
 

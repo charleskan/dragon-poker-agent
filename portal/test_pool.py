@@ -781,6 +781,7 @@ class PoolTest(TestCase):
         self.assertEqual(self.cloud.submissions, orders)
         self.assertEqual((slot.state, slot.tenant, self.t.pool["paused"]), ("idle", self.t, False))
         self.assertEqual((job.result, job.detail["recheckTransfer"]), ("success", str(original)))
+        self.assertRegex(job.detail["worker_version"], r"^[0-9a-f]{64}$")
         self.assertEqual(Job.objects.get(pk=original).result, "incomplete")
         self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, job.pk)
 
@@ -801,11 +802,44 @@ class PoolTest(TestCase):
             self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
             transaction.set_rollback(True)
         job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.update(transfer_ack_sent=True)
         self.complete(job, rental)
         self.t.refresh_from_db()
         slot.refresh_from_db()
         self.assertTrue(self.t.pool["paused"])
         self.assertEqual((slot.state, self.t.device, job.result), ("quarantined", None, "incomplete"))
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), original)
+
+    def test_transfer_recheck_only_revisits_an_untouched_original_dialog(self):
+        from . import pool
+
+        grant, original, slot = self.paused_transfer()
+        orders = list(self.cloud.submissions)
+        for _ in range(2):
+            task = jobs.start_test_operation(grant, "sync", uuid4(), original)
+            grant.job_ids.append(str(task.pk))
+            grant.save()
+            job, rental = self.claim()
+            self.assertEqual(job.options["sameSlot"], str(slot.pk))
+            rental.runner.same_slot = job.options["sameSlot"]
+            rental.runner.recheck_transfer = job.options["recheckTransfer"]
+            rental.prepare()
+            detail = dict(job.detail, phase="off", result="incomplete", done=0, message="未能核對遊戲引繼，沒有重送。")
+            jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+            job.refresh_from_db()
+            self.assertTrue(pool.transfer_not_attempted(job))
+        self.assertEqual(orders, self.cloud.submissions)
+        with transaction.atomic():
+            Audit.objects.filter(tenant=self.t, event="接續原機，禁止新租及還原").update(note="mismatch")
+            self.assertFalse(pool.transfer_not_attempted(job))
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", uuid4(), original)
+            transaction.set_rollback(True)
+        Audit.objects.create(who=self.u.username, tenant=self.t, event="準備確認一次已核對的遊戲引繼完成提示")
+        self.assertFalse(pool.transfer_not_attempted(job))
         with self.assertRaises(Problem):
             jobs.start_test_operation(grant, "sync", uuid4(), original)
 

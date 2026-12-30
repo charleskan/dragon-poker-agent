@@ -1030,6 +1030,41 @@ class TestRunTransport(TransactionTestCase):
         self.wake = self.enterContext(patch("portal.dispatch.wake"))
         return slot, dict(job_id=str(source.pk), stage_id="grass", nonce=str(uuid4()))
 
+    def test_scope_proves_only_the_original_idle_verified_device_with_fresh_salt(self):
+        from .vmos import device_digest
+
+        slot, _ = self.paused_navigation()
+        self.t.pool["paused"] = False
+        self.t.device = slot.device = "vmos-" + "d" * 64
+        self.t.handover["vmos"]["assigned"] = slot.receipt["assigned"] = slot.device
+        self.t.save()
+        slot.save()
+        self.assertNotIn("device_proof", self.call("get_test_scope"))
+        self.grant.sync_role = True
+        self.grant.pool_grant = "changed"
+        self.grant.save()
+        self.assertNotIn("device_proof", self.call("get_test_scope"))
+        self.grant.pool_grant = self.t.pool["grant"]
+        self.grant.save()
+        first, second = self.call("get_test_scope"), self.call("get_test_scope")
+        proof = first["device_proof"]
+        self.assertRegex(proof["salt"], r"^[0-9a-f]{32}$")
+        self.assertEqual(proof, dict(salt=proof["salt"], digest=device_digest(proof["salt"], slot.device)))
+        self.assertNotEqual(proof["salt"], second["device_proof"]["salt"])
+        self.assertNotEqual(proof["digest"], second["device_proof"]["digest"])
+        self.assertNotIn(slot.device, str(first))
+        self.assertNotIn(slot.receipt["order"], str(first))
+        active = Job.objects.create(tenant=self.t, actor=self.owner, action="sync")
+        self.assertNotIn("device_proof", self.call("get_test_scope"))
+        active.active = False
+        active.save()
+        slot.receipt["verified"] = False
+        slot.save()
+        self.t.handover["vmos"]["verified"] = False
+        self.t.save()
+        self.assertNotIn("device_proof", self.call("get_test_scope"))
+        self.wake.assert_not_called()
+
     def test_navigation_retry_pins_original_slot_and_binds_nonce(self):
         slot, args = self.paused_navigation()
         summary = self.call("retry_test_run", **args)
@@ -1098,6 +1133,33 @@ class TestRunTransport(TransactionTestCase):
             self.call("sync_test_role", error=True, nonce=args["nonce"])
             self.call("retry_test_transfer", error=True, job_id=str(uuid4()), nonce=args["nonce"])
             start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
+
+    def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
+        sync = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                  detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。"))
+        self.grant.sync_role = True
+        self.grant.job_ids = [str(source.pk), str(sync.pk)]
+        self.grant.save()
+        args = dict(job_id=str(sync.pk), inspect_frames=True)
+        with patch("portal.pool.transfer_not_attempted", return_value=True) as check:
+            self.assertNotIn("transfer_check_reason", self.call("get_job_log", **args))
+            sync.detail["recheckTransfer"] = str(source.pk)
+            sync.active = True
+            sync.save()
+            self.assertNotIn("transfer_ack", self.call("get_job_log", **args))
+            sync.active = False
+            sync.save()
+            self.assertNotIn("transfer_ack", self.call("get_job_log", job_id=str(sync.pk)))
+            check.assert_not_called()
+            row = self.call("get_job_log", **args)
+            self.assertEqual((row["transfer_check_reason"], row["transfer_ack"]), ("blocked", "not_attempted"))
+            check.return_value = False
+            sync.detail["message"] += "private"
+            sync.save()
+            row = self.call("get_job_log", **args)
+            self.assertEqual((row["transfer_check_reason"], row["transfer_ack"]), ("unknown", "unknown"))
+            self.assertNotIn("private", str(row))
 
     def test_explicit_operation_scope(self):
         nonce = str(uuid4())

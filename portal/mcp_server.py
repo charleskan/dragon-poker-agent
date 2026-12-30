@@ -2,6 +2,7 @@ from base64 import b64encode
 from collections import Counter
 from datetime import datetime, timedelta
 import re
+import secrets
 from typing import Literal
 from uuid import UUID
 
@@ -76,6 +77,21 @@ PROGRESS_LINE = re.compile(
     rf"(?:{SCAN_WARNING}|部分活動的難度仍待核對。|部分活動尚未讀到難度。|未完成活動探索。|活動掃描已達工作時限。)?|"
     rf"(?:{SCAN_WARNING}|未能完整核對活動，保留已確認的項目。)(?:保留上次活動紀錄。)?"
 )
+
+
+TRANSFER_CHECK_REASONS = {
+    "無法辨認畫面，請核對文字辨認程式。": "ocr_unavailable",
+    "未能核對遊戲引繼，沒有重送。": "blocked",
+    "遊戲輸入欄正在使用，已停止讀取。": "keyboard",
+    "VMOS 畫面序號已改變，未送出點擊。": "stale",
+    "VMOS 畫面時間無效，未送出點擊。": "stale",
+    "VMOS 畫面已超過 8 秒，未送出點擊。": "stale",
+    "未收到 VMOS 操作確認，沒有重送。": "no_ack",
+    "未能核對遊戲引繼頁，請在 VMOSCloud 查看原機。": "timeout",
+    "未能核對遊戲引繼完成提示，沒有確認。": "prompt_unverified",
+    "不能接續引繼完成核對，沒有操作。": "precondition",
+    "未能核對 VMOS 租期、裝置或連線，已停止。請在 VMOSCloud 核對原機及 ADB 狀態。": "device",
+}
 
 
 def _label(text):
@@ -592,13 +608,22 @@ def tools(*, test=False):
                 previous = {key for key in prior.distinct() if isinstance(key, str)}
                 for stage in stages:
                     stage["previous_job"] = stage["id"] in previous
-                available = jobs.test_slots(t).exists() if t.pool else bool(t.device and jobs.lease_current(t))
+                slot = jobs.test_slots(t).first() if t.pool else None
+                available = slot is not None if t.pool else bool(t.device and jobs.lease_current(t))
                 automatic = bool(grant.pool_grant and grant.pool_grant == jobs.test_pool_grant(t, grant.user))
-                return dict(rounds=grant.rounds, expires=grant.expires.isoformat() if grant.expires else None,
-                            automatic_pool=automatic, all_stages=grant.all_stages,
-                            scan_events=grant.scan_events, sync_role=grant.sync_role,
-                            original_device_available=available, stages=stages,
-                            missing=[k for k in grant.stage_ids if k not in quests])
+                result = dict(rounds=grant.rounds, expires=grant.expires.isoformat() if grant.expires else None,
+                              automatic_pool=automatic, all_stages=grant.all_stages,
+                              scan_events=grant.scan_events, sync_role=grant.sync_role,
+                              original_device_available=available, stages=stages,
+                              missing=[k for k in grant.stage_ids if k not in quests])
+                if slot and automatic and grant.sync_role and t.provider == "vmos":
+                    from .pool import _closed_assignment
+                    from .vmos import device_digest
+                    if (re.fullmatch(r"vmos-[0-9a-f]{64}", slot.device or "") and _closed_assignment(slot, t)
+                            and not t.jobs.filter(active=True).exists()):
+                        salt = secrets.token_hex(16)
+                        result["device_proof"] = dict(salt=salt, digest=device_digest(salt, slot.device))
+                return result
             finally:
                 close_old_connections()
 
@@ -856,6 +881,14 @@ def tools(*, test=False):
                     from .replay_frame import scan_sources
                     path = scan_sources(grant.tenant)
             result = _log(job)
+            if (test and inspect_frames and job.action == "sync" and not job.active
+                    and isinstance(job.detail, dict) and isinstance(job.detail.get("recheckTransfer"), str)
+                    and job.detail["recheckTransfer"] in _grant(request).job_ids):
+                from .pool import transfer_not_attempted
+                message = job.detail.get("message")
+                reason = message.removesuffix(" 已暫停管理。") if type(message) is str else ""
+                result["transfer_check_reason"] = TRANSFER_CHECK_REASONS.get(reason, "unknown")
+                result["transfer_ack"] = "not_attempted" if transfer_not_attempted(job) is True else "unknown"
             if test and inspect_frames and job.action == "run" and isinstance(job.detail, dict):
                 from .plays import MAX_PLAYS, safe_plays
                 rows = job.detail.get("plays")

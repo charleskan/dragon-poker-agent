@@ -561,6 +561,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
+        if data.get("action") == "sync" and data.get("active") is False and data.get("transfer_check_reason") in (
+                "ocr_unavailable", "blocked", "keyboard", "stale", "no_ack", "timeout",
+                "prompt_unverified", "precondition", "device", "unknown"):
+            result["transfer_check_reason"] = data["transfer_check_reason"]
+            result["transfer_ack"] = "not_attempted" if data.get("transfer_ack") == "not_attempted" else "unknown"
         for name in ("neutral_request_ms", "neutral_frame_ms"):
             if type(data.get(name)) is int and 0 <= data[name] < 2**31:
                 result[name] = data[name]
