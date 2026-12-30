@@ -1150,6 +1150,10 @@ class TestRunTransport(TransactionTestCase):
         args = dict(job_id=origin, nonce=str(nonce))
         evidence = dict(checked_job=str(checked.pk), observed_at=at)
         with patch.object(jobs, "start_test_operation") as start:
+            for value in (True, 0, -1, 2**63, str(at)):
+                with self.subTest(observed_at=value):
+                    reply = self.rpc(name="retry_test_transfer", **args, **dict(evidence, observed_at=value))
+                    self.assertTrue(reply.json()["result"]["isError"])
             for action, previous in (("sync", None), ("run", source.pk)):
                 with self.assertRaises(HTTPException) as failure:
                     _start(self.grant, "grass", nonce, action, previous, 1, checked_job=checked.pk, observed_at=at)

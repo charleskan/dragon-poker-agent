@@ -995,7 +995,7 @@ class _DrapoMCP(FastApiMCP):
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "inspect_frames", "metadata_only", "inspect_outcome", "evidence",
-                                    "compare_stage_id", "reference_incident_id"} - arguments.keys())
+                                    "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -1018,9 +1018,9 @@ class _DrapoMCP(FastApiMCP):
             elif key == "step":
                 if tool_name != "resolve_interrupted_test_run" or value not in ("close", "resume"):
                     raise ValueError("Invalid resolution step")
-            elif key in ("incident_id", "reference_incident_id"):
+            elif key in ("incident_id", "reference_incident_id", "observed_at"):
                 if type(value) is not int or not 1 <= value < 2**63:
-                    raise ValueError("Invalid incident ID")
+                    raise ValueError("Invalid observation time" if key == "observed_at" else "Invalid incident ID")
             else:
                 try:
                     arguments[key] = str(UUID(value))
