@@ -19,14 +19,16 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
-                             "fragment words crop1 crop2 pair fresh").split())
+                             "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
+                             "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
+                             "frame_case frame_extra frame_ascii frame_japanese").split())
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion", "isolated_at",
     "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",
     "other_ok", "row_conflict", "inside_weak", "inside_weak_non_ok", "inside_weak_pair", "inside_weak_mismatch",
     "crop_non_ok", "pair_mismatch", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
     "row_text", "crop_disagree", "panel_missing", "panel_crossing", "panel_control", "panel_text", "panel_wing",
-    "button_conflict", "button_text", "background_conflict", "panel_mismatch",
+    "button_conflict", "button_text", "background_conflict", "panel_mismatch", "band_conflict",
 ))
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
                "neutral_next_sent neutral_next_returned neutral_tap_learned neutral_tap_replayed "
