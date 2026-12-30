@@ -35,14 +35,14 @@ def keyboard(phone):
     return bool(re.search(rb"\bmInputShown=true\b", details) and b"packageName=" + PACKAGE.encode() in details)
 
 
-def read_page(image, *, form_only=False):
+def read_page(image, *, form_only=False, submitted=False):
     im = normalize(image).copy()
     bars = rectangles(im)
-    if form_only and len(bars) != 2:
+    if (form_only and len(bars) != 2) or (submitted and bars):
         return UNKNOWN
-    if not bars and transfer_title(im):
+    if not submitted and not bars and transfer_title(im):
         return Page("title", (411, 1106), start=BUTTONS["title"])
-    if not bars and seen(im, "title"):
+    if not submitted and not bars and seen(im, "title"):
         point = title_button(im)
         if point:
             return Page("title", point, start=BUTTONS["title"])
@@ -62,7 +62,7 @@ def read_page(image, *, form_only=False):
     rows = recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
-    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows)
+    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted)
 
 
 def editor(phone, frame):
@@ -100,13 +100,14 @@ class Transfer:
         until = time.monotonic() + seconds
         last = unknown = None
         public_title = "title" in expected and not form_only
+        submitted = "complete" in expected
         while time.monotonic() < until:
             self.visit.check()
             if keyboard(self.phone):
                 raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
             frame = self.visit.capture()
-            page = read_page(frame.image, form_only=form_only)
-            if page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
+            page = read_page(frame.image, form_only=form_only, submitted=submitted)
+            if not submitted and page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
                 log.known()
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
@@ -127,6 +128,25 @@ class Transfer:
                 last = None
             self.visit.pause(.8)
         raise Unrecognized("未能核對遊戲引繼頁，請在 VMOSCloud 查看原機。")
+
+    def acknowledge_complete(self, frame, page):
+        visit = self.visit
+        if page.kind != "complete" or not page.target or not page.completion or keyboard(self.phone):
+            raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
+        visit.rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
+        visit.tap(frame, page.target)
+        visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+
+    def resume_complete(self):
+        lease = self.visit.rental.lease
+        if (self.phone.screen_log is not None or lease.get("restored") is not True
+                or lease.get("transfer_sent") is not True
+                or any(lease.get(k) for k in ("imported", "verified", "transfer_confirmed", "transfer_ack_sent"))):
+            raise Unrecognized("不能接續引繼完成核對，沒有操作。")
+        self.visit.rental.update()
+        self.visit.update("正在核對原機的引繼完成提示，不會重送。", phase="transfer")
+        self.acknowledge_complete(*self.stable({"complete"}, 65))
+        self.visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")
 
     @sensitive_variables()
     def enter(self, values):
@@ -191,11 +211,7 @@ class Transfer:
             visit.rental.update()
             visit.tap(frame, page.target)
             frame, page = self.stable({"complete"}, 65)
-        if page.kind != "complete" or not page.target:
-            raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
-        visit.rental.update()
-        visit.tap(frame, page.target)
-        visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+        self.acknowledge_complete(frame, page)
         if log:
             self.phone.screen_log = log
         visit.runner.current.pop("transferStep", None)

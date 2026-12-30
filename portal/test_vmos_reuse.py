@@ -9,11 +9,13 @@ from drapo.device import PACKAGE
 from drapo.quests import CATALOGUE
 from drapo.registration import Unrecognized
 from .models import Tenant
+from .provision import SetupError
 from .test_vmos_cloud import Offline
 from .tests import synthetic_identity
 from .vmos import device_key
 from .vmos_route import V08Identity
 from .vmos_runtime import Client, Rental, VMOS, expiry, fingerprint
+from .vmos_visit import VmosVisit
 
 
 @override_settings(CLOUD=True, LOCAL=False, COMPONENT="worker")
@@ -35,7 +37,7 @@ class ReuseTests(SimpleTestCase):
         self.enterContext(patch.dict(os.environ, DRAPO_COMPONENT="worker"))
         self.enterContext(patch.object(Client, "worker", return_value=self.cloud))
         self.enterContext(patch.object(Rental, "update", side_effect=self.lease.update))
-        self.enterContext(patch("portal.pool_secret.read", return_value=[]))
+        self.secret = self.enterContext(patch("portal.pool_secret.read", return_value=[]))
         self.enterContext(patch("portal.master.active_image", return_value=dict(image, name="current")))
         self.enterContext(patch("portal.vmos_runtime.warm_policy"))
         self.inventory = self.enterContext(patch.object(self.cloud, "_request", return_value=[
@@ -90,3 +92,57 @@ class ReuseTests(SimpleTestCase):
             self.execute("events")
         self.phone.cmd.assert_called_once_with("shell", "dumpsys", "package", PACKAGE)
         self.session.assert_not_called()
+
+    def transfer_recheck(self):
+        self.lease.update(clone_sent=True, batch="original-batch", restored=True, transfer_sent=True)
+        self.runner.action = "sync"
+        self.runner.tenant = self.vm.t
+        self.runner.memory = Mock()
+        self.runner.same_slot = "a" * 32
+        self.runner.recheck_transfer = "previous"
+        self.runner.vmos_transfer, self.runner.vmos_download = False, True
+        self.phone.cmd.return_value = b"versionName=4.14.0\nversionCode=225\n"
+        identity = V08Identity(self.vm.t.signature)
+        visit = VmosVisit(identity, self.runner.update)
+        visit.advance = Mock()
+        visit.pause = Mock()
+        visit.home_pair = Mock(return_value=(identity, None, SimpleNamespace(image=self.phone.image.return_value)))
+        return SimpleNamespace(identity=identity, inspect_account=visit, screen_log=Mock())
+
+    def test_transfer_recheck_resumes_only_after_confirmation(self):
+        args = self.transfer_recheck()
+        visit = args.inspect_account
+
+        def confirm():
+            self.assertIsNone(self.phone.screen_log)
+            visit.rental.update(transfer_ack_sent=True)
+            visit.rental.update(transfer_confirmed=True)
+
+        with (patch("portal.vmos_transfer.Transfer.resume_complete", side_effect=confirm) as complete,
+              patch("portal.vmos_transfer.Transfer.run") as submit):
+            self.assertEqual(self.vm.run(args, self.runner.stop), 1)
+        complete.assert_called_once()
+        submit.assert_not_called()
+        visit.advance.assert_called_once()
+        visit.home_pair.assert_called_once()
+        self.assertIs(self.phone.screen_log, args.screen_log)
+        self.assertTrue(self.lease["verified"])
+        self.secret.assert_not_called()
+        self.assertFalse(self.cloud.submissions)
+
+    def test_transfer_recheck_never_falls_back_to_a_new_transfer(self):
+        args = self.transfer_recheck()
+        for changes in (dict(transfer_sent=False), dict(transfer_confirmed=True), dict(transfer_ack_sent=True),
+                        dict(verified=True), dict(batch="other"), dict(order="dp" + "b"*32),
+                        dict(expires="expired"), {}):
+            with (self.subTest(changes=changes), patch.dict(self.lease, changes),
+                  patch("portal.vmos_transfer.Transfer.resume_complete") as complete,
+                  self.assertRaises(SetupError)):
+                self.vm.run(args, self.runner.stop)
+            self.assertEqual(complete.call_count, int(not changes))
+            self.assertNotIn("verified", self.lease)
+        args.inspect_account.advance.assert_not_called()
+        args.inspect_account.home_pair.assert_not_called()
+        self.secret.assert_not_called()
+        self.phone.act.assert_not_called()
+        self.assertFalse(self.cloud.submissions)

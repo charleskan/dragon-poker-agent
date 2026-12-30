@@ -658,6 +658,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 requestedAction=before.get("requestedAction", job.action))
     if "retryOf" in before:
         data["retryOf"] = before["retryOf"]
+    if "recheckTransfer" in before:
+        data["recheckTransfer"] = before["recheckTransfer"]
     for key in ("done", "sent", "verified", "victories"):
         data[key] = before.get(key, 0) + detail.get(key, 0)
     if "usage" in before:
@@ -960,6 +962,7 @@ def start_test_operation(grant, action, nonce, previous=None):
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
     data = request.data
     action = data.get("action")
+    transfer = str(recheck) if action == "sync" and recheck is not None else None
     if action not in ("refresh", "sync", "run", "preview", "link", "events"):
         raise Problem("不支援這個操作。")
     if set(data) - {
@@ -1042,6 +1045,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 if (previous.actor_id != request.user.pk or
+                        previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
                 if grant and (str(previous.pk) not in grant.job_ids or action == "run" and (previous.detail.get("id") != data["id"]
@@ -1054,6 +1058,12 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                 raise Problem("這個帳號已有工作正在執行。", 409)
             automatic_pool = grant and grant.pool_grant
             recovery = None
+            if transfer is not None:
+                from .pool import transfer_retry_slot
+                if (not automatic_pool or automatic_pool != t.pool.get("grant") or retry_run or "recover" in data
+                        or grant.job_ids[-1:] != [transfer]):
+                    raise Problem("未授權核對引繼原機。", 403)
+                recovery = transfer_retry_slot(t, request.user, transfer)
             if retry_run:
                 from .pool import navigation_retry_slot, update
                 if not automatic_pool or action != "run" or data["count"] != 1:
@@ -1064,7 +1074,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                 audit(request.user, "恢復自動管理", t, str(retry_run))
             if grant:
                 if automatic_pool:
-                    if automatic_pool != test_pool_grant(t, request.user):
+                    if transfer is None and automatic_pool != test_pool_grant(t, request.user):
                         raise Problem("自動派機授權已變更，請重新核對測試帳號。", 403)
                 elif t.provider != "vmos" or not t.device or (t.pool and not t.pool.get("bound")):
                     raise Problem("測試只可使用已綁定的 VMOS 原機。", 409)
@@ -1074,7 +1084,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
             if type(data.get("revision")) != int or data["revision"] != t.revision:
                 raise Problem("角色或權限剛更新，請重新核對。", 409)
             pooled = bool(t.pool) and action != "preview"
-            if recheck:
+            if recheck and transfer is None:
                 from .pool import scan_retry_slot
                 if not automatic_pool or action != "events" or not pooled:
                     raise Problem("未授權接續掃描。", 403)
@@ -1094,7 +1104,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                 from .pool import operator
                 if not operator(t, request.user) or action in ("refresh", "link"):
                     raise Problem("只有持有人可管理自己的遊戲帳號。", 403)
-                if t.pool.get("paused"):
+                if t.pool.get("paused") and transfer is None:
                     raise Problem("請先恢復管理。", 403)
                 if not t.pool.get("automatic") or not t.pool.get("saved"):
                     raise Problem("請先保存引繼資料。", 409)
@@ -1165,6 +1175,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
             if retry_run:
                 first["retryOf"] = str(retry_run)
+            if transfer is not None:
+                first["recheckTransfer"] = transfer
             if pooled:
                 first.update(phase="queued", message="已加入工作佇列。", requestedAction=action)
             job = Job.objects.create(
@@ -1177,7 +1189,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None):
                              **({"pool": t.pool["grant"], "afterLink": initial and action == "run"} if pooled else {}),
                              **({"sameSlot": str(recovery.pk)} if recovery else {}),
                              **({"testRun": True} if grant else {}),
-                             **({"recheckScan": str(recheck)} if recheck else {}),
+                             **({"recheckTransfer": transfer} if transfer is not None else
+                                {"recheckScan": str(recheck)} if recheck else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),
                              **({"rentVmos": rent, "vmosTransfer": automatic, "vmosDownload": download}
                                 if vm_link else {})) if settings.CLOUD else {},

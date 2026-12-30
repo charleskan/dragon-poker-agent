@@ -73,10 +73,12 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.rpc("/mcp").status_code, 401)
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
-                                 "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run"})
+                                 "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run",
+                                 "retry_test_transfer"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("retry_test_run", read_tools)
+        self.assertNotIn("retry_test_transfer", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.assertNotIn("resolve_interrupted_test_run", read_tools)
         self.grant.delete()
@@ -1072,6 +1074,30 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(self.grant.job_ids, [args["job_id"]])
         self.assertEqual(self.t.jobs.count(), 1)
         self.wake.assert_not_called()
+
+    def test_transfer_retry_requires_sync_and_a_distinct_nonce_bound_to_the_run(self):
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="error")
+        nonce = uuid4()
+        args = dict(job_id=str(source.pk), nonce=str(nonce))
+        self.grant.job_ids = [str(source.pk)]
+        self.grant.save()
+        with patch.object(jobs, "start_test_operation") as start:
+            self.call("retry_test_transfer", error=True, **args)
+            start.assert_not_called()
+            self.grant.sync_role = True
+            ordinary = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False)
+            self.grant.job_ids.insert(0, str(ordinary.pk))
+            self.grant.save()
+            self.call("retry_test_transfer", error=True, job_id=args["job_id"], nonce=str(ordinary.request_key))
+            check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                       detail=dict(recheckTransfer=args["job_id"]))
+            start.return_value = check
+            result = self.call("retry_test_transfer", **args)
+            self.assertEqual(result["job_id"], str(check.pk))
+            self.assertEqual(self.call("retry_test_transfer", **args), result)
+            self.call("sync_test_role", error=True, nonce=args["nonce"])
+            self.call("retry_test_transfer", error=True, job_id=str(uuid4()), nonce=args["nonce"])
+            start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
 
     def test_explicit_operation_scope(self):
         nonce = str(uuid4())

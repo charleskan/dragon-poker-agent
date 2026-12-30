@@ -1,14 +1,17 @@
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from drapo.registration import Unrecognized
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
 from .transfer_screen import Field, Page, classify
-from .vmos_transfer import Transfer
+from .vmos_transfer import Transfer, read_page
 
 
 OK = ("OK", 270, 640)
+PHRASE = "ユーザー情報の変更が完了致しました"
 
 
 def dialog(*lines, buttons=(OK,), keyboard=False):
@@ -17,6 +20,9 @@ def dialog(*lines, buttons=(OK,), keyboard=False):
 
 
 class TransferCompletion(TestCase):
+    def setUp(self):
+        self.keyboard = self.enterContext(patch("portal.vmos_transfer.keyboard", return_value=False))
+
     def test_only_the_transfer_reader_recognizes_the_title_control_and_rejects_addresses(self):
         title = ("機種変更はこちら", 410, 1100)
         rows = [dict(text=title[0], x=310, y=1090, w=200, h=20, confidence=.9)]
@@ -45,6 +51,103 @@ class TransferCompletion(TestCase):
                 self.assertNotEqual(dialog("機種変更完了", buttons=buttons).kind, "complete")
         self.assertNotEqual(dialog("機種変更完了", keyboard=True).kind, "complete")
 
+    def completed_screen(self):
+        image = np.zeros((1200, 540, 3), dtype=np.uint8)
+        image[603:638, 218:315, 2] = 180
+        rows = [dict(text=PHRASE + "。", x=120, y=510, w=300, h=22, confidence=.95),
+                dict(text="利用規約", x=110, y=1078, w=85, h=16, confidence=.9)]
+        self.enterContext(patch("portal.vmos_transfer.recognize", return_value=rows))
+        line = self.enterContext(patch("portal.transfer_screen.line", return_value="OK"))
+        return image, rows, line
+
+    def test_submitted_reads_the_only_red_button_below_the_completion_sentence(self):
+        image, rows, line = self.completed_screen()
+        with patch("portal.vmos_transfer.transfer_title", return_value=True):
+            self.assertEqual(read_page(image).kind, "title")
+            page = read_page(image, submitted=True)
+        self.assertEqual(page.completion, PHRASE)
+        self.assertEqual(page.kind, "complete")
+        self.assertTrue(265 <= page.target[0] <= 268 and page.target[1] == 620)
+        self.assertEqual(line.call_args.args[0].shape, (30, 60))
+        self.assertEqual(line.call_args.kwargs, {"scale": 6})
+        image[603:638, 50:147, 2] = 180
+        self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
+        line.assert_called_once()
+
+    def test_completion_rejects_non_ok_fields_and_conflicting_labels(self):
+        image, rows, line = self.completed_screen()
+        for text in ("", "0K", "OK!", "YES"):
+            line.return_value = text
+            self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
+        line.return_value = "OK"
+        for text in ("購入", "キャンセル", "最終確認", "認証失敗", "パスワード", "OK", "移行する", PHRASE + "。"):
+            rows.append(dict(text=text, x=125, y=561, w=60, h=20, confidence=.95))
+            with self.subTest(text=text):
+                self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
+            rows.pop()
+        image[512:542, 95:441] = 255
+        with patch("portal.vmos_transfer.recognize") as reader:
+            self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
+            reader.assert_not_called()
+
+    def resume(self):
+        visit = Mock()
+        visit.runner.tenant.pool = {"saved": True}
+        visit.phone.screen_log = None
+        visit.rental.lease = dict(transfer_sent=True, restored=True)
+        visit.rental.update.side_effect = visit.rental.lease.update
+        transfer = Transfer(visit)
+        transfer.enter = Mock()
+        return transfer
+
+    def test_resume_needs_two_identical_completions_and_never_submits(self):
+        transfer = self.resume()
+        visit = transfer.visit
+        frame = Mock()
+        visit.capture.side_effect = [Mock(), Mock(), Mock(), frame]
+        page = Page("complete", OK[1:], completion=PHRASE)
+        pages = [Page("complete", OK[1:], completion="機種変更完了"),
+                 Page("complete", (271, 640), completion=PHRASE), page, page]
+        with patch("portal.vmos_transfer.read_page", side_effect=pages) as read:
+            transfer.resume_complete()
+        self.assertTrue(all(c.kwargs["submitted"] for c in read.call_args_list))
+        visit.tap.assert_called_once_with(frame, OK[1:])
+        self.assertTrue(visit.rental.lease["transfer_ack_sent"])
+        self.assertTrue(visit.rental.lease["transfer_confirmed"])
+        visit.rental.receive.assert_not_called()
+        visit.login_state.assert_not_called()
+        transfer.enter.assert_not_called()
+        visit.runner.screen_log.known.assert_not_called()
+
+    def test_resume_does_not_repeat_a_lost_ack_or_touch_an_open_editor(self):
+        transfer = self.resume()
+        visit = transfer.visit
+        self.keyboard.return_value = True
+        with self.assertRaises(Unrecognized):
+            transfer.resume_complete()
+        visit.capture.assert_not_called()
+        self.keyboard.return_value = False
+        visit.tap.side_effect = Unrecognized("lost ack")
+        with patch("portal.vmos_transfer.read_page", return_value=Page("complete", OK[1:], completion=PHRASE)):
+            for _ in range(2):
+                with self.assertRaises(Unrecognized):
+                    transfer.resume_complete()
+        visit.tap.assert_called_once()
+        self.assertTrue(visit.rental.lease["transfer_ack_sent"])
+        self.assertNotIn("transfer_confirmed", visit.rental.lease)
+
+    def test_resume_rejects_wrong_lease_and_attached_capture(self):
+        for changes in (dict(restored=False), dict(transfer_sent=False), dict(transfer_confirmed=True),
+                        dict(verified=True), dict(imported=True), dict(transfer_ack_sent=True), {}):
+            transfer = self.resume()
+            transfer.visit.rental.lease.update(changes)
+            if not changes:
+                transfer.phone.screen_log = Mock()
+            with self.subTest(changes=changes), self.assertRaises(Unrecognized):
+                transfer.resume_complete()
+            transfer.visit.capture.assert_not_called()
+            transfer.visit.tap.assert_not_called()
+
     def transfer(self, target):
         visit = Mock()
         visit.phone = V08("offline", "test")
@@ -62,7 +165,7 @@ class TransferCompletion(TestCase):
         transfer.stable = Mock(side_effect=[
             ("empty", Page("form", fields=empty)),
             ("filled", Page("form", (340, 660), filled)),
-            ("result", Page("complete", target)),
+            ("result", Page("complete", target, completion=PHRASE)),
         ])
         return transfer
 
@@ -116,4 +219,4 @@ class TransferCompletion(TestCase):
         visit.rental.update.side_effect = checkpoint
         transfer.run()
         self.assertIs(visit.phone.screen_log, visit.runner.screen_log)
-        self.assertEqual(checkpoints, ["transfer_sent", "filled", "result", "transfer_confirmed"])
+        self.assertEqual(checkpoints, ["transfer_sent", "filled", "transfer_ack_sent", "result", "transfer_confirmed"])

@@ -722,6 +722,93 @@ class PoolTest(TestCase):
         self.assertEqual(original.t.device, rental.t.device)
         self.assertEqual(len(self.cloud.submissions), 4)
 
+    def paused_transfer(self):
+        from .models import MCPTestGrant
+
+        self.link(self.t)
+        self.u.is_superuser = True
+        self.u.set_password("Example-test-4513")
+        self.u.save()
+        PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))
+        grant = MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
+            pool_grant=self.t.pool["grant"], sync_role=True, stage_ids=["grass"], rounds=1)
+        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+        grant.job_ids = [str(task.pk)]
+        grant.save()
+        self.cloud.created = pad("replacement")
+        job, rental = self.claim()
+        rental.prepare()
+        rental.update(transfer_sent=True, event="向日版遊戲送出一次 VMOS 引繼")
+        detail = dict(job.detail, phase="off", result="incomplete", done=0)
+        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+        self.t.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        return grant, job.pk, PoolSlot.objects.get(device=rental.t.device)
+
+    def test_transfer_recheck_returns_only_the_original_verified_device(self):
+        from .provision import SetupError
+
+        grant, original, slot = self.paused_transfer()
+        nonce = uuid4()
+        orders = list(self.cloud.submissions)
+        with patch("portal.pool_secret.read", side_effect=AssertionError("must not load transfer data")):
+            task = jobs.start_test_operation(grant, "sync", nonce, original)
+            grant.job_ids.append(str(task.pk))
+            grant.save()
+            self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, task.pk)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce)
+            job, rental = self.claim()
+            self.assertEqual((job.pk, job.action, job.options["sameSlot"]), (task.pk, "sync", str(slot.pk)))
+            self.assertFalse(job.options["rentVmos"] or job.options["vmosTransfer"])
+            self.assertTrue(job.options["vmosDownload"])
+            rental.runner.same_slot = job.options["sameSlot"]
+            rental.runner.recheck_transfer = job.options["recheckTransfer"]
+            rental.prepare()
+            self.assertEqual(rental.t.device, slot.device)
+            self.assertTrue(rental.t.pool["paused"])
+            with transaction.atomic():
+                type(grant).objects.filter(pk=grant.pk).update(sync_role=False)
+                with self.assertRaises(SetupError):
+                    rental.update(transfer_ack_sent=True)
+                transaction.set_rollback(True)
+            rental.update(transfer_ack_sent=True)
+            rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+            rental.update(verified=True)
+            self.complete(job, rental)
+        slot.refresh_from_db()
+        self.t.refresh_from_db()
+        self.assertEqual(self.cloud.submissions, orders)
+        self.assertEqual((slot.state, slot.tenant, self.t.pool["paused"]), ("idle", self.t, False))
+        self.assertEqual((job.result, job.detail["recheckTransfer"]), ("success", str(original)))
+        self.assertEqual(Job.objects.get(pk=original).result, "incomplete")
+        self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, job.pk)
+
+    def test_transfer_recheck_rejects_ambiguous_receipts_and_unverified_identity(self):
+        grant, original, slot = self.paused_transfer()
+        for change in ({"order": "wrong"}, {"transfer_confirmed": True}, {"transfer_ack_sent": True},
+                       {"transfer_sent": False}, {"verified": True}, {"download_sent": True}):
+            with self.subTest(change=change), transaction.atomic():
+                PoolSlot.objects.filter(pk=slot.pk).update(receipt={**slot.receipt, **change})
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                transaction.set_rollback(True)
+        task = jobs.start_test_operation(grant, "sync", uuid4(), original)
+        grant.job_ids.append(str(task.pk))
+        grant.save()
+        with transaction.atomic():
+            type(grant).objects.filter(pk=grant.pk).update(sync_role=False)
+            self.assertFalse(dispatch._claim("worker", 4, offer=self.cloud.offer()))
+            transaction.set_rollback(True)
+        job, rental = self.claim()
+        self.complete(job, rental)
+        self.t.refresh_from_db()
+        slot.refresh_from_db()
+        self.assertTrue(self.t.pool["paused"])
+        self.assertEqual((slot.state, self.t.device, job.result), ("quarantined", None, "incomplete"))
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), original)
+
     def test_mcp_dispatch_checks_current_owner_consent_even_on_existing_phone(self):
         self.link(self.t)
         grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, stage_ids=["grass"],

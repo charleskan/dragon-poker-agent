@@ -60,11 +60,32 @@ def operator(t, user):
     return Membership.objects.filter(pk=p["membership"], user=user, tenant=t, operate=True).exists()
 
 
+def _transfer_grant(t, user, previous, current):
+    from .models import MCPTestGrant
+
+    if not t.pool.get("grant") or not user.is_superuser or not user.has_usable_password():
+        return
+    grant = MCPTestGrant.objects.filter(user=user, tenant=t, pool_grant=t.pool["grant"], sync_role=True).only(
+        "job_ids", "expires", "all_stages", "stage_ids").first()
+    tail = [str(previous)] + ([str(current)] if current else [])
+    if grant and grant.job_ids[-len(tail):] == tail and (not grant.expires or grant.expires > timezone.now()):
+        return grant
+
+
 def granted(t, job, *, closing=False):
     if not (t.pool and job.options.get("pool") == t.pool["grant"]
             and job.tenant_id == t.pk and operator(t, job.actor)
             and (closing or not t.pool.get("removing"))):
         return False
+    if "recheckTransfer" in job.options or "recheckTransfer" in job.detail:
+        return bool(job.action == "sync" and job.options.get("testRun") is True
+                    and job.options.get("sameSlot") and job.options.get("recheckTransfer")
+                    and job.options["recheckTransfer"] == job.detail.get("recheckTransfer")
+                    and t.pool["paused"] and t.pool["bound"] and t.pool["automatic"] and t.pool["saved"]
+                    and t.signature and not job.options.get("vmosTransfer")
+                    and not job.options.get("rentVmos") and not job.options.get("recheckScan")
+                    and not job.options.get("upgrade") and not job.options.get("afterLink")
+                    and _transfer_grant(t, job.actor, job.options["recheckTransfer"], job.pk))
     return (job.action in ("link", "run", "sync", "events")
             and (closing or not t.pool["paused"])
             and (job.action == "link") != t.pool["bound"]
@@ -269,7 +290,7 @@ def _can_transfer(t):
         values.clear()
 
 
-def _closed_assignment(slot, t=None, *, retiring=False, verified=True):
+def _closed_assignment(slot, t=None, *, retiring=False, verified=True, confirmed=True):
     lease = slot.receipt
     if t and not (t.pool.get("shared") and t.pool.get("bound") and t.device == slot.device
                   and t.handover.get("vmos") == lease):
@@ -281,7 +302,8 @@ def _closed_assignment(slot, t=None, *, retiring=False, verified=True):
             and (retiring or lease.get("expires") == slot.expires.isoformat())
             and lease.get("days") == slot.days and lease.get("price") == slot.price and lease.get("sku") == slot.sku
             and lease.get("batch") and all(lease.get(key) is True for key in (
-                "submitted", "clone_sent", "restored", "transfer_sent", "transfer_confirmed"))
+                "submitted", "clone_sent", "restored", "transfer_sent"))
+            and lease.get("transfer_confirmed", False) is confirmed
             and lease.get("verified", False) is verified)
 
 
@@ -420,6 +442,54 @@ def scan_retry_slot(t, user, previous, current=None):
     return slot
 
 
+def transfer_retry_slot(t, user, previous, current=None):
+    from .identity import Identity
+
+    denied = RecoveryRequired("未能核對已送出引繼的原機，沒有另租或重送。")
+    p = t.pool
+    if (t.provider != "vmos" or t.removing or not t.signature or t.device or "vmos" in t.handover
+            or not all(p.get(k) is True for k in ("shared", "bound", "paused", "automatic", "saved"))
+            or not operator(t, user) or not PoolCredential.objects.filter(tenant=t).exists()):
+        raise denied
+    try:
+        Identity(t.signature)
+    except ValueError:
+        raise denied from None
+    grant = _transfer_grant(t, user, previous, current)
+    if not grant:
+        raise denied
+    source = t.jobs.select_for_update().exclude(pk=current).first()
+    if (not source or str(source.pk) != str(previous) or source.actor_id != user.pk or not source.execution
+            or source.action != "run" or source.active or source.result != "incomplete" or source.stop or source.command):
+        raise denied
+    data = source.detail
+    if (data.get("phase") != "paused" or type(data.get("count")) is not int or data["count"] != 1
+            or type(data.get("done")) is not int or data["done"] != 0
+            or not data.get("id") or not (grant.all_stages or data["id"] in grant.stage_ids)
+            or any(type(data.get(k, 0)) is not int or data.get(k, 0) != 0 for k in ("sent", "verified", "victories"))
+            or any(r.get("battle_ms") or r.get("outcome") for r in data.get("usage", {}).values())
+            or source.screen_incidents.filter(phase__in=("battle", "results", "selection", "loss_return")).exists()
+            or Audit.objects.filter(tenant=t, at__gte=source.created, event__in=("暫停自動管理", "恢復自動管理")).exists()):
+        raise denied
+    window = (source.created, source.updated)
+    slots = list(PoolSlot.objects.select_for_update().filter(
+        state="quarantined", sponsor=user, owner=None, job=None, tenant=None, updated__range=window)[:2])
+    if (len(slots) != 1 or not _closed_assignment(slots[0], verified=False, confirmed=False)
+            or slots[0].expires <= timezone.now() + timedelta(seconds=SETUP)
+            or any(slots[0].receipt.get(k, False) is not False for k in ("transfer_ack_sent", "download_sent"))):
+        raise denied
+    slot = slots[0]
+    assigned = ("分配位置，須先還原", "只核對已提交的原訂單，不再租機")
+    events = ("已核對並綁定 VMOS 子機", "VMOS 子機還原完成", "向日版遊戲送出一次 VMOS 引繼")
+    trail = list(Audit.objects.filter(tenant=t, who=user.username, at__range=window,
+                                      event__in=assigned + events + ("遊戲確認引繼完成",))
+                 .order_by("pk").values_list("event", "note"))
+    if (len(trail) != 4 or trail[0][0] not in assigned or trail[0][1] != slot.pk.hex[:6]
+            or tuple(event for event, _ in trail[1:]) != events):
+        raise denied
+    return slot
+
+
 def allocate(job, offer=None):
     version = restore_version()
     if version is None:
@@ -432,7 +502,11 @@ def allocate(job, offer=None):
     minimum = now + timedelta(seconds=DRAIN if job.action == "run" else 1200)
     resume = False
     pinned = job.options.get("sameSlot")
-    if not _can_transfer(t):
+    transfer = job.options.get("recheckTransfer")
+    if "recheckTransfer" in job.options or "recheckTransfer" in job.detail:
+        if not granted(t, job) or job.options.get("revision") != t.revision:
+            raise RecoveryRequired()
+    elif not _can_transfer(t):
         raise RecoveryRequired()
     if own and (own.state != "idle" or own.job_id or not own.expires
                 or not _closed_assignment(own, t, retiring=own.expires <= minimum)):
@@ -440,9 +514,10 @@ def allocate(job, offer=None):
     if not own and (t.device or t.handover.get("vmos")):
         raise RecoveryRequired()
     recheck = job.options.get("recheckScan")
-    if recheck:
-        slot = scan_retry_slot(t, job.actor, recheck, job.pk)
-        if own or job.action != "events" or str(slot.pk) != pinned or not job.options.get("testRun"):
+    if recheck or transfer:
+        slot = (transfer_retry_slot(t, job.actor, transfer, job.pk) if transfer
+                else scan_retry_slot(t, job.actor, recheck, job.pk))
+        if own or job.action != ("sync" if transfer else "events") or str(slot.pk) != pinned or not job.options.get("testRun"):
             raise RecoveryRequired()
         t.device, t.label = slot.device, "VMOS · V08 · " + slot.pk.hex[:6]
         t.handover.update(vmos=dict(slot.receipt), started=True)
@@ -494,7 +569,7 @@ def allocate(job, offer=None):
     slot.state, slot.job, slot.tenant = "busy", job, t
     slot.save()
     job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device and not resume,
-                       vmosTransfer=not recheck and (not own or slot.pk != own.pk), vmosDownload=not recheck)
+                       vmosTransfer=not recheck and not transfer and (not own or slot.pk != own.pk), vmosDownload=not recheck)
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
     event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
     if resume:
@@ -613,6 +688,13 @@ def finish(job, t, runner, detail, device):
             audit(job.actor, "已核對角色及自動引繼授權", t)
     elif linked:
         verified = False
+    if job.options.get("recheckTransfer"):
+        verified = (verified and success and not job.stop and not getattr(runner, "pool_conflict", False)
+                    and lease.get("transfer_ack_sent") is True and lease.get("transfer_confirmed") is True
+                    and lease.get("verified") is True)
+        if verified:
+            t.pool["paused"] = False
+            audit(job.actor, "恢復自動管理", t, job.options["recheckTransfer"])
     if not verified:
         quarantine(job)
         reason = detail.get("message") if not success else None

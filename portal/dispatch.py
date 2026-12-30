@@ -370,6 +370,7 @@ def _launch(job):
         runner.job_id = job.pk
         runner.execution = job.execution
         runner.same_slot = opts.get("sameSlot")
+        runner.recheck_transfer = opts.get("recheckTransfer")
         runner.upgrade = opts.get("upgrade") is True
         runner.run_after_link = opts.get("afterLink") is True
         runner.vmos_transfer = opts.get("vmosTransfer") is True

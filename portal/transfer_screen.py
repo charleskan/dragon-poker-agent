@@ -8,7 +8,7 @@ import numpy as np
 
 from drapo.device import PACKAGE, decode
 from drapo.registration import Unrecognized, clean, recognize
-from .menus import Labels
+from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 
 TITLE = re.compile(r"機種変更はこちら(?:から)?[〉»▶>→]?")
 KEY = re.compile(r"(?:パスキー|(?:pass)?key|引き?継ぎキー):?", re.I)
@@ -50,8 +50,11 @@ class Page:
     fields: tuple = ()
     source: str = ""
     start: tuple | None = None
+    completion: str = ""
 
     def matches(self, other):
+        if self.completion:
+            return self == other
         if (self.kind, self.source, len(self.fields)) != (other.kind, other.source, len(other.fields)):
             return False
 
@@ -143,8 +146,8 @@ def rectangles(image):
     return sorted(bars, key=lambda b: b[1])
 
 
-def line(crop, lang):
-    large = cv.resize(crop, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC)
+def line(crop, lang, *, scale=3):
+    large = cv.resize(crop, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
     src = cv.copyMakeBorder(large, 20, 20, 20, 20, cv.BORDER_CONSTANT, value=255)
     res = subprocess.run(
         ["/usr/bin/tesseract", "stdin", "stdout", "-l", lang, "--psm", "7"],
@@ -175,14 +178,18 @@ def title_button(image):
     return single(points)
 
 
-def red_ok(image, after):
+def red_boxes(image):
     red = cv.inRange(image, (0, 0, 116), (95, 100, 255))
-    glyphs = cv.inRange(image, (115, 115, 115), (255, 255, 255))
     groups = cv.morphologyEx(red, cv.MORPH_CLOSE, np.ones((15, 36), np.uint8))
-    candidates = []
     for contour in cv.findContours(groups, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]:
         x, y, w, h = cv.boundingRect(contour)
-        a, b = x + w // 2, y + h // 2
+        yield x + w // 2, y + h // 2, w, h
+
+
+def red_ok(image, after):
+    glyphs = cv.inRange(image, (115, 115, 115), (255, 255, 255))
+    candidates = []
+    for a, b, w, h in red_boxes(image):
         if 60 <= w <= 158 and 18 <= h <= 85 and 230 <= a <= 435 and after + 12 < b < 987:
             candidates.append((a, b))
     if len(candidates) != 1:
@@ -190,6 +197,36 @@ def red_ok(image, after):
     a, b = candidates[0]
     if line(255 - glyphs[b - 24 : b + 24, a - 35 : a + 35], "eng").upper() == "OK":
         return a, b
+
+
+def completed_dialog(image, labels, rows, phrase):
+    observed = [(r["text"], r["x"] + r["w"] // 2, r["y"] + r["h"] // 2)
+                for r in rows if 150 <= r["y"] + r["h"] // 2 < 987]
+    text = "".join(s for s, _, _ in observed)
+    if (any(pattern.search(text) for pattern in (UNSAFE, DENIED, CONFIRM, CHARGE, CREDENTIALS, SESSION_CONFLICT))
+            or re.search(r"最終確認|よろしい|キャンセル|変更しますか|認証|発行|失敗|エラー|未完了|待ちください|いいえ|中止|"
+                         r"ていません|しません|ではありません|[?？]", text)):
+        return BLOCKED
+    boxes = [(x, y, w, h) for x, y, w, h in red_boxes(image)
+             if 51 <= w <= 190 and 18 <= h <= 90 and 422 < y < 987]
+    if len(boxes) != 1:
+        return UNKNOWN
+    x, y, w, h = boxes[0]
+    if not (90 < x < 460 and 60 <= w <= 158 and 30 <= h <= 85):
+        return UNKNOWN
+    above = "".join(s for s, _, b in labels if 150 <= b < y - h // 2 and not TITLE.fullmatch(s))
+    if phrase not in above:
+        return UNKNOWN
+    points = [(a, b) for s, a, b in observed if s == "OK"]
+    if len(points) > 1 or any(abs(x-a) > w//2 or abs(y-b) > h//2 for a, b in points):
+        return BLOCKED
+    if any(s != "OK" and (SUBMIT.fullmatch(s) or abs(b-y) <= h//2) for s, _, b in observed):
+        return BLOCKED
+    button = image[y-15:y+15, x-30:x+30]
+    ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
+    if line(ink, "eng", scale=6) != "OK":
+        return UNKNOWN
+    return Page("complete", (x, y), completion=phrase)
 
 
 def labelled(labels, x, y):
@@ -231,13 +268,18 @@ def targets(edits, bars, labels, keyboard):
     return tuple(fields)
 
 
-def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
+def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=(), submitted=False):
     center = [s for s, _, y in labels if 150 <= y <= 960 and not TITLE.fullmatch(s)]
     body = "".join(center)
     if UNSAFE.search(body):
         return BLOCKED
     if DENIED.search(body):
         return Page("rejected")
+    completion = COMPLETE.findall("".join(s for s in center if s.upper() != "OK"))
+    if submitted and completion:
+        if keyboard or edits or bars or image is None or not rows or len(completion) != 1:
+            return BLOCKED
+        return completed_dialog(image, labels, rows, completion[0])
 
     def submit(below):
         points = [
@@ -266,7 +308,7 @@ def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=()):
         if ("最終確認" in body or "以前の端末" in body) and "変更" in body:
             return Page("confirm", submit(480))
         return BLOCKED
-    if not edits and not bars and COMPLETE.search("".join(s for s in center if s.upper() != "OK")):
+    if not edits and not bars and completion:
         if (keyboard or re.search(r"最終確認|よろしいですか|キャンセル", body)
                 or any(SUBMIT.fullmatch(s) and s.upper() != "OK" for s, _, _ in buttons)):
             return BLOCKED

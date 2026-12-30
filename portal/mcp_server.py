@@ -35,7 +35,7 @@ from .screen_log import DEFER_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, 
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
-              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run")
+              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run", "retry_test_transfer")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -48,6 +48,7 @@ LABELS = {
     "已核對報價及備份，正在租用一部香港 V08。", "正在還原已預裝 Dragon Poker 的 V08 備份。",
     "已核對還原結果，等候 Android 上線。", "正在為已核對的 V08 建立專用 ADB 連線。",
     "正在核對遊戲標題頁與兩個空白引繼欄。", "已向遊戲送出一次，正在核對結果。",
+    "正在核對原機的引繼完成提示，不會重送。",
     "遊戲已確認引繼完成，正在核對原機首頁。", "已核對下載提示，正在等候遊戲資料。",
     "已核對原機及還原紀錄，沒有新租或再次還原。", "未能核對原機遊戲版本，已保留原機。",
     "已接上 VMOS 香港 V08，正在核對遊戲。", "正在核對遊戲首頁及角色名稱", "已核對 VMOS 專屬角色首頁。",
@@ -476,9 +477,10 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None):
             raise HTTPException(409, "Unknown prior run")
     prior = history.filter(request_key=nonce).first()
     if prior:
-        if prior.action != action or (action == "run" and (
-                prior.detail.get("id") != stage_id or prior.detail.get("count") != count
-                or prior.detail.get("retryOf") != (str(previous) if previous else None))):
+        origin = str(previous) if previous else None
+        if (prior.action != action or action == "sync" and prior.detail.get("recheckTransfer") != origin
+                or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
+                                        or prior.detail.get("retryOf") != origin)):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -766,6 +768,11 @@ def tools(*, test=False):
         @service.post("/sync/{nonce}", operation_id="sync_test_role")
         def sync_role(request: Request, nonce: UUID):
             return _mutate(request, _start, None, nonce, "sync")
+
+        @service.post("/sync/{job_id}/retry/{nonce}", operation_id="retry_test_transfer",
+                      description="Verify the granted role after transfer on the original phone without renting, transferring again or starting a run.")
+        def retry_transfer(request: Request, job_id: UUID, nonce: UUID):
+            return _mutate(request, _start, None, nonce, "sync", job_id)
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None):

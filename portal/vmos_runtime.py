@@ -200,8 +200,26 @@ class Rental:
                     or job.execution != getattr(self.runner, "execution", job.execution)
                     or not authorized(job, t))):
                 raise SetupError(ACCESS)
+            previous = getattr(self.runner, "recheck_transfer", None)
+            if previous is not None or "recheckTransfer" in job.options:
+                opts = job.options
+                require(previous and opts.get("recheckTransfer") == previous and job.action == "sync"
+                        and t.pool and t.signature and opts.get("testRun") is True
+                        and opts.get("slot") == opts.get("sameSlot") == self.runner.same_slot
+                        and opts.get("vmosDownload") is True and opts.get("vmosTransfer") is False
+                        and opts.get("rentVmos") is False and not job.command and not device and not record
+                        and changes.keys() <= {"installed_code", "transfer_ack_sent", "transfer_confirmed",
+                                               "download_sent", "verified"})
+                if changes.get("transfer_confirmed"):
+                    require(lease.get("transfer_ack_sent") is True)
+                if changes.get("download_sent") or changes.get("verified"):
+                    require(lease.get("transfer_confirmed") is True)
             if not changes and not device:
                 return
+            if "transfer_ack_sent" in changes:
+                require(changes["transfer_ack_sent"] is True and lease.get("restored") is True
+                        and lease.get("transfer_sent") is True and not lease.get("transfer_confirmed")
+                        and not lease.get("transfer_ack_sent") and not record)
             for marker, permission in (("transfer_sent", "vmosTransfer"), ("download_sent", "vmosDownload")):
                 if changes.get(marker) and (lease.get(marker) or not lease.get("restored")
                                             or job.options.get(permission) is not True):
@@ -468,10 +486,19 @@ class VMOS:
                     or args.quest_entry.key != args.quest
                     or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
                 raise SetupError("未能核對角色或關卡，已停止。")
-            c = Client.worker()
-            if self.t.pool:
+            if getattr(runner, "recheck_transfer", None) is not None:
+                from .vmos_visit import VmosVisit
+                lease = self.t.handover["vmos"]
+                require(runner.action == "sync" and runner.same_slot and self.t.pool and self.t.signature
+                        and runner.vmos_transfer is False and runner.vmos_download is True
+                        and isinstance(args.identity, V08Identity) and args.identity.raw == bytes(self.t.signature)
+                        and isinstance(args.inspect_account, VmosVisit) and args.inspect_account.identity is args.identity
+                        and lease.get("transfer_sent") is True and all(lease.get(key, False) is False for key in (
+                            "verified", "transfer_confirmed", "transfer_ack_sent", "download_sent")))
+            elif self.t.pool:
                 from . import pool_secret
                 pool_secret.read(self.t).clear()
+            c = Client.worker()
             rental = Rental(self.t, runner, c)
             rental.prepare()
             try:
@@ -521,15 +548,20 @@ class VMOS:
     def session(self, phone, rental, args, inspect, stop):
         runner = self.runner
         rental.update()
+        resume = getattr(runner, "recheck_transfer", None) is not None
         if log := getattr(args, "screen_log", None):
-            phone.screen_log = log
             from .game_memory import game_version
             runner.memory.set_version(game_version(self.t))
             log.game = getattr(runner.memory, "game", None)
+            if not resume:
+                phone.screen_log = log
+        if resume:
+            phone.screen_log = None
         phone.deadline = args.vmos_until
         runner.set_device("attached")
         runner.update("已接上 VMOS 香港 V08，正在核對遊戲。", phase="login")
         if phone.foreground() != PACKAGE:
+            require(not resume)
             phone.act(dict(op="open_app", package=PACKAGE))
             if stop.wait(7):
                 return 0
@@ -541,14 +573,22 @@ class VMOS:
                            and not runner.vmos_transfer and not runner.vmos_download
                            and rental.lease.get("transfer_sent") is True
                            and rental.lease.get("transfer_confirmed") is True)
-                require(args.identity and (recheck or runner.vmos_transfer and rental.just_restored))
-                visit = VmosVisit(args.identity, runner.update, character=self.t.character)
+                require(args.identity and (resume or recheck or runner.vmos_transfer and rental.just_restored))
+                visit = inspect if resume else VmosVisit(args.identity, runner.update, character=self.t.character)
                 visit.runner, visit.rental = runner, rental
                 visit.phone, visit.args, visit.cancel = phone, args, stop
                 visit.guard = SessionGuard(stop, min(1800, args.vmos_until-time.monotonic()))
                 visit.sequence = None
+                if resume:
+                    from .vmos_transfer import Transfer
+                    Transfer(visit).resume_complete()
+                    require(rental.lease.get("transfer_ack_sent") is True and rental.lease.get("transfer_confirmed") is True)
+                    phone.screen_log = log
                 visit.bind()
-                require(rental.lease.get("verified"))
+                require(rental.lease.get("verified") is True)
+                if resume:
+                    rental.update()
+                    return 1
             rental.update()
             if not inspect:
                 from .vmos_update import check_prompt

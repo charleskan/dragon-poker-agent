@@ -5,6 +5,16 @@ from uuid import uuid4
 from scripts import dorapo_harness as harness
 
 
+class TestTransfer(TestCase):
+    def test_retry_transfer_is_exclusive_and_keeps_the_original_job_and_nonce(self):
+        source, nonce = uuid4(), uuid4()
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "_request", return_value={"action": "sync"}) as send:
+            result = harness.dorapo_retry_transfer(source, nonce)
+            lock.assert_called_once_with()
+            send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce))
+            self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
+
+
 class TestReplay(TestCase):
     def test_inspected_clear_qualification_needs_continuous_verified_play(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
