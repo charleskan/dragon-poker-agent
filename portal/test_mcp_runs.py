@@ -588,6 +588,67 @@ class TestRunTransport(TransactionTestCase):
             data = self.call("get_job_log", inspect_frames=True, **args)
             self.assertFalse({key, strict} & data.keys())
 
+    def test_local_clear_shadow_and_return_reconnect_are_scoped_independent_diagnostics(self):
+        row = dict(neutral_caption_clear=1, neutral_safety_sensitive=1, neutral_reject_gap=1,
+                   neutral_clear_local=1, neutral_local_shadow=1, neutral_return_reconnect=1)
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        flags = {"neutral_return_reconnect", "neutral_local_shadow", "neutral_local_rejection"}
+        self.assertTrue(flags.isdisjoint(self.call("get_job_log", **args)))
+        job.active = False
+        job.save()
+        self.assertTrue(flags.isdisjoint(self.call("get_job_log", job_id=str(job.pk))))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        plain = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertTrue(flags.isdisjoint(json.loads(plain["content"][0]["text"])))
+        data = self.call("get_job_log", **args)
+        self.assertIs(data["neutral_return_reconnect"], True)
+        self.assertIs(data["neutral_local_shadow"], True)
+        self.assertEqual(data["neutral_rejection"], "gap")
+        self.assertTrue(data["outcome_unknown"])
+        self.assertEqual(data["victories"], 0)
+        self.assertNotIn("neutral_clear_local", str(data))
+        self.assertNotIn("neutral_clear_shadow", data)
+        for change in (dict(sent=0, verified=0), dict(verified=1), dict(verified=True), dict(done=0),
+                       dict(victories=1), dict(outcome_unknown=False), dict(usage={"1": dict(row, neutral_caption_defeat=1)}),
+                       dict(usage={"1": dict(row, neutral_local_shadow=True)}),
+                       dict(usage={"1": dict(neutral_clear_local=1, neutral_return_reconnect=1, neutral_caption_clear=1)}),
+                       dict(usage={"1": dict(neutral_return_reconnect=1)})):
+            job.detail = dict(detail, **change)
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertNotIn("neutral_local_shadow", data)
+            self.assertIs(data["neutral_return_reconnect"], True)
+        job.detail = dict(detail, count=2)
+        job.save()
+        self.assertTrue(flags.isdisjoint(self.call("get_job_log", **args)))
+
+    def test_local_rejection_requires_one_allowed_reason_and_preserves_legacy_shadow(self):
+        row = dict(neutral_caption_clear=1, neutral_clear_shadow=1, neutral_local_reject_hud=1,
+                   neutral_return_reconnect=True)
+        detail = dict(id="grass", count=1, done=1, sent=1, verified=1, victories=0, outcome_unknown=True)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False,
+                                 detail=dict(detail, usage={"1": row}))
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        data = self.call("get_job_log", **args)
+        self.assertEqual(data["neutral_local_rejection"], "hud")
+        self.assertIs(data["neutral_clear_shadow"], True)
+        self.assertNotIn("neutral_return_reconnect", data)
+        for other in (dict(row, neutral_local_reject_hud=True), dict(row, neutral_local_reject_private=1),
+                      dict(row, neutral_local_shadow=1), dict(neutral_caption_defeat=1, neutral_local_reject_hud=1),
+                      dict(neutral_caption_clear=1, neutral_local_reject_PRIVATE=1)):
+            job.detail = dict(detail, usage={"1": other})
+            job.save()
+            data = self.call("get_job_log", **args)
+            self.assertNotIn("neutral_local_rejection", data)
+            self.assertNotIn("neutral_local_shadow", data)
+            self.assertNotIn("PRIVATE", str(data))
+
     def test_one_neutral_rejection_is_scoped_to_an_inspected_unknown_single(self):
         key = "neutral_rejection"
         row = dict(neutral_caption_defeat=1, neutral_reject_blocked=1, neutral_safety_blocked=1)

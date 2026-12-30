@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 import json
+from subprocess import SubprocessError
 from uuid import UUID
 
 from django.conf import settings
@@ -24,6 +25,8 @@ NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "ga
 NEUTRAL_SAFETY = ("safe", "hud_unreadable", "blocked", "fields", "sensitive", "symbol_only", "unreadable")
 NEUTRAL_REJECTIONS = ("conflict", "words", "observation", "gap", "blocked", "fields", "sensitive", "symbol_only", "unreadable",
                       "direction", "error", "runner")
+NEUTRAL_LOCAL_REJECTIONS = ("private", "transaction", "defeat", "prompt", "unknown", "fields", "unreadable",
+                            "observation", "direction", "hud", "words", "error")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
@@ -204,6 +207,8 @@ class ScreenLog:
         self._play_epoch = None
         self._caption_open = False
         self._neutral_caption = None
+        self._local_review = True
+        self._return_pending = False
         self.round = "0"
         self.baseline = {}
         self.failed = False
@@ -283,10 +288,28 @@ class ScreenLog:
         if self._observing() and self._neutral_caption is None and snapshot is not None:
             self._neutral_caption = (*snapshot, gap)
             self._caption = None
+            candidate, play_gap = snapshot
+            self._local_review = (self._local_review and self.trace_selection is True and self.review_outcome is True
+                                  and self.failed is False and self._caption_open and play_gap is False
+                                  and self._clear_gap is False and type(candidate) is tuple and candidate[4] is False)
+            return self._local_review
+
+    def note_return_reconnect(self):
+        if self._neutral_caption is not None and self._local_review and not self._return_pending and self.failed is False:
+            self._return_pending = True
+        else:
+            self._local_review = False
 
     def observe_clear(self, at, image=None, *, played=False, epoch=None):
         if self._neutral_caption is not None:
             self.review_outcome = False
+            if self._local_review and self._return_pending and at is None and image is None and not played:
+                self.usage.setdefault("1", {})["neutral_return_reconnect"] = 1
+            else:
+                self._local_review = False
+            self._return_pending = False
+        elif at is None:
+            self._local_review = False
         if not self._observing():
             return
         if image is None and at is not None and not played:
@@ -399,8 +422,18 @@ class ScreenLog:
         if caption is not None:
             rejection = {}
             safety = image_safety(caption[1], caption=True, rejection=rejection)
+            local = (self._local_review and not self._return_pending and self.failed is False and self._caption_open
+                     and (self.review_outcome is True or self.usage.get("1", {}).get("neutral_return_reconnect") == 1))
+            local_safe = rejection.get("local_safe") is True and rejection.get("local_reason") is None and (
+                safety in ("safe", "hud_unreadable") or safety == "blocked" and rejection.get("reason") == "sensitive")
             if safety in ("safe", "hud_unreadable") or self.trace_selection is True:
-                status, matched = caption_match(*caption_views(caption[2], exact=True))
+                if local and local_safe:
+                    try:
+                        status, matched = caption_match(*caption_views(caption[2], strict=True, exact=True))
+                    except (OSError, ValueError, SubprocessError):
+                        status, matched = "unknown", False
+                else:
+                    status, matched = caption_match(*caption_views(caption[2], exact=True))
                 if status == "defeat":
                     matched = not self._saw_clear
                 elif status == "clear":
@@ -441,6 +474,26 @@ class ScreenLog:
                 with suppress(Exception):
                     if caption_hud(caption[1], safety) is True:
                         row["neutral_clear_qualified"] = 1
+            if status == "clear":
+                issue = "error"
+                with suppress(Exception):
+                    if not matched:
+                        issue = "words"
+                    elif not local:
+                        issue = "observation"
+                    elif not local_safe:
+                        issue = _enum(rejection.get("local_reason"), NEUTRAL_LOCAL_REJECTIONS, "unknown")
+                    elif reason and (reason == "direction" or unopposed_caption(caption[1], caption[2], status) is not True):
+                        issue = "direction"
+                    else:
+                        from drapo.skills import SkillReader
+                        from drapo.stream_menu import ScreenObserver
+                        if safety == "hud_unreadable" and reason is None:
+                            strong = row.get("neutral_clear_qualified") == 1
+                        else:
+                            strong = ScreenObserver.strong_hud(SkillReader().battle_indicators, caption[1])
+                        issue = None if strong is True else "hud"
+                row["neutral_local_reject_" + issue if issue else "neutral_clear_local"] = 1
         if reason is None:
             return status
 
@@ -500,6 +553,7 @@ class ScreenLog:
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
         self.failed = True
+        self._local_review = False
         try:
             if phase in ("off", "shutdown", None):
                 phase = self.phase

@@ -15,7 +15,9 @@ class DiagnosticImageTests(TestCase):
     def assert_caption_blocked(self, reason):
         rejection = {}
         self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), "blocked")
-        self.assertEqual(rejection, {"reason": reason})
+        self.assertEqual(rejection["reason"], reason)
+        self.assertIs(rejection["local_safe"], False)
+        self.assertTrue(rejection["local_reason"])
 
     def test_public_or_unknown_frames_remain_visible(self):
         for lines in ((), ("TOUCH START", "機種変更はこちらから"), ("ログイン", "ダウンロード"),
@@ -67,6 +69,48 @@ class DiagnosticImageTests(TestCase):
         self.image[444:478, 110:400] = 255
         self.assertTrue(sensitive(self.image, caption=True))
 
+    def test_local_clear_keeps_social_labels_protected_and_uses_the_same_ocr_read(self):
+        for label in ("", "チャット", "フレンド", "メッセージ", "CHAT"):
+            with self.subTest(label=label):
+                rows = [dict(text=t) for t in ("CPU", "DUNGEON CLEAR!", label) if t]
+                self.read.reset_mock()
+                self.read.return_value = rows
+                rejection = {}
+                self.assertEqual(image_safety(self.image, caption=True, rejection=rejection),
+                                 "blocked" if label else "safe")
+                self.read.assert_called_once_with(self.image)
+                self.assertIs(rejection["local_safe"], True)
+                self.assertIsNone(rejection["local_reason"])
+                if label:
+                    self.assertEqual(rejection["reason"], "sensitive")
+                    self.assertTrue(sensitive(self.image, caption=True))
+
+    def test_local_clear_rejects_conflicts_with_or_without_social_labels(self):
+        for reason, prompts in (
+            ("private", ("別の端末", "電話番号", "ユーザーID", "パスワード", "入力", "ログイン", "name@example.org")),
+            ("transaction", ("購入", "竜石1個消費", "課金", "支払い", "コンティニュー", "ＢＵＹ")),
+            ("defeat", ("全滅", "敗北", "GAME OVER")),
+            ("prompt", ("復活", "再挑戦", "リトライ", "次へ", "送信", "ＯＫ", "メニュー")),
+        ):
+            for text in prompts:
+                for label in ("", "チャット"):
+                    with self.subTest(text=text, label=label):
+                        self.read.return_value = [dict(text=t) for t in ("CPU", label, *text) if t]
+                        rejection = {}
+                        image_safety(self.image, caption=True, rejection=rejection)
+                        self.assertIs(rejection["local_safe"], False)
+                        self.assertEqual(rejection["local_reason"], reason)
+        for text in ("チャット", "CPUチャット本文", "フレンド:abc CPU", "不明"):
+            self.read.return_value = [dict(text=text)]
+            rejection = {}
+            image_safety(self.image, caption=True, rejection=rejection)
+            self.assertIs(rejection["local_safe"], False)
+            self.assertEqual(rejection["local_reason"], "unknown")
+        self.read.return_value = [dict(text=t) for t in ("CPU", "パス", "機種変更はこちら", "ワード")]
+        rejection = {}
+        self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), "blocked")
+        self.assertEqual(rejection, dict(reason="sensitive", local_safe=False, local_reason="private"))
+
     def test_isolated_symbol_is_still_blocked_and_never_overrides_other_protection(self):
         symbol = ("CPU!", "@", "!")
         for lines in (symbol, ("CPU", "@"), ("CPU!", "@", "b"), ("a@",), ("@b",), ("a", "@", "example.com"),
@@ -85,7 +129,7 @@ class DiagnosticImageTests(TestCase):
         self.read.return_value = [dict(text="GAME OVER")]
         rejection = {}
         self.assertEqual(image_safety(self.image, caption=True, rejection=rejection), "hud_unreadable")
-        self.assertEqual(rejection, {})
+        self.assertEqual(rejection, {"local_safe": False, "local_reason": "defeat"})
         self.assertTrue(sensitive(self.image, caption=True))
         self.read.side_effect = Unrecognized("timeout")
         self.assert_caption_blocked("unreadable")

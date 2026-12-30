@@ -32,7 +32,9 @@ from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions
+from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS,
+                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_REJECTIONS, NEUTRAL_SAFETY,
+                         REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -978,6 +980,8 @@ def tools(*, test=False):
             if closed_run and isinstance(job.detail, dict) and isinstance(usage := job.detail.get("usage"), dict):
                 if result.get("count") == 1:
                     result.update(_counts(usage.get("1"), ("neutral_request_ms", "neutral_frame_ms")))
+                    if _counts(usage.get("1"), ("neutral_return_reconnect",)).get("neutral_return_reconnect") == 1:
+                        result["neutral_return_reconnect"] = True
                 steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
                                                   "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))
                 if (result.get("count") == 1 and len(steps) == 7 and steps["neutral_next_sent"] == 1
@@ -991,10 +995,19 @@ def tools(*, test=False):
                 labels = _counts(usage.get("1"), ("neutral_caption_" + name for name in NEUTRAL_CAPTIONS))
                 if len(labels) == 1 and next(iter(labels.values())) == 1:
                     result["neutral_caption"] = next(iter(labels)).removeprefix("neutral_caption_")
-                    if (result["neutral_caption"] == "clear" and result["result"] == "success"
-                            and result.get("count") == result.get("done") == 1
-                            and result.get("outcome_unknown") and result.get("victories") == 0
-                            and _counts(usage["1"], ("neutral_clear_shadow",)).get("neutral_clear_shadow") == 1):
+                    unknown_clear = (result["neutral_caption"] == "clear" and result.get("count") == 1
+                                     and result.get("outcome_unknown") is True and result.get("victories") == 0)
+                    clear = unknown_clear and result["result"] == "success" and result.get("done") == 1
+                    shadows = _counts(usage["1"], ("neutral_clear_shadow", "neutral_local_shadow"))
+                    if unknown_clear:
+                        local = _counts(usage["1"], ("neutral_local_reject_" + name for name in NEUTRAL_LOCAL_REJECTIONS))
+                        if (clear and result.get("sent", 0) == result.get("verified", 0) > 0
+                                and shadows.get("neutral_local_shadow") == 1 and not local):
+                            result["neutral_local_shadow"] = True
+                        elif ("neutral_local_shadow" not in usage["1"] and len(local) == 1
+                              and next(iter(local.values())) == 1):
+                            result["neutral_local_rejection"] = next(iter(local)).removeprefix("neutral_local_reject_")
+                    if clear and shadows.get("neutral_clear_shadow") == 1:
                         result["neutral_clear_shadow"] = True
                     elif (result["neutral_caption"] in ("clear", "defeat") and result.get("count") == 1
                           and result.get("outcome_unknown") and result.get("victories") == 0):

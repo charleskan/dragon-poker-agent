@@ -631,6 +631,20 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 and all(type(step.get(k)) is int and 0 <= step[k] < limit for k, limit in
                         (("from_x", 540), ("from_y", 1200), ("to_x", 540), ("to_y", 1200)))):
             result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
+        if (data.get("action") == "run" and data.get("active") is False
+                and type(data.get("count")) is int and data["count"] == 1):
+            if data.get("neutral_return_reconnect") is True:
+                result["neutral_return_reconnect"] = True
+            if (data.get("neutral_caption") == "clear" and data.get("outcome_unknown") is True
+                    and type(data.get("victories")) is int and data["victories"] == 0):
+                if (data.get("neutral_local_shadow") is True and "neutral_local_rejection" not in data
+                        and data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
+                        and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0):
+                    result["neutral_local_shadow"] = True
+                elif "neutral_local_shadow" not in data and data.get("neutral_local_rejection") in (
+                        "private", "transaction", "defeat", "prompt", "unknown", "fields", "unreadable",
+                        "observation", "direction", "hud", "words", "error"):
+                    result["neutral_local_rejection"] = data["neutral_local_rejection"]
         if data.get("neutral_caption") in ("clear", "defeat", "unknown", "no_play", "no_candidate",
                                            "gap_before_review", "gap_after_review"):
             result["neutral_caption"] = data["neutral_caption"]

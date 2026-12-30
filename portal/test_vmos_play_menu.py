@@ -403,6 +403,8 @@ class PlayMenus(OfflineStream, SimpleTestCase):
     async def test_central_teacher_rejects_reconnect_after_ack(self):
         from drapo.stream import VideoLost
         confirm = self.central_teacher()
+        self.log.trace_selection = self.log.review_outcome = True
+        self.log.seal_caption.return_value = True
         original = self.get
 
         async def disconnect(number, timeout):
@@ -415,9 +417,50 @@ class PlayMenus(OfflineStream, SimpleTestCase):
             return self
 
         self.get = disconnect
-        self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1, reopen=reopen), 1)
-        self.assertTrue(any("reconnect" in e for e in self.events))
+        self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1, reopen=reopen, played=True), 1)
+        self.assertEqual([e["reconnect_reason"] for e in self.events if "reconnect" in e], ["video_lost"])
+        self.assertEqual(self.phone.act.call_count, 3)
+        self.log.note_return_reconnect.assert_called_once_with()
+        self.assertIsNone(self.log.observe_clear.call_args.args[0])
         confirm.assert_not_called()
+
+    async def test_return_reconnect_requires_sealed_caption_and_matching_ack_sequence(self):
+        from dataclasses import replace
+        from .menu_session import RESULTS_GOAL
+
+        original = self.get
+        for case in ("followup", "unsealed", "wrong_source", "resumed"):
+            with self.subTest(case=case):
+                self.select(self.route.quest)
+                self.frame.image.fill(0)
+                self.log.reset_mock()
+                self.log.round = "2" if case == "resumed" else "1"
+                self.log.trace_selection = self.log.review_outcome = True
+                self.log.seal_caption.return_value = case != "unsealed"
+                noted = []
+
+                def observe(at, *args, **kwargs):
+                    if at is None:
+                        noted.append(self.log.note_return_reconnect.called)
+
+                async def disconnect(number, timeout):
+                    if self.phone.act.call_count == 4 and not noted:
+                        if case == "wrong_source":
+                            session = self.route.menu_session
+                            session.pending = replace(session.pending, source=RESULTS_GOAL)
+                        raise asyncio.TimeoutError()
+                    return await original(number, timeout)
+
+                async def reopen():
+                    return self
+
+                self.log.observe_clear.side_effect = observe
+                with patch.object(self, "get", disconnect):
+                    self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1, reopen=reopen, played=True), 1)
+                self.assertEqual(noted, [case == "followup"])
+                self.assertEqual(self.phone.act.call_count, 4)
+                self.assertEqual([e["reconnect_reason"] for e in self.events if "reconnect" in e], ["timeout"])
+                self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
 
     async def test_play_confirmed_after_reconnect_does_not_open_new_caption_segment(self):
         from drapo.stream import VideoLost
@@ -438,6 +481,7 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertTrue(any("reconnect" in e for e in self.events))
         self.assertTrue(any(e.get("play") == "seen_on_field" for e in self.events))
         self.log.observe_clear.assert_called()
+        self.log.note_return_reconnect.assert_not_called()
         self.assertFalse(any(c.kwargs["played"] for c in self.log.observe_clear.call_args_list))
 
     async def test_gain_only_returns_once_without_learning_or_continuing_batch(self):

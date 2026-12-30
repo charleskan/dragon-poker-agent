@@ -484,6 +484,105 @@ class ScreenLogTests(TestCase):
                 self.assertEqual({k: v for k, v in usage.items() if k.startswith("neutral_reject_")},
                                  {"neutral_reject_" + rejected[case]: 1} if case in rejected else {})
 
+    def test_local_clear_keeps_only_the_sealed_band_through_a_noted_return_reconnect(self):
+        from .vmos_panels import caption_bands
+
+        flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        expected = dict(plain=None, reconnect=None, twice=None, unmarked="observation", pending="observation",
+                        later_gap="observation", hand="observation", extra_frame="observation", failed="observation",
+                        early_gap="observation", unverified="observation", private="private", weak="hud",
+                        wrong_band="direction", opposed="direction", mixed="words", hud_error="error")
+        for case, issue in expected.items():
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            labels = ("CPU", "DUNGEON CLEAR", "ログイン" if case == "private" else "チャット")
+            self.ocr.return_value = [dict(text=text) for text in labels]
+            band = angled if case == "wrong_band" else flat
+            views = ("DUNGEONCLEAR", "QUESTCLEAR" if case == "mixed" else "DUNGEONCLEAR")
+            other = ("unknown", "defeat" if case == "opposed" else "unknown")
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch("drapo.skills.SkillReader") as reader,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., band)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=[views, other]) as read):
+                hud = reader.return_value.battle_indicators
+                hud.return_value = dict(sp_label=.99, cpu_seats=1 if case == "weak" else 3)
+                if case == "hud_error":
+                    hud.side_effect = ValueError()
+                if case == "early_gap":
+                    log.observe_clear(0, played=True, epoch=0)
+                    log.observe_clear(None)
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                if case == "unverified":
+                    log.review_outcome = False
+                ready = log.seal_caption(log.caption_at_review(1), True)
+                self.assertIs(ready, case not in ("early_gap", "unverified"))
+                if case != "plain":
+                    for _ in range(2 if case in ("twice", "later_gap") else 1):
+                        if case != "unmarked" and not (case == "later_gap" and log._clear_gap):
+                            log.note_return_reconnect()
+                        if case != "pending":
+                            log.observe_clear(None)
+                            log.remember(None)
+                if case == "hand":
+                    log.observe_clear(3, played=True, epoch=2)
+                if case == "extra_frame":
+                    log.observe_clear(3, self.public, epoch=2)
+                log.failed = case == "failed"
+                read.assert_not_called()
+                self.assertIsNone(log.flush_selections())
+                self.assertIsNone(log.flush_selections())
+                usage = log.snapshot()["1"]
+                self.assertEqual(usage.get("neutral_clear_local"), 1 if issue is None else None)
+                self.assertEqual([k for k in usage if k.startswith("neutral_local_reject_")],
+                                 ["neutral_local_reject_" + issue] if issue else [])
+                self.assertEqual(usage["neutral_safety_sensitive"], 1)
+                self.assertEqual(usage["neutral_caption_sensitive"], 1)
+                self.assertNotIn("neutral_clear_qualified", usage)
+                if not issue:
+                    self.assertEqual(usage.get("neutral_return_reconnect"), None if case == "plain" else 1)
+                    self.assertEqual(usage["neutral_reject_sensitive" if case == "plain" else "neutral_reject_observation"], 1)
+                    self.assertIs(read.call_args_list[0].args[0], flat)
+                    self.assertEqual(read.call_args_list[0].kwargs, dict(strict=True, exact=True))
+                    hud.assert_called_once()
+                    np.testing.assert_array_equal(hud.call_args.args[0], self.public)
+        self.assertFalse(self.job.screen_incidents.exists())
+
+    def test_local_clear_requires_strong_hud_without_changing_existing_retention_or_verdict(self):
+        from .vmos_panels import caption_bands
+
+        flat, _ = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        for case in ("safe", "hud_unreadable", "weak", "read_error", "payment"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            lines = ("QUEST CLEAR",) if case == "hud_unreadable" else ("CPU", "QUEST CLEAR")
+            if case == "payment":
+                lines += ("購入",)
+            self.ocr.return_value = [dict(text=text) for text in lines]
+            views = [("QUESTCLEAR", "QUESTCLEAR"), ("unknown", "unknown")]
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch.object(log, "_store_caption") as store,
+                  patch("drapo.skills.SkillReader") as reader,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., flat)]),
+                  patch("portal.vmos_panels.caption_views", side_effect=OSError if case == "read_error" else views)):
+                hud = reader.return_value.battle_indicators
+                hud.return_value = dict(sp_label=.99, cpu_seats=1 if case == "weak" else 2)
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(2, self.public, epoch=1)
+                self.assertIs(log.seal_caption(log.caption_at_review(1), False), True)
+                self.assertEqual(log.flush_selections(), None if case in ("read_error", "payment") else "clear")
+                row = log.snapshot()["1"]
+                self.assertEqual(store.call_count, int(case not in ("hud_unreadable", "payment")))
+                self.assertEqual(hud.call_count, int(case not in ("read_error", "payment")))
+                self.assertEqual(row.get("neutral_clear_qualified"), None if case in ("read_error", "payment") else 1)
+                self.assertEqual(row.get("neutral_clear_local"), 1 if case in ("safe", "hud_unreadable") else None)
+                if case == "payment":
+                    self.assertEqual(row["neutral_local_reject_transaction"], 1)
+
     def test_only_shadow_clear_can_cross_a_window_before_the_candidate(self):
         from .vmos_panels import caption_bands
 

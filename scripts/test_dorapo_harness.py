@@ -90,6 +90,44 @@ class TestTransfer(TestCase):
 
 
 class TestReplay(TestCase):
+    def test_local_rejection_is_independent_of_original_rejection_and_excludes_shadow(self):
+        row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                   sent=1, verified=1, neutral_caption="clear", neutral_rejection="blocked", neutral_local_rejection="hud")
+        key = uuid4()
+        with patch.object(harness, "request") as request:
+            request.return_value = row
+            self.assertNotIn("neutral_local_rejection", harness.dorapo_job(key))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual((result["neutral_rejection"], result["neutral_local_rejection"]), ("blocked", "hud"))
+            for change in (dict(neutral_local_rejection="raw"), dict(neutral_local_shadow=True),
+                           dict(neutral_caption="defeat"), dict(outcome_unknown=False), dict(victories=False),
+                           dict(count=2), dict(active=True), dict(action="sync")):
+                request.return_value = row | change
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertTrue({"neutral_local_rejection", "neutral_local_shadow"}.isdisjoint(result))
+
+    def test_local_shadow_and_return_reconnect_are_separate_inspection_flags(self):
+        row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
+                   sent=1, verified=1, neutral_caption="clear", neutral_local_shadow=True, neutral_return_reconnect=True)
+        key = uuid4()
+        flags = {"neutral_local_shadow", "neutral_return_reconnect"}
+        with patch.object(harness, "request") as request:
+            request.return_value = row
+            self.assertTrue(flags.isdisjoint(harness.dorapo_job(key)))
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertTrue(all(result[k] is True for k in flags))
+            self.assertEqual((result["victories"], result["outcome_unknown"]), (0, True))
+            for change in (dict(verified=True), dict(sent=2), dict(sent=0, verified=0), dict(neutral_caption=None),
+                           dict(outcome_unknown=False), dict(victories=False), dict(done=0), dict(neutral_local_shadow=1)):
+                request.return_value = row | change
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertNotIn("neutral_local_shadow", result)
+                self.assertIs(result["neutral_return_reconnect"], True)
+            for change in (dict(count=True), dict(active=True), dict(action="sync"),
+                           dict(neutral_local_shadow=1, neutral_return_reconnect=1)):
+                request.return_value = row | change
+                self.assertTrue(flags.isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_inspected_clear_qualification_needs_continuous_verified_play(self):
         row = dict(action="run", active=False, count=1, done=1, result="success", victories=0, outcome_unknown=True,
                    sent=1, verified=1, neutral_caption="clear", neutral_clear_shadow=True, neutral_play_gap=False,

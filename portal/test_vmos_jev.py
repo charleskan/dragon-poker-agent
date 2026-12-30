@@ -127,6 +127,73 @@ class SharedV08Controller(SimpleTestCase):
                 else:
                     self.assertIs(runner.current["outcome_unknown"], True)
 
+    def test_local_clear_shadow_requires_one_complete_unassisted_neutral_return(self):
+        self.tenant.device, self.tenant.label = "phone-a", "offline"
+        for case in ("local", "reconnect", "clear", "defeat", "untraced", "other_job", "other_execution",
+                     "other_round", "missing", "bool", "opposed", "error", "failed", "manual", "operator",
+                     "unverified", "no_play", "mismatch", "stopped", "finishing", "conflict", "not_returned",
+                     "partial", "batch", "offset", "victory"):
+            with (self.subTest(case=case), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
+                  patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
+                  patch("portal.cloud_vision.Memory"), patch.object(VMOS, "run") as run,
+                  patch("portal.screen_log.ScreenLog.flush_selections") as flush):
+                runner = Runner(self.tenant, "run")
+                runner.job_id, runner.execution = uuid4(), "worker"
+                runner.trace_selection = case != "untraced"
+                runner.update, runner.set_device, runner._failure = Mock(), Mock(), Mock()
+                runner.round_offset = int(case == "offset")
+                count = 2 if case == "batch" else 1
+                runner.current = dict(count=count, done=0, sent=int(case != "no_play") + int(case == "mismatch"),
+                                      verified=int(case != "no_play"), victories=int(case == "victory"))
+                runner.reason = ""
+
+                def complete(args, stop):
+                    runner.report(round_start=2 if case == "other_round" else 1)
+                    if case == "manual":
+                        runner.router.counts["agentInputs"] = 1
+                    if case == "operator":
+                        runner.operator_receipt = {}
+                    if case == "unverified":
+                        runner.report(play="unverified")
+                    if case == "conflict":
+                        runner.report(stopped="unknown_screen")
+                    if case == "stopped":
+                        stop.set()
+                    if case == "finishing":
+                        runner.finish.set()
+                    runner.report(returned="other" if case == "not_returned" else "menu", results=1, outcome_unknown=True)
+                    return int(case != "partial")
+
+                def review():
+                    log = runner.screen_log
+                    row = log.usage.setdefault("1", {})
+                    row["neutral_caption_clear"] = 1
+                    if case != "missing":
+                        row["neutral_clear_local"] = True if case == "bool" else 1
+                    if case == "reconnect":
+                        row["neutral_return_reconnect"] = 1
+                    if case == "opposed":
+                        row["neutral_caption_defeat"] = 1
+                    if case == "other_job":
+                        log.job_id = uuid4()
+                    if case == "other_execution":
+                        log.execution = "other"
+                    if case == "failed":
+                        log.failed = True
+                    if case == "error":
+                        raise ValueError
+                    return case if case in ("clear", "defeat") else None
+
+                run.side_effect, flush.side_effect = complete, review
+                runner.live("grass", count, "off", uuid4().hex)
+                row = runner.screen_log.snapshot()["1"]
+                self.assertEqual(row.get("neutral_local_shadow"), 1 if case in ("local", "reconnect", "clear") else None)
+                self.assertEqual(row.get("neutral_clear_shadow"), 1 if case == "clear" else None)
+                self.assertEqual(row.get("neutral_return_reconnect"), 1 if case == "reconnect" else None)
+                self.assertIs(runner.loss_returned, case == "defeat")
+                self.assertIs(runner.current.get("outcome_unknown"), None if case == "defeat" else True)
+                self.assertEqual(runner.current["victories"], int(case == "victory"))
+
     def test_one_round_sp_off_warms_policy_without_a_second_navigation_loop(self):
         self.tenant.signature = memoryview(self.tenant.signature)
         self.assertEqual(self.execute(), 1)

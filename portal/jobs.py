@@ -378,6 +378,11 @@ class Runner(Panel):
     def report(self, **data):
         if trace := getattr(self, "play_trace", None):
             trace.record(self.current, data)
+        if (data.get("stopped") or "defeat" in data or "victory" in data or data.get("loss_returned")
+                or data.get("play") == "unverified" or "returned" in data and (
+                    data["returned"] != "menu" or data.get("outcome_unknown") is not True
+                    or type(data.get("results")) is not int or data["results"] != 1)):
+            self.neutral_conflict = True
         if "round_start" in data and (log := getattr(self, "screen_log", None)):
             log.start_round(getattr(self, "round_offset", 0) + data["round_start"])
         if self.tenant.pool and data.get("stopped") in {
@@ -437,6 +442,23 @@ class Runner(Panel):
             phase = self.current.get("scanStage") or self.current["phase"]
             log.failure(phase, reason)
 
+    def _local_clear(self, log, verdict):
+        current = self.current
+        if (not current or self.neutral_returned is not True or self.neutral_conflict or self.loss_returned
+                or getattr(self, "pool_conflict", False) or getattr(self, "operator_receipt", None) is not None
+                or self.router.counts.get("agentInputs") or log is not self.screen_log or log.failed is not False
+                or log.trace_selection is not True or log.round != "1" or set(log.usage) - {"0", "1"}
+                or not log.job_id or log.job_id != self.job_id or not log.execution or log.execution != self.execution
+                or verdict is not None and (type(verdict) is not str or verdict != "clear")
+                or any(type(current.get(k)) is not int for k in ("count", "done", "sent", "verified"))
+                or type(current.get("victories", 0)) is not int
+                or current["sent"] != current["verified"]):
+            return
+        row = log.usage.get("1", {})
+        if (all(type(row.get(k)) is int and row[k] == 1 for k in ("neutral_clear_local", "neutral_caption_clear"))
+                and "neutral_caption_defeat" not in row and not any(k.startswith("neutral_local_reject_") for k in row)):
+            return row
+
     def live(self, key, count, sp, when):
         if settings.TESTING:
             raise RuntimeError("No network in test mode")
@@ -449,6 +471,7 @@ class Runner(Panel):
         self.leg_count = count
         self.loss_returned = False
         self.neutral_returned = False
+        self.neutral_conflict = False
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -523,6 +546,7 @@ class Runner(Panel):
             with keep_awake(), (logdir / (when + ".jsonl")).open("x") as self.log:
                 verdict = None
                 reviewed = None
+                local_clear = None
                 try:
                     try:
                         completed = provider.run(args, self.stop)
@@ -535,6 +559,7 @@ class Runner(Panel):
                                         and self.screen_log.trace_selection is True):
                                     reviewed = self.screen_log.usage.setdefault("1", {})
                                     reviewed["neutral_reject_runner"] = 1
+                                local_clear = self._local_clear(args.screen_log, verdict)
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -613,7 +638,8 @@ class Runner(Panel):
                 return "success", note
             self.profile = snapshot.merge(self.profile)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
-                if (type(verdict) is str and self.neutral_returned is True and self.action == "run" and t.provider == "vmos"
+                if ((type(verdict) is str or local_clear is not None) and self.neutral_returned is True
+                        and self.action == "run" and t.provider == "vmos"
                         and completed == count == self.current.get("count") == 1 and not getattr(self, "round_offset", 0)
                         and self.current.get("outcome_unknown") is True and self.current.get("victories", 0) == 0
                         and self.current.get("verified", 0) > 0 and not self.stop.is_set() and not self.finish.is_set()):
@@ -625,6 +651,8 @@ class Runner(Panel):
                         self.reason = "戰敗後已回到選單，沒有再進場"
                     elif verdict == "clear" and self.screen_log.trace_selection is True:
                         self.screen_log.usage.setdefault("1", {})["neutral_clear_shadow"] = 1
+                    if local_clear is not None and type(completed) is int and type(count) is int:
+                        local_clear["neutral_local_shadow"] = 1
                     if reviewed is not None:
                         reviewed.pop("neutral_reject_runner", None)
                 return ("success" if completed == count else "incomplete"), self.reason

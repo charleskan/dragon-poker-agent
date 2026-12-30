@@ -393,6 +393,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     finish=getattr(args,'finish_round',None)
     entry_session = None
     first_next = None
+    sealed_seq = None
     central_proof = None
     first_board = None
     victory=False
@@ -422,6 +423,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     def verify_menu_input():
         if stop.is_set() or finished() or time.monotonic() >= deadline or seq != menu_step.seq:
             raise NavigationIncomplete("任務已停止或手機操作序號已變更。")
+
+    def neutral_ack_matches(session, first_seq):
+        expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
+        return session.pending and session.pending.action == "tap" and seq == expected.get(session.pending.source)
 
     def nav_count(key, step=None):
         counts = getattr(screen_log, "counts", None)
@@ -512,16 +517,24 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             timeout=max(.01,min(deadline-time.monotonic(),5 if number else 16))
             try:
                 number,video,at=await latest.get(number,timeout)
-            except (asyncio.TimeoutError,VideoLost):
+            except (asyncio.TimeoutError,VideoLost) as error:
                 first_board = None
                 if clear_probe:
+                    with suppress(Exception):
+                        session = learning.menu_session
+                        if (sealed_seq is not None and runs.returning and not runs.in_battle and entry_session is None
+                                and runs.started == runs.limit == 1 and not runs.finished and screen_log.round == "1"
+                                and session.neutral_return is True and learning.loss_return is False
+                                and neutral_ack_matches(session, sealed_seq)):
+                            screen_log.note_return_reconnect()
                     observe_clear(None)
                 if time.monotonic()>=deadline or stop.is_set():break
                 budget=2+int((time.monotonic()-began)//180)
                 if not reopen or restarts>=budget or deadline-time.monotonic()<6:
                     raise RuntimeError('No fresh video frames') from None
                 restarts+=1
-                event(device=phone.name,reconnect=restarts)
+                event(device=phone.name, reconnect=restarts,
+                      reconnect_reason="video_lost" if isinstance(error, VideoLost) else "timeout")
                 if screen_log is not None:
                     screen_log.remember(None)
                 cue = None
@@ -535,6 +548,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if menu_step:
                         discard_menu("nav_discard_reconnect")
                     if navigating:
+                        first_next = None
                         observer = ScreenObserver(hud_until=observer.hud_until)
                         if battle_tick:
                             battle_tick(None)
@@ -975,8 +989,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     verify_menu_input()
                     if single_finish and neutral and central_proof:
                         first_seq, connection, key, source, vector = central_proof
-                        expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
-                        if restarts == connection and seq == expected.get(session.pending.source):
+                        if restarts == connection and neutral_ack_matches(session, first_seq):
                             confirm_neutral_next(learning.memory, screen_log, key, source, vector)
                     if learning.loss_return or (runs.in_battle and learning.battle_seen and entry_session is None
                                                 and runs.started == runs.finished + 1):
@@ -1082,7 +1095,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             and decision.choice == "tap" and session.result_tap == "neutral"):
                         with suppress(Exception):
                             if identity.owns(frame.image):
-                                screen_log.seal_caption(menu_step.review_caption, menu_step.review_epoch != window.epoch)
+                                sealed = screen_log.seal_caption(menu_step.review_caption,
+                                                                 menu_step.review_epoch != window.epoch)
+                                if sealed is True:
+                                    sealed_seq = seq
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
                         runs.in_battle = learning.battle_seen = False
