@@ -15,7 +15,6 @@ from .vmos_transfer import Transfer, read_page
 OK = ("OK", 270, 640)
 PHRASE = "ユーザー情報の変更が完了致しました"
 TOKEN = ("OK", 158, 19, 44, 22, 96)
-BUTTON_TOKEN = ("OK", 27, 7, 44, 22, 96)
 
 
 def tsv(*tokens):
@@ -23,13 +22,6 @@ def tsv(*tokens):
     words = "".join(f"5\t1\t1\t1\t1\t{i}\t{x*3}\t{y*3}\t{w*3}\t{h*3}\t{conf}\t{text}\n"
                     for i, (text, x, y, w, h, conf) in enumerate(tokens, 1))
     return Mock(stdout=(header + words).encode())
-
-
-def color_read(command, **kwargs):
-    height, width, _ = cv.imdecode(np.frombuffer(kwargs["input"], np.uint8), cv.IMREAD_UNCHANGED).shape
-    if width > 300 * 3:
-        return tsv(TOKEN)
-    return tsv(("OK", width//6-22, height//6-11, 44, 22, 96))
 
 
 def dialog(*lines, buttons=(OK,), keyboard=False):
@@ -75,7 +67,7 @@ class TransferCompletion(TestCase):
         rows = [dict(text=PHRASE + "。", x=120, y=510, w=300, h=22, confidence=.95),
                 dict(text="利用規約", x=110, y=1078, w=85, h=16, confidence=.9)]
         self.enterContext(patch("portal.vmos_transfer.recognize", return_value=rows))
-        self.band = self.enterContext(patch("portal.transfer_screen.subprocess.run", side_effect=color_read))
+        self.band = self.enterContext(patch("portal.transfer_screen.subprocess.run", return_value=tsv(TOKEN)))
         line = self.enterContext(patch("portal.transfer_screen.line", return_value="OK"))
         return image, rows, line
 
@@ -230,16 +222,15 @@ class TransferCompletion(TestCase):
                 line.reset_mock()
                 with patch("portal.vmos_transfer.recognize", return_value=shifted):
                     transfer.resume_complete()
-                self.assertEqual(line.call_count, 4)
+                line.assert_not_called()
                 visit.check_frame.assert_called_once_with(frame)
                 visit.tap.assert_called_once_with(frame, (267, 620 + dy))
                 visit.rental.receive.assert_not_called()
                 self.assertNotIn("transfer_checks", visit.runner.current)
 
-    def test_full_color_row_and_button_confirm_both_frames_without_narrow_ink(self):
+    def test_only_the_full_color_row_is_read_on_each_confirmed_panel(self):
         image, rows, line = self.panel()
-        line.return_value = ""
-        for text in ("OK", "(OK)", "【OK】"):
+        for text in ("OK", "(OK)", "【OK】", ".."):
             with self.subTest(text=text):
                 rows[-1] = dict(text=text, x=247, y=612, w=46, h=21, confidence=.97)
                 self.band.reset_mock()
@@ -248,20 +239,16 @@ class TransferCompletion(TestCase):
                 frame = Mock(image=image)
                 transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
                 transfer.resume_complete()
-                self.assertEqual(self.band.call_count, 4)
-                self.assertEqual(line.call_count, 4)
+                self.assertEqual(self.band.call_count, 2)
+                line.assert_not_called()
                 transfer.visit.tap.assert_called_once_with(frame, (267, 620))
                 self.assertFalse(transfer.visit.runner.current)
-        for index, (args, kwargs) in enumerate(self.band.call_args_list):
+        for args, kwargs in self.band.call_args_list:
             self.assertEqual(args[0][-5:], ["-l", "eng", "--psm", "7", "tsv"])
             src = cv.imdecode(np.frombuffer(kwargs["input"], np.uint8), cv.IMREAD_UNCHANGED)
-            if index % 2:
-                self.assertTrue(35 * 3 <= src.shape[0] <= 37 * 3)
-                self.assertTrue(97 * 3 <= src.shape[1] <= 99 * 3)
-                self.assertEqual(src.shape[2], 3)
-            else:
-                self.assertEqual(src.shape[0], (35 + 2 * (35 // 3)) * 3)
-                self.assertGreater(src.shape[1], 300 * 3)
+            self.assertEqual(src.shape[0], (35 + 2 * (35 // 3)) * 3)
+            self.assertGreater(src.shape[1], 300 * 3)
+            self.assertEqual(src.shape[2], 3)
             self.assertTrue((src[:, :, 2] > src[:, :, 0]).any())
 
     def test_entire_row_rejects_extra_words_split_letters_and_unrelated_boxes(self):
@@ -271,59 +258,66 @@ class TransferCompletion(TestCase):
                        (("O", 160, 20, 19, 19, 99), ("K", 182, 20, 17, 19, 99)),
                        (TOKEN, ("NO", 18, 20, 22, 19, 1)), (("OK", 18, 19, 44, 22, 98),),
                        (("OK", 160, 20, 21, 19, 98),), (("OK", 158, 30, 44, 1, 98),),
-                       (("OK", 131, 19, 62, 22, 98),), (("OK", 116, 19, 112, 22, 98),)):
+                       (("OK", 131, 19, 62, 22, 98),), (("OK", 116, 19, 112, 22, 98),),
+                       (("OK", 158, 11, 44, 21, 98),), (("OK", 158, 19, 44, 31, 98),)):
             with self.subTest(tokens=tokens):
-                self.band.side_effect = [tsv(*tokens), tsv(BUTTON_TOKEN)]
+                self.band.side_effect = [tsv(*tokens)]
                 self.refused(image, "band_conflict")
-        self.band.side_effect = [tsv(TOKEN), tsv(BUTTON_TOKEN), tsv(TOKEN, ("x", 10, 10, 15, 15, 0)), tsv(BUTTON_TOKEN)]
+        self.band.side_effect = [tsv(TOKEN), tsv(TOKEN, ("x", 10, 10, 15, 15, 0))]
         first, second = self.refused(image, "band_conflict", captures=2)
         self.assertTrue(first["band_single"] and first["band_ok"] and first["band_covers"])
         self.assertFalse(second["band_single"])
         self.assertNotIn("pair", second)
         self.band.side_effect = subprocess.TimeoutExpired("ocr", 1.8)
         self.refused(image, "ocr_timeout")
-        self.band.side_effect = color_read
-        line.side_effect = ["OK", "OK", "OK", "0K"]
-        _, second = self.refused(image, "crop_disagree", captures=2)
-        self.assertTrue(second["crop_conflict"] and second["crop_numeric_or_jp"])
-        self.assertTrue(second["band_ok"] and second["button_ok"])
+        line.assert_not_called()
 
-    def test_wide_ok_is_bound_to_the_red_face_and_cannot_override_contrary_ink(self):
+    def test_wide_row_still_requires_two_matching_readings_on_the_same_glyphs(self):
         image, rows, line = self.panel()
-        rows[-1] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97)
-        reads = [tsv(("OK", 135, 15, 88, 27, 95)), tsv(("OK", 7, 4, 88, 27, 95))]
-        self.band.side_effect = reads * 2
-        line.side_effect = ["", "OK", "OK", ""]
+        rows[-1] = dict(text="[]", x=247, y=612, w=46, h=21, confidence=.97)
+        wide = tsv(("OK", 135, 15, 88, 27, 95))
+        self.band.side_effect = [wide, wide]
         transfer = self.resume()
         transfer.visit.capture.return_value = Mock(image=image)
         transfer.resume_complete()
         transfer.visit.tap.assert_called_once()
-        line.side_effect = None
-        for text in ("YES", "AK", "次"):
+        for text in ("0K", "NO", "AK", "次", "ok"):
             with self.subTest(text=text):
-                self.band.side_effect = reads
-                line.return_value = text
-                check, = self.refused(image, "crop_non_ok")
-                self.assertTrue(check["crop_conflict"])
+                self.band.side_effect = [wide, tsv((text, 135, 15, 88, 27, 95))]
+                first, second = self.refused(image, "band_conflict", captures=2)
+                self.assertTrue(first["band_ok"] and first["band_inside"] and first["band_covers"])
+                self.assertFalse(second["band_ok"])
+                self.assertNotIn("pair", second)
+        self.band.side_effect = [wide, subprocess.TimeoutExpired("ocr", 1.8)]
+        self.refused(image, "ocr_timeout", captures=2)
+        self.band.side_effect = [wide, tsv(TOKEN)]
+        _, second = self.refused(image, "panel_mismatch", captures=2)
+        self.assertFalse(second["pair"])
+        moved = image.copy()
+        moved[614:631, 250:252] = (0, 0, 180)
+        self.band.side_effect = [wide, wide]
+        first, second = self.refused(image, "panel_mismatch", following=moved)
+        self.assertTrue(first["band_covers"] and second["band_covers"])
+        self.assertFalse(second["pair"])
+        line.assert_not_called()
 
-    def test_full_button_must_independently_match_the_same_glyph_pair(self):
-        image, rows, _ = self.panel()
-        rows[-1] = dict(text="(OK)", x=247, y=612, w=46, h=21, confidence=.97)
-        for tokens in ((), (("NO", *BUTTON_TOKEN[1:]),), (BUTTON_TOKEN, ("x", 4, 8, 8, 15, 1)),
-                       (("O", 32, 11, 19, 17, 92), ("K", 54, 11, 17, 17, 92)),
-                       (("OK", 32, 11, 19, 17, 92),), (("OK", 4, 7, 62, 22, 92),),
-                       (("OK", 27, 0, 44, 21, 92),), (("OK", 27, 7, 44, 31, 92),)):
-            with self.subTest(tokens=tokens):
-                self.band.side_effect = [tsv(TOKEN), tsv(*tokens)]
-                check, = self.refused(image, "button_read")
-                self.assertTrue(check["band_ok"] and check["band_inside"] and check["band_covers"])
-        self.band.side_effect = [tsv(TOKEN), tsv(BUTTON_TOKEN), tsv(TOKEN), tsv(("0K", *BUTTON_TOKEN[1:]))]
-        first, second = self.refused(image, "button_read", captures=2)
-        self.assertTrue(first["button_ok"] and first["button_inside"] and first["button_center"])
-        self.assertFalse(second["button_ok"])
-        self.assertNotIn("pair", second)
-        self.band.side_effect = [tsv(TOKEN), subprocess.TimeoutExpired("ocr", 1.8)]
-        self.refused(image, "ocr_timeout")
+    def test_only_bound_punctuation_can_explain_a_full_screen_reading(self):
+        image, rows, line = self.panel()
+        center = dict(text="[]", x=247, y=612, w=46, h=21, confidence=.97)
+        rows[-1] = center
+        for text in ("$", "→", "×", "!", "取消", "0K", "GO", "YES", "AK", "次", "変更", "?", "@"):
+            with self.subTest(text=text):
+                reason = {"?": "isolated_question", "@": "isolated_at"}.get(text, "button_text")
+                with patch("portal.vmos_transfer.recognize", side_effect=[rows, rows[:-1] + [dict(center, text=text)]]):
+                    checks = self.refused(image, reason, captures=2)
+                self.assertTrue(checks[0]["band_ok"])
+                self.assertNotIn("pair", checks[-1])
+        for change in (dict(w=18), dict(x=208, w=89)):
+            with self.subTest(change=change):
+                rows[-1] = dict(center, **change)
+                check, = self.refused(image, "button_text")
+                self.assertFalse(check["frame_button"] and check["frame_covers"])
+        line.assert_not_called()
 
     def test_centered_row_does_not_override_a_different_full_screen_control(self):
         image, rows, line = self.panel()
@@ -332,7 +326,7 @@ class TransferCompletion(TestCase):
             with self.subTest(change=change):
                 rows[-1] = dict(center, **change)
                 check, = self.refused(image, "button_text")
-                self.assertTrue(check["band_ok"] and check["button_ok"])
+                self.assertTrue(check["frame_conflict"] or not check["frame_covers"])
         rows[-1] = dict(center, text="OK")
         rows.append(dict(center, text="abc", x=115, confidence=.2))
         self.refused(image, "panel_text")
@@ -372,7 +366,9 @@ class TransferCompletion(TestCase):
         weak = rows[-1]
         for change, reason in ((dict(x=60, w=50), "panel_crossing"), (dict(x=120), "panel_text"),
                                (dict(text="4"), "background_conflict"), (dict(confidence=.95), "background_conflict"),
-                               (dict(text="NO"), "panel_control"), (dict(text="購入"), "danger")):
+                               (dict(text="[]"), "background_conflict"),
+                               (dict(text="NO"), "panel_control"), (dict(text="GO"), "panel_control"),
+                               (dict(text="購入"), "danger")):
             with self.subTest(change=change):
                 rows[-1] = dict(weak, **change)
                 line.reset_mock()
@@ -406,8 +402,9 @@ class TransferCompletion(TestCase):
                 if reason == "panel_wing":
                     check, = checks
                     self.assertFalse(check["wings"])
-                    self.assertTrue(check["external"] and check["crop1"] and check["crop2"])
-                    self.assertEqual(line.call_count, 2)
+                    self.assertTrue(check["external"] and check["band_ok"])
+                    self.assertFalse(any(k.startswith(("button_", "crop")) for k in check))
+                    line.assert_not_called()
                 if reason == "button_count":
                     line.assert_not_called()
         changed = image.copy()
@@ -419,7 +416,7 @@ class TransferCompletion(TestCase):
         framed = image.copy()
         cv.rectangle(framed, (211, 600), (321, 640), (255, 255, 255), 3)
         first, second = self.refused(image, "panel_mismatch", following=framed)
-        self.assertTrue(first["button_ok"] and second["button_ok"])
+        self.assertTrue(first["band_ok"] and second["band_ok"])
         self.assertFalse(second["pair"])
 
     def test_closed_frame_distinguishes_a_side_glyph_from_a_small_highlight(self):
@@ -444,11 +441,11 @@ class TransferCompletion(TestCase):
             with self.subTest(x=x, y=y, w=w, h=h):
                 changed = image.copy()
                 changed[y:y+h, x:x+w] = 255
-                line.side_effect = ["OK", "0K"]
+                self.band.return_value = tsv(("0K", *TOKEN[1:]))
                 check, = self.refused(changed, "panel_wing")
                 self.assertFalse(check["wings"])
-                self.assertTrue(check["crop1"])
-                self.assertFalse(check["crop2"])
+                self.assertFalse(check["band_ok"])
+                line.assert_not_called()
 
     def test_probe_distinguishes_button_and_ocr_failures(self):
         image, _, line = self.completed_screen()
