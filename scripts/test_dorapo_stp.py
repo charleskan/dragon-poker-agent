@@ -12,6 +12,54 @@ import numpy as np
 from scripts import dorapo_stp as stp
 
 
+class TestRefillRecognition(TestCase):
+    def setUp(self):
+        self.frame = np.zeros((1200, 540, 3), np.uint8)
+        self.read = self.enterContext(patch.object(stp, "read"))
+        self.enterContext(patch.object(stp, "read_stats", return_value=dict(stones=20)))
+
+    @staticmethod
+    def value(y, text="5/832", confidence=.9):
+        return dict(text=text, confidence=confidence, y=y, h=60)
+
+    def test_batched_low_and_overflow(self):
+        self.read.side_effect = [[self.value(50), self.value(850)], [],
+                                 [self.value(450, "845/832"), self.value(850, "845/832")]]
+        self.assertEqual(stp.balance(self.frame), dict(stp=5, maximum=832, stones=20))
+        self.assertEqual(self.read.call_count, 1)
+        self.assertEqual(self.read.call_args.args[0].shape, (504, 840))
+        self.assertEqual(stp.balance(self.frame), dict(stp=845, maximum=832, stones=20))
+        self.assertEqual(self.read.call_count, 3)
+
+    def test_no_cross_band_or_cross_pass_votes(self):
+        a, b = self.value(50), self.value(450)
+        for first, second in (([a], [b]), ([a, a, b], []), ([a, b, self.value(850, "6/832")], []),
+                              ([a, self.value(740)], []), ([a, self.value(450, confidence=.8)], [])):
+            self.read.side_effect = [first, second]
+            with self.assertRaisesRegex(stp.Halt, "stp_unclear"):
+                stp.balance(self.frame)
+
+    def intro(self, buttons, diagnostics, shift=0):
+        zoom = [dict(text=name, x=x, y=628) for name, x in
+                (("キャンセル", 73), ("デッキ選択", 195 + shift), ("OK", 397))]
+        self.read.side_effect = [[dict(text="上級", x=240, y=170), *buttons], zoom]
+        return stp.choose(self.frame, self.frame, dict(level="上級"), [], dict(sent=["tier"]), diagnostics)
+
+    def test_intro_requires_visible_target_and_two_consistent_anchors(self):
+        cancel = dict(text="キャンセル", x=91, y=659)
+        deck = dict(text="デッキ選択", x=203, y=658)
+        ok = dict(text="OK", x=388, y=657)
+        diagnostics = {}
+        self.assertEqual(self.intro([deck, ok], diagnostics), ("intro", ok))
+        self.assertEqual(self.intro([cancel, ok], diagnostics), ("intro", ok))
+        self.assertEqual(diagnostics["intro_missing"], [["cancel"], ["deck"]])
+        for buttons in ([ok], [cancel, deck], [deck, ok, ok], [deck, dict(ok, y=700)], [cancel, ok, dict(deck, x=410)]):
+            with self.assertRaisesRegex(stp.Halt, "unrecognized_intro"):
+                self.intro(buttons, {})
+        with self.assertRaisesRegex(stp.Halt, "unrecognized_intro"):
+            self.intro([deck, ok], {}, shift=20)
+
+
 class TestRefillRead(TestCase):
     def setUp(self):
         self.state = dict(stage="level", cost=30, sent=["tier"], device="original")
@@ -28,7 +76,7 @@ class TestRefillRead(TestCase):
         stp.advance(self.phone, dict(id="level", stp=30), [], self.result, self.state, None, True, self.verify)
 
     def test_retry_intro_uses_new_frame_then_verifies_once(self):
-        def choose(frame, base, stage, stages, state):
+        def choose(frame, base, stage, stages, state, diagnostics):
             if frame[0, 0] == 1:
                 state["subtitle"] = "discard"
                 raise stp.Halt("unrecognized_intro")

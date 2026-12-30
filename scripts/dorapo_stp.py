@@ -67,21 +67,28 @@ def balance(frame):
         return dict(stp=stats["stp"], maximum=stats["capacity"], stones=stones)
     strip = frame[82:98, 182:298]
     for contrast in (False, True):
-        readings = []
+        bands = []
         for channel in (1, 0, 2):
             band = strip[:, :, channel]
             if contrast:
                 bg = np.percentile(band, 40, axis=1, keepdims=True)
                 band = np.clip((band - bg - 12) * 2.6, 0, 255)
             part = np.pad(np.uint8(255 - band), ((6, 6), (12, 12)), constant_values=255)
-            digits = read(cv.resize(part, None, fx=6, fy=6, interpolation=cv.INTER_CUBIC), True)
-            rows = [r["text"].replace(" ", "") for r in digits if r["confidence"] > .8]
-            values = [v for v in rows if re.fullmatch(r"(?:0|[1-9][0-9]{0,3})/[1-9][0-9]{0,3}", v)]
-            if len(values) == 1:
-                readings.append(values[0])
-        if len(readings) >= 2 and len(set(readings)) == 1:
-            current, maximum = map(int, readings[0].split("/"))
-            return dict(stp=current, maximum=maximum, stones=stones)
+            bands.append(cv.resize(part, None, fx=6, fy=6, interpolation=cv.INTER_CUBIC))
+        readings = {}
+        for row in read(np.vstack(bands), True):
+            value = row["text"].replace(" ", "")
+            if not row["confidence"] > .8 or not re.fullmatch(r"(?:0|[1-9][0-9]{0,3})/[1-9][0-9]{0,3}", value):
+                continue
+            y, h = row["y"], row["h"]
+            band = y // 400
+            if not (0 <= y < y + h < 1200 and (y + h) // 400 == band) or band in readings:
+                break
+            readings[band] = value
+        else:
+            if len(readings) >= 2 and len(set(readings.values())) == 1:
+                current, maximum = map(int, next(iter(readings.values())).split("/"))
+                return dict(stp=current, maximum=maximum, stones=stones)
     raise Halt("stp_unclear")
 
 
@@ -152,7 +159,7 @@ def visible_tiers(frame, stages, lines=None):
     return [v for v, _ in tier_hits(frame, stages, read(frame) if lines is None else lines)][:10]
 
 
-def choose(frame, base, stage, stages, state):
+def choose(frame, base, stage, stages, state, diagnostics=None):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
     ranked = bool(re.fullmatch(r"(?:[金銀]★[1-9][0-9]*)+", stars))
@@ -224,23 +231,29 @@ def choose(frame, base, stage, stages, state):
             require(row and any(0 < r["y"] - row["y"] < 70 and f"STP最大{stage['stp']}消費" in norm(r["text"])
                                 for r in rows), "unrecognized_view")
         return "tier", row
-    ok = find("OK", 560, 770)
-    cancel = find("キャンセル", 560, 770)
-    require(ok and ok["x"] > 300 and cancel and abs(cancel["y"] - ok["y"]) < 16, "unrecognized_intro")
-    if not any(norm(r["text"]) == "デッキ選択" and 560 < r["y"] < 770 for r in rows):
+    names = ("キャンセル", "デッキ選択", "OK")
+    target = names[0] if sent == ["decline"] else names[2]
+    hits = [r for r in rows if 560 < r["y"] < 770 and norm(r["text"]) in names]
+    original = {norm(r["text"]): r for r in hits}
+    missing = [key for key, name in zip(("cancel", "deck", "ok"), names) if name not in original]
+    if diagnostics is not None and missing:
+        diagnostics.setdefault("intro_missing", []).append(missing)
+    require(len(hits) == len(original) >= 2 and target in original
+            and ("OK" not in original or original["OK"]["x"] > 300)
+            and max(r["y"] for r in hits) - min(r["y"] for r in hits) < 16
+            and [norm(r["text"]) for r in sorted(hits, key=lambda r: r["x"])] == [n for n in names if n in original]
+            and len({r["x"] for r in hits}) == len(hits), "unrecognized_intro")
+    if missing:
+        require(all(r["text"] == name for name, r in original.items()), "unrecognized_intro")
         zoom = read(cv.resize(frame[522:782, 24:519], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
-        names = ["キャンセル", "デッキ選択", "OK"]
         buttons = sorted((r for r in zoom if norm(r["text"]) in names), key=lambda r: r["x"])
-        require([r["text"] for r in buttons] == names and buttons[0]["x"] < buttons[1]["x"] < buttons[2]["x"]
+        require(tuple(r["text"] for r in buttons) == names and buttons[0]["x"] < buttons[1]["x"] < buttons[2]["x"]
+                and 24 + buttons[2]["x"] * 495 / 540 > 300
                 and (max(r["y"] for r in buttons) - min(r["y"] for r in buttons)) * 260 / 1200 < 10
-                and all(abs(24 + r["x"] * 495 / 540 - original["x"]) < 8
-                        and abs(522 + r["y"] * 260 / 1200 - original["y"]) < 8
-                        for r, original in ((buttons[0], cancel), (buttons[2], ok))), "unrecognized_intro")
-    else:
-        require(find("デッキ選択", ok["y"] - 16, ok["y"] + 16), "unrecognized_intro")
-    if sent == ["decline"]:
-        return "cancel", cancel
-    return "intro", ok
+                and all(abs(24 + r["x"] * 495 / 540 - original[name]["x"]) < 8
+                        and abs(522 + r["y"] * 260 / 1200 - original[name]["y"]) < 8
+                        for name, r in zip(names, buttons) if name in original), "unrecognized_intro")
+    return ("cancel" if sent == ["decline"] else "intro"), original[target]
 
 
 class Phone:
@@ -600,7 +613,7 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
             result["current"] = current
             require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
             phase = "choose"
-            step, row = choose(frame, phone.base, stage, stages, candidate)
+            step, row = choose(frame, phone.base, stage, stages, candidate, result)
         except (subprocess.TimeoutExpired, Halt) as exc:
             if (attempt or state.get("attaching") or previous in ("free", "ticket", "stone")
                     or isinstance(exc, Halt) and str(exc) != "unrecognized_intro"):
