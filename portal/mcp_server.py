@@ -889,11 +889,16 @@ def tools(*, test=False):
                 reason = message.removesuffix(" 已暫停管理。") if type(message) is str else ""
                 result["transfer_check_reason"] = TRANSFER_CHECK_REASONS.get(reason, "unknown")
                 result["transfer_ack"] = "not_attempted" if transfer_not_attempted(job) is True else "unknown"
-                probe = job.detail.get("transfer_probe")
-                if job.result in ("incomplete", "error") and type(probe) is str:
-                    from .transfer_screen import TRANSFER_PROBES
-                    if probe in TRANSFER_PROBES:
+                if job.result in ("incomplete", "error"):
+                    from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES
+                    probe = job.detail.get("transfer_probe")
+                    if type(probe) is str and probe in TRANSFER_PROBES:
                         result["transfer_probe"] = probe
+                    checks = job.detail.get("transfer_checks")
+                    if (type(checks) is list and 1 <= len(checks) <= 2
+                            and all(type(row) is dict and row and row.keys() <= TRANSFER_CHECKS | {"pair", "fresh"}
+                                    and all(type(value) is bool for value in row.values()) for row in checks)):
+                        result["transfer_checks"] = checks
             if test and inspect_frames and job.action == "run" and isinstance(job.detail, dict):
                 from .plays import MAX_PLAYS, safe_plays
                 rows = job.detail.get("plays")

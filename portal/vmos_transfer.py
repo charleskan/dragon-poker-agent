@@ -12,7 +12,8 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line, rectangles, red_ok, reject, title_button
+from .transfer_screen import (TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line,
+                              rectangles, red_ok, reject, title_button)
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
@@ -112,7 +113,10 @@ class Transfer:
                 raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
             frame = self.visit.capture()
             if probe is not None:
-                probe.clear()
+                probe.pop("reason", None)
+                checks = probe.pop("checks", None)
+                if type(checks) is dict and checks:
+                    probe["previous_checks"] = checks
             try:
                 page = read_page(frame.image, form_only=form_only, submitted=submitted, probe=probe)
             except (Unrecognized, subprocess.SubprocessError, OSError) as exc:
@@ -126,6 +130,7 @@ class Transfer:
             if page.kind in ("rejected", "blocked"):
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
             if probe is not None and last and not page.matches(last):
+                probe["pair"] = False
                 probe["reason"] = ("panel_mismatch" if page.kind == "complete"
                                    and page.completion_panel != last.completion_panel else "pair_mismatch")
                 raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
@@ -140,6 +145,8 @@ class Transfer:
                 unknown = None
             if page.kind in expected:
                 if last and page.matches(last):
+                    if probe is not None:
+                        probe["pair"] = True
                     return frame, page
                 last = page
             else:
@@ -161,7 +168,12 @@ class Transfer:
             if len(page.completion_box) != 4 or page.completion_box[:2] != page.target:
                 probe["reason"] = "button_shape"
                 raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
-            visit.check_frame(frame)
+            try:
+                visit.check_frame(frame)
+            except Unrecognized:
+                probe["fresh"] = False
+                raise
+            probe["fresh"] = True
         visit.rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
         visit.tap(frame, page.target)
         visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
@@ -180,8 +192,23 @@ class Transfer:
             self.acknowledge_complete(*pair, probe=probe)
         except Unrecognized:
             reason = probe.get("reason")
-            if reason in TRANSFER_PROBES and not self.visit.rental.lease.get("transfer_ack_sent"):
-                self.visit.runner.current["transfer_probe"] = reason
+            if not self.visit.rental.lease.get("transfer_ack_sent"):
+                current = self.visit.runner.current
+                if type(reason) is str and reason in TRANSFER_PROBES:
+                    current["transfer_probe"] = reason
+                rows = []
+                for key in ("previous_checks", "checks"):
+                    data = probe.get(key)
+                    if type(data) is not dict:
+                        continue
+                    row = {k: data[k] for k in TRANSFER_CHECKS if type(data.get(k)) is bool}
+                    if not row:
+                        continue
+                    if key == "checks":
+                        row.update({k: probe[k] for k in ("pair", "fresh") if type(probe.get(k)) is bool})
+                    rows.append(row)
+                if rows:
+                    current["transfer_checks"] = rows
             raise
         self.visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")
 

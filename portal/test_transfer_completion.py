@@ -8,7 +8,7 @@ import numpy as np
 from drapo.registration import Unrecognized
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
-from .transfer_screen import TRANSFER_PROBES, Field, Page, classify
+from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify
 from .vmos_transfer import Transfer, read_page
 
 
@@ -111,34 +111,50 @@ class TransferCompletion(TestCase):
         with self.assertRaises(Unrecognized):
             transfer.resume_complete()
         self.assertIn(reason, TRANSFER_PROBES)
-        self.assertEqual(visit.runner.current, {"transfer_probe": reason})
+        current = visit.runner.current.copy()
+        checks = current.pop("transfer_checks", [])
+        self.assertEqual(current, {"transfer_probe": reason})
+        self.assertIsInstance(checks, list)
+        self.assertLessEqual(len(checks), min(2, len(images)))
+        for row in checks:
+            self.assertTrue(row and row.keys() <= TRANSFER_CHECKS | {"pair", "fresh"})
+            self.assertTrue(all(type(value) is bool for value in row.values()))
         self.assertEqual(visit.capture.call_count, len(images))
         self.assertEqual(visit.rental.lease, dict(transfer_sent=True, restored=True))
         visit.tap.assert_not_called()
         visit.rental.receive.assert_not_called()
+        return checks
 
     def test_probe_needs_both_local_reads_on_each_frame_and_a_stable_phrase(self):
         image, rows, line = self.completed_screen()
         weak = dict(text="K", x=260, y=614, w=9, h=12, confidence=.3)
         other = [dict(rows[0], text="機種変更完了。")]
         with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], other]):
-            self.refused(image, "pair_mismatch", captures=2)
+            first, second = self.refused(image, "pair_mismatch", captures=2)
+            self.assertNotIn("pair", first)
+            self.assertIs(second["pair"], False)
+            self.assertNotIn("fresh", second)
         self.assertEqual(line.call_count, 4)
         with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], rows + [dict(weak, text="購入")]]):
-            self.refused(image, "danger", captures=2)
+            earlier, = self.refused(image, "danger", captures=2)
+            self.assertEqual(earlier, first)
+        self.assertEqual(line.call_count, 6)
         rows.append(weak)
         line.reset_mock()
         self.assertEqual(read_page(image, submitted=True).kind, "blocked")
         line.assert_not_called()
         line.side_effect = ["OK", "OK", "OK", "0K"]
-        self.refused(image, "crop_disagree", captures=2)
+        first, second = self.refused(image, "crop_disagree", captures=2)
+        self.assertTrue(first["crop1"] and first["crop2"] and second["crop1"])
+        self.assertFalse(second["crop2"])
+        self.assertNotIn("pair", second)
         line.side_effect = ["", "OK"]
         self.refused(image, "crop_disagree")
         line.side_effect = None
         line.return_value = "0K"
         self.refused(image, "crop_non_ok")
 
-    def test_probe_rejects_danger_and_other_controls_before_local_ocr(self):
+    def test_probe_rejects_danger_before_local_ocr_and_other_ambiguous_rows(self):
         image, rows, line = self.completed_screen()
         for word, reason in (("@", "isolated_at"), ("?", "isolated_question"), ("a@example.org", "danger"),
                              ("購入", "danger"), ("認証", "danger"), ("認証失敗", "denied"),
@@ -149,7 +165,10 @@ class TransferCompletion(TestCase):
                              ("閉じる", "row_control"), ("移行する", "row_control")):
             with self.subTest(word=word):
                 rows.append(dict(text=word, x=260, y=614, w=9, h=12, confidence=.3))
+                line.reset_mock()
                 self.refused(image, reason)
+                if reason != "row_text":
+                    line.assert_not_called()
                 rows.pop()
         for change in (dict(x=230), dict(y=601), dict(w=60), dict(h=30), dict(confidence=.5)):
             rows.append(dict(dict(text="O", x=260, y=614, w=9, h=12, confidence=.3), **change))
@@ -164,10 +183,11 @@ class TransferCompletion(TestCase):
             self.refused(image, "panel_missing")
             rows.pop()
         rows.append(dict(rows[0]))
+        line.reset_mock()
         self.refused(image, "duplicate_completion")
         rows.pop()
         image[512:542, 95:441] = 255
-        self.refused(image, "fields")
+        self.assertEqual(self.refused(image, "fields"), [])
         line.assert_not_called()
 
     def panel(self):
@@ -181,10 +201,12 @@ class TransferCompletion(TestCase):
     def test_recheck_confines_weak_background_to_outside_a_stable_dialog(self):
         image, rows, line = self.panel()
         self.assertEqual(read_page(image, submitted=True).kind, "blocked")
-        for dy, arc in ((0, False), (32, False), (0, True)):
-            with self.subTest(dy=dy, arc=arc):
+        for dy, edge in ((0, None), (32, None), (0, "arc"), (0, "frame")):
+            with self.subTest(dy=dy, edge=edge):
                 frame = Mock(image=np.roll(image, dy, axis=0))
-                if arc:
+                if edge == "frame":
+                    cv.rectangle(frame.image, (211, 601), (321, 639), (255, 255, 255), 3)
+                if edge == "arc":
                     cv.ellipse(frame.image, (265, 604), (53, 9), 0, 180, 360, (255, 255, 255), 2)
                     frame.image[603:616, 212:214] = frame.image[613:622, 316:318] = 255
                 transfer = self.resume()
@@ -198,6 +220,7 @@ class TransferCompletion(TestCase):
                 visit.check_frame.assert_called_once_with(frame)
                 visit.tap.assert_called_once_with(frame, (267, 620 + dy))
                 visit.rental.receive.assert_not_called()
+                self.assertNotIn("transfer_checks", visit.runner.current)
 
     def test_panel_cannot_override_danger_or_ambiguous_text(self):
         image, rows, line = self.panel()
@@ -207,7 +230,10 @@ class TransferCompletion(TestCase):
                                (dict(text="NO"), "panel_control"), (dict(text="購入"), "danger")):
             with self.subTest(change=change):
                 rows[-1] = dict(weak, **change)
+                line.reset_mock()
                 self.refused(image, reason)
+                if reason in ("danger", "panel_control"):
+                    line.assert_not_called()
         rows[-1] = weak
         for text in ("0K", "次", "XY", "NO!"):
             with self.subTest(text=text):
@@ -215,25 +241,49 @@ class TransferCompletion(TestCase):
                 self.refused(image, "button_text")
                 rows.pop()
         rows[0]["y"] = 403
-        self.refused(image, "panel_missing")
-        line.assert_not_called()
+        check, = self.refused(image, "panel_missing")
+        self.assertFalse(check["panel"])
+        self.assertTrue(check["crop1"] and check["crop2"])
 
     def test_panel_requires_one_native_ok_and_a_closed_unchanged_outline(self):
         image, _, line = self.panel()
         for x, y, w, h, color, reason in ((130, 614, 24, 17, 255, "panel_wing"),
                                            (130, 613, 2, 9, 255, "panel_wing"),
+                                           (211, 606, 4, 23, 255, "panel_wing"),
                                            (74, 537, 16, 40, 0, "panel_missing"),
                                            (100, 603, 73, 35, (0, 0, 180), "button_count"),
                                            (235, 614, 10, 17, 255, "button_conflict")):
             with self.subTest(reason=reason):
                 changed = image.copy()
                 changed[y:y+h, x:x+w] = color
-                self.refused(changed, reason)
-        line.assert_not_called()
+                line.reset_mock()
+                checks = self.refused(changed, reason)
+                if reason == "panel_wing":
+                    check, = checks
+                    self.assertFalse(check["wings"])
+                    self.assertTrue(check["external"] and check["crop1"] and check["crop2"])
+                    self.assertEqual(line.call_count, 2)
+                if reason == "button_count":
+                    line.assert_not_called()
         changed = image.copy()
         changed[450:470] = 0
         cv.rectangle(changed, (81, 470), (458, 670), (255, 255, 255), 3)
-        self.refused(image, "panel_mismatch", following=changed)
+        first, second = self.refused(image, "panel_mismatch", following=changed)
+        self.assertTrue(first["panel"] and second["panel"])
+        self.assertFalse(second["pair"])
+
+    def test_frame_cannot_extend_into_the_wing_or_the_letter_core(self):
+        image, _, line = self.panel()
+        cv.rectangle(image, (211, 601), (321, 639), (255, 255, 255), 3)
+        for x, y, w, h in ((170, 617, 43, 4), (257, 601, 3, 16)):
+            with self.subTest(x=x):
+                changed = image.copy()
+                changed[y:y+h, x:x+w] = 255
+                line.side_effect = ["OK", "0K"]
+                check, = self.refused(changed, "panel_wing")
+                self.assertFalse(check["wings"])
+                self.assertTrue(check["crop1"])
+                self.assertFalse(check["crop2"])
 
     def test_probe_distinguishes_button_and_ocr_failures(self):
         image, _, line = self.completed_screen()
@@ -272,6 +322,7 @@ class TransferCompletion(TestCase):
         transfer.enter.assert_not_called()
         visit.runner.screen_log.known.assert_not_called()
         self.assertNotIn("transfer_probe", visit.runner.current)
+        self.assertNotIn("transfer_checks", visit.runner.current)
 
     def test_resume_rejects_changed_box_even_with_same_center_and_checks_age_before_intent(self):
         image, _, _ = self.completed_screen()
@@ -285,6 +336,10 @@ class TransferCompletion(TestCase):
         visit.check_frame.side_effect = Unrecognized("stale")
         with self.assertRaisesRegex(Unrecognized, "stale"):
             transfer.resume_complete()
+        first, second = visit.runner.current["transfer_checks"]
+        self.assertNotIn("fresh", first)
+        self.assertIs(second["pair"], True)
+        self.assertIs(second["fresh"], False)
         visit.tap.assert_not_called()
         self.assertNotIn("transfer_ack_sent", visit.rental.lease)
 

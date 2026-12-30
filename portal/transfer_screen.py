@@ -11,6 +11,10 @@ from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
 
+TRANSFER_CHECKS = frozenset((
+    "panel", "red", "rim", "wings", "glyphs", "text", "external", "crossing",
+    "control", "strong", "digit", "center", "fragment", "words", "crop1", "crop2",
+))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
     "isolated_at", "isolated_question", "danger", "denied", "confirm", "negative", "button_count",
@@ -277,69 +281,109 @@ def button_text_issue(row):
         return "row_control"
 
 
-def panel_conflict(image, panel, box, band):
-    if not panel:
-        return "panel_missing"
-    (a, _, width, _), (p, q, pw, ph) = panel
+def panel_button(image, panel, box, checks):
+    p, q, pw, ph = panel[1]
     x, y, w, h = box
     left, top = x-w//2, y-h//2
-    start = p + 6
-    strip = image[top:top+h, start:p+pw-6]
-    red = cv.inRange(strip, (0, 0, 116), (95, 100, 255))
-    main = 0
-    for u, _, rw, rh, area in cv.connectedComponentsWithStats(red)[2][1:]:
-        if area == 1:
-            continue
-        if start+u < left-1 or start+u+rw > left+w+1:
-            return "button_conflict"
-        main += int(rw >= .75*w and rh >= .75*h)
-    if main != 1:
-        return "button_conflict"
+    start, end = p+6, p+pw-6
     origin = max(q+6, top-h)
-    bright = cv.inRange(image[origin:min(q+ph-6, top+2*h), start:p+pw-6], (125,)*3, (255,)*3)
-    edge_left, edge_right = left, left+w
+    strip = image[origin:min(q+ph-6, top+2*h), start:end]
+    red = cv.inRange(strip, (0, 0, 116), (95, 100, 255))
+    red[:top-origin] = 0
+    red[top+h-origin:] = 0
+    _, reds, stats, _ = cv.connectedComponentsWithStats(red)
+    main = [i for i, (u, _, rw, rh, _) in enumerate(stats) if i and rw >= .75*w and rh >= .75*h
+            and abs(start+u+rw//2-x) <= w//8]
+    checks["red"] = len(main) == 1
+    if not checks["red"]:
+        return "button_conflict", []
+    pad = h//2 | 1
+    near = cv.dilate((reds == main[0]).astype(np.uint8), cv.getStructuringElement(cv.MORPH_ELLIPSE, (pad, pad)))
+    bright = cv.inRange(strip, (125,)*3, (255,)*3)
+    _, labels, stats, _ = cv.connectedComponentsWithStats(bright)
+    supported = set(np.unique(labels[near != 0]))
+    core = set(np.unique(labels[y-origin-h//3:y-origin+h//3, x-start-30:x-start+30]))
+    raw = cv.boundingRect((reds == main[0]).astype(np.uint8))
+    edge_left, edge_right = min(left, start+raw[0]), max(left+w, start+raw[0]+raw[2])
     marks = []
-    for u, v, rw, rh, area in cv.connectedComponentsWithStats(bright)[2][1:]:
+    checks["rim"] = True
+    for i, (u, v, rw, rh, _) in enumerate(stats[1:], 1):
         u, v = start + u, origin + v
-        if area == 1 or v >= top+h or v+rh <= top:
+        if v >= top+h or v+rh <= top:
             continue
-        if (.8*w <= rw <= 1.25*w and abs(u+rw//2-x) <= w//6
-                and (v <= top and v+rh <= y or v+rh >= top+h and v >= y)):
-            edge_left, edge_right = min(edge_left, u), max(edge_right, u+rw)
-            continue
-        marks.append((u, v, rw, rh))
+        if rw >= .8*w:
+            if (i in supported and i not in core and rw <= 1.25*w and rh <= 2*h
+                    and abs(u+rw/2-x) <= w/12 and (v <= top or v+rh >= top+h)):
+                edge_left, edge_right = min(edge_left, u), max(edge_right, u+rw)
+                continue
+            checks["rim"] = False
+        marks.append((i, u, v, rw, rh))
+    checks["red"] = not (red[:, :edge_left-start].any() or red[:, edge_right-start:].any())
+    checks["wings"] = checks["rim"]
     glyphs = []
-    for u, v, rw, rh in marks:
-        if (rw <= 2 and rh >= 3*rw and
-                (edge_left <= u and u+rw <= left or left+w <= u and u+rw <= edge_right)):
-            continue
+    for i, u, v, rw, rh in marks:
         if u < left or u+rw > left+w:
-            return "panel_wing"
-        if u < x-30 or u+rw > x+30 or v < y-15 or v+rh > y+15:
-            return "button_conflict"
-        glyphs.append((u, v, u+rw, v+rh))
-    if len(glyphs) != 2:
-        return "button_conflict"
+            if not (i in supported and (edge_left <= u and u+rw <= left or left+w <= u and u+rw <= edge_right)):
+                checks["wings"] = False
+        else:
+            glyphs.append((u, v, u+rw, v+rh))
+    checks["glyphs"] = len(glyphs) == 2 and all(
+        x-30 <= u < r <= x+30 and y-15 <= v < b <= y+15 for u, v, r, b in glyphs)
+    if not checks["red"]:
+        return "button_conflict", glyphs
+    if not checks["wings"]:
+        return "panel_wing", glyphs
+    if not checks["glyphs"]:
+        return "button_conflict", glyphs
+    return None, glyphs
+
+
+def panel_text(panel, box, band, glyphs, checks):
+    x, y, w, h = box
+    left, top = x-w//2, y-h//2
+    needs_panel = len(band) > 1 or any(
+        not (x-30 <= r["x"] < r["x"]+r["w"] <= x+30 and y-15 <= r["y"] < r["y"]+r["h"] <= y+15)
+        for r in band)
+    checks.update(control=False, strong=False, digit=False, center=False, fragment=False, words=False)
+    if panel:
+        (a, _, width, _), (p, q, pw, ph) = panel
+        checks.update(external=False, crossing=False)
+    reason = "panel_missing" if needs_panel and not panel else None
     seen = False
     for r in band:
         word = r["text"]
         l, t, right, bottom = r["x"], r["y"], r["x"]+r["w"], r["y"]+r["h"]
-        if BUTTON_CONTROL.fullmatch(word):
-            return "panel_control"
-        if right <= a or l >= a+width:
-            if BUTTON_CONTROL.fullmatch(word.strip("!！。.")):
-                return "panel_control"
-            if not 0 <= r["confidence"] < .5 or any(c.isnumeric() for c in word):
-                return "background_conflict"
-            continue
-        if l < p or t < q or right > p+pw or bottom > q+ph:
-            return "panel_crossing"
-        if (l < left-1 or right > left+w+1 or t < top-1 or bottom > top+h+1
-                or not any(l < x2 and x1 < right and t < y2 and y1 < bottom for x1, y1, x2, y2 in glyphs)):
-            return "panel_text"
-        if seen or button_text_issue(r):
-            return "button_text"
-        seen = True
+        issue = button_text_issue(r)
+        control = bool(BUTTON_CONTROL.fullmatch(word.strip("!！。."))) or issue == "row_control"
+        checks["control"] |= control
+        checks["strong"] |= issue == "row_strong"
+        checks["digit"] |= any(c.isnumeric() for c in word)
+        checks["center"] |= bool(l < x+30 and x-30 < right and t < y+15 and y-15 < bottom)
+        checks["fragment"] |= len(word) == 1 and not issue
+        checks["words"] |= len(word) > 1 and word != "OK"
+        if not needs_panel:
+            reason = issue
+        elif panel:
+            if BUTTON_CONTROL.fullmatch(word):
+                reason = reason or "panel_control"
+            if right <= a or l >= a+width:
+                checks["external"] = True
+                if control:
+                    reason = reason or "panel_control"
+                if issue in ("row_strong", "row_digit"):
+                    reason = reason or "background_conflict"
+            elif l < p or t < q or right > p+pw or bottom > q+ph:
+                checks["crossing"] = True
+                reason = reason or "panel_crossing"
+            elif (l < left-1 or right > left+w+1 or t < top-1 or bottom > top+h+1
+                  or not any(l < x2 and x1 < right and t < y2 and y1 < bottom for x1, y1, x2, y2 in glyphs)):
+                reason = reason or "panel_text"
+            elif seen or issue:
+                reason = reason or "button_text"
+            else:
+                seen = True
+    checks["text"] = reason is None
+    return reason
 
 
 def completed_dialog(image, labels, rows, phrase, probe=None):
@@ -382,22 +426,17 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
     panel = ()
     if probe is None:
         band = [r for r in observed if abs(r["y"] + r["h"] // 2 - y) <= h // 2]
+        if len(band) > 1 or band and band[0]["text"] != "OK":
+            return BLOCKED
     else:
         panel = completion_panel(image, rows, phrase, boxes[0])
         top = y - h // 2
         band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
-    if probe is not None and (len(band) > 1 or any(
-            not (x-30 <= r["x"] < r["x"]+r["w"] <= x+30 and y-15 <= r["y"] < r["y"]+r["h"] <= y+15)
-            for r in band)):
-        reason = panel_conflict(image, panel, boxes[0], band)
-        if reason:
-            return reject(probe, reason)
-    elif len(band) > 1:
-        return BLOCKED
-    elif band and band[0]["text"] != "OK":
-        if probe is None:
-            return BLOCKED
-        if reason := button_text_issue(band[0]):
+        checks = probe["checks"] = {"panel": bool(panel)}
+        shape, glyphs = panel_button(image, panel, boxes[0], checks) if panel else (None, [])
+        issue = panel_text(panel, boxes[0], band, glyphs, checks)
+        reason = shape or issue
+        if reason and (checks["control"] or checks["strong"] or checks["digit"]):
             return reject(probe, reason)
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
@@ -405,7 +444,11 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
     if probe is not None:
         gray = cv.cvtColor(button, cv.COLOR_BGR2GRAY)
         contrast = cv.threshold(gray, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)[1]
-        if line(contrast, "eng", scale=6) != first:
+        second = line(contrast, "eng", scale=6)
+        checks.update(crop1=first == "OK", crop2=second == "OK")
+        if reason:
+            return reject(probe, reason)
+        if second != first:
             return reject(probe, "crop_disagree")
     if first != "OK":
         return reject(probe, "crop_non_ok", UNKNOWN)

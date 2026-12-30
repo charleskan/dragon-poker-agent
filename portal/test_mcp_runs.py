@@ -1136,12 +1136,15 @@ class TestRunTransport(TransactionTestCase):
 
     def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
         from scripts import dorapo_harness
-        from .transfer_screen import TRANSFER_PROBES
+        from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES
 
+        self.assertEqual(dorapo_harness.TRANSFER_CHECKS, TRANSFER_CHECKS | {"pair", "fresh"})
         self.assertEqual(dorapo_harness.TRANSFER_PROBES, TRANSFER_PROBES)
+        checks = [dict(panel=True, red=False), dict(fresh=False)]
         source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
         sync = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
-                                  detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。", transfer_probe="row_conflict"))
+                                  detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。", transfer_probe="row_conflict",
+                                              transfer_checks=checks))
         self.grant.sync_role = True
         self.grant.job_ids = [str(source.pk), str(sync.pk)]
         self.grant.save()
@@ -1150,6 +1153,7 @@ class TestRunTransport(TransactionTestCase):
             normal = self.call("get_job_log", **args)
             self.assertNotIn("transfer_check_reason", normal)
             self.assertNotIn("transfer_probe", normal)
+            self.assertNotIn("transfer_checks", normal)
             sync.detail["recheckTransfer"] = str(source.pk)
             sync.active = True
             sync.save()
@@ -1159,18 +1163,26 @@ class TestRunTransport(TransactionTestCase):
             plain = self.call("get_job_log", job_id=str(sync.pk))
             self.assertNotIn("transfer_ack", plain)
             self.assertNotIn("transfer_probe", plain)
+            self.assertNotIn("transfer_checks", plain)
             check.assert_not_called()
             row = self.call("get_job_log", **args)
             self.assertEqual((row["transfer_check_reason"], row["transfer_ack"]), ("blocked", "not_attempted"))
             self.assertEqual(row["transfer_probe"], "row_conflict")
+            self.assertEqual(row["transfer_checks"], checks)
             sync.detail["transfer_probe"] = "row_external"
             sync.save()
             self.assertEqual(self.call("get_job_log", **args)["transfer_probe"], "row_external")
             sync.result = "success"
             sync.save()
-            self.assertNotIn("transfer_probe", self.call("get_job_log", **args))
+            success = self.call("get_job_log", **args)
+            self.assertNotIn("transfer_probe", success)
+            self.assertNotIn("transfer_checks", success)
             check.return_value = False
             sync.result = "incomplete"
+            for invalid in ([checks[0], dict(text="private")], [dict(red=1)], checks * 2, [dict(private=True)]):
+                sync.detail["transfer_checks"] = invalid
+                sync.save()
+                self.assertNotIn("transfer_checks", self.call("get_job_log", **args))
             sync.detail["transfer_probe"] = "private"
             sync.detail["message"] += "private"
             sync.save()

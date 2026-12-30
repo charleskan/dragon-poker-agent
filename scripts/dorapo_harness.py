@@ -18,6 +18,8 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
+                             "fragment words crop1 crop2 pair fresh").split())
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion", "isolated_at",
     "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",
@@ -574,9 +576,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 "prompt_unverified", "precondition", "device", "unknown"):
             result["transfer_check_reason"] = data["transfer_check_reason"]
             result["transfer_ack"] = "not_attempted" if data.get("transfer_ack") == "not_attempted" else "unknown"
-            probe = data.get("transfer_probe")
-            if data.get("result") in ("incomplete", "error") and type(probe) is str and probe in TRANSFER_PROBES:
-                result["transfer_probe"] = probe
+            if data.get("result") in ("incomplete", "error"):
+                probe = data.get("transfer_probe")
+                if type(probe) is str and probe in TRANSFER_PROBES:
+                    result["transfer_probe"] = probe
+                checks = data.get("transfer_checks")
+                if (type(checks) is list and 1 <= len(checks) <= 2
+                        and all(type(row) is dict and row and row.keys() <= TRANSFER_CHECKS
+                                and all(type(value) is bool for value in row.values()) for row in checks)):
+                    result["transfer_checks"] = checks
         for name in ("neutral_request_ms", "neutral_frame_ms"):
             if type(data.get(name)) is int and 0 <= data[name] < 2**31:
                 result[name] = data[name]
