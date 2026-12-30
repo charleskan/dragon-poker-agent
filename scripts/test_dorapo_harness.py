@@ -15,7 +15,9 @@ class TestTransfer(TestCase):
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["transfer_check_reason"], result["transfer_ack"]), ("ocr_unavailable", "not_attempted"))
             self.assertEqual(result["transfer_probe"], "ocr_error")
-            checks = [dict(center=False, crop1=True, wing_far=False, band_ok=True, frame_japanese=False)]
+            checks = [dict(center=False, crop1=True, wing_far=False, band_ok=True, frame_japanese=False,
+                           band_inside=True, button_ok=False, crop_conflict=True, wing_detached=False, glyph_pair=True,
+                           frame_numeric_or_jp=False, crop_marks=True, crop_danger=False)]
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)]):
@@ -24,7 +26,7 @@ class TestTransfer(TestCase):
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
                           "row_text", "crop_disagree", "panel_missing", "panel_crossing", "panel_control", "panel_text",
                           "panel_wing", "button_conflict", "button_text", "background_conflict", "panel_mismatch",
-                          "band_conflict"):
+                          "band_conflict", "button_read"):
                 row["transfer_probe"] = probe
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_probe"], probe)
             for probe in ("private", ["ocr_error"]):
