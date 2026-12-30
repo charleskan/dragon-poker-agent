@@ -540,6 +540,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 or first is frame or first.image is frame.image or board.enabled != (1, 2, 3, 4)
                 or not confirm_same(prior, None, board, None)):
             return
+        pending.hand_seq = seq
+        pending.hand_epoch = None
         pending.tick_stats["hand_after"] = []
         if not skills:
             return
@@ -641,8 +643,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             board=reader.read(frame.image)
             if board:
                 verified_seq = None
-                if pending and pending.attempts:
-                    pending.next_hand = float("inf")
                 if verified_hand is not None and _hand_changed(verified_hand, board.hand):
                     with suppress(Exception):
                         screen_log.invalidate_pair()
@@ -672,6 +672,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     pending.next_marker = float("inf")
                 window.reset()
                 return frame,None,marker,None
+            if pending and "hand_after" in pending.tick_stats:
+                current = getattr(phone, "sequence", None)
+                if pending.hand_epoch is None:
+                    pending.hand_epoch = window.epoch
+                if (pending.connection != restarts or pending.hand_epoch != window.epoch
+                        or type(current) is not int or current != seq or seq != pending.hand_seq
+                        or not pending.sent_at <= at <= pending.sent_at + 10 or window.items[-1].received >= deadline
+                        or board and not confirm_same(pending.board, None, board, None)):
+                    pending.next_hand = float("inf")
             if menu_step and getattr(menu_step, "next_timing", None):
                 row, source_at = menu_step.next_timing
                 row.setdefault("neutral_frame_ms", round(1000 * (at - source_at)))
@@ -739,6 +748,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         discard_menu("nav_discard_reconnect")
                     if navigating:
                         first_next = None
+                        if observer.entry_extended:
+                            observer.end_hud(learning.memory, "resumed", battle=False)
                         observer = ScreenObserver(hud_until=observer.hud_until)
                         if battle_tick:
                             battle_tick(None)
@@ -1092,7 +1103,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                       and runs.limit == 1 and not runs.started and not in_round and not runs.returning
                                       and not navigation_actions and pending is None and watching is None)
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
-                                                 battle=in_round, hud=battle_indicators, initial=initial_review):
+                                                 battle=in_round, hud=battle_indicators, initial=initial_review,
+                                                 previous_frame=window.items[-2] if len(window.items) > 1 else None):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     checked = time.monotonic()
@@ -1328,7 +1340,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             and callable(getattr(session, "note_selection", None))):
                         session.note_selection(decision, frame, action, seq)
                     rejected_menu = None
-                    observer = ScreenObserver(previous=observer.reviewed if not in_round else None)
+                    entry_ack = ((session.pending, seq) if not in_round and decision.choice == "tap"
+                                 and session.phase == "event_run" and seq == frame.seq + 1 else None)
+                    observer = ScreenObserver(previous=observer.reviewed if not in_round else None, entry_ack=entry_ack)
                     navigation_actions += 1
                     unknown = dict(outcome_unknown=True) if session.neutral_return else {}
                     event(device=phone.name, navigation=decision.choice, sent=True, **unknown)

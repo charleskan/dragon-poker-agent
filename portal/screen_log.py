@@ -37,6 +37,7 @@ NEUTRAL_PRIVATE_KINDS = ("digits", "symbol", "other")
 SCAN_KEYS = ("public_hits", "new_tiers", "cache_moves", "empty_cache_moves", "title_reports", "tier_reports",
              "reported_rows", "tier_conflicts", "checked_titles", "checked_tiers", "listed_pending")
 DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "entry_resumed", "entry_expiries",
+              "entry_extended", "entry_extended_hands", "entry_extended_resumed", "entry_extended_expiries",
               "transition_deferred", "transition_settled", "transition_expired",
               "nav_strokes_deferred", "nav_mixed_strokes_deferred",
               "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",

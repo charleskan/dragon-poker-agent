@@ -172,6 +172,56 @@ class PredictionObserver(SimpleTestCase):
         self.session.wait_until = None
         return Mock(return_value={"sp_label": .95, "cpu_seats": 3})
 
+    async def test_entry_extension_needs_the_same_ack_and_adjacent_strong_frames(self):
+        from drapo.window import FrameWindow
+
+        image = np.full((1200, 540, 3), 90, np.uint8)
+        for case in ("expiry", "resumed", "unacknowledged", "changed", "sequence", "gap", "reconnect", "weak"):
+            hud = self.prepare_entry()
+            self.memory.reset_mock()
+            window = FrameWindow()
+            ack = None if case == "unacknowledged" else (self.session.pending, 8)
+            observer = ScreenObserver(entry_ack=ack)
+
+            async def review(at, seq=8):
+                self.assertTrue(window.push(image, at=at, received=at, number=window.last_number+1,
+                                            sequence=seq, cue="unknown"))
+                return await observer.review(window.items[-1], image, self.session, self.memory,
+                                             battle=False, hud=hud,
+                                             previous_frame=window.items[-2] if len(window.items) > 1 else None)
+
+            with self.subTest(case=case):
+                for at in (0, .75, 6.5):
+                    self.assertFalse(await review(at))
+                if case == "weak":
+                    hud.return_value = {"sp_label": .99, "cpu_seats": 1}
+                if case == "changed":
+                    self.session.pending = Step("goal", "tap", sent_at=0)
+                if case == "gap":
+                    window.reset()
+                if case == "reconnect":
+                    observer = ScreenObserver(hud_until=observer.hud_until)
+                extended = case in ("expiry", "resumed")
+                self.assertEqual(await review(6.875, 9 if case == "sequence" else 8), not extended)
+                counts = ["entry_waits", "entry_expiries"]
+                if extended:
+                    self.assertEqual(observer.hud_until, 9.75)
+                    counts.append("entry_extended")
+                    if case == "resumed":
+                        hud.return_value = {}
+                        self.assertTrue(await review(7))
+                        counts.append("entry_extended_resumed")
+                    else:
+                        for at in (7.25, 7.75, 8.25, 8.75, 9.25):
+                            self.assertFalse(await review(at))
+                        self.assertTrue(await review(9.75))
+                        self.assertEqual(observer.hud_until, 0.)
+                        self.assertFalse(await review(10))
+                        self.assertTrue(await review(10.5))
+                        counts.append("entry_extended_expiries")
+                self.assertEqual(observer.hud_until, 0.)
+                self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], counts)
+
     async def test_initial_hud_deadline_survives_reconnect_without_a_new_wait(self):
         self.session = MenuSession()
         hud = Mock(return_value={"sp_label": .99, "cpu_seats": 2})
@@ -382,6 +432,12 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
         self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["swipe"])
 
     async def test_first_hand_preempts_a_passive_entry_wait_without_model_finish(self):
+        await self.first_hand_during_entry(0, ["entry_waits", "entry_hands"])
+
+    async def test_first_hand_preempts_extended_entry_without_model_finish(self):
+        await self.first_hand_during_entry(7, ["entry_waits", "entry_expiries", "entry_extended", "entry_extended_hands"])
+
+    async def first_hand_during_entry(self, delay, counts):
         self.memory.recommend.return_value = self.memory.wait_for.return_value = None
         self.memory.predict.return_value = None
         reader = Mock(detail={})
@@ -389,6 +445,7 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
         initial_get = self.get
         frames = 0
+        started = None
 
         async def transition(*args, **kwargs):
             nonlocal frames
@@ -398,24 +455,26 @@ class AnimatedNavigation(OfflineStream, SimpleTestCase):
             return await initial_get(*args, **kwargs)
 
         def read(_):
-            playing = labels.called and self.phone.act.call_count == 1
+            playing = started is not None and self.now - started >= delay and self.phone.act.call_count == 1
             reader.detail["marker"] = .92 if playing else 0
             return hand if playing else None
 
         def indicators(_):
+            nonlocal started
+            if started is None and self.phone.act.call_count == 1:
+                started = self.now
             return {"sp_label": .98, "cpu_seats": 3} if self.phone.act.call_count == 1 else {}
 
         self.frame.image[:] = 70
         self.get = transition
         reader.read.side_effect = read
-        with patch("drapo.skills.SkillReader.battle_indicators", side_effect=indicators) as labels, \
+        with patch("drapo.skills.SkillReader.battle_indicators", side_effect=indicators), \
              patch("drapo.vision_agent.recover", side_effect=[tool("tap", 300, 400), tool("victory")]) as model, \
              self.assertRaises(NavigationIncomplete):
             await self.run_stream(reader=reader, limit=8)
         self.assertFalse(any("victory" in e for e in self.events))
         self.assertEqual([c.kwargs["phase"] for c in model.call_args_list], ["event_run", "results"])
-        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("entry_")],
-                         ["entry_waits", "entry_hands"])
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("entry_")], counts)
         self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["tap", "swipe"])
 
     def prepare(self):

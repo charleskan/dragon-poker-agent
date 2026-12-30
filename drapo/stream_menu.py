@@ -90,7 +90,7 @@ class ScreenObserver:
             return "wait_header"
         return "motion_confirmed" if latest is not None else "confirmed"
 
-    def __init__(self, previous=None, *, hud_until=None):
+    def __init__(self, previous=None, *, hud_until=None, entry_ack=None):
         self.anchor = None
         self.reviewed = previous
         self.motion = False
@@ -98,13 +98,19 @@ class ScreenObserver:
         self.next_probe = 0
         self.transition_until = 0
         self.hud_until = hud_until
+        self.entry_ack = entry_ack
+        self.hud_frame = None
+        self.entry_extended = False
 
     def end_hud(self, memory, reason, *, battle):
         if self.hud_until:
-            memory.count(("hud_" if battle else "entry_") + reason)
+            prefix = "entry_extended_" if self.entry_extended else "hud_" if battle else "entry_"
+            memory.count(prefix + reason)
             self.hud_until = 0.
+            self.hud_frame = None
+            self.entry_extended = False
 
-    async def review(self, frame, image, session, memory, *, battle, hud=None, initial=False):
+    async def review(self, frame, image, session, memory, *, battle, hud=None, initial=False, previous_frame=None):
         entry = not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
         if entry and black_playfield(frame.pixels):
             self.end_hud(memory, "resumed", battle=False)
@@ -128,10 +134,24 @@ class ScreenObserver:
         if holding or self.ready(frame, session, memory, battle=battle, hud=hud, image=image):
             expired = holding and frame.at >= self.hud_until
             initial_hud = initial and not battle and session.phase is None and session.pending is None
-            if (entry or initial_hud) and not expired and self.hud_until != 0. and self.strong_hud(hud, image):
+            if holding and (expired or self.entry_extended):
+                until = self.hud_until if self.entry_extended else self.hud_until + self.NAV_REVIEW
+                if (entry and self.entry_ack and session.pending is self.entry_ack[0]
+                        and previous_frame is not None and previous_frame is self.hud_frame
+                        and previous_frame.sequence == frame.sequence == self.entry_ack[1]
+                        and previous_frame.at < frame.at < until and self.strong_hud(hud, image)):
+                    if not self.entry_extended:
+                        memory.count("entry_expiries")
+                        memory.count("entry_extended")
+                        self.entry_extended = True
+                        self.hud_until = until
+                    self.hud_frame = frame
+                    return False
+            elif (entry or initial_hud) and self.hud_until != 0. and self.strong_hud(hud, image):
                 if self.hud_until is None:
                     self.hud_until = frame.at + 2 * self.NAV_REVIEW
                     memory.count("entry_waits")
+                self.hud_frame = frame
                 return False
             if holding:
                 self.end_hud(memory, "expiries" if expired else "resumed", battle=False)

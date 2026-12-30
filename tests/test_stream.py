@@ -349,6 +349,12 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 raise VideoLost()
             if sample is VideoLost:
                 raise VideoLost()
+            if sample == "gap_hand":
+                source.now += .5
+                sample = BOARD
+            if sample == "foreign_hand":
+                phone.sequence += 1
+                sample = BOARD
             source.now += 10.1 if sample == "timeout" else .1
             source.number += 1
             captured = source.now
@@ -564,7 +570,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row.get("marker_after"), expected)
                 self.assertEqual(counter.call_count, len(expected or []))
 
-    async def test_hand_after_observes_only_the_first_unbroken_transition_off_the_board(self):
+    async def test_hand_after_survives_only_the_same_board_in_the_same_window(self):
         from unittest.mock import DEFAULT
         from portal.menu_session import MenuSession
 
@@ -573,9 +579,16 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 observation.update(slot="unknown", others=None, field=False)
             return DEFAULT
 
+        interrupted = (OTHER, Board(BOARD.field, (4, 7, 10, 13), BOARD.y, .97),
+                       Board(BOARD.field, BOARD.hand, BOARD.y, .97, (1, 3, 4)),
+                       Board(BOARD.field, BOARD.hand, BOARD.y + 9, .97),
+                       "stale_hand", "gap_hand", "foreign_hand", VideoLost)
+        same = (BOARD,) * 5
         for tail, times in ((("seen",), [100]), ((BOARD, "seen"), [200]), ((None, BOARD, "timeout"), [100]),
                             ((OTHER, "seen"), []), (("stale_hand", "seen"), []), ((VideoLost, "seen"), []),
-                            ((None, BOARD, None, None, None, None, "seen"), [100])):
+                            (("gap_hand", "seen"), [700]),
+                            ((None, *same, None, *same, "seen"), [100, 700, 1300]),
+                            *(((None, change, *same, "seen"), [100]) for change in interrupted)):
             def setup(args, phone, reopen, skills):
                 args.pool_guard = args.screen_log.trace_selection = True
                 phone.sequence, phone.screen_log = FIRST.seq + 1, args.screen_log

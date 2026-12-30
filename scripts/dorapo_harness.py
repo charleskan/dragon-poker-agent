@@ -41,6 +41,7 @@ RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_lea
                "tier_reject_role tier_reject_badges tier_reject_focus tier_reject_body tier_reject_auth "
                "tier_reject_error tier_stable_list tier_stable_preview tier_table_match ")
 DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed entry_expiries "
+              "entry_extended entry_extended_hands entry_extended_resumed entry_extended_expiries "
               "transition_deferred transition_settled transition_expired "
               "nav_strokes_deferred nav_mixed_strokes_deferred "
               "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "

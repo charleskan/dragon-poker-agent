@@ -121,6 +121,9 @@ def _tick_observations(row, play):
         return {}
     elapsed = row.get("after_ack_ms", 10000)
     result = _marker_after(row, play, elapsed)
+    if (play.get("outcome") == "seen_on_field" and "after_ack_ms" in row
+            and type(elapsed) is int and 0 <= elapsed <= 10000):
+        result["after_ack_ms"] = elapsed
     if play.get("round") == 1 and "hand_after" in row:
         result.update(_hand_after(row["hand_after"], elapsed))
     if type(samples) is not int or not 0 <= samples <= 2**31 - 1:

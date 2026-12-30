@@ -34,6 +34,7 @@ class ConfirmationTrace(SimpleTestCase):
         trace.record(detail, seen)
         rows = safe_plays(detail["plays"])
         self.assertEqual(rows, detail["plays"])
+        self.assertEqual([r.get("after_ack_ms") for r in rows], [500, None, None, None, None])
         for row in rows[:2]:
             self.assertEqual({k: row[k] for k in timing | ticks}, timing | ticks)
             self.assertNotIn("raw", row)
@@ -77,7 +78,7 @@ class ConfirmationTrace(SimpleTestCase):
         row = rows[0]
         self.assertNotIn("marker_after", safe_plays([dict(row, marker_probe=[frame, dict(frame, ticks=None)])])[0])
         full = [[i * 500, 1] for i in range(21)]
-        self.assertEqual(safe_plays([dict(row, marker_after=full[1:])])[0]["marker_after"], full[1:])
+        self.assertEqual(safe_plays([dict(row, after_ack_ms=10000, marker_after=full[1:])])[0]["marker_after"], full[1:])
         for bad in (full, [[0, 1], [499, 2]], [[True, 1]], [[0, False]], [[0, 8]], [[10001, 1]], [[0, 1, 2]]):
             clean = safe_plays([dict(row, marker_after=bad)])[0]
             self.assertNotIn("marker_after", clean)
@@ -112,6 +113,12 @@ class ConfirmationTrace(SimpleTestCase):
                     dict(input_start_ms=0, marker_y=1), dict(input_ack_ms=2, marker_y=1)):
             self.assertEqual(safe_plays([old | bad]), [old])
         timed = dict(old, input_start_ms=0, input_ack_ms=0)
+        for ms in (0, 10000):
+            seen = dict(timed, after_ack_ms=ms)
+            self.assertEqual(safe_plays(safe_plays([seen])), [seen])
+        for ms in (-1, 10001, True, 1.0, "1", None):
+            self.assertEqual(safe_plays([dict(timed, after_ack_ms=ms)]), [timed])
+        self.assertEqual(safe_plays([dict(old, after_ack_ms=500)]), [old])
         self.assertEqual(safe_plays([dict(timed, marker_y=0)])[0]["marker_y"], 0)
         for y in (-1, 1200, True, 1.0, "1"):
             self.assertEqual(safe_plays([dict(timed, marker_y=y)]), [timed])
@@ -481,6 +488,8 @@ class TestRunTransport(TransactionTestCase):
                                              clear_gap_samples=3, clear_gap_hits=1,
                                              clear_before_gap=1, clear_before_play=0, clear_errors=0,
                                              nav_next_changed=1, nav_next_identity=2, nav_next_hud=3,
+                                             entry_extended=6, entry_extended_hands=3,
+                                             entry_extended_resumed=2, entry_extended_expiries=1,
                                              transition_deferred=1, transition_settled=1, transition_expired=0)}
         jobs[0].save()
         totals = self.call("get_job_log", **args)["usage_total"]
@@ -514,7 +523,8 @@ class TestRunTransport(TransactionTestCase):
         from .screen_log import IMAGE_TTL
 
         play = dict(round=1, seq=1, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
-                    slot=2, rank="2", strategy="policy", reason="rank", outcome="seen_on_field")
+                    slot=2, rank="2", strategy="policy", reason="rank", outcome="seen_on_field",
+                    input_start_ms=10, input_ack_ms=120, after_ack_ms=500)
         tap = dict(round=1, seq=2, count=1, frame=8, x=350, y=480, source="model", target="$difficulty")
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                  detail=dict(id="grass", count=1, plays=[play]))
