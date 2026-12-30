@@ -288,7 +288,7 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
     version = stage = end = None
     groups = []
     reviews = {}
-    complete = True
+    outcomes = []
     for index, group in enumerate([scans, *trials]):
         costs = dict(micro_usd=0, navigation_micro_usd=0, wait_micro_usd=0, outcome_micro_usd=0)
         for key in group:
@@ -309,37 +309,65 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
                 if not stage or data.get("id") != stage or data.get("action") != "run" or data.get("count") != 1:
                     return {"error": "expected_same_stage_single_round"}
                 if key == group[-1]:
-                    complete &= data.get("result") == "success" and data.get("done") == 1 and not data.get("outcome_unknown")
+                    status, done, wins = data.get("result"), data.get("done"), data.get("victories")
+                    outcome = None
                     if review := _outcome_review(data):
                         reviews[str(key)] = review
+                    elif data.get("outcome_unknown", False) is False and type(done) is int and done in (0, 1):
+                        if status == "success" and done == 1 and type(wins) is int and wins in (0, 1):
+                            outcome = True
+                        elif status in ("stopped", "incomplete", "error"):
+                            outcome = False
+                    outcomes.append(outcome)
                 elif data.get("done") != 0:
                     return {"error": "extra_round"}
             rows = data.get("usage") or {}
             usage = data.get("usage_total") or {}
-            if not rows or any(not row or row.get("unpriced") or (
-                any(row.get(k) for k in ("calls", "navigation", "wait", "outcome", "micro_usd"))
-                and (row.get("unpriced") != 0 or type(row.get("micro_usd")) is not int)
-            ) for row in rows.values()):
+            if not isinstance(rows, dict) or not rows or not isinstance(usage, dict):
                 return {"error": "unknown_cost", "job_id": str(key)}
-            if usage.get("micro_usd") != sum(row.get("micro_usd", 0) for row in rows.values()):
+            billed = usage.get("micro_usd")
+            for row in rows.values():
+                if not isinstance(row, dict) or not row or row.get("unpriced"):
+                    return {"error": "unknown_cost", "job_id": str(key)}
+                price = row.get("micro_usd", 0)
+                if type(price) is not int or price < 0 or (
+                    (price or any(row.get(k) for k in ("calls", "navigation", "wait", "outcome")))
+                    and (row.get("unpriced") != 0 or "micro_usd" not in row)
+                ):
+                    return {"error": "unknown_cost", "job_id": str(key)}
+            if type(billed) is not int or billed < 0 or billed != sum(row.get("micro_usd", 0) for row in rows.values()):
                 return {"error": "unknown_cost", "job_id": str(key)}
             for name, total in costs.items():
                 value = usage.get(name)
                 category = name.removesuffix("_micro_usd")
                 missing = any(row.get(category) and name not in row for row in rows.values())
-                costs[name] = total + value if not missing and total is not None and type(value) is int else None
+                costs[name] = total + value if not missing and total is not None and type(value) is int and value >= 0 else None
         groups.append(costs)
     setup, first, second, third = (g["micro_usd"] for g in groups)
     result = dict(worker_version=version, stage_id=stage, scope="supplied_jobs_only", scans=groups[0],
                   trials=groups[1:], total_micro_usd=setup + first + second + third, setup_split=3)
-    if reviews:
-        return dict(result, outcome_review=reviews, unavailable="outcome_review")
     baseline = first * 3 + setup
-    if not complete or not baseline:
-        return dict(result, unavailable="incomplete_trial" if not complete else "zero_baseline")
-    savings = [(first - cost) * 3 for cost in (second, third)]
-    result["savings_fraction"] = sum(savings) / (2 * baseline)
-    result["score_upper_bound"] = 25 * sum(max(0, value) for value in savings) / baseline
+    if baseline and outcomes[0]:
+        result["savings_fraction"] = 3 * (2 * first - second - third) / (2 * baseline)
+    if reviews:
+        result.update(outcome_review=reviews, unavailable="outcome_review")
+    elif not outcomes[0] or None in outcomes:
+        result["unavailable"] = "incomplete_trial"
+    if not outcomes[0]:
+        return result
+    bounds = []
+    for outcome, cost in zip(outcomes[1:], (second, third)):
+        if outcome is None:
+            bounds.append(None)
+        elif not outcome:
+            bounds.append(0)
+        elif baseline:
+            bounds.append(50 * max(0, 3 * (first - cost)) / baseline)
+        else:
+            bounds.append(50 if cost == 0 else 0)
+    result["per_revisit_upper_bounds"] = bounds
+    if None not in bounds:
+        result["score_upper_bound"] = sum(bounds) / 2
     return result
 
 

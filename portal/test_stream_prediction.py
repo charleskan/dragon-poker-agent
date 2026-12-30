@@ -77,10 +77,10 @@ class PredictionObserver(SimpleTestCase):
         self.session.wait_until = 20
         self.observer = ScreenObserver()
 
-    async def review(self, at, value, battle=False, hud=None):
+    async def review(self, at, value, battle=False, hud=None, *, initial=False):
         image = np.full((193, 108, 3), value, np.uint8)
         frame = SimpleNamespace(at=at, pixels=image)
-        return await self.observer.review(frame, image, self.session, self.memory, battle=battle, hud=hud)
+        return await self.observer.review(frame, image, self.session, self.memory, battle=battle, hud=hud, initial=initial)
 
     async def repeated_wait(self, repeats=1, replay=None):
         self.session.phase = "event_run"
@@ -171,6 +171,31 @@ class PredictionObserver(SimpleTestCase):
         self.session.predictions = {}
         self.session.wait_until = None
         return Mock(return_value={"sp_label": .95, "cpu_seats": 3})
+
+    async def test_initial_hud_deadline_survives_reconnect_without_a_new_wait(self):
+        self.session = MenuSession()
+        hud = Mock(return_value={"sp_label": .99, "cpu_seats": 2})
+        self.assertFalse(await self.review(0, 90, hud=hud, initial=True))
+        self.assertFalse(await self.review(1, 90, hud=hud, initial=True))
+        self.assertEqual(self.observer.hud_until, 7)
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(6.9, 110, hud=hud, initial=True))
+        self.assertTrue(await self.review(7, 110, hud=hud, initial=True))
+        self.observer = ScreenObserver(hud_until=self.observer.hud_until)
+        self.assertFalse(await self.review(8, 110, hud=hud, initial=True))
+        self.assertTrue(await self.review(9, 110, hud=hud, initial=True))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["entry_waits", "entry_expiries"])
+
+    async def test_initial_wait_requires_opt_in_and_continuous_strong_hud(self):
+        self.session = MenuSession()
+        for initial, seats in ((False, 3), (True, 1), (True, 3)):
+            self.observer = ScreenObserver()
+            hud = Mock(return_value={"sp_label": .99, "cpu_seats": seats})
+            self.assertFalse(await self.review(0, 90, hud=hud, initial=initial))
+            self.assertEqual(await self.review(1, 90, hud=hud, initial=initial), not initial or seats == 1)
+        hud.return_value = {}
+        self.assertTrue(await self.review(1.1, 90, hud=hud, initial=True))
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list], ["entry_waits", "entry_resumed"])
 
     async def test_entry_hud_blocks_prediction_with_one_deadline_across_motion_and_reconnect(self):
         hud = self.prepare_entry()
@@ -313,6 +338,26 @@ class PredictionObserver(SimpleTestCase):
 
 
 class AnimatedNavigation(OfflineStream, SimpleTestCase):
+    async def test_first_hand_preempts_strong_initial_hud_without_model_or_menu_action(self):
+        self.log.trace_selection, self.log.round = True, "1"
+        self.frame.image[:] = 100
+        reader = Mock(detail={})
+        hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+
+        def read(_):
+            playing = self.now >= 13
+            reader.detail["marker"] = .92 if playing else 0
+            return hand if playing else None
+
+        reader.read.side_effect = read
+        with (patch("drapo.skills.SkillReader.battle_indicators", return_value={"sp_label": .99, "cpu_seats": 3}),
+              patch("drapo.vision_agent.recover", side_effect=AssertionError("model")) as model):
+            await self.run_stream(reader=reader)
+        model.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.memory.count.call_args_list if c.args[0].startswith("entry_")],
+                         ["entry_waits", "entry_hands"])
+        self.assertEqual([c.args[0]["op"] for c in self.phone.act.call_args_list], ["swipe"])
+
     async def test_strong_hud_after_entry_finish_yields_to_first_hand_without_results_call(self):
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)

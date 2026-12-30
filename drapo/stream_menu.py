@@ -104,7 +104,7 @@ class ScreenObserver:
             memory.count(("hud_" if battle else "entry_") + reason)
             self.hud_until = 0.
 
-    async def review(self, frame, image, session, memory, *, battle, hud=None):
+    async def review(self, frame, image, session, memory, *, battle, hud=None, initial=False):
         entry = not battle and session.phase == "event_run" and session.pending and session.pending.action == "tap"
         if entry and black_playfield(frame.pixels):
             self.end_hud(memory, "resumed", battle=False)
@@ -127,7 +127,8 @@ class ScreenObserver:
         holding = not battle and self.hud_until
         if holding or self.ready(frame, session, memory, battle=battle, hud=hud, image=image):
             expired = holding and frame.at >= self.hud_until
-            if entry and not expired and self.hud_until != 0. and self.strong_hud(hud, image):
+            initial_hud = initial and not battle and session.phase is None and session.pending is None
+            if (entry or initial_hud) and not expired and self.hud_until != 0. and self.strong_hud(hud, image):
                 if self.hud_until is None:
                     self.hud_until = frame.at + 2 * self.NAV_REVIEW
                     memory.count("entry_waits")

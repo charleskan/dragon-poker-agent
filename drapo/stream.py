@@ -870,8 +870,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if discarded_result or discarded_request and not discarded_request.done():
                         continue
                     discarded_request = None
+                    initial_review = (trace_selection and getattr(screen_log, "round", None) == "1"
+                                      and runs.limit == 1 and not runs.started and not in_round and not runs.returning
+                                      and not navigation_actions and pending is None and watching is None)
                     if not await observer.review(window.items[-1], frame.image, session, learning.memory,
-                                                 battle=in_round, hud=battle_indicators):
+                                                 battle=in_round, hud=battle_indicators, initial=initial_review):
                         continue
                     await asyncio.to_thread(require_foreground, phone, screen_log)
                     checked = time.monotonic()
