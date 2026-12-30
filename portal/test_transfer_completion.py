@@ -1,3 +1,4 @@
+import subprocess
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -6,7 +7,7 @@ import numpy as np
 from drapo.registration import Unrecognized
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
-from .transfer_screen import Field, Page, classify
+from .transfer_screen import TRANSFER_PROBES, Field, Page, classify
 from .vmos_transfer import Transfer, read_page
 
 
@@ -93,12 +94,85 @@ class TransferCompletion(TestCase):
     def resume(self):
         visit = Mock()
         visit.runner.tenant.pool = {"saved": True}
+        visit.runner.current = {}
         visit.phone.screen_log = None
         visit.rental.lease = dict(transfer_sent=True, restored=True)
         visit.rental.update.side_effect = visit.rental.lease.update
         transfer = Transfer(visit)
         transfer.enter = Mock()
         return transfer
+
+    def refused(self, image, reason, captures=1):
+        transfer = self.resume()
+        visit = transfer.visit
+        visit.capture.side_effect = [Mock(image=image) for _ in range(captures)]
+        with self.assertRaises(Unrecognized):
+            transfer.resume_complete()
+        self.assertIn(reason, TRANSFER_PROBES)
+        self.assertEqual(visit.runner.current, {"transfer_probe": reason})
+        self.assertEqual(visit.capture.call_count, captures)
+        self.assertEqual(visit.rental.lease, dict(transfer_sent=True, restored=True))
+        visit.tap.assert_not_called()
+        visit.rental.receive.assert_not_called()
+
+    def test_probe_waits_for_loading_but_does_not_promote_a_weak_read(self):
+        image, rows, line = self.completed_screen()
+        weak = dict(text="K", x=260, y=614, w=9, h=12, confidence=.3)
+        with patch("portal.vmos_transfer.recognize", side_effect=[[], rows + [weak], rows]):
+            self.refused(image, "inside_weak_pair", captures=3)
+        self.assertEqual(line.call_count, 2)
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], rows + [weak]]):
+            self.refused(image, "inside_weak_pair", captures=2)
+        other = [dict(rows[0], text="機種変更完了。")]
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], other]):
+            self.refused(image, "inside_weak_mismatch", captures=2)
+        with patch("portal.vmos_transfer.recognize", side_effect=[rows + [weak], rows + [dict(weak, text="購入")]]):
+            self.refused(image, "danger", captures=2)
+        rows.append(weak)
+        line.reset_mock()
+        self.assertEqual(read_page(image, submitted=True).kind, "blocked")
+        line.assert_not_called()
+        line.return_value = "0K"
+        self.refused(image, "inside_weak_non_ok")
+
+    def test_probe_rejects_danger_and_other_controls_before_local_ocr(self):
+        image, rows, line = self.completed_screen()
+        for word, reason in (("@", "isolated_at"), ("?", "isolated_question"), ("a@example.org", "danger"),
+                             ("購入", "danger"), ("認証", "danger"), ("認証失敗", "denied"),
+                             ("最終確認", "confirm"), ("ていません", "negative"),
+                             ("0K", "row_conflict"), ("YES", "row_conflict"), ("NO", "row_conflict"),
+                             ("閉じる", "row_conflict"), ("移行する", "row_conflict")):
+            with self.subTest(word=word):
+                rows.append(dict(text=word, x=260, y=614, w=9, h=12, confidence=.3))
+                self.refused(image, reason)
+                rows.pop()
+        for change in (dict(x=230), dict(y=601), dict(w=60), dict(h=30), dict(confidence=.5)):
+            rows.append(dict(dict(text="O", x=260, y=614, w=9, h=12, confidence=.3), **change))
+            self.refused(image, "row_conflict")
+            rows.pop()
+        rows.append(dict(rows[0]))
+        self.refused(image, "duplicate_completion")
+        rows.pop()
+        image[512:542, 95:441] = 255
+        self.refused(image, "fields")
+        line.assert_not_called()
+
+    def test_probe_distinguishes_button_and_ocr_failures(self):
+        image, _, line = self.completed_screen()
+        with patch("portal.transfer_screen.red_boxes", return_value=[]):
+            self.refused(image, "button_count")
+        with patch("portal.transfer_screen.red_boxes", return_value=[(267, 620, 57, 35)]):
+            self.refused(image, "button_shape")
+        with patch("portal.transfer_screen.red_boxes", return_value=[(267, 490, 97, 35)]):
+            self.refused(image, "phrase_position")
+        line.return_value = "0K"
+        self.refused(image, "crop_non_ok")
+        error = Unrecognized("OCR")
+        error.__cause__ = subprocess.TimeoutExpired("ocr", 8)
+        with patch("portal.vmos_transfer.recognize", side_effect=error):
+            self.refused(image, "ocr_timeout")
+        with patch("portal.vmos_transfer.recognize", side_effect=Unrecognized("OCR")):
+            self.refused(image, "ocr_error")
 
     def test_resume_needs_two_identical_completions_and_never_submits(self):
         transfer = self.resume()
@@ -118,6 +192,7 @@ class TransferCompletion(TestCase):
         visit.login_state.assert_not_called()
         transfer.enter.assert_not_called()
         visit.runner.screen_log.known.assert_not_called()
+        self.assertNotIn("transfer_probe", visit.runner.current)
 
     def test_resume_does_not_repeat_a_lost_ack_or_touch_an_open_editor(self):
         transfer = self.resume()

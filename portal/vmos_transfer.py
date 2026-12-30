@@ -1,6 +1,7 @@
 from hashlib import sha256
 from pathlib import Path
 import re
+import subprocess
 import time
 
 import cv2 as cv
@@ -11,7 +12,7 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import UNKNOWN, Field, Page, classify, line, rectangles, red_ok, title_button
+from .transfer_screen import TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line, rectangles, red_ok, reject, title_button
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
@@ -35,10 +36,12 @@ def keyboard(phone):
     return bool(re.search(rb"\bmInputShown=true\b", details) and b"packageName=" + PACKAGE.encode() in details)
 
 
-def read_page(image, *, form_only=False, submitted=False):
+def read_page(image, *, form_only=False, submitted=False, probe=None):
     im = normalize(image).copy()
     bars = rectangles(im)
-    if (form_only and len(bars) != 2) or (submitted and bars):
+    if submitted and bars:
+        return reject(probe, "fields", UNKNOWN)
+    if form_only and len(bars) != 2:
         return UNKNOWN
     if not submitted and not bars and transfer_title(im):
         return Page("title", (411, 1106), start=BUTTONS["title"])
@@ -62,7 +65,7 @@ def read_page(image, *, form_only=False, submitted=False):
     rows = recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
-    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted)
+    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
 
 
 def editor(phone, frame):
@@ -96,17 +99,37 @@ class Transfer:
         self.delivery = (visit.rental if runner.tenant.pool
                          else Delivery(runner.tenant, runner.job_id, runner.execution))
 
-    def stable(self, expected, seconds, *, form_only=False):
+    def stable(self, expected, seconds, *, form_only=False, probe=None):
         until = time.monotonic() + seconds
-        last = unknown = None
+        last = unknown = weak = None
         public_title = "title" in expected and not form_only
         submitted = "complete" in expected
         while time.monotonic() < until:
             self.visit.check()
             if keyboard(self.phone):
+                if probe is not None:
+                    probe["reason"] = "keyboard"
                 raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
             frame = self.visit.capture()
-            page = read_page(frame.image, form_only=form_only, submitted=submitted)
+            if probe is not None:
+                probe.clear()
+            try:
+                page = read_page(frame.image, form_only=form_only, submitted=submitted, probe=probe)
+            except (Unrecognized, subprocess.SubprocessError, OSError) as exc:
+                if probe is None:
+                    raise
+                timeout = isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                probe["reason"] = "ocr_timeout" if timeout else "ocr_error"
+                raise Unrecognized("無法辨認畫面，請核對文字辨認程式。") from None
+            if weak is not None:
+                if probe.get("reason") in (None, "inside_weak"):
+                    pair = (page.completion, page.target) if page.kind == "complete" else probe.pop("pair", None)
+                    probe["reason"] = "inside_weak_pair" if weak == pair else "inside_weak_mismatch"
+                raise Unrecognized("未能核對遊戲引繼，沒有重送。")
+            if probe is not None and probe.get("reason") == "inside_weak":
+                weak = probe.pop("pair")
+                self.visit.pause(.8)
+                continue
             if not submitted and page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
                 log.known()
             if page.kind in ("rejected", "blocked"):
@@ -127,12 +150,18 @@ class Transfer:
             else:
                 last = None
             self.visit.pause(.8)
+        if probe is not None:
+            probe.setdefault("reason", "pair_mismatch" if last else "no_completion")
         raise Unrecognized("未能核對遊戲引繼頁，請在 VMOSCloud 查看原機。")
 
-    def acknowledge_complete(self, frame, page):
+    def acknowledge_complete(self, frame, page, *, probe=None):
         visit = self.visit
-        if page.kind != "complete" or not page.target or not page.completion or keyboard(self.phone):
+        if page.kind != "complete" or not page.target or not page.completion:
             raise Unrecognized("未能核對遊戲引繼完成提示，沒有確認。")
+        if keyboard(self.phone):
+            if probe is not None:
+                probe["reason"] = "keyboard"
+            raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
         visit.rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
         visit.tap(frame, page.target)
         visit.rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
@@ -145,7 +174,15 @@ class Transfer:
             raise Unrecognized("不能接續引繼完成核對，沒有操作。")
         self.visit.rental.update()
         self.visit.update("正在核對原機的引繼完成提示，不會重送。", phase="transfer")
-        self.acknowledge_complete(*self.stable({"complete"}, 65))
+        probe = {}
+        try:
+            pair = self.stable({"complete"}, 65, probe=probe)
+            self.acknowledge_complete(*pair, probe=probe)
+        except Unrecognized:
+            reason = probe.get("reason")
+            if reason in TRANSFER_PROBES and not self.visit.rental.lease.get("transfer_ack_sent"):
+                self.visit.runner.current["transfer_probe"] = reason
+            raise
         self.visit.update("遊戲已確認引繼完成，正在核對原機首頁。", phase="login")
 
     @sensitive_variables()

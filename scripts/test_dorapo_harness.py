@@ -7,12 +7,17 @@ from scripts import dorapo_harness as harness
 
 class TestTransfer(TestCase):
     def test_transfer_diagnostics_are_opt_in_and_enumerated(self):
-        row = dict(action="sync", active=False, transfer_check_reason="ocr_unavailable", transfer_ack="not_attempted")
+        row = dict(action="sync", active=False, result="incomplete", transfer_probe="ocr_error",
+                   transfer_check_reason="ocr_unavailable", transfer_ack="not_attempted")
         with patch.object(harness, "request", return_value=row):
             key = uuid4()
             self.assertNotIn("transfer_ack", harness.dorapo_job(key))
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["transfer_check_reason"], result["transfer_ack"]), ("ocr_unavailable", "not_attempted"))
+            self.assertEqual(result["transfer_probe"], "ocr_error")
+            for probe in ("private", ["ocr_error"]):
+                row["transfer_probe"] = probe
+                self.assertNotIn("transfer_probe", harness.dorapo_job(key, inspect_frames=True))
             row["transfer_ack"] = "private"
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_ack"], "unknown")
             row["transfer_check_reason"] = "private"

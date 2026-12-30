@@ -1135,30 +1135,45 @@ class TestRunTransport(TransactionTestCase):
             start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
 
     def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
+        from scripts import dorapo_harness
+        from .transfer_screen import TRANSFER_PROBES
+
+        self.assertEqual(dorapo_harness.TRANSFER_PROBES, TRANSFER_PROBES)
         source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
         sync = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
-                                  detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。"))
+                                  detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。", transfer_probe="danger"))
         self.grant.sync_role = True
         self.grant.job_ids = [str(source.pk), str(sync.pk)]
         self.grant.save()
         args = dict(job_id=str(sync.pk), inspect_frames=True)
         with patch("portal.pool.transfer_not_attempted", return_value=True) as check:
-            self.assertNotIn("transfer_check_reason", self.call("get_job_log", **args))
+            normal = self.call("get_job_log", **args)
+            self.assertNotIn("transfer_check_reason", normal)
+            self.assertNotIn("transfer_probe", normal)
             sync.detail["recheckTransfer"] = str(source.pk)
             sync.active = True
             sync.save()
             self.assertNotIn("transfer_ack", self.call("get_job_log", **args))
             sync.active = False
             sync.save()
-            self.assertNotIn("transfer_ack", self.call("get_job_log", job_id=str(sync.pk)))
+            plain = self.call("get_job_log", job_id=str(sync.pk))
+            self.assertNotIn("transfer_ack", plain)
+            self.assertNotIn("transfer_probe", plain)
             check.assert_not_called()
             row = self.call("get_job_log", **args)
             self.assertEqual((row["transfer_check_reason"], row["transfer_ack"]), ("blocked", "not_attempted"))
+            self.assertEqual(row["transfer_probe"], "danger")
+            sync.result = "success"
+            sync.save()
+            self.assertNotIn("transfer_probe", self.call("get_job_log", **args))
             check.return_value = False
+            sync.result = "incomplete"
+            sync.detail["transfer_probe"] = "private"
             sync.detail["message"] += "private"
             sync.save()
             row = self.call("get_job_log", **args)
             self.assertEqual((row["transfer_check_reason"], row["transfer_ack"]), ("unknown", "unknown"))
+            self.assertNotIn("transfer_probe", row)
             self.assertNotIn("private", str(row))
 
     def test_explicit_operation_scope(self):

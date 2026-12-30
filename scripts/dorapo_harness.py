@@ -18,6 +18,12 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+TRANSFER_PROBES = frozenset((
+    "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion", "isolated_at",
+    "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",
+    "other_ok", "row_conflict", "inside_weak", "inside_weak_non_ok", "inside_weak_pair", "inside_weak_mismatch",
+    "crop_non_ok", "pair_mismatch",
+))
 RESULT_KEYS = ("result_replays loss_menu_learned loss_menu_replayed win_menu_learned win_menu_replayed "
                "neutral_next_sent neutral_next_returned neutral_tap_learned neutral_tap_replayed "
                "tier_no_source tier_mismatch tier_stale tier_sent tier_reject_precondition tier_reject_deadline "
@@ -566,6 +572,9 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                 "prompt_unverified", "precondition", "device", "unknown"):
             result["transfer_check_reason"] = data["transfer_check_reason"]
             result["transfer_ack"] = "not_attempted" if data.get("transfer_ack") == "not_attempted" else "unknown"
+            probe = data.get("transfer_probe")
+            if data.get("result") in ("incomplete", "error") and type(probe) is str and probe in TRANSFER_PROBES:
+                result["transfer_probe"] = probe
         for name in ("neutral_request_ms", "neutral_frame_ms"):
             if type(data.get(name)) is int and 0 <= data[name] < 2**31:
                 result[name] = data[name]

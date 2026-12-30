@@ -9,6 +9,14 @@ import numpy as np
 from drapo.device import PACKAGE, decode
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
+from .menus import UNSAFE as MENU_UNSAFE
+
+TRANSFER_PROBES = frozenset((
+    "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
+    "isolated_at", "isolated_question", "danger", "denied", "confirm", "negative", "button_count",
+    "button_shape", "phrase_position", "other_ok", "row_conflict", "inside_weak", "inside_weak_non_ok",
+    "inside_weak_pair", "inside_weak_mismatch", "crop_non_ok", "pair_mismatch",
+))
 
 TITLE = re.compile(r"機種変更はこちら(?:から)?[〉»▶>→]?")
 KEY = re.compile(r"(?:パスキー|(?:pass)?key|引き?継ぎキー):?", re.I)
@@ -73,6 +81,20 @@ class Page:
 
 UNKNOWN = Page("unknown")
 BLOCKED = Page("blocked")
+
+
+def reject(probe, reason, default=BLOCKED):
+    if probe is None:
+        return default
+    probe["reason"] = reason
+    return BLOCKED
+
+
+def unsafe_reason(words, text):
+    if ("@" in words and text.count("@") == 1 and not UNSAFE.search(text.replace("@", ""))
+            and not re.search(r"[\w.+%-]@|@[\w.+%-]|[?？]", text, re.ASCII)):
+        return "isolated_at"
+    return "danger"
 
 
 def single(points):
@@ -199,33 +221,57 @@ def red_ok(image, after):
         return a, b
 
 
-def completed_dialog(image, labels, rows, phrase):
-    observed = [(r["text"], r["x"] + r["w"] // 2, r["y"] + r["h"] // 2)
-                for r in rows if 150 <= r["y"] + r["h"] // 2 < 987]
-    text = "".join(s for s, _, _ in observed)
-    if (any(pattern.search(text) for pattern in (UNSAFE, DENIED, CONFIRM, CHARGE, CREDENTIALS, SESSION_CONFLICT))
-            or re.search(r"最終確認|よろしい|キャンセル|変更しますか|認証|発行|失敗|エラー|未完了|待ちください|いいえ|中止|"
-                         r"ていません|しません|ではありません|[?？]", text)):
-        return BLOCKED
+def completed_dialog(image, labels, rows, phrase, probe=None):
+    observed = [r for r in rows if 150 <= r["y"] + r["h"] // 2 < 987]
+    words = [r["text"] for r in observed]
+    text = "".join(words)
+    if DENIED.search(text):
+        return reject(probe, "denied")
+    if CONFIRM.search(text) or re.search(r"最終確認|よろしい|キャンセル|変更しますか", text):
+        return reject(probe, "confirm")
+    if re.search(r"失敗|エラー|未完了|待ちください|いいえ|中止|ていません|しません|ではありません", text):
+        return reject(probe, "negative")
+    if (any(pattern.search(text) for pattern in (CHARGE, CREDENTIALS, SESSION_CONFLICT))
+            or re.search(r"認証|発行", text)):
+        return reject(probe, "danger")
+    if UNSAFE.search(text):
+        return reject(probe, unsafe_reason(words, text))
+    if re.search(r"[?？]", text):
+        isolated = any(s in ("?", "？") for s in words) and len(re.findall(r"[?？]", text)) == 1
+        return reject(probe, "isolated_question" if isolated else "confirm")
+    if not phrase:
+        if any(MENU_UNSAFE.search(r["text"]) for r in rows):
+            return reject(probe, "danger")
+        return UNKNOWN
     boxes = [(x, y, w, h) for x, y, w, h in red_boxes(image)
              if 51 <= w <= 190 and 18 <= h <= 90 and 422 < y < 987]
     if len(boxes) != 1:
-        return UNKNOWN
+        return reject(probe, "button_count", UNKNOWN)
     x, y, w, h = boxes[0]
     if not (90 < x < 460 and 60 <= w <= 158 and 30 <= h <= 85):
-        return UNKNOWN
+        return reject(probe, "button_shape", UNKNOWN)
     above = "".join(s for s, _, b in labels if 150 <= b < y - h // 2 and not TITLE.fullmatch(s))
     if phrase not in above:
-        return UNKNOWN
-    points = [(a, b) for s, a, b in observed if s == "OK"]
+        return reject(probe, "phrase_position", UNKNOWN)
+    points = [(r["x"] + r["w"] // 2, r["y"] + r["h"] // 2) for r in observed if r["text"] == "OK"]
     if len(points) > 1 or any(abs(x-a) > w//2 or abs(y-b) > h//2 for a, b in points):
-        return BLOCKED
-    if any(s != "OK" and (SUBMIT.fullmatch(s) or abs(b-y) <= h//2) for s, _, b in observed):
-        return BLOCKED
+        return reject(probe, "other_ok")
+    conflict = [r for r in observed if r["text"] != "OK"
+                and (SUBMIT.fullmatch(r["text"]) or abs(r["y"] + r["h"] // 2 - y) <= h // 2)]
+    if conflict:
+        r = conflict[0]
+        if (probe is None or len(conflict) != 1 or points or r["text"] not in {"O", "o", "K", "k", ".", "。", "·"}
+                or not 0 <= r["confidence"] < .5
+                or not x - 30 <= r["x"] < r["x"] + r["w"] <= x + 30
+                or not y - 15 <= r["y"] < r["y"] + r["h"] <= y + 15):
+            return reject(probe, "row_conflict")
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
     if line(ink, "eng", scale=6) != "OK":
-        return UNKNOWN
+        return reject(probe, "inside_weak_non_ok" if conflict else "crop_non_ok", UNKNOWN)
+    if conflict:
+        probe["pair"] = (phrase, (x, y))
+        return reject(probe, "inside_weak")
     return Page("complete", (x, y), completion=phrase)
 
 
@@ -268,18 +314,22 @@ def targets(edits, bars, labels, keyboard):
     return tuple(fields)
 
 
-def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=(), submitted=False):
+def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=(), submitted=False, probe=None):
     center = [s for s, _, y in labels if 150 <= y <= 960 and not TITLE.fullmatch(s)]
     body = "".join(center)
     if UNSAFE.search(body):
-        return BLOCKED
+        return reject(probe, unsafe_reason(center, body))
     if DENIED.search(body):
-        return Page("rejected")
+        return reject(probe, "denied", Page("rejected"))
     completion = COMPLETE.findall("".join(s for s in center if s.upper() != "OK"))
-    if submitted and completion:
-        if keyboard or edits or bars or image is None or not rows or len(completion) != 1:
-            return BLOCKED
-        return completed_dialog(image, labels, rows, completion[0])
+    if submitted and (completion or probe is not None):
+        if keyboard or edits or bars:
+            return reject(probe, "keyboard" if keyboard else "fields")
+        if len(completion) > 1:
+            return reject(probe, "duplicate_completion")
+        if image is None or not rows:
+            return BLOCKED if completion else UNKNOWN
+        return completed_dialog(image, labels, rows, completion[0] if completion else None, probe)
 
     def submit(below):
         points = [
