@@ -556,6 +556,7 @@ class VisitTests(TestCase):
     def test_frame_precheck_does_not_authorize_a_later_tap(self):
         self.screens("notice")
         frame = self.v.capture()
+        frame.captured = 128.0
         with patch("portal.vmos_visit.time.monotonic", return_value=frame.captured + 8) as clock:
             self.v.check_frame(frame)
             clock.return_value += .01

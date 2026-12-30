@@ -290,7 +290,7 @@ class ScreenLog:
             self._caption = None
             candidate, play_gap = snapshot
             self._local_review = (self._local_review and self.trace_selection is True and self.review_outcome is True
-                                  and self.failed is False and self._caption_open and play_gap is False
+                                  and self.failed is False and self._caption_open and type(play_gap) is bool
                                   and self._clear_gap is False and type(candidate) is tuple and candidate[4] is False)
             return self._local_review
 
@@ -308,8 +308,6 @@ class ScreenLog:
             else:
                 self._local_review = False
             self._return_pending = False
-        elif at is None:
-            self._local_review = False
         if not self._observing():
             return
         if image is None and at is not None and not played:
@@ -477,12 +475,12 @@ class ScreenLog:
             if status == "clear":
                 issue = "error"
                 with suppress(Exception):
-                    if not matched:
+                    if not local_safe:
+                        issue = _enum(rejection.get("local_reason"), NEUTRAL_LOCAL_REJECTIONS, "unknown")
+                    elif not matched:
                         issue = "words"
                     elif not local:
                         issue = "observation"
-                    elif not local_safe:
-                        issue = _enum(rejection.get("local_reason"), NEUTRAL_LOCAL_REJECTIONS, "unknown")
                     elif reason and (reason == "direction" or unopposed_caption(caption[1], caption[2], status) is not True):
                         issue = "direction"
                     else:

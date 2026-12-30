@@ -490,13 +490,14 @@ class ScreenLogTests(TestCase):
         flat, angled = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
         expected = dict(plain=None, reconnect=None, twice=None, unmarked="observation", pending="observation",
                         later_gap="observation", hand="observation", extra_frame="observation", failed="observation",
-                        early_gap="observation", unverified="observation", private="private", weak="hud",
+                        early_gap=None, unverified="observation", private="private", private_gap="private", weak="hud",
                         wrong_band="direction", opposed="direction", mixed="words", hud_error="error")
         for case, issue in expected.items():
             log = ScreenLog(self.job.pk, self.job.execution)
             log.trace_selection = log.review_outcome = True
             log.start_round(1)
-            labels = ("CPU", "DUNGEON CLEAR", "ログイン" if case == "private" else "チャット")
+            labels = ("CPU", "DUNGEON CLEAR", "ログイン" if case in ("private", "private_gap") else "チャット")
+            self.ocr.reset_mock()
             self.ocr.return_value = [dict(text=text) for text in labels]
             band = angled if case == "wrong_band" else flat
             views = ("DUNGEONCLEAR", "QUESTCLEAR" if case == "mixed" else "DUNGEONCLEAR")
@@ -518,10 +519,10 @@ class ScreenLogTests(TestCase):
                 if case == "unverified":
                     log.review_outcome = False
                 ready = log.seal_caption(log.caption_at_review(1), True)
-                self.assertIs(ready, case not in ("early_gap", "unverified"))
+                self.assertIs(ready, case != "unverified")
                 if case != "plain":
                     for _ in range(2 if case in ("twice", "later_gap") else 1):
-                        if case != "unmarked" and not (case == "later_gap" and log._clear_gap):
+                        if case not in ("unmarked", "private_gap") and not (case == "later_gap" and log._clear_gap):
                             log.note_return_reconnect()
                         if case != "pending":
                             log.observe_clear(None)
@@ -541,6 +542,11 @@ class ScreenLogTests(TestCase):
                 self.assertEqual(usage["neutral_safety_sensitive"], 1)
                 self.assertEqual(usage["neutral_caption_sensitive"], 1)
                 self.assertNotIn("neutral_clear_qualified", usage)
+                self.ocr.assert_called_once()
+                if case == "private_gap":
+                    self.assertEqual(usage["neutral_reject_observation"], 1)
+                    read.assert_called_once()
+                    hud.assert_not_called()
                 if not issue:
                     self.assertEqual(usage.get("neutral_return_reconnect"), None if case == "plain" else 1)
                     self.assertEqual(usage["neutral_reject_sensitive" if case == "plain" else "neutral_reject_observation"], 1)
@@ -549,6 +555,38 @@ class ScreenLogTests(TestCase):
                     hud.assert_called_once()
                     np.testing.assert_array_equal(hud.call_args.args[0], self.public)
         self.assertFalse(self.job.screen_incidents.exists())
+
+    def test_local_clear_requires_fresh_verified_play_after_battle_reconnect(self):
+        from .vmos_panels import caption_bands
+
+        flat, _ = caption_bands(cv.cvtColor(self.public, cv.COLOR_BGR2GRAY))
+        self.ocr.return_value = [dict(text="CPU")]
+        for case in ("reverified", "no_play_after_gap", "missing_epoch", "another_hand"):
+            log = ScreenLog(self.job.pk, self.job.execution)
+            log.trace_selection = log.review_outcome = True
+            log.start_round(1)
+            with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_store_caption"),
+                  patch("drapo.skills.SkillReader") as reader,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1., flat)]),
+                  patch("portal.vmos_panels.caption_views",
+                        side_effect=[("QUESTCLEAR", "QUESTCLEAR"), ("unknown", "unknown")])):
+                reader.return_value.battle_indicators.return_value = dict(sp_label=.99, cpu_seats=3)
+                log.observe_clear(1, played=True, epoch=1)
+                log.observe_clear(None)
+                if case != "no_play_after_gap":
+                    log.observe_clear(2, played=True, epoch=None if case == "missing_epoch" else 2)
+                if case == "another_hand":
+                    log.observe_clear(3)
+                log.observe_clear(4, self.public, epoch=3)
+                self.assertIs(log.seal_caption(log.caption_at_review(3), True), case == "reverified")
+                self.assertEqual(log.flush_selections(), "clear" if case == "reverified" else None)
+                row = log.snapshot()["1"]
+                self.assertNotIn("neutral_clear_qualified", row)
+                self.assertEqual(row.get("neutral_clear_local"), 1 if case == "reverified" else None)
+                self.assertEqual(row.get("neutral_play_gap"), 1 if case in ("reverified", "no_play_after_gap") else None)
+                self.assertEqual(row["neutral_review_gap"], 1)
+                self.assertEqual(reader.call_count, int(case == "reverified"))
 
     def test_local_clear_requires_strong_hud_without_changing_existing_retention_or_verdict(self):
         from .vmos_panels import caption_bands
