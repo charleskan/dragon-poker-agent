@@ -399,15 +399,23 @@ def _named_panel(rows, refill):
 
 
 def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
+    joined = False
+
     def reject(reason):
         if diagnostics is not None:
-            diagnostics.update(header_source=source, header_status=reason)
+            diagnostics.update(header_source=source, header_status=reason, header_joined=joined)
         raise Halt("need_full_stage_name")
 
     bands = {"preview": (150, 190), "departure": (108, 142)}
     level = _literal(stage["level"])
-    plain = re.sub(r"^([^【】]+)【([^【】]+)】$", r"\1\2", level)
-    one_bracket = {level.replace("【", ""), level.replace("】", "")} if plain != level else set()
+    suffix = re.fullmatch(r"([^【】]+)【([^【】]+)】", level)
+    forms = {level}
+    hints = set()
+    if suffix:
+        main, grade = suffix.groups()
+        forms.add(main + grade)
+        forms.update(main + left + grade + right for left, right in ("「」", "〔〕", "()", "[]", "〈〉", "《》", "『』"))
+        hints = {main + "【" + grade, main + grade + "】"}
     levels = {norm(_literal(s.get("level") or "")) for s in stages} - {""}
 
     def select(parts, *, full=False):
@@ -416,13 +424,18 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
             reject("multiple")
         if candidates:
             band, text = candidates[0]
-            if text in one_bracket:
-                if not full:
-                    reject("crop_single_bracket")
-            elif text not in (level, plain):
+            if text not in forms and not (full and text in hints):
                 if norm(text) != norm(level):
                     reject("other_level")
-                reject("full_norm_conflict" if full else "crop_norm_conflict")
+                if suffix and text in {main + grade + right for right in "】」〕)]〉》』"}:
+                    reject("wrap_conflict")
+                if text.startswith(tuple(forms)):
+                    reject("trailing")
+                if suffix and text.startswith(main) and grade in text[len(main):]:
+                    if text.endswith(grade) and not any(c in "【「〔([〈《『" for c in text[len(main):-len(grade)]):
+                        reject("separator")
+                    reject("wrap_conflict")
+                reject("symbol_conflict")
             if state.get("header_band", band) != band:
                 reject("other_band")
             return band
@@ -437,8 +450,10 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
         header = cv.resize(image[start:end, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
         lines = read(header)
         labels = [_literal(r["text"]) for r in lines]
+        if len(labels) > 1 and any(text in forms for text in labels) and sum(norm(text) in levels for text in labels) == 1:
+            reject("trailing")
         if len(lines) == 2 and all(labels) and not any(norm(text) in levels for text in labels):
-            partial_pair |= any(text in level or text in plain for text in labels)
+            partial_pair |= any(text in form for text in labels for form in forms)
             a, b = sorted(lines, key=lambda r: r.get("x", 0))
             if (all(0 < r.get("x", 0) < r["x"]+r.get("w", 0) < 540
                     and 0 < r.get("y", 0) < r["y"]+r.get("h", 0) < 1200 for r in lines)
@@ -447,6 +462,7 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
                     and abs(a["y"]-b["y"])*(end-start)/1200 <= 5
                     and abs(a["y"]+a["h"]-b["y"]-b["h"])*(end-start)/1200 <= 5):
                 labels = [_literal(a["text"]) + _literal(b["text"])]
+                joined = True
         parts.extend((band, text) for text in labels)
     found = select(parts)
     if not found:
@@ -454,7 +470,7 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
             reject("empty")
         if partial_pair:
             reject("partial_pair")
-        reject("fragment" if any(text and (text in level or text in plain) for _, text in parts) else "unknown")
+        reject("fragment" if any(text and text in form for _, text in parts for form in forms) else "unknown")
     state["header_band"] = found
 
 

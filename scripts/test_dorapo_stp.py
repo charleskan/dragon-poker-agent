@@ -374,15 +374,35 @@ class TestNamedTiers(TestCase):
         for hint, reads, reason in (
                 (plain, [], "other_band"), (exact + other, [], "multiple"),
                 ([], [other, exact], "multiple"), ([], [[], []], "empty"),
-                ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "crop_norm_conflict"),
-                ([dict(text="甲乙【鬼級】", y=118)], [], "full_norm_conflict"),
-                ([], [[], [dict(text="甲&乙鬼級】")]], "crop_single_bracket"),
-                ([], [[], [dict(text="甲&乙【鬼級")]], "crop_single_bracket"),
+                (exact, [exact + [dict(text="!")]], "trailing"),
+                ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "symbol_conflict"),
+                ([dict(text="甲乙【鬼級】", y=118)], [], "symbol_conflict"),
+                ([], [[], [dict(text="甲&乙鬼級】")]], "wrap_conflict"),
+                ([], [[], [dict(text="甲&乙【鬼級")]], "wrap_conflict"),
                 ([], [[], [dict(text="鬼級")]], "fragment"), ([], [[], [dict(text="他")]], "unknown")):
             self.read.side_effect = reads
             with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
                 stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "fresh")
-            self.assertEqual(diagnostics, dict(header_source="fresh", header_status=reason))
+            self.assertEqual(diagnostics, dict(header_source="fresh", header_status=reason, header_joined=False))
+
+    def test_named_header_accepts_matching_pairs_only_around_the_exact_final_grade(self):
+        stage = dict(self.stage, level="甲＆乙【鬼級】")
+        hint = [dict(text=stage["level"], y=112, h=20)]
+        for left, right in ("【】", "「」", "〔〕", "（）", "［］", "〈〉", "《》", "『』"):
+            line = dict(text=f"甲&乙{left}鬼級{right}", y=112, h=20)
+            self.read.side_effect = [[line]]
+            state = {}
+            stp._check_named_header(self.frame, [line], stage, [stage], state, {}, "base")
+            self.assertEqual(state, dict(header_band="departure"))
+        for text, reason in (("甲&乙「鬼級】", "wrap_conflict"), ("甲&乙(鬼級", "wrap_conflict"),
+                             ("甲&乙鬼級」", "wrap_conflict"), ("甲&乙・鬼級", "separator"),
+                             ("甲&乙〔鬼級〕!", "trailing"), ("甲乙〔鬼級〕", "symbol_conflict"),
+                             ("甲+乙(鬼級)", "symbol_conflict"), ("甲&乙(鬼・級)", "symbol_conflict")):
+            self.read.side_effect = [[dict(text=text)]]
+            diagnostics = {}
+            with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+                stp._check_named_header(self.frame, hint, stage, [stage], {}, diagnostics, "live")
+            self.assertEqual(diagnostics, dict(header_source="live", header_status=reason, header_joined=False))
 
     def test_named_header_only_joins_a_complete_adjacent_pair_in_one_band(self):
         stage = dict(self.stage, level="甲＆乙【鬼級】")
@@ -391,7 +411,7 @@ class TestNamedTiers(TestCase):
         last = dict(text="【鬼級】", x=180, y=246, w=155, h=468)
         hint = [dict(text="甲&乙【鬼級", y=116, h=20)]
         state, diagnostics = {}, {}
-        for suffix in (last, dict(last, text="鬼級")):
+        for suffix in (last, dict(last, text="鬼級"), dict(last, text="〈鬼級〉")):
             self.read.reset_mock()
             self.read.side_effect = [[suffix, first]]
             stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "base")
@@ -400,12 +420,13 @@ class TestNamedTiers(TestCase):
         for left, right, reason in (
                 (dict(first, x=0), last, "partial_pair"), (first, dict(last, x=174), "partial_pair"),
                 (first, dict(last, x=200), "partial_pair"), (first, dict(last, y=720), "partial_pair"),
-                (first, dict(last, h=90), "partial_pair"), (first, dict(last, text="【鬼級"), "crop_single_bracket"),
-                (dict(first, text="甲乙"), last, "crop_norm_conflict")):
+                (first, dict(last, h=90), "partial_pair"), (first, dict(last, text="【鬼級"), "wrap_conflict"),
+                (dict(first, text="甲乙"), last, "symbol_conflict")):
             self.read.side_effect = [[left, right]]
             with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
                 stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "live")
-            self.assertEqual(diagnostics, dict(header_source="live", header_status=reason))
+            self.assertEqual(diagnostics, dict(header_source="live", header_status=reason,
+                                               header_joined=reason != "partial_pair"))
         for reads in ([[first], [last]], [[], [first, last, dict(first, text="別")]],
                       [[dict(text=self.stages[0]["level"])], [first, last]]):
             self.read.side_effect = reads
