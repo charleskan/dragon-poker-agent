@@ -568,26 +568,64 @@ class VisitTests(TestCase):
         changed[45:61, 65:82] ^= 255
         self.assertNotEqual(login_prompt(changed, **options), "bonus")
         box = (65, 45, 82, 61)
-        self.assertFalse(_known_calendar_field(changed, box, box, self.v.identity, (), {}))
+        self.assertFalse(_known_calendar_field(changed, box, box, self.v.identity, {}))
 
-    def test_calendar_history_uses_the_same_cell_and_character_on_both_reads(self):
+    def gauge_receipt(self):
+        from .vmos_panels import calendar_digest
+
+        rows, region = self.split_hud(known=True)
+        rows[0].update(x=140, _row_raw=(280, 90, 396, 122, 1080, 2400),
+                       _at_raw=(362, 90, 396, 122, 1080, 2400))
+        rows[1].update(x=199, y=45, _row_raw=(398, 90, 462, 122, 1080, 2400))
+        region[0].update(_row_raw=(280, 10, 396, 42, 1080, 120), _at_raw=(362, 10, 396, 42, 1080, 120))
+        region.extend([dict(text="別", _row_raw=(398, 10, 407, 42, 1080, 120)),
+                       dict(text="7", _row_raw=(410, 10, 431, 42, 1080, 120))])
+        image = self.v.capture().image
+        old = self.v.rental.operator_calendar
+        self.v.rental.operator_calendar = (old[0], calendar_digest(image, old[0], gauges=True))
+        return rows, region, image, old
+
+    def test_calendar_gauge_requires_current_attestation_and_readable_balance(self):
+        rows, region, image, old = self.gauge_receipt()
+        checks = {}
+        options = dict(identity=self.v.identity, checks=checks)
+        receipt = self.v.rental.operator_calendar
+        with patch("portal.vmos_hud.read_stats", return_value={"stp": 4, "capacity": 50}) as stats:
+            self.assertEqual(login_prompt(image, receipt=old, **options), "at_mark")
+            self.assertTrue(checks["calendar_match"] and not checks["gauge_match"])
+            self.assertEqual(login_prompt(image, receipt=receipt, **options), "bonus")
+            self.assertTrue(all(checks[k] for k in ("at_full_near", "at_region_near", "gauge_match",
+                                                     "at_gauge", "gauge_stp", "at_region_clear")))
+            self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+            changed = image.copy()
+            changed[90, 280] ^= 1
+            self.assertEqual(login_prompt(changed, receipt=receipt, **options), "calendar_mismatch")
+            self.assertEqual(login_prompt(image, receipt=("other", receipt[1]), **options), "calendar_mismatch")
+            stats.return_value = {"stp": 51, "capacity": 50}
+            self.assertEqual(login_prompt(image, receipt=receipt, **options), "at_mark")
+            self.assertFalse(checks["gauge_stp"])
+            stats.return_value = {"stp": 4, "capacity": 50}
+            for text in ("a@b", "@", "使用する@", "購@入"):
+                region[0]["text"] = text
+                self.assertNotEqual(login_prompt(image, receipt=receipt, **options), "bonus")
+            region[0]["text"] = "5@"
+            rows[1].pop("_row_raw")
+            self.assertEqual(login_prompt(image, receipt=receipt, **options), "at_mark")
+
+    def test_calendar_gauge_must_remain_in_the_same_field_on_both_reads(self):
         from .vmos_panels import _known_calendar_field
 
-        self.calendar_receipt()
-        image = self.v.capture().image
-        image[0:40, :108] = np.random.default_rng(9).integers(0, 256, (40, 108, 3), dtype=np.uint8)
-        old = image[:100].copy()
-        box = (45, 10, 58, 25)
-        def matches(ref, second=box):
-            return _known_calendar_field(image, box, second, self.v.identity, (ref,), {})
-        self.assertTrue(matches(old, (46, 10, 58, 25)))
-        self.assertFalse(matches(old, (45, 10, 109, 25)))
-        self.assertFalse(matches(np.roll(old, 1, axis=1)))
-        changed = old.copy()
-        changed[12:18, 48:54] ^= 255
-        self.assertFalse(matches(changed))
-        old[:40, :108] = image[:40, :108] = 100
-        self.assertFalse(matches(old))
+        _, _, image, _ = self.gauge_receipt()
+        with patch("portal.vmos_hud.read_stats", return_value={"stp": 4, "capacity": 50}):
+            for second in ((136, 45, 163, 61), (145, 39, 164, 60), (145, 45, 447, 61), (145, 45, 164, 101)):
+                self.assertFalse(_known_calendar_field(image, (145, 45, 164, 61), second, self.v.identity,
+                                                       {"gauge_match": True}))
+        with patch("portal.vmos_hud.read_stats", side_effect=[{"stp": 4, "capacity": 50}, {"capacity": 50}]):
+            with self.assertRaises(Unrecognized):
+                self.v._resume_login()
+        self.v.phone.login_tap.assert_not_called()
+        self.assertEqual(self.v.runner.current["login_probe"], "at_mark")
+        self.assertFalse(self.v.runner.current["login_checks"]["gauge_stp"])
 
     def test_calendar_stat_decoding_does_not_use_a_lower_stone_counter_or_unread_bag_icon(self):
         from .vmos_panels import _known_calendar_field
@@ -598,7 +636,7 @@ class VisitTests(TestCase):
         checks = {}
         def clear(box):
             checks.clear()
-            return _known_calendar_field(image, box, box, self.v.identity, (), checks)
+            return _known_calendar_field(image, box, box, self.v.identity, checks)
         with patch("portal.vmos_hud.read_stats", return_value={"stones": 5, "bag": 20}):
             self.assertFalse(clear((12, 82, 28, 96)))
             self.assertFalse(checks["at_stat_field"])

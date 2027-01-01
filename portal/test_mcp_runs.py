@@ -1894,7 +1894,7 @@ class TestRunTransport(TransactionTestCase):
     def test_scope_proves_only_the_original_idle_verified_device_with_fresh_salt(self):
         from .vmos import device_digest
 
-        slot, _ = self.paused_navigation()
+        slot, retry = self.paused_navigation()
         self.t.pool["paused"] = False
         self.t.device = slot.device = "vmos-" + "d" * 64
         self.t.handover["vmos"]["assigned"] = slot.receipt["assigned"] = slot.device
@@ -1908,6 +1908,7 @@ class TestRunTransport(TransactionTestCase):
         self.grant.pool_grant = self.t.pool["grant"]
         self.grant.save()
         first, second = self.call("get_test_scope"), self.call("get_test_scope")
+        self.call("get_test_scope", error=True, calendar_job_id=retry["job_id"])
         proof = first["device_proof"]
         self.assertRegex(proof["salt"], r"^[0-9a-f]{32}$")
         self.assertEqual(proof, dict(salt=proof["salt"], digest=device_digest(proof["salt"], slot.device)))
@@ -1924,6 +1925,90 @@ class TestRunTransport(TransactionTestCase):
         self.t.handover["vmos"]["verified"] = False
         self.t.save()
         self.assertNotIn("device_proof", self.call("get_test_scope"))
+        self.wake.assert_not_called()
+
+    def paused_calendar(self):
+        from .models import PoolCredential
+        from .tests import synthetic_identity
+
+        slot, retry = self.paused_navigation()
+        self.t.device = None
+        self.t.handover.pop("vmos")
+        self.t.signature = synthetic_identity().raw
+        self.t.save()
+        PoolCredential.objects.create(tenant=self.t, account_tag="a"*64, sealed=b"synthetic")
+        origin = retry["job_id"]
+        source = Job.objects.get(pk=origin)
+        source.action = "events"
+        source.detail = dict(requestedAction="events", id="grass", phase="paused", count=1, done=0)
+        source.screen_incidents.update(phase="login")
+        source.save()
+        check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                   execution="worker", detail=dict(recheckTransfer=origin, phase="paused", done=0))
+        slot.device, slot.tenant, slot.state = "vmos-" + "d"*64, None, "quarantined"
+        slot.receipt.update(assigned=slot.device, transfer_ack_sent=True, download_sent=True, verified=False)
+        slot.save()
+        for job, events in (
+            (source, ("只核對已提交的原訂單，不再租機", "已核對並綁定 VMOS 子機", "將已核對 VMOS 備份還原至本訂單子機",
+                      "VMOS 子機還原完成", "向日版遊戲送出一次 VMOS 引繼")),
+            (check, ("接續原機，禁止新租及還原", "準備確認一次已核對的遊戲引繼完成提示", "遊戲確認引繼完成",
+                     "確認一次已核對的遊戲資源下載")),
+        ):
+            for event in events:
+                audit = Audit.objects.create(who=self.owner.username, tenant=self.t, event=event, note=slot.pk.hex[:6])
+                Audit.objects.filter(pk=audit.pk).update(at=job.created)
+        check.save(update_fields=["updated"])
+        self.grant.sync_role = self.grant.scan_events = True
+        self.grant.job_ids.append(str(check.pk))
+        self.grant.save()
+        return slot, origin
+
+    def test_calendar_scope_only_proves_the_paused_downloaded_original(self):
+        from .vmos import device_digest
+
+        slot, origin = self.paused_calendar()
+        ordinary = self.call("get_test_scope")
+        self.assertFalse(ordinary["automatic_pool"])
+        self.assertFalse(ordinary["original_device_available"])
+        self.assertNotIn("device_proof", ordinary)
+        self.assertNotIn("calendar_device_proof", ordinary)
+        proofs = []
+        for _ in range(2):
+            scope = self.call("get_test_scope", calendar_job_id=origin)
+            self.assertEqual(set(scope), {"calendar_device_proof"})
+            proof = scope["calendar_device_proof"]
+            self.assertRegex(proof["salt"], r"^[0-9a-f]{32}$")
+            self.assertEqual(proof, dict(salt=proof["salt"], digest=device_digest(proof["salt"], slot.device)))
+            proofs.append(proof)
+        self.assertNotEqual(proofs[0]["salt"], proofs[1]["salt"])
+        self.assertNotEqual(proofs[0]["digest"], proofs[1]["digest"])
+        self.assertEqual(Job.objects.filter(tenant=self.t).count(), 2)
+        slot.refresh_from_db()
+        self.assertEqual(slot.state, "quarantined")
+        self.assertNotIn("login_prompts", slot.receipt)
+        self.wake.assert_not_called()
+
+    def test_calendar_scope_denies_other_jobs_changed_consent_busy_or_spent_device(self):
+        slot, origin = self.paused_calendar()
+        args = dict(calendar_job_id=origin)
+        for value in (str(uuid4()), self.grant.job_ids[-1]):
+            self.call("get_test_scope", error=True, calendar_job_id=value)
+        for value in (None, False, "not-a-uuid"):
+            self.assertTrue(self.rpc(name="get_test_scope", calendar_job_id=value).json()["result"]["isError"])
+        for key, value in (("sync_role", False), ("scan_events", False), ("pool_grant", "changed")):
+            MCPTestGrant.objects.filter(pk=self.grant.pk).update(**{key: value})
+            self.call("get_test_scope", error=True, **args)
+            MCPTestGrant.objects.filter(pk=self.grant.pk).update(**{key: getattr(self.grant, key)})
+        for change in (dict(login_prompts=["bonus"]), dict(login_prompts="bonus"), dict(download_sent=False),
+                       dict(transfer_confirmed=False), dict(assigned="other")):
+            PoolSlot.objects.filter(pk=slot.pk).update(receipt=slot.receipt | change)
+            self.call("get_test_scope", error=True, **args)
+        PoolSlot.objects.filter(pk=slot.pk).update(device="vmos-invalid", receipt=dict(slot.receipt, assigned="vmos-invalid"))
+        self.call("get_test_scope", error=True, **args)
+        PoolSlot.objects.filter(pk=slot.pk).update(device=slot.device, receipt=slot.receipt)
+        self.assertIn("calendar_device_proof", self.call("get_test_scope", **args))
+        Job.objects.create(tenant=self.t, actor=self.owner, action="sync")
+        self.call("get_test_scope", error=True, **args)
         self.wake.assert_not_called()
 
     def verified_test_phone(self):

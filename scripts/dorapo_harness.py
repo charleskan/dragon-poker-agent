@@ -31,7 +31,8 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_separated at_region_clear at_full_missing at_full_near at_full_separated "
                           "at_region_separated at_region_isolated at_region_missing at_region_near "
                           "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
-                          "at_upper at_profile at_gauge at_balance at_cross_field tap_seen tap_pair").split())
+                          "at_upper at_profile at_gauge at_balance at_cross_field gauge_match gauge_stp "
+                          "tap_seen tap_pair").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -764,6 +765,19 @@ def dorapo_resume_login(job_id: UUID, nonce: UUID, calendar_proof: str | None = 
             return {"error": "invalid_calendar_check"}
         options.update(calendar_proof=calendar_proof, observed_at=observed_at)
     return dict(job(request("resume_test_login", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
+
+
+@server.tool(description="Verify a free login calendar twice on the original transferred phone, then ask the worker to verify and dismiss it once. Use the interrupted job ID and retry with the same nonce. This is operator-assisted recovery.")
+def dorapo_confirm_calendar(job_id: UUID, nonce: UUID) -> dict:
+    try:
+        with exclusive():
+            reader = stp_tools()
+            from scripts.dorapo_calendar import confirm_calendar
+            return bounded(confirm_calendar(job_id, nonce, call=_request, tools=reader, directory=token_path.parent))
+    except BlockingIOError:
+        return {"error": "operator_busy"}
+    except (ImportError, OSError):
+        return {"error": "unavailable"}
 
 
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")

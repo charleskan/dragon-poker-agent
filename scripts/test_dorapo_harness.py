@@ -394,11 +394,25 @@ class TestTransfer(TestCase):
             reply.update(home_only=True, login_probe="bonus")
             self.assertTrue({"resume_login", "home_only", "login_probe", "login_checks"}.isdisjoint(harness.dorapo_job(key)))
 
+    def test_calendar_confirmation_uses_the_exclusive_operator_and_scoped_request(self):
+        source, nonce = uuid4(), uuid4()
+        reply = dict(job_id=str(uuid4()), action="sync", active=True, resume_login=True)
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "stp_tools") as reader, \
+                patch("scripts.dorapo_calendar.confirm_calendar", return_value=reply) as confirm:
+            self.assertEqual(harness.dorapo_confirm_calendar(source, nonce), reply)
+            lock.assert_called_once_with()
+            confirm.assert_called_once_with(source, nonce, call=harness._request, tools=reader.return_value,
+                                            directory=harness.token_path.parent)
+            lock.side_effect = BlockingIOError
+            self.assertEqual(harness.dorapo_confirm_calendar(source, nonce), {"error": "operator_busy"})
+            self.assertEqual(confirm.call_count, 1)
+
     def test_calendar_check_requires_a_pair_and_never_echoes_the_proof(self):
         source, nonce, proof, at = uuid4(), uuid4(), "ab"*32, 1800000000
         checks = dict(calendar_match=False, role_match=True, at_icon=False, at_name=True,
                       at_fixed=False, at_complete=True, at_contact=False, at_row_contact=True,
-                      at_region_mark=False, at_region_contact=False, at_region_complete=True, tap_seen=True, tap_pair=False)
+                      at_region_mark=False, at_region_contact=False, at_region_complete=True, tap_seen=True, tap_pair=False,
+                      gauge_match=True, gauge_stp=False)
         reply = dict(action="sync", resume_login=True, calendar_checked=True, calendar_proof=proof, observed_at=at,
                      login_probe="calendar_mismatch", login_checks=checks)
         with patch.object(harness, "request", return_value=reply) as send:

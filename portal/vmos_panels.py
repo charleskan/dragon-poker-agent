@@ -57,7 +57,7 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_region_isolated", "at_region_missing", "at_region_near",
                           "at_role_field", "at_stat_field", "at_stat_read", "at_hud_reference", "at_hud_match",
                           "at_upper", "at_profile", "at_gauge", "at_balance", "at_cross_field",
-                          "tap_seen", "tap_pair"))
+                          "gauge_match", "gauge_stp", "tap_seen", "tap_pair"))
 
 
 def crop(im, box):
@@ -343,13 +343,21 @@ _CALENDAR_HUD = ((0, 0, 108, 40), (144, 0, 396, 40), (0, 40, 540, 60))
 _CONTACT = re.compile(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]|[\w.+%-]+@[\w.-]+\.\w+")
 
 
-def _calendar_rows(image, receipt, identity, checks):
-    nonce, proof = receipt
-    digest = sha256(b"dorapo-calendar-v2\0" + nonce.encode("ascii") + b"\0")
+def calendar_digest(image, nonce, *, gauges=False):
+    domain = b"dorapo-calendar-v3-gauge\0" if gauges else b"dorapo-calendar-v2\0"
+    digest = sha256(domain + nonce.encode("ascii") + b"\0")
     digest.update(image[114:680, 25:515].tobytes())
     for box in _CALENDAR_HUD:
         digest.update(crop(image, box).tobytes())
-    checks["calendar_match"] = compare_digest(digest.hexdigest(), proof)
+    if gauges:
+        digest.update(image[40:100, 137:446].tobytes())
+    return digest.hexdigest()
+
+
+def _calendar_rows(image, receipt, identity, checks):
+    nonce, proof = receipt
+    checks["gauge_match"] = compare_digest(calendar_digest(image, nonce, gauges=True), proof)
+    checks["calendar_match"] = checks["gauge_match"] or compare_digest(calendar_digest(image, nonce), proof)
     checks["role_match"] = bool(identity and identity.owns(image))
     if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
         return None, None
@@ -434,7 +442,7 @@ def _same_hud_field(a, b):
                 and _same_strokes(b, _detail(a), None))
 
 
-def _known_calendar_field(image, word, second, identity, references, checks):
+def _known_calendar_field(image, word, second, identity, checks):
     from .vmos_hud import _read, evidence_balance, read_stats
 
     x, y, r, b = min(word[0], second[0]), min(word[1], second[1]), max(word[2], second[2]), max(word[3], second[3])
@@ -458,27 +466,21 @@ def _known_calendar_field(image, word, second, identity, references, checks):
     checks["at_stat_field"] = stat is not None
     if stat is not None:
         checks["at_stat_read"] = stat
-    checks["at_hud_reference"] = bool(references)
     cells = (("at_upper", 0, 0, 108, 40), ("at_upper", 144, 0, 540, 40),
              ("at_profile", 0, 40, 137, 100), ("at_gauge", 137, 40, 446, 100), ("at_balance", 446, 40, 540, 100))
     for key, left, top, right, bottom in cells:
         if not inside(left, top, right, bottom):
             continue
         checks[key] = True
-        for prior in references:
-            old = cv.cvtColor(prior, cv.COLOR_BGR2GRAY)
-            if (_same_hud_field(old[top:bottom, left:right], hud[top:bottom, left:right])
-                    and _same_hud_field(old[y:b, x:r], hud[y:b, x:r])):
-                checks["at_hud_match"] = True
-                return True
-        if references:
-            checks["at_hud_match"] = False
+        if key == "at_gauge" and checks.get("gauge_match") is True:
+            checks["gauge_stp"] = evidence_balance(image, read_stats(image)) is not None
+            return checks["gauge_stp"]
         return False
     checks["at_cross_field"] = True
     return False
 
 
-def _calendar_region(image, rows, mark, checks, identity, references):
+def _calendar_region(image, rows, mark, checks, identity):
     checks["at_row_contact"] = bool(_CONTACT.search(clean(mark["text"])))
     x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
     for area in _CALENDAR_HUD:
@@ -519,11 +521,11 @@ def _calendar_region(image, rows, mark, checks, identity, references):
                 or checks["at_row_contact"] or checks["at_region_contact"] or not checks["at_region_clear"]
                 or checks.get("at_full_missing") is not False or checks.get("at_region_missing") is not False):
             return False
-        return checks["at_separated"] or _known_calendar_field(image, word, second, identity, references, checks)
+        return checks["at_separated"] or _known_calendar_field(image, word, second, identity, checks)
     return False
 
 
-def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None, references=()):
+def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):
     if checks is None:
         checks = {}
     else:
@@ -575,7 +577,7 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
     if receipt is not None and checks["at_single"]:
         valid = _calendar_mark(mark, text, checks)
         if not valid and checks["at_fixed"] and risk == "at_mark":
-            valid = _calendar_region(image, rows, mark, checks, identity, references)
+            valid = _calendar_region(image, rows, mark, checks, identity)
         if valid and risk == "at_mark":
             scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)
