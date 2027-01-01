@@ -259,7 +259,7 @@ class Visit:
         self.cancel.wait(seconds)
         self.check()
 
-    def frame(self, after=None):
+    def frame(self, after=None, *, native=False):
         self.check()
         start = time.monotonic()
         f = self.phone.observe()
@@ -273,7 +273,8 @@ class Visit:
             raise Unrecognized("需要已登記手機的日版遊戲畫面。")
         if after is not None and f.seq != after + 1:
             raise Unrecognized("畫面控制序號不連續，已停止同步。")
-        f.image = cv.resize(f.image, (540, 1200), interpolation=cv.INTER_AREA)
+        if not native:
+            f.image = cv.resize(f.image, (540, 1200), interpolation=cv.INTER_AREA)
         return f
 
     def identify(self, f):

@@ -9,7 +9,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import BRACKET_OK
+from drapo.linux_ocr import BRACKET_OK, single_line
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -637,6 +637,19 @@ def heading_lines(rows):
             and all(a["y"]+a["h"] <= b["y"] for a, b in zip(rows, rows[1:])))
 
 
+def read_heading_lines(image, rows, left, top, right, bottom):
+    edges = [top] + [(a["y"]+a["h"]+b["y"])//2 for a, b in zip(rows, rows[1:])] + [bottom]
+    for row, upper, lower in zip(rows, edges, edges[1:]):
+        x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+        pad = max(1, h//4)
+        crop = image[max(upper, y-pad):min(lower, y+h+pad), max(left, x-pad):min(right, x+w+pad)]
+        gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)
+        result = single_line(cv.resize(gray, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC), strict=True)
+        if not result or result[0] != row["text"] or not .5 <= result[1] <= 1:
+            return False
+    return True
+
+
 def heading_dialog(image, rows, body, panel, hole, outer, box, phrase, button, bounds, glyphs, face, probe):
     crossed = [r for r in body if not inside(hole, r["x"], r["y"], r["w"], r["h"])]
     if not crossed:
@@ -666,11 +679,10 @@ def heading_dialog(image, rows, body, panel, hole, outer, box, phrase, button, b
                                   and title["y"]+title["h"] <= inner[0]["y"]
                                   and (not bounds or inner[-1]["y"]+inner[-1]["h"] <= bounds[1])
                                   and all((pixels(r) == 2).all() for r in inner))
-    with suppress(Exception):
-        local = recognize(image[b:top, a:a+width])
-        checks["heading_local"] = bool(len(local) >= 2 and heading_lines(local) and SUCCESS_TITLE.fullmatch(title["text"])
-                                       and match and local[0]["text"] == title["text"]
-                                       and "".join(r["text"] for r in local[1:]) == text)
+    if checks["heading_title"] and checks["heading_body"]:
+        with suppress(Exception):
+            checks["heading_local"] = read_heading_lines(image, [title, *inner], p, b, p+pw,
+                                                         min(top, bounds[1]) if bounds else top)
     location = word = ()
     if button and button.get("_literal_button") is True and (button["text"] == "OK" or button["text"] in BRACKET_OK):
         with suppress(Exception):

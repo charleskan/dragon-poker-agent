@@ -63,7 +63,7 @@ def read_page(image, *, form_only=False, submitted=False, probe=None):
             if all(f.filled for f in fields):
                 target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
             return Page("form", target, fields, "canvas")
-    rows = recognize(im, mark_words=True) if submitted and probe is not None else recognize(im)
+    rows = recognize(image, mark_words=True) if submitted and probe is not None else recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
     return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
@@ -111,7 +111,7 @@ class Transfer:
                 if probe is not None:
                     probe["reason"] = "keyboard"
                 raise Unrecognized("遊戲輸入欄正在使用，已停止讀取。")
-            frame = self.visit.capture()
+            frame = self.visit.capture(native=True) if submitted and probe is not None else self.visit.capture()
             if probe is not None:
                 probe.pop("reason", None)
                 probe.pop("missing_phrase", None)
