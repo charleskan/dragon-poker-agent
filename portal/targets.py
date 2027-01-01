@@ -96,11 +96,16 @@ def _variation(crop, sample, info):
     return cv.imencode(".png", delta)[1].tobytes()
 
 
-def _same_strokes(patch, detail, target):
+def _same_strokes(patch, detail, target, failures=None):
     error = cv.subtract(_detail(patch), detail)
     if target and not target.startswith("$"):
         error = cv.GaussianBlur(error, (5, 5), 0)
-    return cv.blur(np.abs(error), (6, 6)).max() <= 20
+    residual = cv.blur(np.abs(error), (6, 6))
+    limit = 20
+    same = residual.max() <= limit
+    if not same and failures is not None:
+        failures.append(residual > limit)
+    return same
 
 
 def demonstrated_variation(info, prior):

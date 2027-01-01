@@ -20,8 +20,15 @@ from .vmos_observer import same_menu
 
 SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
 TIER_IDENTITIES = ("matched", "mismatch", "ambiguous", "unreadable")
+TIER_IDENTITY_REASONS_BY_STATE = {
+    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds", "empty", "no_exact"),
+    "ambiguous": ("duplicate",),
+    "mismatch": ("price", "other_tier"),
+}
+TIER_IDENTITY_REASONS = tuple(reason for group in TIER_IDENTITY_REASONS_BY_STATE.values() for reason in group)
 TIER_ISSUES = ("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
                "price_bounds", "price_duplicate", "count_bounds", "count_duplicate", "count_digits",
+               *(f"title_badge_{row}_{region}" for row in ("target", "neighbor") for region in ("top", "center", "edge")),
                *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
                  for reason in ("correlation", "strokes")))
 
@@ -80,61 +87,79 @@ def inspect_tier_counts(image, point):
     return _inspect_tier_counts(image, point, None)
 
 
-def inspect_tier_identity(tenant, quest, image, point):
+def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
     from drapo.linux_ocr import read
     from drapo.registration import clean
     from .cloud_vision import event_quests
     from .vmos_route import V08Identity
 
+    def reject(reason, status="unreadable"):
+        if isinstance(diagnostics, dict):
+            diagnostics["tier_identity_reason"] = reason
+        return status
+
+    if isinstance(diagnostics, dict):
+        diagnostics.pop("tier_identity_reason", None)
+    stage = "catalogue"
     try:
         data = tenant.activities
-        if (tenant.provider != "vmos" or not tenant.signature or not isinstance(data, dict)
-                or data.get("complete") is not True or not data.get("build") or data["build"] != game_version(tenant)
-                or not isinstance(data.get("keys"), list) or not isinstance(data.get("events"), dict)
-                or not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8
-                or type(point) is not tuple or len(point) != 2 or not all(type(v) is int for v in point)
-                or not 273 <= point[0] < 531 or V08Identity(tenant.signature).owns(image) is not True):
-            return "unreadable"
+        if (tenant.provider != "vmos" or not isinstance(data, dict) or data.get("complete") is not True
+                or not data.get("build") or data["build"] != game_version(tenant)
+                or not isinstance(data.get("keys"), list) or not isinstance(data.get("events"), dict)):
+            return reject("catalogue")
+        if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
+            return reject("anchors")
+        if (type(point) is not tuple or len(point) != 2 or not all(type(v) is int for v in point)
+                or not 273 <= point[0] < 531):
+            return reject("point")
+        stage = "role"
+        if not tenant.signature or V08Identity(tenant.signature).owns(image) is not True:
+            return reject("role")
+        stage = "catalogue"
         tiers = list(event_quests(data, vmos=True))
-        if (len(tiers) != len(data["keys"]) or len(tiers) != len(data["events"]) or quest not in tiers
-                or quest.until and quest.until <= timezone.now()):
-            return "unreadable"
+        if len(tiers) != len(data["keys"]) or len(tiers) != len(data["events"]):
+            return reject("catalogue")
+        stage = "quest"
+        if quest not in tiers or quest.until and quest.until <= timezone.now():
+            return reject("quest")
+        stage = "anchors"
         anchors = [y for y, _ in (badge_rows(image) or count_bands(image))]
         if not 1 <= len(anchors) <= 10 or any(b-a <= 72 or round((b-a)/115) != 1 for a, b in zip(anchors, anchors[1:])):
-            return "unreadable"
+            return reject("anchors")
         selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098 and y+36 <= 1098]
         if len(selected) != 1:
-            return "unreadable"
+            return reject("point")
         y, = selected
+        stage = "ocr"
         crop = cv.resize(image[y-35:y+36, 252:], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
         lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
         if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
-            return "unreadable"
+            return reject("ocr")
         labels, prices = [], []
         for line in lines:
             x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
             if not (0 <= x < x+w <= 540 and 0 <= top < top+h <= 1200):
-                return "unreadable"
+                return reject("box")
             text = clean(line["text"])
             prices.extend(int(n) for n in re.findall(r"STP(?:最大)?([0-9]+)", text))
             if top * 71 / 1200 < 35:
                 if not (0 < x and x+w < 540 and 0 < top and (top+h) * 71 / 1200 - 35 <= 11):
-                    return "unreadable"
+                    return reject("title_bounds")
                 labels.append(text)
         if quest.stp is not None and any(n != quest.stp for n in prices):
-            return "mismatch"
+            return reject("price", "mismatch")
         if len(labels) > 1 or len(prices) > 1:
-            return "ambiguous"
+            return reject("duplicate", "ambiguous")
         if not labels:
-            return "unreadable"
+            return reject("empty")
         matches = [q for q in tiers if clean(q.difficulty) == labels[0]]
         if not matches:
-            return "unreadable"
+            return reject("no_exact")
         if len(matches) != 1:
-            return "ambiguous"
-        return "matched" if matches[0] == quest else "mismatch"
+            return reject("duplicate", "ambiguous")
+        return "matched" if matches[0] == quest else reject("other_tier", "mismatch")
     except (OSError, ValueError, TypeError, AttributeError, CalledProcessError, TimeoutExpired, cv.error):
-        return "unreadable"
+        return reject(stage)
 
 
 def _assign_tier_values(anchors, items, low, high, kind, issues):
@@ -305,13 +330,13 @@ def tier_readable(before, point):
     return bool(page and page["state"] == "readable" and not page["price_conflict"] and not page["count_conflict"])
 
 
-def _field_failure(a, b):
+def _field_failure(a, b, failures=None):
     from .targets import _detail, _same_strokes
 
     if not (a.shape == b.shape and np.ptp(a) and np.ptp(b)
             and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94):
         return "correlation"
-    if not _same_strokes(b, _detail(a), "$difficulty"):
+    if not _same_strokes(b, _detail(a), "$difficulty", failures):
         return "strokes"
 
 
@@ -325,19 +350,35 @@ def _bound_rows(a, b, aligned):
             yield i, y, z if aligned else y, a["rows"][i], b["rows"][i]
 
 
+def _stroke_regions(mask):
+    badge, price, split = 35 - 12, 35 + 5, 419 - 273
+    if mask[:badge].any():
+        yield "top"
+    if mask[badge:price].any() or mask[price:, split:].any():
+        yield "center"
+    if mask[price:, :split].any():
+        yield "edge"
+
+
 def _table_issues(a, b, aligned):
-    if (a["target"] != b["target"] or a["badges"] != b["badges"]
-            or any(abs(x-y) > 3 for x, y in zip(a["anchors"], b["anchors"]))):
+    mismatch = (a["target"] != b["target"] or a["badges"] != b["badges"]
+                or any(abs(x-y) > 3 for x, y in zip(a["anchors"], b["anchors"])))
+    if mismatch:
         yield "geometry"
     first, second = a["gray"], b["gray"]
     bottom = min(245, a["anchors"][0]-35, b["anchors"][0]-35)
     if reason := _field_failure(first[185:bottom, 252:531], second[185:bottom, 252:531]):
         yield "header_" + reason
-    for _, y, z, old, new in _bound_rows(a, b, aligned):
+    for i, y, z, old, new in _bound_rows(a, b, aligned):
         if old["stp"] is not None and new["stp"] is not None and old["stp"] != new["stp"]:
             yield "price_value"
-        if reason := _field_failure(first[y-35:y+12, 273:531], second[z-35:z+12, 273:531]):
+        failures = []
+        if reason := _field_failure(first[y-35:y+12, 273:531], second[z-35:z+12, 273:531], failures):
             yield "title_badge_" + reason
+            if failures and not mismatch:
+                row = "target" if i == a["target"] else "neighbor"
+                for region in _stroke_regions(failures[0]):
+                    yield f"title_badge_{row}_{region}"
         if reason := _field_failure(first[y+12:y+36, 273:419], second[z+12:z+36, 273:419]):
             yield "price_ink_" + reason
 

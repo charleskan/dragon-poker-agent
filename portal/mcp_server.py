@@ -1027,7 +1027,7 @@ def tools(*, test=False):
                 if not job:
                     raise HTTPException(404, "Unknown test job")
                 if inspect_tier_identity:
-                    from .tier_rule import TIER_IDENTITIES, inspect_tier_identity as identify
+                    from .tier_rule import TIER_IDENTITIES, TIER_IDENTITY_REASONS_BY_STATE, inspect_tier_identity as identify
                     if (not inspect_tiers or inspect_template or inspect_outcome or compare_stage_id is not None
                             or reference_incident_id is not None):
                         raise HTTPException(400, "Conflicting replay options")
@@ -1038,10 +1038,15 @@ def tools(*, test=False):
                     quest = catalogue_for(job.tenant).get(stage)
                     if not quest or quest.key != stage:
                         raise HTTPException(404, "Stage no longer available")
-                    state = identify(job.tenant, quest, image, point)
+                    diagnostics = {}
+                    state = identify(job.tenant, quest, image, point, diagnostics=diagnostics)
                     if type(state) is not str or state not in TIER_IDENTITIES:
                         raise HTTPException(404, "Invalid tier identity")
-                    return dict(retrospective_only=True, tier_identity=state)
+                    if diagnostics and (diagnostics.keys() != {"tier_identity_reason"}
+                                        or type(diagnostics["tier_identity_reason"]) is not str
+                                        or diagnostics["tier_identity_reason"] not in TIER_IDENTITY_REASONS_BY_STATE.get(state, ())):
+                        raise HTTPException(404, "Invalid tier identity reason")
+                    return dict(retrospective_only=True, tier_identity=state, **diagnostics)
                 if inspect_template:
                     if inspect_outcome or inspect_tiers or compare_stage_id is not None or reference_incident_id is None:
                         raise HTTPException(400, "Conflicting replay options")

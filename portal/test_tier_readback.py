@@ -62,16 +62,21 @@ class TierReadbackTests(SimpleTestCase):
         name = dict(text=quest.difficulty, x=40, y=90, w=220, h=260)
         price = dict(text="ＳＴＰ１５消費", x=42, y=836, w=180, h=210)
         wrong = dict(price, text="STP最大36消費")
-        for lines, expected in (
-                ([name], "matched"), ([name, price], "matched"), ([name, wrong], "mismatch"),
-                ([name, price, wrong], "mismatch"), ([dict(name, text="乙【初級】"), price], "mismatch"),
-                ([dict(name, text="甲"), price], "unreadable"), ([dict(name, text="【初級】"), price], "unreadable"),
-                ([price], "unreadable"), ([name, name], "ambiguous"), ([dict(name, y=800)], "unreadable"),
-                ([dict(name, x=0)], "unreadable"), ([dict(name, h=True)], "unreadable")):
+        details = dict(tier_identity_reason="old")
+        for lines, expected, reason in (
+                ([name], "matched", None), ([name, price], "matched", None), ([name, wrong], "mismatch", "price"),
+                ([name, price, wrong], "mismatch", "price"), ([dict(name, text="乙【初級】"), price], "mismatch", "other_tier"),
+                ([dict(name, text="甲"), price], "unreadable", "no_exact"),
+                ([dict(name, text="【初級】"), price], "unreadable", "no_exact"),
+                ([price], "unreadable", "empty"), ([name, name], "ambiguous", "duplicate"),
+                ([dict(name, y=800)], "unreadable", "empty"), ([dict(name, x=0)], "unreadable", "title_bounds"),
+                ([dict(name, y=540)], "unreadable", "title_bounds"), ([dict(name, x=-1)], "unreadable", "box"),
+                ([dict(name, h=True)], "unreadable", "ocr")):
             with self.subTest(lines=lines):
                 self.ocr.reset_mock()
                 self.ocr.return_value = lines
-                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), expected)
+                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), expected)
+                self.assertEqual(details, dict(tier_identity_reason=reason) if reason else {})
                 self.ocr.assert_called_once()
         self.digits.assert_not_called()
 
@@ -93,17 +98,27 @@ class TierReadbackTests(SimpleTestCase):
     def test_tier_identity_requires_owner_valid_point_and_complete_local_current_catalogue(self):
         tenant, quest = self.identity_scope()
         image = self.panel((0, 0, 0))
+
+        def rejected(reason, point=self.point, target=quest):
+            details = {}
+            self.assertEqual(inspect_tier_identity(tenant, target, image, point, diagnostics=details), "unreadable")
+            self.assertEqual(details, dict(tier_identity_reason=reason))
+
         for point in (None, (360, True), (272, 287), (335, 345)):
-            self.assertEqual(inspect_tier_identity(tenant, quest, image, point), "unreadable")
+            rejected("point", point)
         self.owner.owns.return_value = False
-        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
+        rejected("role")
         self.owner.owns.return_value = True
         for change in (dict(complete=False), dict(build="5"), dict(keys=[quest.key]), dict(events={})):
             with patch.dict(tenant.activities, change):
-                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
+                rejected("catalogue")
+        rejected("quest", target=None)
+        with patch("portal.tier_rule.count_bands", return_value=[]):
+            rejected("anchors")
         self.ocr.assert_not_called()
         self.ocr.side_effect = OSError
-        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
+        rejected("ocr")
+        self.ocr.assert_called_once()
 
     def test_two_matching_reads_and_a_missing_price_with_the_same_ink(self):
         before, first, second = self.frames()
@@ -234,6 +249,40 @@ class TierReadbackTests(SimpleTestCase):
         self.assertEqual(details["issues"], ["header_strokes"])
         self.assertEqual(tier_retrospective(before, self.point, None, self.point, diagnostics=details), "unreadable")
         self.assertEqual(details, dict(issues=["geometry"], unaligned="unreadable", unaligned_issues=["geometry"]))
+
+    def test_retrospective_locates_all_failed_strokes_on_the_original_whole_row(self):
+        before, after, _ = self.frames()
+        blur = cv.blur
+        masks = [np.full((47, 258), 20, np.int16) for _ in self.anchors]
+        masks[0][22, 146] = 21
+        masks[0][40, 145] = 77
+        masks[1][23, 145] = 21
+        masks[2][46, 146] = 25
+
+        def filtered(image, kernel, *args, **kwargs):
+            if image.shape == (47, 258) and kernel == (6, 6):
+                return masks.pop(0)
+            return blur(image, kernel, *args, **kwargs)
+
+        details = {}
+        with patch("portal.targets.cv.blur", side_effect=filtered):
+            self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+        self.assertFalse(masks)
+        self.assertEqual((self.ocr.call_count, self.digits.call_count), (2, 2))
+        issues = ["title_badge_neighbor_center", "title_badge_strokes", "title_badge_target_edge", "title_badge_target_top"]
+        self.assertEqual(details, dict(issues=issues, unaligned="conflict", unaligned_issues=issues))
+
+    def test_stroke_regions_are_not_read_for_live_or_correlation_failures(self):
+        before, after, third = self.frames()
+        after[278:281, 301:306] = 255
+        with patch("portal.tier_rule._stroke_regions") as regions:
+            self.assertEqual(tier_review(before, self.point, after, third), (False, "conflict"))
+            before, after, _ = self.frames()
+            after[278:294, 275:392] = 0
+            details = {}
+            self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+            self.assertEqual(details["issues"], ["title_badge_correlation"])
+            regions.assert_not_called()
 
     def test_only_the_selected_counter_can_advance(self):
         for a, b, c, expected in (

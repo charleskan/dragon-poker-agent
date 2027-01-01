@@ -1332,8 +1332,14 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
+TIER_IDENTITY_REASONS_BY_STATE = {
+    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds", "empty", "no_exact"),
+    "ambiguous": ("duplicate",),
+    "mismatch": ("price", "other_tier"),
+}
 TIER_ISSUES = frozenset(("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
                          "price_bounds", "price_duplicate", "count_bounds", "count_duplicate", "count_digits",
+                         *(f"title_badge_{row}_{part}" for row in ("target", "neighbor") for part in ("top", "center", "edge")),
                          *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
                            for reason in ("correlation", "strokes"))))
 
@@ -1417,10 +1423,12 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
             return {"error": "invalid_tier_reference"}
         data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id,
                        inspect_tiers=True, inspect_tier_identity=True)
-        if (type(data) is dict and data.keys() == {"retrospective_only", "tier_identity"}
-                and data["retrospective_only"] is True and type(data["tier_identity"]) is str
+        if (type(data) is dict and data.get("retrospective_only") is True and type(data.get("tier_identity")) is str
                 and data["tier_identity"] in ("matched", "mismatch", "ambiguous", "unreadable")):
-            return data
+            extras = data.keys() - {"retrospective_only", "tier_identity"}
+            if not extras or (extras == {"tier_identity_reason"} and type(data["tier_identity_reason"]) is str
+                              and data["tier_identity_reason"] in TIER_IDENTITY_REASONS_BY_STATE.get(data["tier_identity"], ())):
+                return data
         return {"error": "tiers_unavailable"}
     if inspect_template:
         if compare_stage_id is not None or inspect_tiers or inspect_outcome is not False:

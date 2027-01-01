@@ -806,7 +806,10 @@ class TestRunTransport(TransactionTestCase):
 
     def test_tier_identity_uses_only_the_granted_jobs_current_catalogue_target_and_ack(self):
         from drapo.quests import CATALOGUE
+        from scripts import dorapo_harness
+        from .tier_rule import TIER_IDENTITY_REASONS_BY_STATE
 
+        self.assertEqual(dorapo_harness.TIER_IDENTITY_REASONS_BY_STATE, TIER_IDENTITY_REASONS_BY_STATE)
         job, frame, args = self.tier_inspection()
         args["inspect_tier_identity"] = True
         with (patch("portal.tier_rule.inspect_tier_identity", return_value="matched") as identify,
@@ -832,6 +835,18 @@ class TestRunTransport(TransactionTestCase):
             self.assertEqual((tenant, quest, image.shape, point), (self.t, CATALOGUE["grass"], (1200, 540, 3), (400, 540)))
             identify.return_value = "private"
             self.call("replay_test_frame", error=True, **args)
+
+            def result(*inputs, diagnostics):
+                diagnostics.update(reason)
+                return "unreadable"
+
+            identify.side_effect = result
+            reason = dict(tier_identity_reason="title_bounds")
+            self.assertEqual(self.call("replay_test_frame", **args),
+                             dict(retrospective_only=True, tier_identity="unreadable", **reason))
+            for reason in (dict(tier_identity_reason="private"), dict(tier_identity_reason="duplicate"),
+                           dict(tier_identity_reason="role", text="private")):
+                self.call("replay_test_frame", error=True, **args)
             counts.assert_not_called()
 
     def test_tier_reference_requires_two_granted_ordered_selections_for_the_same_target(self):

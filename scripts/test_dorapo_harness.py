@@ -785,7 +785,12 @@ class TestReplay(TestCase):
                 request.return_value = reply
                 self.assertEqual(harness.dorapo_replay(key, **args), reply)
                 request.assert_called_with("replay_test_frame", job_id=str(key), **args)
+                for reason in harness.TIER_IDENTITY_REASONS_BY_STATE.get(state, ()):
+                    request.return_value = dict(reply, tier_identity_reason=reason)
+                    self.assertEqual(harness.dorapo_replay(key, **args), request.return_value)
             for invalid in (dict(reply, jpeg="private"), dict(reply, retrospective_only=1),
+                            dict(reply, tier_identity_reason="private"), dict(reply, tier_identity_reason=[]),
+                            dict(reply, tier_identity_reason="price"), dict(reply, tier_identity="matched", tier_identity_reason="role"),
                             dict(reply, tier_identity="private"), dict(reply, tier_identity=[])):
                 request.return_value = invalid
                 self.assertEqual(harness.dorapo_replay(key, **args), {"error": "tiers_unavailable"})
@@ -799,7 +804,8 @@ class TestReplay(TestCase):
                 request.return_value = reply
                 self.assertEqual(harness.dorapo_replay(key, **args), reply)
                 request.assert_called_with("replay_test_frame", job_id=str(key), **args)
-            issues = ["count_bounds", "count_digits", "count_duplicate", "count_ocr", "price_bounds", "price_duplicate"]
+            issues = ["count_bounds", "count_digits", "count_duplicate", "count_ocr", "price_bounds", "price_duplicate",
+                      "title_badge_neighbor_center", "title_badge_target_edge"]
             profile = dict(reply, issues=issues, unaligned="conflict", unaligned_issues=sorted(harness.TIER_ISSUES))
             request.return_value = profile
             self.assertEqual(harness.dorapo_replay(key, **args), profile)
