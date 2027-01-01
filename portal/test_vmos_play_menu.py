@@ -1401,6 +1401,58 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.events[-1]["completed"], 0)
         self.assertTrue(any(e.get("outcome_unknown") for e in self.events))
 
+    async def test_unfamiliar_results_require_verified_hand_and_same_locked_target(self):
+        from drapo.vision_agent import SPLIT_RESULTS_GOAL
+
+        self.recording, self.error = (10., 175), None
+        self.log.trace_selection, self.log.round = True, "1"
+        self.log.counts = {}
+        tap = RecoveryDecision("tap", None, None, None, points=(745, 933), target="次へ",
+                               target_box=(605, 915, 858, 967), retry_box=(142, 915, 395, 967),
+                               state="results_with_retry", intent="return_only", level_progress=True)
+        point = (735, 940)
+        advance = self.advance
+
+        def act(action, **kwargs):
+            self.last = self.frame.image, self.now
+            ack = advance(action, **kwargs)
+            self.phone.sequence = ack["seq"]
+            return ack
+
+        self.advance = act
+        for case in ("return", "changed", "unsafe", "not_played", "rescan", "win"):
+            self.select(self.route.quest)
+            self.frame.image.fill(0)
+            result = (tool("stop") if case == "not_played" else tool("rescan") if case == "rescan"
+                      else replace(tap, win_box=(30, 50, 130, 220)) if case == "win" else tap)
+            with (self.subTest(case=case), patch("portal.vmos_route.reward_panel", return_value=False),
+                  patch("portal.vmos_hud.battle_hud",
+                        side_effect=lambda _: case == "unsafe" and self.phone.act.call_count == 3),
+                  patch("portal.vmos_route.split_next", return_value=({}, point)) as lookup,
+                  patch("portal.result_return.safe_split_result", return_value=True),
+                  patch("portal.settlement.split_tap_point",
+                        side_effect=[point, None if case == "changed" else point]) as check,
+                  patch("portal.settlement.confirm_neutral_next") as teach):
+                task = self.neutral_play(True, tool("finish"), runs=1, result=result, played=case != "not_played")
+                if case == "return":
+                    self.assertEqual(await task, 1)
+                    self.assertEqual(self.phone.act.call_count, 3)
+                    self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=794, y=2256))
+                    self.assertTrue(next(e["outcome_unknown"] for e in self.events if e.get("returned")))
+                    self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
+                    self.assertEqual(check.call_count, 2)
+                    self.assertTrue(all(c.args[-1] is tap for c in check.call_args_list))
+                else:
+                    with self.assertRaises(NavigationIncomplete):
+                        await task
+                    self.assertFalse(any(e.get("returned") for e in self.events))
+                    self.assertEqual(sum(e.get("navigation") == "tap" for e in self.events), 1)
+                if case == "not_played":
+                    lookup.assert_not_called()
+                else:
+                    self.assertEqual(self.neutral_model.call_args_list[1].kwargs["goal"], SPLIT_RESULTS_GOAL)
+                teach.assert_not_called()
+
     async def test_alternate_next_cannot_arm_a_second_tap(self):
         with (patch("portal.vmos_route.reward_panel", return_value=True),
               patch("portal.vmos_route.seen", return_value=False),

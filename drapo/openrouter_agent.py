@@ -13,7 +13,7 @@ import requests
 from .jev import Box, Decision, _image_url
 from .jev_engine import model_image
 from .provider_errors import failure_reason, response_error
-from .vision_agent import (GESTURES, MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS,
+from .vision_agent import (GESTURES, MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, SPLIT_RESULTS_GOAL,
                            RecoveryDecision, VisionError, completion_tool)
 
 
@@ -117,7 +117,17 @@ def _tool(name, *, single=False, phase=None, goal=None):
                     restored_box=dict(props["target_box"], description="Tight [left,top,right,bottom] around the completed "
                                                                       "restoration sentence. For tap_anywhere use target_box exactly."))
             required = list(props)
-    if phase == "results" and name in ("tap", "victory"):
+    if phase == "results" and goal == SPLIT_RESULTS_GOAL and name == "tap":
+        props.update(
+            state=dict(type="string", enum=["results_with_retry"]),
+            intent=dict(type="string", enum=["return_only"]),
+            target=dict(type="string", enum=["次へ"]),
+            shared=dict(type="boolean", enum=[False]),
+            level_progress=dict(type="boolean", enum=[True]),
+            retry_box=dict(props["target_box"], description="Tight [left,top,right,bottom] around the retry button."))
+        props["target_box"]["description"] = "Tight [left,top,right,bottom] around the free 次へ button."
+        required = list(props)
+    elif phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
             description="Tight [left,top,right,bottom] around explicit victory or stage clear words ONLY. "
                         "Never a reward heading, item, number, menu or button. Omit when absent.")
@@ -194,6 +204,8 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
         image = model_image(frame.image)
         image[-24:] = 0
         urls.append(_image_url(image))
+    if phase == "results" and goal == SPLIT_RESULTS_GOAL:
+        return _body(_SYSTEM, goal, urls[-1:], tools=[_tool("tap", phase=phase, goal=goal), _tool("stop")])
     context = dict(phase=phase, goal=goal, last_action=last_action, verified_hint=hint,
                    frame_ages_ms=[round(1000 * (now - f.at)) for f in history],
                    span_ms=round(1000 * (now - history[0].first_at)), duplicates=sum(f.duplicates for f in history))
@@ -259,6 +271,14 @@ def _unique(pairs):
     return obj
 
 
+def _usage(payload):
+    usage = payload.get("usage") or {}
+    tokens, cost = usage.get("prompt_tokens"), usage.get("cost")
+    tokens = tokens if type(tokens) is int and tokens >= 0 else 0
+    cost = cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None
+    return tokens, cost
+
+
 def _parse(payload, body, elapsed):
     choice, = payload["choices"]
     message = choice["message"]
@@ -276,10 +296,7 @@ def _parse(payload, body, elapsed):
             raise ValueError
         return obj["page"]
     tools = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
-    usage = payload.get("usage") or {}
-    tokens, cost = usage.get("prompt_tokens"), usage.get("cost")
-    tokens = tokens if type(tokens) is int and tokens >= 0 else 0
-    cost = cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None
+    tokens, cost = _usage(payload)
     try:
         if (choice["finish_reason"] not in ("tool_calls", "stop") or not calls
                 or len(calls) > 1 and "record_event" not in tools):
@@ -328,7 +345,11 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                 if heading not in fields["heading"]["enum"]:
                     raise ValueError
                 annotations["heading"] = heading
-            for name in ("target_box", "win_box", "gain_box", "heading_box", "restored_box"):
+            if "level_progress" in fields:
+                if args.pop("level_progress") is not True:
+                    raise ValueError
+                annotations["level_progress"] = True
+            for name in ("target_box", "win_box", "gain_box", "heading_box", "restored_box", "retry_box"):
                 crop = args.pop(name, None)
                 if (isinstance(crop, list) and len(crop) == 4
                         and all(type(v) is int and 0 <= v <= 1000 for v in crop)
@@ -340,6 +361,11 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                 left, top, right, bottom = annotations["target_box"]
                 if not (left <= args["x"] <= right and top <= args["y"] <= bottom):
                     raise ValueError
+                if "retry_box" in fields:
+                    x1, y1, x2, y2 = annotations["retry_box"]
+                    if (not (right <= 500 <= x1 or x2 <= 500 <= left) or args["x"] == 500
+                            or max(top, y1) >= min(bottom, y2)):
+                        raise ValueError
         box = None
         if action == "record_event":
             if not isinstance(args["title"], str) or not args["title"].strip() or not isinstance(args["levels"], list):
@@ -414,6 +440,8 @@ class OpenRouterAgent:
         called = False
         diagnostics = {}
         usage = (0, None)
+        split = (build is _recovery_request and kwargs.get("phase") == "results"
+                 and kwargs.get("goal") == SPLIT_RESULTS_GOAL)
         start = monotonic()
         try:
             body = build(*args, **kwargs)
@@ -425,13 +453,18 @@ class OpenRouterAgent:
             elapsed = monotonic() - start
             status = response.status_code
             diagnostics = {"http_status": status}
+            if split:
+                payload = response.json(object_pairs_hook=_unique)
+                if re.fullmatch(re.escape(MODEL) + r"(?:-[0-9]{8})?", payload.get("model", "")):
+                    usage = _usage(payload)
             if status != 200:
                 diagnostics = response_error(response)
                 reason = failure_reason(diagnostics)
             elif timeout[1] is not None and elapsed >= sum(timeout):
                 reason = "timeout"
             else:
-                payload = response.json(object_pairs_hook=_unique)
+                if not split:
+                    payload = response.json(object_pairs_hook=_unique)
                 error = payload.get("error")
                 if not error and payload.get("choices"):
                     error = payload["choices"][0].get("error")
@@ -441,7 +474,8 @@ class OpenRouterAgent:
                 reason = failure_reason(diagnostics)
         except VisionError as exc:
             reason = exc.reason
-            usage = exc.input_tokens, exc.cost
+            if not split:
+                usage = exc.input_tokens, exc.cost
         except requests.Timeout:
             diagnostics = {"provider_message": "連線或讀取逾時"}
             reason = "timeout"

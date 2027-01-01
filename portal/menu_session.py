@@ -13,7 +13,7 @@ from drapo.device import Frame, PACKAGE
 from drapo.jev import Decision
 from drapo.jev_screen import _gesture
 from drapo.registration import Unrecognized, clean, recognize
-from drapo.vision_agent import RecoveryDecision
+from drapo.vision_agent import SPLIT_RESULTS_GOAL, RecoveryDecision
 from .jev_menu import frame_evidence, menu_image, read_menu
 from .vmos_observer import same_menu
 
@@ -132,6 +132,7 @@ class MenuSession:
         self.log = None
         self.tier_attempted = False
         self.single_battle = self.central_attempted = self.alternate_attempted = False
+        self.split_eligible = False
         self.strokes_deferred = False
         self.progress()
 
@@ -139,10 +140,15 @@ class MenuSession:
     def duplicates(self):
         return self.frames[-1].duplicates if self.frames else 0
 
+    @property
+    def split_results(self):
+        return self.phase == "results" and self.goal == SPLIT_RESULTS_GOAL
+
     def progress(self):
         self.discard_frames()
         self.until = None
         self.review_source = None
+        self.goal = ""
         self.phase = None
         self.win_confirmed = False
         self.neutral_return = False
@@ -644,6 +650,10 @@ class MenuSession:
     def accept(self, decision):
         if self.phase == "results":
             self.result_tap = False
+            if self.split_results and (self.review_source != "model" or not self.alternate_next
+                    or self.alternate_teacher or self.central_next or self.learned or decision.choice != "tap"
+                    or not isinstance(decision, RecoveryDecision) or decision.win_box or decision.gain_box):
+                return RecoveryDecision("stop", None, None, None)
             teacher = self.alternate_teacher if self.alternate_next is not None else self.central_next
             if self.alternate_next is not None and decision.choice not in ("wait", "stop", "screenshot", "rescan"):
                 if (not self.alternate_next or decision.choice != "tap" or decision.win_box or self.pending
@@ -707,7 +717,7 @@ class MenuSession:
         miss, self.lookup_miss = self.lookup_miss, None
         if miss:
             self._nav_miss(miss)
-        frames = frames[-2:] if self.misses >= 2 else frames[-1:]
+        frames = frames[-2:] if self.misses >= 2 and not self.split_results else frames[-1:]
         goal = self.goal
         if self.phase == "event_run" and miss == "ambiguous" and self.shared_key:
             self.teach_row = self.memory.row_candidates(self.key, self.shared_key, self.vector, frames[-1].image)
@@ -722,7 +732,7 @@ class MenuSession:
                 goal += f" Already tried here: {moves[:4]}. Prefer unexplored paths. Backtracking is allowed."
         if self.before and self.pending and self._unchanged(frames[-1].image, self.catalogue_screen):
             goal += " The previous gesture left the screen unchanged."
-        if self.retry:
+        if self.retry and not self.split_results:
             goal += " The previous call was malformed. No input was sent."
         return partial(recover, frames, goal=goal, last_action=self.last_input or self.last_action,
                        hint=self.hint, phase=self.phase, screen_log=self.log, timeout=remaining, memory_miss=miss,
@@ -809,9 +819,16 @@ class MenuSession:
             if not self.result_tap or not self.frames or self.clock() - self.frames[-1].at > MENU_MAX_AGE:
                 return None
             if self.replay is None:
-                from .settlement import alternate_tap_matches, central_matches, model_tap_matches, neutral_tap_matches
+                from .settlement import (alternate_tap_matches, central_matches, model_tap_matches, neutral_tap_matches,
+                                         split_tap_point)
                 before, safe = self.frames[-1].image, menu_image(normalize(image))
                 if self.result_tap == "neutral":
+                    if self.split_results:
+                        from .result_return import safe_split_result
+                        point = split_tap_point(self.memory, self.alternate_next, before, safe, decision)
+                        if point and safe_split_result(normalize(image), point):
+                            return replace(decision, points=point)
+                        return None
                     if self.alternate_next:
                         return decision if alternate_tap_matches(self, before, safe, decision) else None
                     if not neutral_tap_matches(before, safe, decision):
@@ -893,7 +910,7 @@ class MenuSession:
                 edge = self.memory.edges.get(self.replay)
                 if self.replay_variation:
                     edge = dict(edge, variation=self.replay_variation)
-            elif isinstance(decision, RecoveryDecision):
+            elif isinstance(decision, RecoveryDecision) and not self.split_results:
                 image = self.frames[-1].image
                 edge = describe(decision, image)
                 if not (self.central_next or self.alternate_teacher) or self.review_source != "local":

@@ -9,7 +9,7 @@ from drapo.quests import CATALOGUE
 from drapo.vision_agent import RecoveryDecision
 from .menu_session import NavigationIncomplete
 from .models import Tenant
-from .settlement import confirm_return_menu
+from .settlement import confirm_return_menu, split_next, split_tap_point
 from .visual_memory import Memory
 from .vmos_route import V08Route
 
@@ -296,6 +296,73 @@ class SettlementReplay(TestCase):
         self.enterContext(patch("portal.vmos_panels.patterns", return_value={"results": refs}))
         self.enterContext(patch.object(route.memory, "recommend", return_value=None))
         return route, key, next_tap
+
+    def split_fixture(self):
+        route, key, tap = self.alternate_fixture()
+        self.assertIsNone(split_next(route.memory, self.unknown))
+        self.enterContext(patch("portal.vmos_panels.reward_panel", return_value=False))
+        decision = replace(tap, points=(741, 937), state="results_with_retry", intent="return_only",
+                           level_progress=True, retry_box=(110, 919, 360, 960))
+        anchor = split_next(route.memory, self.unknown)
+        self.assertIs(anchor[0], route.memory.edges[key])
+        self.assertEqual(anchor[1], tap.points)
+        return route.memory, key, anchor, decision
+
+    def test_split_model_must_match_the_private_button_on_either_side_without_learning(self):
+        from .jev_menu import menu_image
+
+        memory, _, anchor, decision = self.split_fixture()
+        moved = np.roll(self.unknown, 270, axis=1)
+        opposite = replace(decision, points=(241, 937), target_box=decision.retry_box, retry_box=decision.target_box)
+        counts = memory.counts.copy()
+        with self.assertNumQueries(0):
+            for image, proposal, point in ((self.unknown, decision, (735, 940)), (moved, opposite, (235, 940))):
+                match = split_next(memory, image)
+                self.assertEqual(split_tap_point(memory, match, menu_image(image), image, proposal), point)
+                self.assertNotEqual(proposal.points, point)
+            self.assertIsNone(split_tap_point(memory, anchor, moved, moved, opposite))
+        self.assertEqual(memory.counts, counts)
+
+    def test_split_requires_one_current_unborrowed_next_to_menu(self):
+        from django.utils import timezone
+
+        memory, key, anchor, decision = self.split_fixture()
+        self.assertIsNone(split_next(memory, np.roll(self.unknown, -130, axis=1)))
+        with patch("portal.vmos_panels.seen", return_value=True):
+            self.assertIsNone(split_next(memory, self.unknown))
+        with patch.dict(memory.borrowed, {key: 1}), patch.object(memory, "signature", b"role"):
+            self.assertIsNone(split_next(memory, self.unknown))
+        with patch.object(memory, "signature", b""):
+            self.assertIsNone(split_next(memory, self.unknown))
+        with patch.object(memory.history[key], "streak", 1):
+            self.assertIsNone(split_next(memory, self.unknown))
+        with patch.object(memory.history[key], "expires_at", timezone.now()):
+            self.assertIsNone(split_tap_point(memory, anchor, self.unknown, self.unknown, decision))
+        memory.edges[key]["target"] = "再挑戦"
+        self.assertIsNone(split_next(memory, self.unknown))
+
+    def test_split_rejects_conflicting_semantics_wrong_row_or_wrong_half(self):
+        memory, _, anchor, tap = self.split_fixture()
+        for changes in (dict(choice="stop"), dict(shared=True), dict(state="results"), dict(intent="retry"),
+                        dict(level_progress=False), dict(target="再挑戦"), dict(gain_box=tap.target_box),
+                        dict(win_box=tap.retry_box), dict(points=(235, 940)), dict(retry_box=()),
+                        dict(retry_box=(500, 919, 600, 960)), dict(retry_box=(120, 840, 380, 900)),
+                        dict(retry_box=(120, 919, 640, 960)), dict(target_box=(739, 919, 860, 960)),
+                        dict(target_box=(610, 919, 950, 960), points=(890, 940))):
+            with self.subTest(changes=changes):
+                self.assertIsNone(split_tap_point(memory, anchor, self.unknown, self.unknown, replace(tap, **changes)))
+
+    def test_split_rechecks_background_next_and_unique_retry_on_every_frame(self):
+        memory, _, anchor, tap = self.split_fixture()
+        for region in ((200, 260, 50, 220), (1103, 1152, 59, 194), (1103, 1152, 329, 464)):
+            top, bottom, left, right = region
+            changed = self.unknown.copy()
+            changed[top:bottom, left:right] = 0
+            self.assertIsNone(split_tap_point(memory, anchor, self.unknown, changed, tap))
+        for left in (59, 329):
+            duplicate = self.unknown.copy()
+            duplicate[720:769, left:left+135] = duplicate[1103:1152, left:left+135]
+            self.assertIsNone(split_tap_point(memory, anchor, duplicate, duplicate, tap))
 
     def test_intermediate_next_cannot_supply_the_anchor_or_change_the_shared_points(self):
         from .settlement import next_consensus

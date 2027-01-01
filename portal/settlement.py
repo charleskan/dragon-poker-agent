@@ -126,6 +126,64 @@ def central_next(memory, image):
                                  target_box=tuple(map(round, bounds(edge, point))))
 
 
+def split_next(memory, image):
+    from .jev_menu import menu_image
+    from .vmos_panels import reward_panel, seen
+
+    if not memory or getattr(image, "shape", None) != (1200, 540, 3):
+        return
+    screen = menu_image(image)
+    if reward_panel(screen) or seen(screen, "results"):
+        return
+    match = alternate_next(memory, screen)
+    if not match or central_next_point(match[1]):
+        return
+    left, _, right, _ = bounds(*match)
+    if left >= 500 or right <= 500:
+        return match
+
+
+def _split_control(box):
+    from .vmos_panels import BOXES
+
+    if not isinstance(box, tuple) or len(box) != 4 or not all(type(v) is int for v in box):
+        return False
+    left, top, right, bottom = box
+    _, y, _, height = BOXES["results"][1]
+    return (0 <= left < right <= 1000 and 0 <= top < bottom <= 980
+            and y - height <= top*1.2 and bottom*1.2 <= y + 2*height
+            and y <= (top+bottom)*.6 < y + height)
+
+
+def split_tap_point(memory, anchor, before, current, decision):
+    from .jev_menu import menu_image
+    from .vmos_observer import same_menu
+
+    if (not anchor or not isinstance(decision, RecoveryDecision) or decision.choice != "tap"
+            or decision.state != "results_with_retry" or decision.intent != "return_only"
+            or decision.target != "次へ" or decision.shared is not False or decision.level_progress is not True
+            or decision.win_box or decision.gain_box or not isinstance(decision.points, tuple) or len(decision.points) != 2
+            or not all(type(v) is int for v in decision.points)):
+        return
+    target, retry = decision.target_box, decision.retry_box
+    if (not _split_control(target) or not _split_control(retry)
+            or not (target[2] <= 500 <= retry[0] or retry[2] <= 500 <= target[0])
+            or max(target[1], retry[1]) >= min(target[3], retry[3])
+            or not contains(target, decision.points) or not contains(target, anchor[1])):
+        return
+    for image in (before, current):
+        match = split_next(memory, image)
+        if not match or match[0] is not anchor[0] or match[1] != anchor[1]:
+            return
+    before, current = menu_image(before), menu_image(current)
+    if not contains(bounds(*anchor), decision.points) or not same_menu(before[120:1176], current[120:1176]):
+        return
+    center = ((retry[0]+retry[2])//2, (retry[1]+retry[3])//2)
+    other = RecoveryDecision("tap", None, None, None, points=center, target_box=retry)
+    if model_button_matches(before, current, decision) and model_button_matches(before, current, other):
+        return anchor[1]
+
+
 def alternate_teacher(session, image):
     from .vmos_panels import BOXES, feature
 

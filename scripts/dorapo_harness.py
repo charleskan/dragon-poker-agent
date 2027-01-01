@@ -20,6 +20,8 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+RETURN_STATES = frozenset(("checking already_menu returned session foreground identity unsafe changed target model "
+                           "claim ack unverified").split())
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
                           "home bonus reward reward_ack ticket notice login_info keyboard transfer_title fields other_screen credentials "
                           "session spend account at_mark choice currency draw ocr_error calendar_mismatch").split())
@@ -87,7 +89,8 @@ def exclusive():
 
 def request(name, **params):
     if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role",
-                "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home", "resume_test_login"):
+                "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home", "resume_test_login",
+                "return_test_results"):
         try:
             with exclusive():
                 return _request(name, **params)
@@ -163,6 +166,19 @@ def job(data):
                 and data["count"] == 1 and data.get("seek_shortage") is True):
             summary["seek_shortage"] = True
     elif data.get("action") == "sync":
+        if "resultFrom" in data:
+            try:
+                source = UUID(data["resultFrom"])
+                target = UUID(data["job_id"])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return {"error": "invalid_result"}
+            if (str(source) != data["resultFrom"] or str(target) != data["job_id"] or source == target
+                    or {"home_only", "resume_login", "transfer_ack", "transfer_check_reason"}.intersection(data)):
+                return {"error": "invalid_result"}
+            summary["resultFrom"] = str(source)
+            state = data.get("returnState")
+            if type(state) is str and state in RETURN_STATES:
+                summary["returnState"] = state
         if data.get("home_only") is True and "resume_login" not in data:
             summary["home_only"] = True
         if data.get("resume_login") is True and "home_only" not in data:
@@ -823,6 +839,16 @@ def dorapo_login_status(job_id: UUID) -> dict:
         return {"error": "unavailable"}
 
 
+@server.tool(description="Leave only the existing results of this run on its original phone. Never rent or start a run. Reuse the original run ID to retrieve the same job.")
+def dorapo_return_results(job_id: UUID) -> dict:
+    summary = job(request("return_test_results", job_id=str(job_id)))
+    if "error" in summary:
+        return fields(summary, "error status")
+    if summary.get("resultFrom") != str(job_id):
+        return {"error": "invalid_result"}
+    return fields(summary, "job_id action active result phase resultFrom returnState")
+
+
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_sync(nonce: UUID) -> dict:
     return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))
@@ -996,7 +1022,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
-        if (data.get("action") == "sync" and not {"home_only", "resume_login"}.intersection(data) and data.get("active") is False
+        if (data.get("action") == "sync" and not {"home_only", "resume_login", "resultFrom"}.intersection(data) and data.get("active") is False
                 and data.get("transfer_check_reason") in (
                 "ocr_unavailable", "blocked", "keyboard", "stale", "no_ack", "timeout",
                 "prompt_unverified", "precondition", "device", "unknown")):

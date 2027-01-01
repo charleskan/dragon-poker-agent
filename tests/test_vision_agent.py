@@ -13,8 +13,8 @@ import requests
 
 from drapo.jev import Box, Decision
 from drapo.openrouter_agent import API, OpenRouterAgent
-from drapo.vision_agent import (MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, VisionAgent, VisionError,
-                                check, configured, decide, get_agent, recover)
+from drapo.vision_agent import (MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, SPLIT_RESULTS_GOAL,
+                                VisionAgent, VisionError, check, configured, decide, get_agent, recover)
 
 
 def tool(name="notice", **args):
@@ -59,6 +59,61 @@ class VisionAgentTests(TestCase):
         self.response._content = json.dumps(answer(*calls)).encode()
         return recover(self.history() if frames is None else frames, goal=goal,
                        phase=phase, last_action="special", hint="tap -> event_list", timeout=timeout)
+
+    def test_split_results_requires_an_independent_choice_and_both_button_boxes(self):
+        context = dict(phase="results", goal=SPLIT_RESULTS_GOAL)
+        self.assertEqual(self.recover(tool("stop"), **context).choice, "stop")
+        self.send.assert_called_once()
+        body = json.loads(self.send.call_args.args[0].body)
+        tools = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        self.assertEqual(set(tools), {"tap", "stop"})
+        text, latest = body["messages"][1]["content"]
+        self.assertEqual(text["text"], SPLIT_RESULTS_GOAL)
+        self.assertEqual(latest["type"], "image_url")
+        left, right = [100, 900, 350, 960], [650, 900, 900, 960]
+        args = dict(x=225, y=930, state="results_with_retry", intent="return_only", target="次へ",
+                    shared=False, level_progress=True, target_box=left, retry_box=right)
+        self.assertEqual(set(tools["tap"]["properties"]), set(args))
+        self.assertEqual(set(tools["tap"]["required"]), set(args))
+        for values in (args, dict(args, x=775, target_box=right, retry_box=left)):
+            reply = self.recover(tool("tap", **values), **context)
+            self.assertEqual(reply.points, (values["x"], 930))
+            self.assertEqual(reply.target_box, tuple(values["target_box"]))
+            self.assertEqual(reply.retry_box, tuple(values["retry_box"]))
+            self.assertIs(reply.level_progress, True)
+            self.assertIs(reply.shared, False)
+            self.assertEqual((reply.state, reply.intent, reply.target), ("results_with_retry", "return_only", "次へ"))
+            self.assertEqual((reply.win_box, reply.gain_box), ((), ()))
+        invalid = [{k: v for k, v in args.items() if k != field} for field in args]
+        invalid.extend(dict(args, **change) for change in (
+            dict(shared=0), dict(shared=True), dict(level_progress=1), dict(level_progress=False),
+            dict(state="results"), dict(intent="retry"), dict(target="再戦"), dict(x=775), dict(y=899),
+            dict(win_box=left), dict(gain_box=right), dict(retry_box=left), dict(target_box=[80, 900, 510, 960]),
+            dict(retry_box=[700, 960, 900, 910]), dict(retry_box=[600, 910, 1001, 960]),
+            dict(retry_box=[650, 800, 920, 890]),
+            dict(retry_box=[True, 910, 900, 960]), dict(retry_box=[650.0, 910, 900, 960])))
+        for values in invalid:
+            with self.assertRaises(VisionError) as caught:
+                self.recover(tool("tap", **values), **context)
+            self.assertEqual((caught.exception.reason, caught.exception.input_tokens, caught.exception.cost),
+                             ("tool_args", 412, .001))
+        for phase, goal in (("results", SPLIT_RESULTS_GOAL + " "), ("event_run", SPLIT_RESULTS_GOAL),
+                            ("event_run", REFILL_GOAL), ("loss_return", SPLIT_RESULTS_GOAL)):
+            with self.assertRaises(VisionError):
+                self.recover(tool("tap", **args), phase=phase, goal=goal)
+
+    def test_split_results_keeps_known_usage_even_for_unusable_decisions(self):
+        for payload in (answer(tool("victory")), answer(tool("stop"), tool("stop")), answer({}),
+                        answer(dict(type="function", function=dict(name="tap", arguments="{"))),
+                        dict(answer(tool("stop")), choices=[])):
+            self.response._content = json.dumps(payload).encode()
+            with self.assertRaises(VisionError) as caught:
+                recover(self.history(), phase="results", goal=SPLIT_RESULTS_GOAL, last_action=None, hint="", timeout=10)
+            self.assertTrue(caught.exception.called)
+            self.assertEqual((caught.exception.input_tokens, caught.exception.cost), (412, .001))
+        with patch("drapo.openrouter_agent.monotonic", side_effect=[10., 15.]), self.assertRaises(VisionError) as caught:
+            self.recover(tool("stop"), phase="results", goal=SPLIT_RESULTS_GOAL, timeout=5)
+        self.assertEqual((caught.exception.reason, caught.exception.cost), ("timeout", .001))
 
     def test_restoration_notice_only_accepts_exact_free_dismissal_or_stop(self):
         context = dict(phase="event_run", goal=REFILL_GOAL, frames=self.history()[-1:])

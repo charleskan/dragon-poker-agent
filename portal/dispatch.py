@@ -21,7 +21,8 @@ UPDATE_REQUIRED = "Dragon Poker 需要更新，已暫停新工作。管理員發
 
 def _eligible(jobs):
     if MasterImage.blocked():
-        return jobs.exclude(tenant__provider="vmos", action__in=GAME_ACTIONS)
+        from django.db.models import Q
+        return jobs.filter(~Q(tenant__provider="vmos", action__in=GAME_ACTIONS) | Q(options__has_key="resultFrom"))
     return jobs
 
 
@@ -274,6 +275,8 @@ def _can_start(job):
     if (job.stop or t.removing or not job.actor or not job.actor.is_active or t.provider not in ("clousd", "vmos")
             or t.revision != job.options.get("revision") or not valid_run_modes(job)):
         return False
+    if pool.result_request(job) and not t.pool:
+        return False
     if t.pool:
         if not t.pool.get("automatic"):
             return False
@@ -358,7 +361,8 @@ def _claim(execution, capacity, exclude=(), *, offer=None):
 
 
 def _timed_run(options):
-    return any(options.get(mode) is True for mode in ("videoProbe", "liveVideo", "tierRevisitCheck"))
+    return ("resultFrom" in options or any(options.get(mode) is True
+                                           for mode in ("videoProbe", "liveVideo", "tierRevisitCheck")))
 
 
 def _launch(job, *, worker_until=None):
@@ -367,6 +371,9 @@ def _launch(job, *, worker_until=None):
 
     opts = job.options
     try:
+        if pool.result_request(job) and ("resultClaimed" in opts or not job.execution
+                                         or not pool.result_granted(job.tenant, job)):
+            raise Problem("未能核對原機結算，沒有啟動手機。")
         if job.action not in ("refresh", "preview") and not _pooled_run(job):
             prepare(job.tenant)
         choice = {k: job.detail[k] for k in ("id", "count", "sp")}
@@ -378,6 +385,7 @@ def _launch(job, *, worker_until=None):
         if _timed_run(opts):
             runner.worker_until = worker_until
         runner.same_slot = opts.get("sameSlot")
+        runner.result_from = opts.get("resultFrom")
         runner.recheck_transfer = opts.get("recheckTransfer")
         runner.recheck_home = opts.get("recheckHome") is True
         runner.resume_login = opts.get("resumeLogin") is True

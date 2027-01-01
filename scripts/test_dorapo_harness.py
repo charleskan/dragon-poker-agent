@@ -491,6 +491,26 @@ class TestTransfer(TestCase):
             send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce))
             self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
 
+    def test_return_results_is_exclusive_and_never_falls_back_to_sync(self):
+        source, target = uuid4(), uuid4()
+        reply = dict(job_id=str(target), action="sync", active=False, phase="off", result="success",
+                     resultFrom=str(source), returnState="already_menu")
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "_request") as send:
+            send.return_value = dict(reply, private="private")
+            self.assertEqual(harness.dorapo_return_results(source), reply)
+            lock.assert_called_once_with()
+            send.assert_called_once_with("return_test_results", job_id=str(source))
+            send.return_value = dict(reply, returnState="private")
+            self.assertNotIn("returnState", harness.dorapo_job(target))
+            for change in (dict(action="run"), dict(resultFrom=None), dict(resultFrom=str(uuid4())),
+                           dict(job_id=str(source)), dict(home_only=True), dict(resume_login=True)):
+                send.return_value = dict(reply, **change)
+                self.assertEqual(harness.dorapo_return_results(source), {"error": "invalid_result"})
+            send.reset_mock()
+            send.return_value = {"error": "request_rejected"}
+            self.assertEqual(harness.dorapo_return_results(source), send.return_value)
+            send.assert_called_once_with("return_test_results", job_id=str(source))
+
     def test_verify_home_only_starts_a_separate_exclusive_verification_job(self):
         source, nonce, check = uuid4(), uuid4(), uuid4()
         reply = dict(action="sync", job_id=str(check), active=True, home_only=True)

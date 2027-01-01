@@ -5,6 +5,16 @@ from .jev import Decision, JevError
 
 MODEL = "google/gemini-4-neon"
 GESTURES = {"tap": ("x", "y"), "swipe": ("x1", "y1", "x2", "y2"), "back": ()}
+SPLIT_RESULTS_GOAL = (
+    "Inspect the current foreground independently. Stop unless it clearly shows an ordinary post-battle "
+    "results screen with visible level progress after combat has ended, such as remaining XP to the next level. "
+    "Require exactly two visible "
+    "controls side by side in opposite screen halves: one uniquely labeled free 次へ and one retry button. "
+    "Stop for any ambiguity, hand of cards, ongoing play, dialog, revival, purchase, departure, other control, "
+    "login or risk to private data. Never infer victory or defeat. Never tap retry. Only if all checks pass, "
+    "attest level_progress=true and tap the center of 次へ to return. Give tight target_box and retry_box "
+    "around their respective buttons in [left,top,right,bottom] order."
+)
 REFILL_GOAL = (
     "Only inspect the visible dialog. Stop unless it clearly says stamina was ALREADY restored, "
     "with exactly one free dismissal and no other choice, purchase, use, recovery, revive, start "
@@ -42,6 +52,8 @@ class RecoveryDecision(Decision):
     heading: str = ""
     heading_box: tuple = ()
     restored_box: tuple = ()
+    retry_box: tuple = ()
+    level_progress: bool = False
 
     def gesture(self):
         if self.choice == "back":

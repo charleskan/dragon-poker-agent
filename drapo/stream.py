@@ -714,17 +714,33 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         info["marker_probe"] = samples
         pending.tick_stats["marker_after"] = []
 
-    def controlled_hand(session):
+    def controlled_hand(session, step=None):
         return not (not trace_selection or hasattr(args, "live_source")
                 or getattr(args, "pool_guard", False) is not True or phone.screen_log is not screen_log
                 or screen_log.round != "1" or runs.started != 1 or runs.limit != 1 or runs.finished
                 or not runs.in_battle or runs.returning or entry_session is not None or not learning.battle_seen
                 or victory or learning.loss_return or session.win_confirmed or session.neutral_return
-                or pending or watching or locked_hand is not None or menu_step or session.pending
+                or pending or watching or locked_hand is not None or menu_step is not step or session.pending
                 or discarded_result or discarded_request and not discarded_request.done()
                 or assist and (assist.task or assist.response or assist.watching) or router.counts.get("agentInputs")
                 or not count == confirmed > 0 or battle_seq is None or battle_seq + confirmed != seq
                 or type(current := phone.sequence) is not int or current != seq)
+
+    def verify_split_input():
+        from portal.settlement import split_tap_point
+
+        verify_menu_input()
+        video, captured = latest.last
+        current = _game_frame(video, initial, seq, screen_log).image
+        if (not session.frames or not identity.owns(current) or battle_hud(battle_indicators(current))
+                or split_tap_point(session.memory, session.alternate_next, session.frames[-1].image,
+                                   current, proposal) != decision.points
+                or menu_step.connection != restarts or menu_step.check_menu or not controlled_hand(session, menu_step)
+                or latest.error or not frame.captured <= captured <= (now := time.monotonic())
+                or now - captured > window.max_age
+                or not 0 <= now - session.frames[-1].at <= MENU_MAX_AGE):
+            raise NavigationIncomplete("結算或返回按鈕已改變，沒有操作。")
+        verify_menu_input()
 
     def gap_ticket(session):
         if restarts or not reopen or verified_seq != seq or not controlled_hand(session):
@@ -1469,6 +1485,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             raise NavigationIncomplete("未能核實首次回體提示，沒有重試。")
                         request, refill_view = await asyncio.to_thread(learning.refill_request, initial.image, frame, deadline)
                     else:
+                        session.split_eligible = (session.single_battle and not check_menu and not board and marker < .58
+                                                  and not live_guarded(phone) and controlled_hand(session))
                         request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and (requested := time.monotonic()) < deadline:
                         ack, return_ack = return_ack, None
@@ -1620,6 +1638,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 alternate_next = session.alternate_next is not None and proposal.choice == "tap"
                 if alternate_next and (not identity or not identity.owns(frame.image)):
                     raise NavigationIncomplete("未能核對結算角色，沒有操作。")
+                if session.split_results is True and (not controlled_hand(session, menu_step) or menu_step.connection != restarts
+                        or menu_step.check_menu or board or marker >= .58 or not session.frames
+                        or not 0 < at - session.frames[-1].at <= MENU_MAX_AGE):
+                    raise NavigationIncomplete("無法確認同一局的結算，沒有操作。")
                 decision = session.accept(proposal)
                 if decision.choice == 'stop':
                     raise NavigationIncomplete("Agent 回報無法完成目前目標。")
@@ -1695,11 +1717,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         decision = await asyncio.to_thread(session.live_tap, decision, frame.image)
                         if decision is None:
                             nav_count("nav_live_tap_rejected")
+                            if session.split_results is True:
+                                raise NavigationIncomplete("未能核對唯一的免費返回按鈕，沒有操作。")
                             menu_step = None
                             continue
                     verify_menu_input()
                     action = menu_step.action(decision)
                     before_input = verify_live_menu_input if live_guarded(phone) else verify_menu_input
+                    if session.split_results is True:
+                        before_input = verify_split_input
                     if refill_from is not None:
                         before_input = verify_refill_input
                     if (runs.limit == 1 and session.phase == "event_run"

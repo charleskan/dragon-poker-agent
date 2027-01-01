@@ -1,5 +1,5 @@
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.db import transaction
 from django.db.models import Q
@@ -66,7 +66,8 @@ def _transfer_grant(t, user, previous, current):
     if not t.pool.get("grant") or not user.is_superuser or not user.has_usable_password():
         return
     grant = MCPTestGrant.objects.filter(user=user, tenant=t, pool_grant=t.pool["grant"], sync_role=True).only(
-        "job_ids", "expires", "all_stages", "stage_ids", "scan_events", "sync_role").first()
+        "job_ids", "expires", "all_stages", "stage_ids", "scan_events", "sync_role",
+        "tenant", "digest", "auth_hash").first()
     if (not grant or grant.expires and grant.expires <= timezone.now()
             or grant.job_ids.count(str(previous)) != 1 or current and grant.job_ids[-1] != str(current)):
         return
@@ -78,11 +79,58 @@ def _transfer_grant(t, user, previous, current):
     return grant, tail
 
 
+def result_request(job):
+    return any(key in row for row in (job.options, job.detail) for key in ("resultFrom", "resultClaimed", "resultBinding"))
+
+
+def result_granted(t, job, seconds=0):
+    from django.utils.crypto import constant_time_compare
+    from .jobs import _grant_binding, _single_run_slot, matches_result_request, test_pool_grant, valid_result_source
+
+    opts = job.options
+    try:
+        previous = UUID(opts.get("resultFrom"))
+    except (TypeError, AttributeError, ValueError):
+        return False
+    pending = not job.execution
+    if (not matches_result_request(job, previous) or t.provider != "vmos" or not t.pool
+            or not job.active or job.stop or job.command or job.result != ("pending" if pending else "running")
+            or job.tenant_id != t.pk or opts.get("revision") != t.revision
+            or job.detail.get("requestedAction") != "sync" or "resultClaimed" in job.detail or "resultBinding" in job.detail
+            or type(opts.get("resultBinding")) is not str
+            or "resultClaimed" in opts and (pending or opts["resultClaimed"] is not True)
+            or any(opts.get(k) is not False for k in ("resources", "restart", "afterLink"))
+            or test_pool_grant(t, job.actor) != opts["pool"]):
+        return False
+    checked = _transfer_grant(t, job.actor, previous, job.pk)
+    if not checked or checked[1] != [str(previous), str(job.pk)]:
+        return False
+    grant = checked[0]
+    until = timezone.now() + timedelta(seconds=seconds)
+    if grant.expires and grant.expires <= until:
+        return False
+    source = t.jobs.filter(pk=previous).first()
+    slot = PoolSlot.objects.filter(tenant=t, device=t.device).first()
+    if (not slot or str(slot.pk) != opts["sameSlot"] or not _single_run_slot(slot, t)
+            or slot.expires <= until or not valid_result_source(source, grant)):
+        return False
+    binding = _grant_binding(grant, job.actor, job.request_key, "resultFrom", source.detail["id"],
+                             str(slot.pk), str(source.pk))
+    if not binding or not constant_time_compare(opts["resultBinding"], binding):
+        return False
+    if pending:
+        return ("slot" not in opts and slot.state == "idle" and not slot.job_id
+                and source.created <= slot.updated <= source.updated)
+    return (opts.get("slot") == opts["sameSlot"] and slot.state == "busy" and slot.job_id == job.pk)
+
+
 def granted(t, job, *, closing=False):
     if not (t.pool and job.options.get("pool") == t.pool["grant"]
             and job.tenant_id == t.pk and operator(t, job.actor)
             and (closing or not t.pool.get("removing"))):
         return False
+    if result_request(job):
+        return result_granted(t, job)
     if any(k in job.options or k in job.detail for k in ("recheckHome", "resumeLogin", "calendarReceipt")):
         from .jobs import matches_home_request
         if not matches_home_request(job, True, job.options.get("recheckTransfer"), job.options.get("resumeLogin", False)):
@@ -595,8 +643,11 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_o
 
 
 def allocate(job, offer=None):
+    returning = result_request(job)
     version = restore_version()
     if version is None:
+        if returning:
+            raise RecoveryRequired("遊戲版本待更新，未接續結算。")
         return False
     now = timezone.now()
     t = Tenant.objects.select_for_update().get(pk=job.tenant_id)
@@ -608,7 +659,12 @@ def allocate(job, offer=None):
     pinned = job.options.get("sameSlot")
     transfer = job.options.get("recheckTransfer")
     home_only = job.options.get("recheckHome", False)
-    if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome", "resumeLogin", "calendarReceipt")):
+    if returning:
+        installed = own and own.receipt.get("installed_code", own.receipt.get("version_code"))
+        if (not own or not result_granted(t, job) or own.expires <= now + timedelta(seconds=DRAIN)
+                or "version_code" in version and (type(installed) is not int or installed < version["version_code"])):
+            raise RecoveryRequired("未能核實原機最近一局的結算，沒有租機或還原。")
+    elif any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome", "resumeLogin", "calendarReceipt")):
         if not granted(t, job) or job.options.get("revision") != t.revision:
             raise RecoveryRequired()
     elif not _can_transfer(t):
@@ -619,7 +675,9 @@ def allocate(job, offer=None):
     if not own and (t.device or t.handover.get("vmos")):
         raise RecoveryRequired()
     recheck = job.options.get("recheckScan")
-    if recheck or transfer:
+    if returning:
+        slot = own
+    elif recheck or transfer:
         slot = (transfer_retry_slot(t, job.actor, transfer, job.pk, home_only=home_only) if transfer
                 else scan_retry_slot(t, job.actor, recheck, job.pk))
         if own or job.action != ("sync" if transfer else "events") or str(slot.pk) != pinned or not job.options.get("testRun"):
@@ -677,7 +735,7 @@ def allocate(job, offer=None):
     slot.save()
     job.options.update(slot=str(slot.pk), revision=t.revision, rentVmos=not t.device and not resume,
                        vmosTransfer=not recheck and not transfer and (not own or slot.pk != own.pk),
-                       vmosDownload=not recheck and not home_only)
+                       vmosDownload=not recheck and not home_only and not returning)
     job.detail.update(phase="check", message="已分配位置，正在核對角色。")
     event = "沿用角色" if not job.options["vmosTransfer"] else "分配位置，須先還原"
     if resume:
@@ -839,7 +897,7 @@ def finish(job, t, runner, detail, device, *, initial=None):
         detail.update(phase="paused", result="stopped" if job.stop else "incomplete",
                       message=reason + " 已暫停管理。")
         return False
-    if not job.stop and not getattr(runner, "pool_conflict", False):
+    if not result_request(job) and not job.stop and not getattr(runner, "pool_conflict", False):
         from .game_memory import finish_memory
         finish_memory(runner, detail["result"])
     slot.job = None

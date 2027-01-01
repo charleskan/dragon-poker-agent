@@ -42,6 +42,9 @@ gate = Lock()
 closing = False
 SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo", "tierRevisitCheck", "refillDone")
 
+RETURN_STATES = frozenset(("checking", "already_menu", "returned", "session", "foreground", "identity",
+                           "unsafe", "changed", "target", "model", "claim", "ack", "unverified"))
+
 RECOVERY_STATUS = {
     "checking": "已遮去其他區域，正請 Codex 判讀提示",
     "loading": "Codex 判斷仍在載入，稍候再讀",
@@ -996,6 +999,13 @@ class Runner(Panel):
                         flush=True,
                     )
                     raise
+            if getattr(self, "result_from", None):
+                if self.stop.is_set():
+                    return "stopped", "已停止返回選單"
+                if (self.action == "sync" and type(completed) is int and completed == 1
+                        and getattr(self, "return_state", None) in ("already_menu", "returned")):
+                    return "success", "已核對選單，沒有開始下一局"
+                return "incomplete", "未能核對結算返回"
             if visit:
                 if self.stop.is_set() or not completed:
                     return "stopped", "已停止同步"
@@ -1116,6 +1126,13 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("workerControl", None)
+    data.pop("returnState", None)
+    data.pop("resultFrom", None)
+    if "resultFrom" in before:
+        data["resultFrom"] = before["resultFrom"]
+        state = getattr(runner, "return_state", None)
+        if type(state) is str and state in RETURN_STATES:
+            data["returnState"] = state
     data.pop("tierRevisit", None)
     data.pop("tier_revisit", None)
     data.pop("tier_revisit_steps", None)
@@ -1125,6 +1142,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
+    data.pop("resultBinding", None)
     for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_FIELDS):
         data.pop(key, None)
     if "videoStats" in data:
@@ -1198,11 +1216,19 @@ def persist_pool(job, runner, kind, detail, device, profile):
             if (data["result"] == "success" and job.action == "run" and data["done"] == data["count"]
                     and not data.get("outcome_unknown") and getattr(runner, "loss_returned", False) is not True):
                 data["message"] = f'已完成 {data["done"]} 輪'
-            if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
-                t.profile = profile
-            if runner.activities is not None and data["result"] == "success":
-                t.activities = runner.activities
-            t.preferences = checked_preferences(runner, t.profile, runner.activities)
+            if "resultFrom" in before:
+                if data["result"] == "success" and not (
+                        current.action == "sync" and not current.stop and not current.command
+                        and getattr(runner, "result_from", None) == before["resultFrom"] == current.options.get("resultFrom")
+                        and (state == "returned" and current.options.get("resultClaimed") is True
+                             or state == "already_menu" and "resultClaimed" not in current.options)):
+                    data.update(result="incomplete", message="未能核對結算返回回執。", returnState="unverified")
+            else:
+                if profile != runner.tenant.profile and (job.action != "link" or data["result"] == "success"):
+                    t.profile = profile
+                if runner.activities is not None and data["result"] == "success":
+                    t.activities = runner.activities
+                t.preferences = checked_preferences(runner, t.profile, runner.activities)
             again = pool.finish(current, t, runner, data, device, initial=job)
             if (data.get("outcome_source") in ("paired_caption", "paired_hud")
                     and (again or current.stop or current.command or current.options.get("testRun") is not True
@@ -1237,7 +1263,7 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
+    restricted = ("resultFrom", "returnState", "liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
                   *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_FIELDS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
@@ -1373,11 +1399,11 @@ def _grant_binding(grant, user, nonce, mode, stage, slot, source=None):
     from re import fullmatch
 
     if (not grant or grant.user_id != user.pk or not grant.tenant_id or not isinstance(nonce, UUID)
-            or mode not in SINGLE_RUN_MODES or not user.has_usable_password()
+            or mode not in (*SINGLE_RUN_MODES, "resultFrom") or not user.has_usable_password()
             or not all(type(v) is str and v for v in (stage, slot, user.password))
             or not all(type(v) is str and fullmatch("[0-9a-f]{64}", v) for v in (grant.auth_hash, grant.digest))):
         return None
-    if mode == "refillDone":
+    if mode in ("refillDone", "resultFrom"):
         if not source:
             return None
         mode = mode + ":" + source
@@ -1920,8 +1946,61 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     return None
 
 
+def matches_result_request(job, result_from):
+    if type(job.detail) is not dict or type(job.options) is not dict:
+        return False
+    if result_from is None:
+        return all("resultFrom" not in row and "resultClaimed" not in row for row in (job.detail, job.options))
+    if (not isinstance(result_from, UUID) or job.action != "sync" or job.detail.get("resultFrom") != str(result_from)
+            or job.request_key != uuid5(result_from, "return-results")
+            or any(k in row for row in (job.detail, job.options) for k in (
+                *SINGLE_RUN_MODES, "retryOf", "recheckTransfer", "recheckScan", "recheckHome", "operatorReceipt",
+                "calendarReceipt", "resumeLogin", "refillDoneFrom"))):
+        return False
+    opts = job.options
+    return bool(not job.active and not opts or opts.get("testRun") is True and opts.get("pool") and opts.get("sameSlot")
+                and opts.get("resultFrom") == str(result_from)
+                and all(opts.get(k) is False for k in ("vmosDownload", "vmosTransfer", "rentVmos"))
+                and not any(opts.get(k) for k in ("upgrade", "resources", "restart", "afterLink")))
+
+
+def valid_result_source(source, grant):
+    from drapo.vision_agent import MODEL
+
+    if (not source or not grant or source.actor_id != grant.user_id or source.tenant_id != grant.tenant_id
+            or str(source.pk) not in grant.job_ids or source.action != "run" or source.active or not source.execution
+            or source.stop or source.command or source.result != "incomplete" or type(source.detail) is not dict):
+        return False
+    data = source.detail
+    routes, usage = data.get("routes"), data.get("usage")
+    if (data.get("phase") != "off" or data.get("workerControl") != "vmos_session_v1"
+            or type(data.get("worker_version")) is not str or not re.fullmatch("[0-9a-f]{64}", data["worker_version"])
+            or not data.get("id") or not (grant.all_stages or data["id"] in grant.stage_ids)
+            or not verified_plays(data) or data.get("outcome_unknown") or data.get("evidence_incomplete")
+            or any(k in data for k in ("operatorReceipt", "outcome_source", "resultFrom"))
+            or any(type(data.get(k)) is not int or data[k] != n for k, n in (("count", 1), ("done", 0), ("victories", 0)))
+            or type(routes) is not dict or any(routes.get(k) for k in ("agentInputs", "codex"))
+            or type(usage) is not dict or type(usage.get("1")) is not dict
+            or type(usage["1"].get("battle_ms")) is not int or usage["1"]["battle_ms"] <= 0):
+        return False
+    rows = list(source.screen_incidents.exclude(phase="caption").order_by("-pk")
+                .values_list("phase", "attempts", "decisions")[:2])
+    if len(rows) != 2 or rows[0][:2] != ("battle", 0) or rows[1][0] != "results":
+        return False
+    last, reviews = rows[0][2], rows[1][2]
+    return (type(last) is list and len(last) == 1 and type(last[0]) is dict and last[0].get("called") is False
+            and [last[0].get(k) for k in ("model", "action", "outcome", "reason")] == ["local", "stop", "failed", "menu_unverified"]
+            and type(reviews) is list and len(reviews) == rows[1][1] == usage["1"].get("outcome") > 0
+            and all(type(row) is dict and row.get("called") is True
+                    and [row.get(k) for k in ("model", "action", "outcome", "reason")] == [MODEL, "stop", "stopped", "no_action"]
+                    for row in reviews)
+            and source.screen_incidents.filter(phase__in=("results", "loss_return")).count() == 1)
+
+
 def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, proof=None,
-                         home_only=False, resume_login=False, calendar_proof=None):
+                         home_only=False, resume_login=False, calendar_proof=None, result_from: UUID | None = None):
+    if result_from is not None and any(v is not None for v in (previous, checked_job, observed_at, proof, calendar_proof)):
+        raise Problem("結算返回不能混用其他核對資料。", 400)
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
     receipt = calendar = None
@@ -1938,7 +2017,8 @@ def start_test_operation(grant, action, nonce, previous=None, *, checked_job=Non
             receipt["proof"] = proof
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
-                   operator_receipt=receipt, home_only=home_only, resume_login=resume_login, calendar_receipt=calendar)
+                   operator_receipt=receipt, home_only=home_only, resume_login=resume_login, calendar_receipt=calendar,
+                   result_from=result_from)
 
 
 def matches_home_request(job, home_only, origin, resume_login=False):
@@ -1967,7 +2047,7 @@ def matches_home_request(job, home_only, origin, resume_login=False):
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
             resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False,
-            tier_revisit=False, refill_done_from=None):
+            tier_revisit=False, refill_done_from=None, result_from: UUID | None = None):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
@@ -1977,6 +2057,14 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
     if any(type(flag) is not bool for flag in flags) or sum(flags) > 1:
         raise Problem("只可指定一種單局測試模式。", 403)
     pinned_run = any(flags)
+    if result_from is not None and (
+            not settings.CLOUD or not grant or not grant.pool_grant or not request.user.is_superuser
+            or grant.user_id != request.user.pk or grant.tenant_id != tid or action != "sync" or action not in grant.actions
+            or not isinstance(result_from, UUID) or data.get("nonce") != uuid5(result_from, "return-results")
+            or set(data) != {"action", "confirmed", "nonce"} or data.get("confirmed") is not True
+            or pinned_run or retry_run is not None or recheck is not None or operator_receipt is not None
+            or home_only or resume_login or calendar_receipt is not None):
+        raise Problem("未授權單獨返回結算選單。", 403)
     if pinned_run and (
             not settings.CLOUD or not grant or not grant.pool_grant or not request.user.is_superuser
             or grant.user_id != request.user.pk
@@ -2074,11 +2162,12 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("VMOS 只可由雲端 Worker 處理。")
             if home_only and (t.provider != "vmos" or grant.pool_grant != t.pool.get("grant")):
                 raise Problem("未授權核對引繼原機的角色首頁。", 403)
-            if pinned_run and (t.provider != "vmos" or grant.pool_grant != t.pool.get("grant")):
+            if (pinned_run or result_from is not None) and (t.provider != "vmos" or grant.pool_grant != t.pool.get("grant")):
                 raise Problem("未授權使用這部原機。", 403)
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer, resume_login) or
+                        not matches_result_request(previous, result_from) or
                         not matches_video_request(previous, video_probe) or
                         not matches_shortage_request(previous, seek_shortage) or
                         not matches_live_request(previous, live_video) or
@@ -2099,6 +2188,13 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("這個帳號已有工作正在執行。", 409)
             automatic_pool = grant and grant.pool_grant
             recovery = None
+            if result_from is not None:
+                source = t.jobs.select_for_update().first()
+                recovery = test_slots(t).select_for_update().first()
+                if (test_pool_grant(t, request.user) != grant.pool_grant or grant.job_ids[-1:] != [str(result_from)]
+                        or not source or source.pk != result_from or not valid_result_source(source, grant)
+                        or not recovery or not _single_run_slot(recovery, t) or not source.created <= recovery.updated <= source.updated):
+                    raise Problem("未能核對原機最近一局的結算狀態。", 409)
             if transfer is not None:
                 from .pool import transfer_retry_slot
                 if (not automatic_pool or automatic_pool != t.pool.get("grant") or retry_run or "recover" in data
@@ -2222,6 +2318,15 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 t.save(update_fields=["handover"])
             first = dict(**choice, started=stamp(), phase="check", sent=0, verified=0, done=0, events=[])
             mode_options = {}
+            if result_from is not None:
+                from django.utils.crypto import constant_time_compare
+
+                binding = _grant_binding(grant, request.user, key, "resultFrom", source.detail["id"],
+                                         str(recovery.pk), str(source.pk))
+                if not binding or not constant_time_compare(grant.auth_hash, request.user.get_session_auth_hash()):
+                    raise Problem("測試授權已變更，未啟動手機。", 403)
+                first["resultFrom"] = mode_options["resultFrom"] = str(result_from)
+                mode_options.update(resultBinding=binding, vmosTransfer=False, vmosDownload=False, rentVmos=False)
             if pinned_run:
                 from django.utils.crypto import constant_time_compare
 
@@ -2306,7 +2411,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 request.user,
                 {
                     "run": "MCP 測試刷關" if grant else "開始刷關",
-                    "sync": "同步帳號",
+                    "sync": "MCP 測試結算返回" if result_from is not None else "同步帳號",
                     "refresh": "查詢手機",
                     "preview": "離線試跑",
                     "link": "開啟遊戲引繼",

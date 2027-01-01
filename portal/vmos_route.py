@@ -5,7 +5,7 @@ import cv2 as cv
 from drapo.linux_ocr import single_line
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.trial import REFILL_PANEL_ERRORS
-from drapo.vision_agent import REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, RecoveryDecision
+from drapo.vision_agent import REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, SPLIT_RESULTS_GOAL, RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
@@ -13,7 +13,7 @@ from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
 from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next, alternate_teacher, central_next,
-                         next_page_point, result_tap_matches, return_menu_match, taught_alternate, taught_next,
+                         next_page_point, result_tap_matches, return_menu_match, split_next, taught_alternate, taught_next,
                          terminal_tap, verified_return)
 from .sync import Snapshot
 from .transfer_screen import _control_edges, check_refill_panel, completion_panels, inside, rectangles
@@ -473,6 +473,19 @@ class V08Route(CloudRoute):
                                 session.learned = session.alternate_teacher[1]
                             else:
                                 session.goal += " Set state=results_with_retry only if the opposite button clearly says retry."
+                    return session.recovery()
+                if (session.single_battle and session.split_eligible and self.battle_seen and not self.recheck_return
+                        and not session.win_confirmed and not session.pending and not session.stale_result
+                        and (split := split_next(self.memory, screen))):
+                    from .result_return import safe_split_result
+                    if (not self.identity or not self.identity.owns(frame.image)
+                            or not safe_split_result(normalize(frame.image), split[1])):
+                        raise NavigationIncomplete("未能核對角色和免費返回選項，沒有操作。")
+                    if session.learned:
+                        session._handoff(frame.image)
+                    session.learned = session.replay = None
+                    session.alternate_next = split
+                    session.goal = SPLIT_RESULTS_GOAL
                     return session.recovery()
                 if session.win_confirmed:
                     session.goal += " Victory evidence already confirmed this round. Verify return to a usable menu."

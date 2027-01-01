@@ -327,13 +327,14 @@ class TestRunTransport(TransactionTestCase):
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run",
-                                 "retry_test_transfer", "verify_test_home", "resume_test_login"})
+                                 "retry_test_transfer", "verify_test_home", "resume_test_login", "return_test_results"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("retry_test_run", read_tools)
         self.assertNotIn("retry_test_transfer", read_tools)
         self.assertNotIn("verify_test_home", read_tools)
         self.assertNotIn("resume_test_login", read_tools)
+        self.assertNotIn("return_test_results", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.assertNotIn("resolve_interrupted_test_run", read_tools)
         self.grant.delete()
@@ -3170,6 +3171,51 @@ class TestRunTransport(TransactionTestCase):
             self.call("retry_test_transfer", error=True, **args)
             self.assertNotIn("home_only", self.call("get_job_log", job_id=str(home.pk)))
             self.assertNotIn("resume_login", self.call("get_job_log", job_id=str(home.pk)))
+
+    def test_results_return_is_scoped_deduplicated_and_disjoint_from_sync(self):
+        from .mcp_server import tools
+
+        _, retry = self.verified_test_phone()
+        source = Job.objects.get(pk=retry["job_id"])
+        origin = str(source.pk)
+        nonce = uuid5(source.pk, "return-results")
+        tool = "return_test_results"
+        with TestClient(tools(test=True)) as web:
+            self.assertEqual(web.post(f"/results/{origin}/return?nonce={nonce}").status_code, 400)
+            self.assertEqual(web.post(f"/sync/{nonce}?result_from={origin}").status_code, 400)
+        for extra in (dict(nonce=str(nonce)), dict(rounds=1), dict(home_only=True), dict(stage_id="grass")):
+            self.assertTrue(self.rpc(name=tool, job_id=origin, **extra).json()["result"]["isError"])
+        with patch.object(jobs, "start_test_operation") as start:
+            self.call(tool, job_id=origin, error=True)
+            self.grant.sync_role = True
+            self.grant.save()
+            self.call(tool, job_id=str(uuid4()), error=True)
+            self.grant.budget_micro_usd = 1
+            self.grant.save()
+            source.detail["usage"] = {"1": {"micro_usd": 1}}
+            source.save()
+            self.call(tool, job_id=origin, error=True)
+            start.assert_not_called()
+            self.grant.budget_micro_usd = None
+            self.grant.save()
+            detail = dict(resultFrom=origin, returnState="returned", phase="off")
+            check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                       active=False, result="success", detail=detail)
+            start.return_value = check
+            expected = dict(job_id=str(check.pk), action="sync", active=False, result="success", **detail)
+            self.assertEqual(self.call(tool, job_id=origin), expected)
+            self.assertEqual(self.call(tool, job_id=origin), expected)
+            self.call("sync_test_role", nonce=str(nonce), error=True)
+            self.call("retry_test_transfer", job_id=origin, nonce=str(nonce), error=True)
+            log = self.call("get_job_log", job_id=str(check.pk))
+            self.assertEqual((log["resultFrom"], log["returnState"]), (origin, "returned"))
+            check.detail["returnState"] = "private"
+            check.save()
+            self.assertNotIn("returnState", self.call(tool, job_id=origin))
+            check.detail = {}
+            check.save()
+            self.call(tool, job_id=origin, error=True)
+            start.assert_called_once_with(self.grant, "sync", nonce, result_from=source.pk)
 
     def test_transfer_panel_proof_is_private_and_bound_to_the_check_and_nonce(self):
         tool, proof, nonce = "retry_test_transfer", "ab"*32, uuid4()

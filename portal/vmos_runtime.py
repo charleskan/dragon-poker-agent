@@ -244,13 +244,24 @@ class Rental:
         self.operator_panel = None
         self.operator_reference = None
         self.operator_calendar = None
+        self.result_from = getattr(runner, "result_from", None)
+        self.result_claimed = False
 
     @property
     def lease(self):
         return self.t.handover["vmos"]
 
-    def update(self, *, record=False, device=None, event=None, login_prompt=None, **changes):
+    def return_allowed(self, seconds=0, *, claim=False):
+        try:
+            self.update(result_seconds=seconds, claim_result=claim)
+            return True
+        except Exception:
+            return False
+
+    def update(self, *, record=False, device=None, event=None, login_prompt=None,
+               result_seconds=None, claim_result=False, **changes):
         from .imports import occupied
+        from . import pool
 
         require("login_prompts" not in changes)
         with transaction.atomic():
@@ -269,6 +280,29 @@ class Rental:
             if (t.provider != "vmos" or t.device != self.t.device or t.revision != self.t.revision
                     or lease != self.lease or job.action != self.runner.action):
                 raise SetupError(ACCESS)
+            if self.result_from is not None or pool.result_request(job) or result_seconds is not None or claim_result:
+                from .models import MasterImage
+
+                runner = self.runner
+                seconds = 0 if result_seconds is None else result_seconds
+                require(type(seconds) is int and seconds >= 0 and not self.stop.is_set()
+                        and not (record or device or changes or event or login_prompt or self.just_restored)
+                        and type(self.result_from) is str and self.result_from == runner.result_from == job.options.get("resultFrom")
+                        and job.execution and job.execution == runner.execution and t.signature == self.t.signature
+                        and runner.same_slot == job.options.get("sameSlot") and runner.action == "sync"
+                        and runner.vmos_transfer is False and runner.vmos_download is False
+                        and runner.upgrade is False and runner.recheck_transfer is None
+                        and runner.recheck_home is False and runner.resume_login is False
+                        and runner.operator_receipt is None and runner.calendar_receipt is None
+                        and type(runner.worker_until) in (int, float) and runner.worker_until > time.monotonic() + seconds
+                        and ("resultClaimed" in job.options) == self.result_claimed
+                        and not MasterImage.blocked() and pool.result_granted(t, job, seconds))
+                if claim_result:
+                    require(not self.result_claimed)
+                    job.options["resultClaimed"] = True
+                    job.save(update_fields=["options", "updated"])
+                    self.result_claimed = True
+                return
             if (not record and (self.stop.is_set() or not job.active or job.stop or not job.actor
                     or job.result != "running" or not job.execution
                     or job.execution != getattr(self.runner, "execution", job.execution)
@@ -510,13 +544,17 @@ class Rental:
         self.just_restored = False
         self.update()
         pinned = getattr(self.runner, "same_slot", None)
+        if self.result_from is not None:
+            require(pinned and self.lease.get("verified") is True)
         if pinned:
             require(self.t.pool and self.t.device and self.lease.get("assigned") == self.t.device
                     and self.lease.get("order") == "dp" + pinned.replace("-", "")
                     and self.lease.get("restored") and self.lease.get("submitted")
                     and self.lease.get("batch") and self.lease.get("clone_sent")
                     and not self.lease.get("imported") and self.t.device not in self.client.imports)
-            self.client.resolve(self.t.device, self.lease)
+            resolved = self.client.resolve(self.t.device, self.lease)
+            if self.result_from is not None:
+                require(resolved.get("status") == 1 and self.client.key == self.t.device)
             if self.runner.action == "link" or not self.lease.get("verified"):
                 batch = self.client.post("queryBackupBatch", batchId=self.lease["batch"])
                 item, = batch["items"]
@@ -611,7 +649,8 @@ def handset(rental, *, deadline=None):
                 break
             except (InventoryError, OSError, subprocess.SubprocessError) as exc:
                 stage = getattr(rental.client, "connection_stage", "連線")
-                if (not rental.t.pool or attempt == 2 or rental.stop.is_set()
+                if (not rental.t.pool or getattr(runner, "result_from", None) is not None
+                        or attempt == 2 or rental.stop.is_set()
                         or stage not in ("開啟連線", "取得連線資料", "ADB 啟動", "SSH 連線", "ADB 連線")
                         or not getattr(rental.client, "adb_closed", False)):
                     raise SetupError(f"原機{stage}失敗，未進入遊戲。") from exc
@@ -769,9 +808,18 @@ class VMOS:
                     or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
                 raise SetupError("未能核對角色或關卡，已停止。")
             home = getattr(runner, "recheck_home", False) is True
+            returning = getattr(runner, "result_from", None) is not None
             if getattr(runner, "resume_login", False) is True:
                 require(home)
-            if home or getattr(runner, "recheck_transfer", None) is not None:
+            if returning:
+                from .vmos_visit import VmosVisit
+                require(settings.CLOUD and runner.action == "sync" and self.t.pool and self.t.signature
+                        and runner.same_slot and runner.tenant is self.t and runner.stop is stop
+                        and not hasattr(runner, "_worker_session") and not runner.allow_codex
+                        and not runner.allow_restart and not runner.allow_resource
+                        and isinstance(args.identity, V08Identity) and args.identity.raw == bytes(self.t.signature)
+                        and isinstance(args.inspect_account, VmosVisit) and args.inspect_account.identity is args.identity)
+            elif home or getattr(runner, "recheck_transfer", None) is not None:
                 from .vmos_visit import VmosVisit
                 lease = self.t.handover["vmos"]
                 require(runner.recheck_transfer and runner.action == "sync" and runner.same_slot
@@ -793,7 +841,7 @@ class VMOS:
             rental = Rental(self.t, runner, c)
             rental.prepare()
             try:
-                target = self.prepare_image(rental)
+                target = None if returning else self.prepare_image(rental)
             except pool.RecoveryRequired as exc:
                 runner.set_device("leased")
                 runner.pool_closed = True
@@ -810,6 +858,9 @@ class VMOS:
                 warm_policy("cpu")
             args.manage = args.network_check = False
             args.vmos_until = time.monotonic() + remaining
+            if returning:
+                args.vmos_until = min(args.vmos_until, runner.worker_until)
+                require(rental.return_allowed(60))
             runner.set_device("connecting")
             with handset(rental, deadline=args.vmos_until) as phone:
                 try:
@@ -845,6 +896,31 @@ class VMOS:
         first = not hasattr(runner, "_worker_session")
         runner._worker_session = None
         rental.update()
+        if getattr(runner, "result_from", None) is not None:
+            from .game_memory import game_version
+            from .result_return import return_results
+
+            log = args.screen_log
+            require(first and settings.CLOUD and type(phone) is V08 and type(rental) is Rental
+                    and rental.runner is runner and rental.t is self.t and rental.client.key == self.t.device
+                    and runner.action == "sync" and inspect and inspect is args.inspect_account
+                    and runner.stop is stop and args.identity is inspect.identity
+                    and args.identity.raw == bytes(self.t.signature) and args.visual_route.identity is args.identity
+                    and args.visual_route.memory is runner.memory and log is runner.screen_log
+                    and log.job_id == runner.job_id and log.execution == runner.execution)
+            runner.memory.set_version(game_version(self.t))
+            log.game = getattr(runner.memory, "game", None)
+            phone.screen_log, phone.deadline = log, args.vmos_until
+            runner.set_device("attached")
+            runner.update("已連接原機，正在核對結算。", phase="check")
+            if phone.foreground() != PACKAGE:
+                raise Unrecognized("遊戲不在前景，未啟動或操作。")
+            runner.return_allowed = rental.return_allowed
+            runner.claim_return = lambda: rental.return_allowed(20, claim=True)
+            result = return_results(phone, rental, args, stop)
+            if not rental.return_allowed():
+                raise Unrecognized("未能核實原機結算工作。")
+            return result
         if (first and settings.CLOUD and type(phone) is V08 and type(rental) is Rental
                 and rental.runner is runner and rental.t is self.t and self.t.pool and not inspect
                 and runner.action == "run" and getattr(runner, "trace_selection", False) is True

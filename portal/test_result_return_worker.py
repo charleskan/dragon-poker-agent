@@ -1,0 +1,184 @@
+from dataclasses import replace
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import numpy as np
+from django.test import SimpleTestCase
+
+from drapo.device import Frame, PACKAGE
+from drapo.vision_agent import RecoveryDecision, SPLIT_RESULTS_GOAL
+from . import result_return as worker
+from .screen_log import ScreenLog
+
+
+class ResultReturnTests(SimpleTestCase):
+    def setUp(self):
+        self.log = log = ScreenLog(uuid4(), "execution")
+        self.stop = Event()
+        self.stop.wait = Mock(return_value=False)
+        memory = SimpleNamespace(version="v", signature=b"owner", borrowed={}, _context=Mock(return_value=(0, 0, [])))
+        self.runner = SimpleNamespace(
+            action="sync", job_id=log.job_id, execution=log.execution, screen_log=log, result_from=str(uuid4()),
+            finish=Event(), return_allowed=Mock(return_value=True), claim_return=Mock(side_effect=self.claim),
+            memory=memory)
+        self.rental = SimpleNamespace(runner=self.runner, lease={"verified": True}, result_claimed=False)
+        self.args = SimpleNamespace(identity=SimpleNamespace(raw=b"owner", owns=Mock(return_value=True)), screen_log=log)
+        self.result = np.full((1200, 540, 3), 60, np.uint8)
+        self.menu = np.full_like(self.result, 90)
+        self.frames = [self.result, self.result, self.menu, self.menu]
+        self.inputs = []
+        self.phone = SimpleNamespace(sequence=0, screen_log=log, live_guard=None, deadline=monotonic()+120,
+                                     observe=self.observe, act=self.act, image=Mock(return_value=self.result))
+        anchor = (object(), (245, 930))
+        self.mock("keyboard_hidden", return_value=True)
+        self.mock("game_visible", return_value=True)
+        self.mock("split_next", side_effect=lambda m, image: anchor if image is self.result else None)
+        self.point = self.mock("split_tap_point", return_value=anchor[1])
+        self.safe = self.mock("_safe_screen", return_value=True)
+        self.mock("menu_vector", side_effect=lambda image: int(image[500, 300, 0]))
+        self.mock("similar", side_effect=lambda a, b, whole: a == b)
+        self.seen = self.mock("seen", side_effect=lambda image, key: image is self.menu and key == "home")
+        self.classify = self.mock("read_menu", return_value=SimpleNamespace(choice="unknown"))
+        self.decision = RecoveryDecision("tap", 1, 1, None, points=(250, 935), state="results_with_retry",
+                                         target="次へ", intent="return_only", level_progress=True, cost=.000012,
+                                         target_box=(140, 920, 350, 950), retry_box=(650, 920, 860, 950))
+        self.model = self.enterContext(patch("drapo.vision_agent.recover", return_value=self.decision))
+
+    def mock(self, key, **kwargs):
+        return self.enterContext(patch.object(worker, key, **kwargs))
+
+    def claim(self):
+        self.rental.result_claimed = True
+        return True
+
+    def observe(self):
+        self.assertIsNone(self.phone.screen_log)
+        self.phone.sequence += 1
+        return Frame(self.frames.pop(0), PACKAGE, 1080, 2400, self.phone.sequence)
+
+    def act(self, action, *, frame, before_input):
+        self.assertEqual(frame.seq, self.phone.sequence)
+        before_input()
+        self.assertTrue(self.rental.result_claimed)
+        self.inputs.append(action)
+        self.phone.sequence += 1
+        return {"seq": self.phone.sequence}
+
+    def run_return(self):
+        return worker.return_results(self.phone, self.rental, self.args, self.stop)
+
+    def refused(self, state, inputs=0):
+        with self.assertRaises(worker.NavigationIncomplete):
+            self.run_return()
+        self.assertEqual(self.runner.return_state, state)
+        self.assertEqual(len(self.inputs), inputs)
+        self.assertIs(self.phone.screen_log, self.log)
+
+    def test_already_menu_no_input_or_model(self):
+        self.frames = [self.menu, self.menu]
+        self.assertEqual(self.run_return(), 1)
+        self.assertEqual(self.runner.return_state, "already_menu")
+        self.assertFalse(self.inputs)
+        self.runner.claim_return.assert_not_called()
+        self.model.assert_not_called()
+        self.classify.assert_not_called()
+
+    def test_once_locked_template_masked_and_priced(self):
+        self.assertEqual(self.run_return(), 1)
+        self.assertEqual(self.runner.return_state, "returned")
+        self.assertEqual(self.inputs, [dict(op="tap", x=264, y=2232)])
+        self.runner.claim_return.assert_called_once_with()
+        self.phone.image.assert_called_once_with()
+        self.assertEqual(self.point.call_count, 2)
+        self.assertIs(self.phone.screen_log, self.log)
+        self.assertIsNone(self.log._latest)
+        self.model.assert_called_once()
+        observation, = self.model.call_args.args[0]
+        self.assertFalse(observation.image[:71, :137].any())
+        self.assertFalse(observation.image[-24:].any())
+        self.assertEqual(self.model.call_args.kwargs["goal"], SPLIT_RESULTS_GOAL)
+        self.assertEqual(self.log.usage["0"]["outcome_micro_usd"], 12)
+        self.assertEqual(self.log.usage["0"]["calls"], 1)
+        self.refused("session", 1)
+        self.runner.claim_return.assert_called_once_with()
+
+    def test_model_stop_charged_no_claim(self):
+        self.model.return_value = replace(self.decision, choice="stop")
+        self.refused("model")
+        self.assertEqual(self.log.usage["0"]["outcome_micro_usd"], 12)
+        self.runner.claim_return.assert_not_called()
+
+    def test_no_model_or_claim_if_preflight_or_pair_fails(self):
+        self.rental.lease["verified"] = False
+        self.refused("session")
+        self.rental.lease["verified"] = True
+        self.frames = [self.result, self.menu]
+        self.refused("changed")
+        self.frames = [self.result, self.result]
+        self.safe.side_effect = [True, False]
+        self.refused("unsafe")
+        self.model.assert_not_called()
+        self.runner.claim_return.assert_not_called()
+
+    def test_changed_under_lock_and_foreign_owner(self):
+        self.point.side_effect = [(245, 930), None]
+        self.refused("changed")
+        self.frames = [self.result, self.result]
+        self.point.side_effect = None
+        self.args.identity.owns.side_effect = [True, True, False]
+        self.refused("identity")
+        self.runner.claim_return.assert_not_called()
+
+    def test_conflict_and_post_claim_expiry(self):
+        self.runner.claim_return.side_effect = None
+        self.runner.claim_return.return_value = False
+        self.refused("claim")
+        self.frames = [self.result, self.result]
+        self.runner.claim_return.side_effect = self.claim
+        self.runner.return_allowed.side_effect = lambda seconds: not self.rental.result_claimed
+        self.refused("session")
+
+    def test_no_ack_and_no_retry(self):
+        self.phone.act = lambda *a, **kw: self.act(*a, **kw) and {}
+        self.refused("ack", 1)
+        self.refused("session", 1)
+
+    def test_unchanged_or_unverified_return(self):
+        self.frames = [self.result] * 3
+        self.refused("unverified", 1)
+
+    def test_no_menu_proof(self):
+        self.frames = [self.menu, self.menu]
+        self.seen.return_value = False
+        self.seen.side_effect = None
+        self.refused("unverified")
+        self.assertTrue(all(control is None for _, control in self.classify.call_args.kwargs["options"].values()))
+        self.model.assert_not_called()
+
+
+class SplitSafetyTests(SimpleTestCase):
+    def test_opposite_retry_only_and_screen_risks(self):
+        image = np.ones((1200, 540, 3), np.uint8)
+        for key in ("_blocked", "rectangles", "seen", "reward_panel"):
+            self.enterContext(patch.object(worker, key, return_value=False))
+        board = self.enterContext(patch.object(worker, "Reader")).return_value
+        board.read.return_value = None
+        board.detail = {"marker": .1}
+        hud = self.enterContext(patch.object(worker, "SkillReader")).return_value.battle_indicators
+        hud.return_value = {"cpu_seats": 0, "sp_label": .1}
+        rows = self.enterContext(patch.object(worker, "recognize"))
+        rows.return_value = [dict(text="再戦", x=340, w=100), dict(text="次へ", x=100, w=100)]
+        self.assertTrue(worker.safe_split_result(image, (250, 925)))
+        self.assertFalse(worker.safe_split_result(image, (750, 925)))
+        for text in ("パスワード", "購入", "復活", "キャンセル", "OK", "再戦"):
+            rows.return_value = [dict(text=text, x=100, w=100)]
+            self.assertFalse(worker.safe_split_result(image, (250, 925)))
+        rows.return_value = [dict(text="次へ", x=100, w=100)]
+        board.detail = {"marker": .58}
+        self.assertFalse(worker.safe_split_result(image, (250, 925)))
+        board.detail = {"marker": .1}
+        hud.return_value["cpu_seats"] = 1
+        self.assertFalse(worker.safe_split_result(image, (250, 925)))
