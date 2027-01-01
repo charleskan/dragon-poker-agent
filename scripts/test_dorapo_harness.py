@@ -1040,6 +1040,30 @@ class TestReplay(TestCase):
                 request.return_value = data | shadow | change
                 self.assertTrue(shadow.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
 
+    def test_sampled_pair_is_independent_of_reward_panel_and_never_confirms_an_outcome(self):
+        key = uuid4()
+        data = dict(action="run", active=False, result="success", phase="off", count=1, done=1, worker_version="a"*64,
+                    outcome_unknown=True, victories=0, sent=1, verified=1, reward_pair="no_panel", reward_seq=12)
+        with patch.object(harness, "request") as request:
+            for state in ("none", "clear", "defeat", "unknown", "words", "conflict", "direction", "hud", "blocked", "error"):
+                request.return_value = dict(data, sampled_pair=state)
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual(result["sampled_pair"], state)
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["victories"], 0)
+                self.assertNotIn("outcome_source", result)
+            self.assertNotIn("sampled_pair", harness.dorapo_job(key))
+            for returned in (False, True):
+                step = dict(from_x=270, from_y=1129, to_x=396, to_y=1129, ack_seq=13, returned=returned)
+                request.return_value = dict(data, sampled_pair="none", neutral_next_receipt=step)
+                self.assertEqual("sampled_pair" in harness.dorapo_job(key, inspect_frames=True), returned)
+            for change in (dict(sampled_pair=[]), dict(sampled_pair="private"), dict(reward_seq=True),
+                           dict(verified=0), dict(plays_truncated=True), dict(outcome_source="paired_caption"),
+                           dict(victories=1), dict(outcome_unknown=False), dict(neutral_return_reconnect=True),
+                           dict(operatorReceipt={}), dict(worker_version="mixed")):
+                request.return_value = dict(data, sampled_pair="clear") | change
+                self.assertNotIn("sampled_pair", harness.dorapo_job(key, inspect_frames=True))
+
     def test_late_caption_preserves_zero_without_inferring_either_field(self):
         key = uuid4()
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,

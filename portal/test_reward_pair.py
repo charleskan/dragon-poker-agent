@@ -1,7 +1,7 @@
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from django.test import SimpleTestCase
@@ -132,6 +132,37 @@ class RewardPair(SimpleTestCase):
                 Runner._finish_reward(runner, log, dict(self.data, result="success"))
                 self.assertEqual(runner._reward_caption, (runner._reward, state, size))
             read.assert_not_called()
+
+    def test_sampled_pair_uses_the_verified_neutral_ack_once_even_without_a_reward_panel(self):
+        runner = SimpleNamespace(_reward=(self.key, "no_panel", 8), pool_closed=True, stop=Event(), finish=Event(),
+                                 job_id=3, execution="one")
+        log = SimpleNamespace(reward_window=None, take_result_pair=Mock(return_value="clear"))
+        data = dict(self.data, result="success")
+        for change in (dict(phase="running"), dict(result="incomplete"), dict(verified=0), dict(victories=1),
+                       dict(outcome_unknown=False), dict(outcome_source="paired_caption"), dict(id="other")):
+            Runner._finish_reward(runner, log, data | change)
+        for change in (dict(pool_closed=False), dict(worker_until=0), dict(_reward=None)):
+            with patch.dict(vars(runner), change):
+                Runner._finish_reward(runner, log, data)
+        log.take_result_pair.assert_not_called()
+        Runner._finish_reward(runner, log, data)
+        Runner._finish_reward(runner, log, data)
+        log.take_result_pair.assert_called_once_with(8)
+        self.assertEqual(data, dict(self.data, result="success"))
+        job = SimpleNamespace(active=False, action="run", result="success", command="", stop=False,
+                              detail=data, pk=3, execution="one", options=dict(testRun=True))
+        base = dict(reward_pair="no_panel", reward_seq=8)
+        self.assertEqual(reward_report(job, runner), dict(base, sampled_pair="clear"))
+        runner._sampled_pair = (self.key, "no_panel", 9), "clear"
+        self.assertEqual(reward_report(job, runner), base)
+        with patch.dict(data, **base, sampled_pair="none", reward_caption="clear_pair", reward_samples=4):
+            self.assertEqual(reward_report(job), dict(base, sampled_pair="none"))
+            data["reward_pair"] = "unchanged"
+            both = dict(reward_pair="unchanged", reward_seq=8, sampled_pair="none", reward_caption="clear_pair", reward_samples=4)
+            self.assertEqual(reward_report(job), both)
+            data["sampled_pair"] = "invalid"
+            both.pop("sampled_pair")
+            self.assertEqual(reward_report(job), both)
 
     def test_ack_uses_two_distinct_pre_input_frames_without_ocr(self):
         prior = Observation(np.zeros((1200, 540, 3), np.uint8), 10, 1., 1.)

@@ -1070,12 +1070,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                     and type(ack) is int and 0 < ack < 2**53
                     and ("neutral_next_receipt" not in data or result.get("neutral_next_receipt", {}).get("ack_seq") == ack + 1)):
                 result.update(reward_pair=pair, reward_seq=ack)
-                if (unknown and "outcome_source" not in data and pair not in ("no_panel", "single_panel")
-                        and "reward_caption" in data):
+                if unknown and "outcome_source" not in data and ("sampled_pair" in data or "reward_caption" in data):
                     project_path()
-                    from drapo.trial import reward_caption_evidence
-                    caption, samples = data["reward_caption"], data.get("reward_samples")
-                    if reward_caption_evidence(caption, samples):
+                    from drapo.trial import SAMPLED_PAIRS, reward_caption_evidence
+                    sampled = data.get("sampled_pair")
+                    if (type(sampled) is str and sampled in SAMPLED_PAIRS
+                            and ("neutral_next_receipt" not in data or result["neutral_next_receipt"]["returned"] is True)):
+                        result["sampled_pair"] = sampled
+                    caption, samples = data.get("reward_caption"), data.get("reward_samples")
+                    if pair not in ("no_panel", "single_panel") and reward_caption_evidence(caption, samples):
                         result.update(reward_caption=caption, reward_samples=samples)
             if (inspect_frames is True and complete and data.get("outcome_source") in ("paired_caption", "paired_hud")
                     and type(data.get("victories")) is int and data["victories"] in (0, 1) and not review

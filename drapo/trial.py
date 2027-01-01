@@ -65,6 +65,9 @@ def revisit_evidence(status, steps, stage=None):
     return result
 
 
+SAMPLED_PAIRS = ("none", "clear", "defeat", "unknown", "words", "conflict", "direction", "hud", "blocked", "error")
+
+
 def reward_caption_evidence(caption, samples):
     if type(caption) is not str or type(samples) is not int:
         return False

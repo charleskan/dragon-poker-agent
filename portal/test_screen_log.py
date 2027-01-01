@@ -275,6 +275,103 @@ class ScreenLogTests(TestCase):
         self.ocr.assert_not_called()
         self.assertIsNone(log.late_caption)
 
+    def sampled_result(self):
+        self.enterContext(patch("portal.vmos_panels.seen", return_value=False))
+        self.enterContext(patch("portal.vmos_panels.reward_panel", return_value=False))
+        self.enterContext(patch("portal.vmos_panels.caption_views", side_effect=AssertionError("live OCR")))
+        self.candidates = self.enterContext(patch("portal.vmos_panels.caption_candidate"))
+        self.hud = Mock()
+        self.paired = self.enterContext(patch("portal.vmos_panels.paired_caption", return_value="clear"))
+        self.result_fields = dict(seq=5, connection=0, epoch=2, hud=self.hud)
+        self.log.trace_selection = self.log.review_outcome = True
+        self.log.start_round(1)
+        self.log.observe_clear(0., played=True, frame_number=1, **self.result_fields)
+
+    def result_tick(self, n, score=1., *, strong=True, shape=(50, 444), image=None, at=None, **fields):
+        self.hud.return_value = dict(sp_label=.91, cpu_seats=2 if strong else 0)
+        self.candidates.return_value = [(score, np.full(shape, n, np.uint8))] if shape else []
+        return self.log.observe_clear(n / 2 if at is None else at, self.public.copy() if image is None else image,
+                                      frame_number=n, **(self.result_fields | fields))
+
+    def test_result_pair_survives_late_probe_consumption_and_uses_best_weaker_score_then_latest(self):
+        from drapo.stream import _LateCaption
+
+        self.sampled_result()
+        log = self.log
+        log.observe_clear(.25, frame_number=1, **self.result_fields)
+        probe = _LateCaption(5, 0)
+        for n, score in enumerate((9, 8, 1, 4, 3, 3, 2, 7), 2):
+            self.assertTrue(self.result_tick(n, score, strong=n > 3))
+            item = SimpleNamespace(number=n, at=n / 2, sequence=5, epoch=2, cue="unknown")
+            probe.sample(item, self.public, self.hud, shared=log.result_sample)
+            probe.take(0)
+        self.assertEqual(self.hud.call_count, 8)
+        self.assertEqual(self.candidates.call_count, 8)
+        self.assertEqual(log.caption_at_review(2), ("no_play", None))
+        log.seal_reward(6, 0, 2, SimpleNamespace(seq=10, at=5.))
+        self.assertEqual(log.reward_window, (6, None))
+        self.paired.assert_not_called()
+        self.assertEqual(log.take_result_pair(6), "clear")
+        self.assertIsNone(log.take_result_pair(6))
+        self.paired.assert_called_once()
+        first, a, second, b = self.paired.call_args.args
+        self.assertIsNot(first, second)
+        self.assertEqual((a[0, 0], b[0, 0]), (6, 7))
+        self.assertFalse(self.job.screen_incidents.exists())
+
+    def test_completed_result_pair_survives_later_sampling_gap_but_not_connection_change(self):
+        self.sampled_result()
+        log = self.log
+        for connection in (0, 1):
+            with self.subTest(connection=connection):
+                log.observe_clear(0., played=True, frame_number=1, **self.result_fields)
+                self.result_tick(2)
+                self.result_tick(3)
+                self.result_tick(9, score=9, epoch=3, connection=connection)
+                log.seal_reward(6, connection, 4, SimpleNamespace(seq=12, at=6.))
+                self.assertEqual(log.take_result_pair(6), "none" if connection else "clear")
+        self.paired.assert_called_once()
+        self.assertEqual([int(b[0, 0]) for b in self.paired.call_args.args[1::2]], [2, 3])
+
+    def test_result_pair_rejects_discontinuities_and_same_source(self):
+        self.sampled_result()
+        log = self.log
+        for case in ("frame", "source", "time", "epoch", "connection", "sequence", "direction",
+                     "empty", "pending", "disconnect", "new_play", "review", "ack", "forgotten"):
+            with self.subTest(case=case):
+                log.observe_clear(0., played=True, frame_number=1, **self.result_fields)
+                self.result_tick(2, image=self.public)
+                if case == "empty":
+                    self.result_tick(3, shape=None)
+                self.result_tick(2 if case == "frame" else 4, at=2.1 if case == "time" else 2.,
+                                 image=self.public if case == "source" else None,
+                                 shape=(88, 472) if case == "direction" else (50, 444),
+                                 epoch=3 if case == "epoch" else 2, connection=int(case == "connection"),
+                                 seq=7 if case == "sequence" else 5)
+                if case in ("pending", "disconnect", "new_play"):
+                    log.observe_clear(None if case == "disconnect" else 2.1, played=case == "new_play",
+                                      frame_number=5, **self.result_fields)
+                log.seal_reward(6, 0, 2, SimpleNamespace(seq=3 if case == "review" else 6, at=3.))
+                if case == "forgotten":
+                    log.remember(None)
+                self.assertIn(log.take_result_pair(7 if case == "ack" else 6), ("none", None))
+        self.paired.assert_not_called()
+
+    def test_result_pair_is_diagnostic_and_vetoes_opposed_verdicts(self):
+        self.sampled_result()
+        log = self.log
+        for result, expected in (("blocked", "blocked"), ("clear", "conflict"), ("defeat", "conflict")):
+            with self.subTest(result=result):
+                self.paired.return_value = result
+                log.observe_clear(0., played=True, frame_number=1, **self.result_fields)
+                self.result_tick(2)
+                self.result_tick(3)
+                log.seal_reward(6, 0, 2, SimpleNamespace(seq=4, at=2.))
+                log.decision(model=MODEL, action="defeat", outcome="proposed")
+                log._saw_clear = True
+                self.assertEqual(log.take_result_pair(6), expected)
+                self.assertIsNone(log.pair_decision)
+
     def test_late_pair_requires_an_earlier_hud_and_two_adjacent_samples_in_one_segment(self):
         from drapo.stream import _LateCaption
 

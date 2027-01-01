@@ -1189,9 +1189,23 @@ class TestRunTransport(TransactionTestCase):
             result = self.call("get_job_log", **args)
             self.assertTrue(shadow.keys().isdisjoint(result))
             self.assertEqual(result["reward_seq"], 12)
-        job.detail = detail | shadow | dict(reward_seq=True)
+        job.detail = detail | dict(sampled_pair="clear", reward_pair="no_panel")
         job.save()
-        self.assertTrue((pair.keys() | shadow.keys()).isdisjoint(self.call("get_job_log", **args)))
+        self.assertNotIn("sampled_pair", self.call("get_job_log", job_id=str(job.pk)))
+        for metadata in (False, True):
+            result = self.call("get_job_log", **args, metadata_only=metadata)
+            self.assertEqual((result["sampled_pair"], result["reward_seq"]), ("clear", 12))
+            self.assertTrue(result["outcome_unknown"])
+            self.assertNotIn("outcome_source", result)
+        for change in (dict(sampled_pair=[]), dict(sampled_pair="private"), dict(outcome_unknown=False),
+                       dict(usage={"1": dict(neutral_next_seq=13, neutral_next_returned=0)}),
+                       dict(outcome_source="paired_hud"), dict(victories=1)):
+            job.detail = detail | dict(sampled_pair="none") | change
+            job.save()
+            self.assertNotIn("sampled_pair", self.call("get_job_log", **args))
+        job.detail = detail | shadow | dict(reward_seq=True, sampled_pair="clear")
+        job.save()
+        self.assertTrue((pair.keys() | shadow.keys() | {"sampled_pair"}).isdisjoint(self.call("get_job_log", **args)))
         for change in (dict(reward_seq=True), dict(reward_pair="private"), dict(plays_truncated=True), dict(plays=[]),
                        dict(verified=0), dict(usage={"1": dict(neutral_return_reconnect=1)}),
                        dict(usage={"1": dict(neutral_next_seq=14)})):

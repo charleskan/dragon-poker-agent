@@ -7,13 +7,14 @@ import json
 from math import isfinite
 from subprocess import SubprocessError
 from uuid import UUID
+from weakref import ref
 
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from drapo.provider_errors import details
-from drapo.trial import SCAN_COST_KEYS
+from drapo.trial import SAMPLED_PAIRS, SCAN_COST_KEYS
 from .models import Job, ScreenIncident, Tenant
 
 IMAGE_TTL = timedelta(days=7)
@@ -271,6 +272,7 @@ class ScreenLog:
         self.late_caption = None
         self._reward_tail = deque(maxlen=5)
         self._reward_seq = self.reward_window = None
+        self.clear_result_pair()
         self.clear_reward()
         self._gap_ticket = None
         self._selection_seq = None
@@ -328,6 +330,7 @@ class ScreenLog:
         self.snapshot()
         self.late_caption = None
         self._reward_seq = self.reward_window = None
+        self.clear_result_pair()
         self.clear_reward()
         self.tier_prefix = None
         self.tier_veto = False
@@ -502,6 +505,50 @@ class ScreenLog:
         else:
             self._local_review = False
 
+    def clear_result_pair(self):
+        self._result_previous = self._result_best = self._result_sealed = self.result_sample = None
+
+    def _sample_result(self, image, stamp, candidates, hud):
+        from drapo.stream_menu import ScreenObserver
+
+        bands = {band.shape: (score, band) for score, band in candidates}
+        strong = ScreenObserver.strong_hud(hud, image) if bands else None
+        self.result_sample = frozenset(bands), strong
+        frame = image.copy() if bands else None
+        if self._result_previous is not None:
+            prior, source, previous, old, hud_before = self._result_previous
+            if (source() is image or prior[:2] != stamp[:2] or prior[2] > stamp[2]
+                    or prior[3] >= stamp[3] or prior[4] >= stamp[4]):
+                self._result_best = None
+            elif prior[2] == stamp[2] and stamp[4] - prior[4] <= 1 and old and bands:
+                for shape, (score, band) in bands.items():
+                    if shape not in old:
+                        continue
+                    other, region = old[shape]
+                    rank = hud_before and strong, min(score, other)
+                    if self._result_best is None or rank >= self._result_best[0]:
+                        self._result_best = rank, stamp, (previous, region, frame, band)
+        self._result_previous = stamp, ref(image), frame, bands, strong
+
+    def take_result_pair(self, seq):
+        from .vmos_panels import paired_caption
+
+        sealed, self._result_sealed = self._result_sealed, None
+        if not sealed or type(seq) is not int or seq != sealed[0] or self.failed:
+            return
+        if sealed[1] is None:
+            return "none"
+        try:
+            result = paired_caption(*sealed[1])
+            if result in ("clear", "defeat"):
+                opposite = "clear" if result == "defeat" else "defeat"
+                if (result in self._opposed or result == "defeat" and self._saw_clear
+                        or self.usage.get("1", {}).get("neutral_caption_" + opposite)):
+                    return "conflict"
+            return _enum(result, SAMPLED_PAIRS, "error")
+        except Exception:
+            return "error"
+
     def clear_reward(self):
         self._reward_tail.clear()
         self._reward_last = self._reward_anchor = self.reward_bands = None
@@ -540,15 +587,28 @@ class ScreenLog:
         valid = (self._reward_seq == seq - 1 and anchor and anchor[:2] == (connection, epoch)
                  and anchor[2] <= review.seq and anchor[3] <= review.at)
         self.reward_window = seq, tuple(self._reward_tail) if valid else None
+        best = self._result_best
+        self.clear_result_pair()
+        if self._reward_seq == seq - 1:
+            pair = None
+            if best is not None:
+                _, stamp, frames = best
+                if (stamp[:2] == (seq - 1, connection) and type(epoch) is int and stamp[2] <= epoch
+                        and stamp[3] <= review.seq and stamp[4] <= review.at):
+                    pair = frames
+            self._result_sealed = seq, pair
         self._reward_seq = None
         self.clear_reward()
 
-    def observe_clear(self, at, image=None, *, played=False, epoch=None, frame_number=None, seq=None, connection=None):
+    def observe_clear(self, at, image=None, *, played=False, epoch=None, frame_number=None, seq=None, connection=None,
+                      hud=None):
         tracked = (self.trace_selection is True and self.review_outcome is True and self.round == "1"
                    and type(at) in (int, float)
                    and all(type(n) is int and n >= 0 for n in (epoch, frame_number, seq, connection)))
         self.reward_bands = None
+        self.result_sample = None
         if played or at is None or image is None or not tracked or seq != self._reward_seq:
+            self.clear_result_pair()
             self.clear_reward()
             self.reward_window = None
             if played or at is not None and seq != self._reward_seq:
@@ -622,10 +682,12 @@ class ScreenLog:
             if image.shape != (1200, 540, 3):
                 raise ValueError
             hit = seen(image, "clear")
+            candidates = None
             if self._caption_open and self._neutral_caption is None:
                 prior = self._caption
                 bands = []
-                for score, band in caption_candidate(image, bands=self.reward_bands):
+                candidates = tuple(caption_candidate(image, bands=self.reward_bands))
+                for score, band in candidates:
                     if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
                         self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
                         self._caption_epoch = epoch
@@ -639,7 +701,16 @@ class ScreenLog:
             self.invalidate_pair()
             self.review_outcome = False
             row["clear_errors"] = row.get("clear_errors", 0) + 1
+            self.clear_result_pair()
             return
+        if (tracked and self._reward_seq == seq and self._neutral_caption is None and not self.failed
+                and hud is not None and isfinite(at)):
+            try:
+                if candidates is None:
+                    candidates = tuple(caption_candidate(image, bands=self.reward_bands))
+                self._sample_result(image, (seq, connection, epoch, frame_number, at), candidates, hud)
+            except Exception:
+                self.clear_result_pair()
         if hit:
             self._saw_clear = True
         late = (tracked and not self._caption_open and self._neutral_caption is None
@@ -661,6 +732,7 @@ class ScreenLog:
         if image is not None:
             self.failed = False
         else:
+            self.clear_result_pair()
             self.clear_reward()
             self._reset_pair()
             self._caption = None
@@ -952,6 +1024,7 @@ class ScreenLog:
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
+        self.clear_result_pair()
         self.clear_reward()
         self._reward_seq = self.reward_window = None
         self.invalidate_pair()

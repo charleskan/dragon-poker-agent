@@ -359,28 +359,31 @@ class _LateCaption:
     def reset(self):
         self.state = self.previous = None
 
-    def sample(self, item, image, hud, bands=None):
+    def sample(self, item, image, hud, bands=None, shared=None):
         from .stream_menu import ScreenObserver
         from portal.vmos_panels import caption_candidate
 
         if item.sequence != self.seq or item.cue != "unknown":
             self.reset()
             return
+        shapes, strong = shared if type(shared) is tuple else (None, None)
         if not self.state:
-            self.state = int(ScreenObserver.strong_hud(hud, image))
+            self.state = int(strong if strong is not None else ScreenObserver.strong_hud(hud, image))
             return
         if self.state == 4:
             return
         prior, self.previous = self.previous, None
-        bands = frozenset(band.shape for _, band in caption_candidate(image, bands=bands))
-        if not bands:
+        if shapes is None:
+            shapes = frozenset(band.shape for _, band in caption_candidate(image, bands=bands))
+        if not shapes:
             return
-        strong = ScreenObserver.strong_hud(hud, image)
+        if strong is None:
+            strong = ScreenObserver.strong_hud(hud, image)
         self.state = max(2, self.state)
         if (prior and prior[0] == item.epoch and prior[1] < item.number
-                and 0 < item.at - prior[2] <= 1 and prior[3] & bands):
+                and 0 < item.at - prior[2] <= 1 and prior[3] & shapes):
             self.state = max(self.state, 3 + int(strong and prior[4]))
-        self.previous = item.epoch, item.number, item.at, bands, strong
+        self.previous = item.epoch, item.number, item.at, shapes, strong
 
     def take(self, connection):
         state = self.state
@@ -563,7 +566,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     def observe_clear(at, image=None, *, played=False):
         try:
             return clear_probe(at, image, played=played, epoch=window.epoch, frame_number=number,
-                               seq=seq, connection=restarts)
+                               seq=seq, connection=restarts, hud=battle_indicators if not menu_step else None)
         except Exception:
             pass
 
@@ -1062,7 +1065,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         try:
                             if late_probe.seq == seq and controlled_hand(learning.menu_session):
                                 late_probe.sample(window.items[-1], frame.image, battle_indicators,
-                                                  getattr(screen_log, "reward_bands", None))
+                                                  getattr(screen_log, "reward_bands", None),
+                                                  getattr(screen_log, "result_sample", None))
                             else:
                                 late_probe.reset()
                         except Exception:
@@ -1070,6 +1074,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if trace_selection and cue == "hand" and not board:
                     with suppress(Exception):
                         screen_log.clear_reward()
+                        screen_log.clear_result_pair()
             menu_blocked = board is not None or marker >= .58
             if navigating and runs.returning:
                 session = learning.menu_session

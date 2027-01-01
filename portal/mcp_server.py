@@ -1332,6 +1332,8 @@ def tools(*, test=False):
             if (closed_run and "worker_version" in result and "reward_pair" in job.detail
                     and job.tenant.provider == "vmos" and (reward := reward_report(job))):
                 result.update(reward_pair=reward["reward_pair"], reward_seq=reward["reward_seq"])
+                if "sampled_pair" in reward:
+                    result["sampled_pair"] = reward["sampled_pair"]
                 if "reward_caption" in reward:
                     result.update(reward_caption=reward["reward_caption"], reward_samples=reward["reward_samples"])
             if closed_run and "worker_version" in result and result.get("id") and "tierRevisit" in job.detail:
