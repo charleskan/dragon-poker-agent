@@ -1362,7 +1362,7 @@ class PoolTest(TestCase):
         rental.update(transfer_confirmed=True)
         self.assertTrue(rental.lease["transfer_confirmed"])
 
-    def append_heading_retry(self, grant, original, slot, prior, *, affix):
+    def append_heading_retry(self, grant, original, slot, prior, *, affix, missing=False):
         self.launch_checked_transfer(grant, original, prior)
         last, rental = self.claim()
         rental.runner.same_slot = last.options["sameSlot"]
@@ -1374,7 +1374,10 @@ class PoolTest(TestCase):
                      frame_other_letter=False, frame_other_symbol=True, frame_print=False)
         if affix:
             frame.update(frame_single_word=True, frame_affix_p=True, frame_affix_s=False, frame_affix_other=False)
-        detail = dict(result="incomplete", phase="off", done=0, transfer_probe="button_text", transfer_checks=[frame])
+        if missing:
+            frame.update(text=True, frame_conflict=False, frame_opposed=False)
+        detail = dict(result="incomplete", phase="off", done=0,
+                      transfer_probe="no_completion" if missing else "button_text", transfer_checks=[frame])
         jobs.persist(last, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
         self.age_transfer(slot, last, 98)
         prior.refresh_from_db()
@@ -1384,6 +1387,30 @@ class PoolTest(TestCase):
         grant, original, slot, prior = self.checked_transfer(heading=True, events=True)
         last = self.append_heading_retry(grant, original, slot, prior, affix=False)
         return grant, original, slot, prior, last
+
+    def test_missing_completion_needs_literal_button_evidence_and_cannot_root_a_heading_chain(self):
+        grant, original, slot, root, first = self.checked_heading_retry()
+        second = self.append_heading_retry(grant, original, slot, first, affix=True)
+        last = self.append_heading_retry(grant, original, slot, second, affix=True, missing=True)
+        frame, = last.detail["transfer_checks"]
+        for key in ("text", "frame_conflict", "frame_single_word", "frame_affix_p", "frame_affix_s",
+                    "frame_affix_other", "frame_ordered_ok", "frame_other_symbol"):
+            for invalid in ({k: v for k, v in frame.items() if k != key}, dict(frame, **{key: not frame[key]}),
+                            dict(frame, **{key: int(frame[key])})):
+                with self.subTest(key=key, value=invalid.get(key)), transaction.atomic():
+                    Job.objects.filter(pk=last.pk).update(detail=dict(last.detail, transfer_checks=[invalid]))
+                    with self.assertRaises(Problem):
+                        self.launch_checked_transfer(grant, original, last)
+                    transaction.set_rollback(True)
+        with transaction.atomic():
+            Job.objects.filter(pk=root.pk).update(
+                detail=dict(root.detail, transfer_probe="no_completion", transfer_checks=[frame]))
+            with self.assertRaises(Problem):
+                self.launch_checked_transfer(grant, original, last)
+            transaction.set_rollback(True)
+        task = self.launch_checked_transfer(grant, original, last)
+        self.assertEqual(task.options["operatorProbe"], "panel_crossing")
+        self.assertEqual(task.options["sameSlot"], str(slot.pk))
 
     def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_each_receipt(self):
         grant, original, slot, prior, middle = self.checked_heading_retry()

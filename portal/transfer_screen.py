@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import PANEL_LAYOUT, PANEL_MARKS, literal_button
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS, literal_button
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -28,6 +28,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
     "frame_single_word", "frame_affix_p", "frame_affix_s", "frame_affix_other",
+    "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -596,28 +597,13 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
-def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
-    (a, b, width, height), (p, q, pw, _) = panel
-    lines, outside = [], []
-    for r in rows:
-        if r is button:
-            continue
-        if r["x"] < a+width and a < r["x"]+r["w"] and r["y"] < b+height and b < r["y"]+r["h"]:
-            lines.append(r)
-        else:
-            outside.append(r["text"])
-    rest = "".join(outside)
-    if (completion_risk(outside) or MENU_UNSAFE.search(rest) or SUBMIT.search(rest) or panel_control(rest)
-            or any(panel_control(s) for s in outside) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest)):
-        return None, "background_conflict"
-    lines.sort(key=lambda r: r["y"])
-    if not lines or not SUCCESS_TITLE.fullmatch(lines[0]["text"]) or not .5 <= lines[0]["confidence"] <= 1:
-        return None, "panel_crossing"
-    title, *inner = lines
-    text = "".join(r["text"] for r in inner)
-    match = SUCCESS_BODY.fullmatch(text)
-    if not match or phrase and phrase != match[1] or any(not r["text"] or not .5 <= r["confidence"] <= 1 for r in inner):
-        return None, "no_completion"
+def panel_row(r, panel, top):
+    p, q, pw, _ = panel[1]
+    return q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p
+
+
+def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks):
+    (_, b, _, _), (p, q, pw, _) = panel
     mask = np.zeros((1200, 540), np.uint8)
     cv.drawContours(mask, [outer], 0, 1, cv.FILLED)
     cv.drawContours(mask, [hole], 0, 2, cv.FILLED)
@@ -626,15 +612,59 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
     def pixels(r):
         return mask[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]]
 
+    limit = min(top, cv.boundingRect(rim)[1])
+
     def placed(r):
-        return p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= top
+        return p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= limit
+
+    lines, outside, retained = [], [], []
+    extra_inside = border_conflict = False
+    for r in rows:
+        if r is not button:
+            area = pixels(r)
+            if (area == 2).any():
+                if panel_row(r, panel, top):
+                    lines.append(r)
+                else:
+                    extra_inside = True
+            elif area.any():
+                if r["text"] and all(c in BUTTON_RIM for c in r["text"]):
+                    continue
+                border_conflict = True
+            else:
+                outside.append(r["text"])
+        retained.append(r)
+
+    lines.sort(key=lambda r: r["y"])
+    title = lines[0] if lines and SUCCESS_TITLE.fullmatch(lines[0]["text"]) else None
+    inner = lines[1:] if title else lines
+    text = "".join(r["text"] for r in inner)
+    match = SUCCESS_BODY.fullmatch(text)
+    checks.update(heading_body_exact=bool(match),
+                  heading_body_confident=bool(inner) and all(r["text"] and .5 <= r["confidence"] <= 1 for r in inner),
+                  heading_body_position=bool(inner) and all(placed(r) and (pixels(r) == 2).all() for r in inner)
+                  and all(u["y"]+u["h"] <= v["y"] for u, v in zip(lines, lines[1:])),
+                  heading_extra_inside=extra_inside)
+    if extra_inside:
+        return None, "panel_text"
+    if len(retained) != len(rows):
+        clean_words = [r["text"] for r in retained]
+        if completion_risk(clean_words) or MENU_UNSAFE.search("".join(clean_words)) or len(row_completions(retained)) > 1:
+            return None, "background_conflict"
+    rest = "".join(outside)
+    if (border_conflict or completion_risk(outside) or MENU_UNSAFE.search(rest) or SUBMIT.search(rest) or panel_control(rest)
+            or any(panel_control(s) for s in outside) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest)):
+        return None, "background_conflict"
+    if not title or not .5 <= title["confidence"] <= 1:
+        return None, "panel_crossing"
+    if not match or phrase and phrase != match[1] or not checks["heading_body_confident"]:
+        return None, "no_completion"
 
     failure = None
     if (not placed(title) or not title["y"] <= q < title["y"]+title["h"]
             or not pixels(title).all() or not (pixels(title) == 2).any()):
         failure = "panel_crossing"
-    elif (not all(placed(r) and (pixels(r) == 2).all() for r in inner)
-            or any(u["y"]+u["h"] > v["y"] for u, v in zip(lines, lines[1:]))):
+    elif not checks["heading_body_position"]:
         failure = "phrase_position"
     cv.drawContours(mask, [rim], 0, 3, cv.FILLED)
     if not (pixels(button) == 3).all():
@@ -644,7 +674,7 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
 
 def panel_phrase(image, rows, panel, hole, top, phrase):
     p, q, pw, _ = panel[1]
-    body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
+    body = [r for r in rows if panel_row(r, panel, top)]
     if any(not inside(hole, r["x"], r["y"], r["w"], r["h"]) for r in body):
         return None, "panel_crossing"
     found = row_completions(body)
@@ -750,7 +780,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             if heading:
                 if shape or not checks.get("frame_button") or not checks.get("frame_covers"):
                     return reject(probe, reason or "button_text")
-                confirmed, failure = heading_sentence(rows, panel, hole, outer, band[0], face[4], min(top, bounds[1]), phrase)
+                confirmed, failure = heading_sentence(rows, panel, hole, outer, band[0], face[4], top, phrase, checks)
                 if not confirmed or failure and not phrase:
                     return reject(probe, failure)
                 reason = failure or reason

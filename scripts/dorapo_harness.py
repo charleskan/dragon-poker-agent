@@ -27,7 +27,8 @@ TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing 
                              "frame_danger crop_marks crop_letters crop_numeric_or_jp crop_danger "
                              "frame_rim frame_pair frame_print frame_control frame_opposed frame_ordered_ok "
                              "frame_other_letter frame_other_text frame_other_symbol frame_layout "
-                             "frame_single_word frame_affix_p frame_affix_s frame_affix_other").split())
+                             "frame_single_word frame_affix_p frame_affix_s frame_affix_other "
+                             "heading_body_exact heading_body_confident heading_body_position heading_extra_inside").split())
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion", "isolated_at",
     "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",

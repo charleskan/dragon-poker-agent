@@ -590,10 +590,14 @@ class TransferCompletion(TestCase):
         rows[1]["y"] = 470
         body, = self.refused(image, "phrase_position", **route)
         self.assertTrue(body["band_ok"] and body["button_ok"])
+        self.assertTrue(body["heading_body_exact"] and body["heading_body_confident"])
+        self.assertFalse(body["heading_body_position"])
         self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 2)
         rows[1]["y"] = 540
         rows[1]["text"] = "ユーザー情報の変更が完了。"
-        self.refused(image, "no_completion", **route)
+        incomplete, = self.refused(image, "no_completion", **route)
+        self.assertFalse(incomplete["heading_body_exact"])
+        self.assertTrue(incomplete["heading_body_position"] and incomplete["heading_body_confident"])
         self.assertEqual(self.band.call_count, 4)
         rows[1]["text"] = PHRASE + "。"
         self.band.reset_mock()
@@ -618,6 +622,33 @@ class TransferCompletion(TestCase):
             check, = self.refused(image, "button_text", **route)
             self.assertEqual(tuple(check["frame_affix_" + k] for k in ("p", "s", "other")), flags)
         self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 6)
+
+    def test_heading_ignores_only_proven_border_marks_and_rechecks_the_remaining_page(self):
+        image, rows, _ = self.heading_panel()
+        edge = dict(text="│", x=200, y=670, w=20, h=2, confidence=.12)
+        route = dict(receipt=RECEIPT, route="panel_crossing")
+        rows.append(edge)
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once()
+        self.band.reset_mock()
+        rows[1]["confidence"] = .49
+        weak, = self.refused(image, "no_completion", **route)
+        self.assertTrue(weak["heading_body_exact"] and weak["heading_body_position"])
+        self.assertFalse(weak["heading_body_confident"] or weak["heading_extra_inside"])
+        rows[1]["confidence"] = .95
+        for extra in (dict(edge, y=647), dict(edge, x=60, y=647, w=420, h=36)):
+            rows[-1] = extra
+            inside, = self.refused(image, "panel_text", **route)
+            self.assertTrue(inside["heading_extra_inside"] and inside["heading_body_exact"])
+        for text in ("別", "0", "「OK」", "→", "$", "★"):
+            rows[-1] = dict(edge, text=text)
+            outside, = self.refused(image, "background_conflict", **route)
+            self.assertFalse(outside["heading_extra_inside"])
+        rows[-1:] = [dict(edge, y=1050, text="購"), edge, dict(edge, y=1070, text="入")]
+        self.refused(image, "background_conflict", **route)
+        self.band.assert_not_called()
 
     def test_heading_rejects_normalized_ok_without_literal_evidence(self):
         image, rows, _ = self.heading_panel()
