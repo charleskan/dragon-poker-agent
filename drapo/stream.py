@@ -557,6 +557,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         not navigating and getattr(args,'grassland',False) and getattr(args,'launch',False)))
     finish=getattr(args,'finish_round',None)
     entry_session = None
+    departure = entered_departure = None
     first_next = None
     return_ack = None
     sealed_seq = None
@@ -899,6 +900,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     nav_count("load_rotations")
                     stamp("load_recorded_ms", recording[0])
                 else:
+                    departure = None
                     budget=2+int((time.monotonic()-began)//180)
                     if not reopen or restarts>=budget or deadline-time.monotonic()<6:
                         raise RuntimeError('No fresh video frames') from None
@@ -1066,6 +1068,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     session.finish_wait('battle')
                 if board and not runs.in_battle:
                     rejected_menu = None
+                    if departure is not None:
+                        step, ack, connection, header = departure
+                        departure = None
+                        with suppress(Exception):
+                            owner = entry_session or session
+                            if (not runs.started and not runs.finished and not runs.returning
+                                    and owner.phase == "event_run" and owner.pending is step and not step.detour
+                                    and connection == restarts and type(phone.sequence) is int
+                                    and phone.sequence == frame.seq == seq == ack == step.tap_ack[0]
+                                    and step.sent_at < at and phone.screen_log is screen_log is learning.screen_log
+                                    and learning.identity is identity):
+                                entered_departure = ack, header
                     measure = (not runs.started and runs.limit == 1 and getattr(screen_log, "trace_selection", False) is True
                                and getattr(screen_log, "round", None) == "1" and type(getattr(screen_log, "usage", None)) is dict
                                and "first_board_samples" not in screen_log.usage.get("1", {}))
@@ -1483,6 +1497,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         continue
                     verify_menu_input()
                     stamp("return_confirmed_ms")
+                    if entered_departure is not None and runs.started == runs.limit == 1:
+                        learning.departure = entered_departure
                     if single_finish and neutral and session.pending.source in (RESULTS_GOAL, "loss_return"):
                         with suppress(Exception):
                             screen_log.note_pair_return(seq - int(session.pending.source == "loss_return"), restarts)
@@ -1644,6 +1660,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     rejected_menu = None
                     entry_ack = ((session.pending, seq) if not in_round and decision.choice == "tap"
                                  and session.phase == "event_run" and seq == frame.seq + 1 else None)
+                    if (entry_ack and departure is None and not runs.started and runs.limit == 1 and trace_selection
+                            and getattr(args, "pool_guard", False) is True and getattr(screen_log, "round", None) == "1"):
+                        with suppress(Exception):
+                            if (phone.screen_log is screen_log is learning.screen_log and learning.identity is identity
+                                    and menu_step.connection == restarts and menu_step.seq == frame.seq
+                                    and type(phone.sequence) is int
+                                    and phone.sequence == seq and not router.counts.get("agentInputs")):
+                                sample = learning.departure_header(frame.image, action, session.pending, seq)
+                                if sample is not None:
+                                    departure = session.pending, seq, restarts, sample
                     observer = ScreenObserver(previous=observer.reviewed if not in_round else None, entry_ack=entry_ack)
                     navigation_actions += 1
                     unknown = dict(outcome_unknown=True) if session.neutral_return else {}

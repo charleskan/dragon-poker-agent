@@ -561,20 +561,20 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertFalse(any("victory" in e for e in self.events))
 
     async def neutral_play(self, followup, *answers, runs=2, live=None, reopen=None, menu_result="confirmed", played=False,
-                           result=None):
+                           result=None, entry=None, ready=None):
         self.identity.owns.side_effect = None
         self.identity.owns.return_value = True
         reader = Mock(detail={})
         hand = Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
         def read(_):
-            playing = self.phone.act.call_count == 1
+            playing = self.phone.act.call_count == 1 and (ready is None or ready())
             reader.detail["marker"] = .92 if playing else 0
             return hand if playing else None
         reader.read.side_effect = read
         reader.played.return_value = played
         tap = RecoveryDecision("tap", None, None, None, points=(500, 935), target="次へ",
                                target_box=(380, 910, 620, 960), gain_box=(100, 160, 300, 220))
-        actions = [tool("tap", 500, 300), result or tap, *answers]
+        actions = [entry or tool("tap", 500, 300), result or tap, *answers]
         point = tap.points if followup is True else followup
         with (patch("drapo.stream_menu.ScreenObserver.menu_check", return_value=menu_result,
                     side_effect=menu_result if callable(menu_result) else None) as check,
@@ -585,6 +585,65 @@ class PlayMenus(OfflineStream, SimpleTestCase):
             self.menu_check = check
             self.neutral_model = model
             return await self.run_stream(runs=runs, reader=reader, limit=8, act=self.advance, reopen=reopen)
+
+    async def test_departure_needs_the_same_ack_at_the_first_hand_and_a_verified_return(self):
+        from dataclasses import replace
+        from drapo.stream import VideoLost
+
+        self.recording, self.error = (10., 175), None
+        self.log.trace_selection, self.log.round, self.log.seek_shortage = True, "1", False
+        advance, get = self.advance, self.get
+        entry = RecoveryDecision("tap", None, None, None, points=(300, 930), target="出発する")
+
+        def act(action, **kwargs):
+            result = advance(action, **kwargs)
+            self.phone.sequence = result["seq"]
+            return result
+
+        self.advance = act
+        for case in ("direct", "rotate", "lost", "pending", "sequence", "after_hand"):
+            self.select(Quest("scan-test", "祭", "祭", 0, 15, "祭【初級】", vmos_event=True))
+            self.frame.image.fill(0)
+            self.frame.image[108:142, 88:445] = 89
+            self.frame.image[1093:1135, 41:282, 2] = 255
+            self.log.counts = {}
+            reopened = False
+
+            async def receive(number, timeout):
+                if self.phone.act.call_count == 1 and not self.route.battle_seen:
+                    if case == "lost":
+                        raise VideoLost()
+                    if case == "pending":
+                        session = self.route.menu_session
+                        session.pending = replace(session.pending)
+                    if case == "sequence":
+                        self.phone.sequence = 9
+                if case == "after_hand" and self.phone.act.call_count == 2:
+                    raise VideoLost()
+                return await get(number, timeout)
+
+            async def reopen():
+                nonlocal reopened
+                reopened = True
+                self.now += .5
+                return SimpleNamespace(number=0, dropped=0, error=None, recording=(self.now, 175), get=get)
+
+            def rotate(*args):
+                return case == "rotate" and self.phone.act.call_count == 1
+
+            with (self.subTest(case=case), patch.object(self, "get", receive),
+                  patch("drapo.stream_menu.ScreenObserver.loading", side_effect=rotate),
+                  patch("portal.vmos_route.single_line") as ocr):
+                self.assertEqual(await self.neutral_play(False, tool("finish"), runs=1, entry=entry, reopen=reopen,
+                                                         ready=lambda: case != "rotate" or reopened, played=True), 1)
+                ocr.assert_not_called()
+                self.assertEqual(reopened, case in ("rotate", "lost", "after_hand"))
+                if case in ("direct", "rotate", "after_hand"):
+                    seq, header = self.route.departure
+                    self.assertEqual(seq, 8)
+                    self.assertTrue((header == 89).all())
+                else:
+                    self.assertIsNone(self.route.departure)
 
     def central_teacher(self):
         self.log.round = "1"

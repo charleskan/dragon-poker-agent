@@ -895,6 +895,27 @@ class TestReplay(TestCase):
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"],
                                  dict(caption_close_assist=1, micro_usd=0))
 
+    def test_departure_identity_requires_a_closed_inspected_single_run_and_exact_pair(self):
+        key = uuid4()
+        data = dict(action="run", active=False, result="success", count=1, done=1, worker_version="a"*64,
+                    outcome_unknown=True, victories=0, sent=1, verified=1)
+        with patch.object(harness, "request") as request:
+            for state in ("matched", "mismatch", "ambiguous", "unreadable"):
+                pair = dict(departure_identity=state, departure_seq=2**53-1)
+                request.return_value = data | pair
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual({k: result[k] for k in pair}, pair)
+                self.assertTrue(result["outcome_unknown"])
+                self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key)))
+            for change in (dict(active=True), dict(count=2), dict(result="incomplete"), dict(done=True),
+                           dict(departure_seq=True), dict(departure_seq=0), dict(departure_seq=2**53),
+                           dict(departure_identity="private"), dict(departure_identity=[]), dict(worker_version="mixed")):
+                request.return_value = data | pair | change
+                self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+            for name in pair:
+                request.return_value = data | {name: pair[name]}
+                self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_late_caption_preserves_zero_without_inferring_either_field(self):
         key = uuid4()
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,

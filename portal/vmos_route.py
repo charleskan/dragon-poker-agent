@@ -38,6 +38,48 @@ def _heading(text):
     return re.sub(r"[【】「」〔〕()\[\]]", "", clean(text))
 
 
+def _departure_level(text, level):
+    name = clean(level)
+    if "★" in name:
+        return bool(text == name and re.fullmatch(r"[^★]+?(?:[金銀]★[1-9][0-9]?)+", name))
+    parts = re.fullmatch(r"([^【】]+)【([^【】]+級)】", name)
+    if not parts:
+        return False
+    main, grade = parts.groups()
+    return bool(re.fullmatch(re.escape(main) + r"[【「〔(\[〈《『]?" + re.escape(grade) + r"[】」〕)\]〉》』]?", text))
+
+
+def departure_identity(tenant, quest, header):
+    from django.utils import timezone
+    from .cloud_vision import event_quests
+    from .game_memory import game_version
+
+    data = tenant.activities
+    if (tenant.provider != "vmos" or type(data) is not dict or data.get("complete") is not True
+            or not data.get("build") or data["build"] != game_version(tenant)
+            or type(data.get("keys")) is not list or type(data.get("events")) is not dict):
+        return "unreadable"
+    tiers = list(event_quests(data, vmos=True))
+    now = timezone.now()
+    if (len(tiers) != len(data["keys"]) or len(tiers) != len(data["events"])
+            or quest not in tiers or quest.until and quest.until <= now
+            or not _departure_level(clean(quest.difficulty), quest.difficulty)):
+        return "unreadable"
+    line = single_line(cv.resize(header, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
+    if not line or type(line[1]) not in (int, float) or not .5 <= line[1] <= 1:
+        return "unreadable"
+    text = line[0]
+    matches = [q for q in tiers if text == clean(q.difficulty) or _departure_level(text, q.difficulty)]
+    if not matches or ("★" in quest.difficulty and "★" not in text):
+        return "unreadable"
+    if len(matches) != 1:
+        return "ambiguous"
+    match, = matches
+    if not _departure_level(text, match.difficulty) or match.until and match.until <= now:
+        return "unreadable"
+    return "matched" if match == quest else "mismatch"
+
+
 def _shortage_tap(screen, action, difficulty, pending):
     x, y = action["x"] // 2, action["y"] // 2
     if _inside(_CREATE, x, y):
@@ -136,6 +178,7 @@ class V08Route(CloudRoute):
     def reset(self):
         super().reset()
         self.menu_session = MenuSession()
+        self.departure = None
         self.battle_seen = False
         self.loss_return = False
         self.recheck_return = False
@@ -157,6 +200,23 @@ class V08Route(CloudRoute):
             return _shortage_tap(normalize(image), action, self.quest.difficulty, self.menu_session.pending)
         except (AttributeError, KeyError, TypeError, ValueError, OSError, cv.error):
             return False
+
+    def departure_header(self, image, action, step, seq):
+        if (not self.quest.vmos_event or self.seek_shortage or not step or step.action != "tap" or step.detour
+                or not step.tap_ack or step.tap_ack[0] != seq or action.get("op") != "tap"
+                or type(action.get("x")) is not int or type(action.get("y")) is not int
+                or not _inside(_DEPART, action["x"] // 2, action["y"] // 2)):
+            return
+        edge = step.tap_ack[1]
+        target = clean(edge.get("target", ""))
+        if target != "出発する" and (target or edge.get("object") != "battle"):
+            return
+        screen = normalize(image)
+        left, top, right, bottom = _DEPART
+        button = screen[top:bottom, left:right]
+        if cv.countNonZero(cv.inRange(button, (0, 0, 170), (155, 155, 255))) < 40 or self.identity.owns(screen) is not True:
+            return
+        return cv.cvtColor(screen[108:142, 88:445], cv.COLOR_BGR2GRAY)
 
     @staticmethod
     def loadout_key(groups):

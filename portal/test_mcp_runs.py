@@ -1087,6 +1087,33 @@ class TestRunTransport(TransactionTestCase):
             self.assertNotIn("evidence_incomplete", recent)
             self.assertEqual((recent["micro_usd"], recent["first_round"]["micro_usd"]), (0, 0))
 
+    def test_departure_identity_is_an_inspected_worker_diagnostic_independent_of_outcome(self):
+        self.t.provider = "vmos"
+        self.t.save()
+        pair = dict(departure_identity="matched", departure_seq=1)
+        detail = dict(id="scan-"+"a"*24, count=1, done=1, sent=2, verified=1, victories=0, outcome_unknown=True,
+                      worker_version="a"*64, workerControl="vmos_session_v1", phase="off", routes={}, **pair)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.all_stages = True
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        self.assertTrue(pair.keys().isdisjoint(self.call("get_job_log", job_id=str(job.pk))))
+        for metadata in (False, True):
+            result = self.call("get_job_log", **args, metadata_only=metadata)
+            self.assertEqual({k: result[k] for k in pair}, pair)
+            self.assertTrue(result["outcome_unknown"])
+            self.assertNotIn("outcome_source", result)
+        for change in (dict(departure_seq=True), dict(departure_identity="private"), dict(routes=dict(agentInputs=1)),
+                       dict(worker_version="mixed"), dict(workerControl=None), dict(count=2)):
+            job.detail = detail | change
+            job.save()
+            self.assertTrue(pair.keys().isdisjoint(self.call("get_job_log", **args)))
+        job.detail = detail
+        job.stop = "stop"
+        job.save()
+        self.assertTrue(pair.keys().isdisjoint(self.call("get_job_log", **args)))
+
     def test_late_caption_is_only_a_paired_diagnostic_on_verified_unknown_worker_runs(self):
         self.t.provider = "vmos"
         self.t.save()

@@ -105,62 +105,30 @@ class TierReadbackTests(SimpleTestCase):
         self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), "ambiguous")
         self.assertEqual(details, dict(tier_identity_reason="titles_many_exact"))
 
-    def test_tier_identity_joins_only_adjacent_fragments_of_one_complete_title(self):
-        tenant, quest = self.identity_scope()
-        image = self.panel((0, 0, 0))
-        branch = dict(text="甲", x=40, y=170, w=60, h=230)
-        suffix = dict(branch, text="【初級】", x=106, w=160)
-        price = dict(text="STP15消費", x=42, y=588, w=180, h=280)
-        for pieces, status in (
-                ([suffix, branch], "matched"),
-                ([suffix, dict(branch, text="乙")], "mismatch"),
-                ([suffix, dict(branch, x=7)], "unreadable"),
-                ([suffix, dict(branch, w=67)], "ambiguous"),
-                ([suffix, dict(branch, y=410)], "ambiguous"),
-                ([suffix, dict(branch, h=110)], "ambiguous"),
-                ([suffix, dict(branch, w=36)], "ambiguous"),
-                ([dict(suffix, text="初級"), branch], "ambiguous"),
-                ([suffix, branch, dict(branch, x=7, text="余白")], "ambiguous")):
-            with self.subTest(pieces=pieces):
-                self.ocr.reset_mock()
-                self.ocr.return_value = [*pieces, price]
-                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), status)
-                self.ocr.assert_called_once()
-
-    def test_tier_identity_price_edge_needs_independent_same_row_agreement(self):
-        tenant, quest = self.identity_scope()
-        image = self.panel((0, 0, 0))
-        name = dict(text=quest.difficulty, x=40, y=170, w=220, h=230)
-        edge = dict(text="STP15消費", x=42, y=864, w=180, h=280)
-        price = dict(edge, text="ＳＴＰ １５ 消費", y=240, h=240)
-        for second, status in (
-                ([price], "matched"), ([], "unreadable"), ([price, price], "unreadable"),
-                ([dict(price, text="STP 1 5 消費")], "unreadable"),
-                ([dict(price, text="STP36消費")], "unreadable"),
-                ([dict(price, y=780)], "unreadable"), ([dict(price, x=0)], "unreadable")):
-            with self.subTest(second=second):
-                self.ocr.reset_mock()
-                self.ocr.side_effect = [[name, edge], second]
-                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), status)
-                self.assertEqual(self.ocr.call_count, 2)
-                crop = cv.imdecode(np.frombuffer(self.ocr.call_args.args[0], np.uint8), cv.IMREAD_COLOR)
-                np.testing.assert_array_equal(crop, image[308:380, 252:])
-        self.digits.assert_not_called()
-
-    def test_tier_identity_separates_price_and_bounded_title(self):
+    def test_tier_identity_separates_price_and_bounded_title_without_joining_fragments(self):
         tenant, quest = self.identity_scope()
         image = self.panel((0, 0, 0))
         name = dict(text=quest.difficulty, x=40, y=170, w=220, h=230)
         price = dict(text="STP15消費", x=42, y=588, w=180, h=280)
         edge = dict(name, text="余白", x=7)
+        branch = dict(name, text="甲", w=60)
+        suffix = dict(name, text="【初級】", x=106, w=160)
         for lines, status, reason in (
                 ([edge, price, name], "matched", None),
+                ([name, dict(price, text="ＳＴＰ １５ 消費")], "matched", None),
+                ([suffix, branch, price], "ambiguous", "titles_no_exact"),
+                ([suffix, dict(branch, text="乙"), price], "ambiguous", "titles_no_exact"),
                 ([name, dict(price, text="STP36消費")], "mismatch", "price"),
                 ([dict(name, x=7)], "unreadable", "title_bounds"),
                 ([dict(name, y=56)], "unreadable", "title_bounds"),
+                ([dict(name, h=640)], "matched", None),
                 ([dict(name, h=660)], "unreadable", "title_bounds"),
+                ([name, dict(price, y=620, h=430)], "matched", None),
+                ([name, dict(price, y=800, h=1)], "unreadable", "price_bounds"),
                 ([name, dict(price, y=635, h=450)], "unreadable", "price_bounds"),
+                ([name, dict(price, y=864)], "unreadable", "price_bounds"),
                 ([name, dict(price, text="STP 1 5消費")], "unreadable", "price_bounds"),
+                ([name, dict(price, text="ＳＴＰ １ ５ 消費")], "unreadable", "price_bounds"),
                 ([name, dict(price, y=864, text="STP 1 5消費")], "unreadable", "price_bounds"),
                 ([dict(name, text="甲"), dict(price, y=864)], "unreadable", "price_bounds"),
                 ([name, price, dict(price, y=864)], "unreadable", "price_bounds"),
@@ -174,6 +142,8 @@ class TierReadbackTests(SimpleTestCase):
                 self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), status)
                 self.assertEqual(details, dict(tier_identity_reason=reason) if reason else {})
                 self.ocr.assert_called_once()
+                self.assertIs(self.ocr.call_args.kwargs["preserve_number_boundaries"], True)
+        self.digits.assert_not_called()
 
     def test_tier_identity_crop_never_extends_into_the_previous_row(self):
         tenant, quest = self.identity_scope()

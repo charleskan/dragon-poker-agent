@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import UUID
 import logging
 import json
+import re
 import traceback
 
 from django.conf import settings
@@ -209,6 +210,31 @@ def verified_plays(data):
 
 
 LATE_CAPTION_KEYS = ("late_caption_source", "late_caption_state")
+DEPARTURE_KEYS = ("departure_identity", "departure_seq")
+
+
+def departure_report(job, runner=None):
+    data = job.detail
+    if (job.active or job.action != "run" or job.result != "success" or job.stop or job.command
+            or type(data) is not dict or data.get("workerControl") != "vmos_session_v1"
+            or data.get("phase") != "off" or "operatorReceipt" in data
+            or type(data.get("id")) is not str or not re.fullmatch(r"scan-[0-9a-f]{24}", data["id"])
+            or any(type(data.get(k)) is not int or data[k] != 1 for k in ("count", "done"))
+            or type(data.get("routes")) is not dict or type(data["routes"].get("agentInputs", 0)) is not int
+            or data["routes"].get("agentInputs", 0)):
+        return
+    if runner is None:
+        state, seq = (data.get(key) for key in DEPARTURE_KEYS)
+    else:
+        receipt = getattr(runner, "_departure", None)
+        if (type(receipt) is not tuple or len(receipt) != 3 or receipt[0] != data["id"]
+                or job.options.get("testRun") is not True or runner.job_id != job.pk
+                or not runner.execution or runner.execution != job.execution):
+            return
+        _, state, seq = receipt
+    if (type(state) is str and state in ("matched", "mismatch", "ambiguous", "unreadable")
+            and type(seq) is int and 0 < seq < 2**53):
+        return dict(departure_identity=state, departure_seq=seq)
 
 
 def late_caption_report(job, runner=None):
@@ -656,6 +682,22 @@ class Runner(Panel):
                     diagnostics["neutral_independent_clear"] = 1
         return row if local else None, diagnostics
 
+    def _review_departure(self, args, completed):
+        from .vmos_route import departure_identity
+
+        route, log = args.visual_route, args.screen_log
+        sample, route.departure = route.departure, None
+        if (sample is None or type(completed) is not int or completed != 1
+                or route.quest is not args.quest_entry or route.identity is not args.identity
+                or log is not self.screen_log or log is not route.screen_log or log.round != "1"
+                or not log.job_id or log.job_id != self.job_id or not log.execution or log.execution != self.execution
+                or self.current.get("id") != args.quest or args.quest != route.quest.key
+                or self.stop.is_set() or self.finish.is_set() or self.router.counts.get("agentInputs")
+                or getattr(self, "pool_closed", False) is not True or getattr(self, "pool_conflict", False)):
+            return
+        seq, header = sample
+        self._departure = args.quest, departure_identity(self.tenant, route.quest, header), seq
+
     def live(self, key, count, sp, when):
         if settings.TESTING:
             raise RuntimeError("No network in test mode")
@@ -670,6 +712,7 @@ class Runner(Panel):
         self.neutral_returned = False
         self.neutral_conflict = False
         self._late_caption = None
+        self._departure = None
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -845,6 +888,10 @@ class Runner(Panel):
                 note += warning
                 return "success", note
             self.profile = snapshot.merge(self.profile)
+            if (t.provider == "vmos" and self.action == "run" and count == 1
+                    and getattr(self, "trace_selection", False) is True and not getattr(self, "round_offset", 0)):
+                with suppress(Exception):
+                    self._review_departure(args, completed)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
                 decision = source = local_clear = paired = None
                 if review_log is not None and type(completed) is int and type(count) is int:
@@ -922,7 +969,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
-    for key in (*SINGLE_RUN_MODES, *LATE_CAPTION_KEYS):
+    for key in (*SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS):
         data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
@@ -1017,6 +1064,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
                     data["tierRevisit"] = report
                 if report := late_caption_report(current, runner):
                     data.update(report)
+                if report := departure_report(current, runner):
+                    data.update(report)
                 current.options = {}
             current.save()
         else:
@@ -1030,7 +1079,7 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", *LATE_CAPTION_KEYS)
+    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", *LATE_CAPTION_KEYS, *DEPARTURE_KEYS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"

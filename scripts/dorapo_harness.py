@@ -1002,6 +1002,13 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
+            identity, seq = data.get("departure_identity"), data.get("departure_seq")
+            if (inspect_frames is True and data.get("result") == "success" and type(data.get("done")) is int
+                    and data["done"] == 1 and "operatorReceipt" not in data
+                    and type(data.get("worker_version")) is str and re.fullmatch("[0-9a-f]{64}", data["worker_version"])
+                    and type(identity) is str and identity in ("matched", "mismatch", "ambiguous", "unreadable")
+                    and type(seq) is int and 1 <= seq < 2**53):
+                result.update(departure_identity=identity, departure_seq=seq)
             live = "live_video_stats" in data
             key = "live_video_stats" if live else "video_stats"
             stats = data.get(key)
