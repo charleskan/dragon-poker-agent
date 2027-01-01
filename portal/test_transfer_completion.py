@@ -705,6 +705,40 @@ class TransferCompletion(TestCase):
             self.band.side_effect = [tsv(band), tsv(core)]
             self.refused(image, reason, **route)
 
+    def test_only_matching_panels_can_treat_border_rows_as_background_without_hiding_conflicts(self):
+        image, rows, (x, y, w, h), route = self.bound_heading()
+        edge = dict(text="別", x=200, y=670, w=20, h=2, confidence=.12)
+        outside = dict(edge, y=1050)
+        tail = dict(edge, y=662, h=18, text="─0")
+        rows.append(edge)
+        rejected, = self.refused(image, "background_conflict", **route)
+        self.assertTrue(rejected["background_border"])
+        nonce = "00000000-0000-4000-8000-000000000003"
+        digest = sha256(b"dorapo-panel-v1\0" + nonce.encode() + b"\0" + image[y:y+h, x:x+w].tobytes()).hexdigest()
+        route["reference"] = (nonce, digest)
+        rows[-1] = dict(edge, y=647)
+        self.refused(image, "panel_text", **route)
+        for source in ([dict(edge, text="→")], [dict(edge, text="完了")],
+                       [dict(outside, text="完"), edge, dict(outside, text="了")],
+                       [dict(outside, text="完"), dict(edge, text="了")],
+                       [dict(edge, text="完"), outside, dict(edge, text="了")],
+                       [dict(edge, text="完"), tail, dict(outside, text="了")],
+                       [dict(tail, text="完"), edge, dict(outside, text="了")],
+                       [dict(tail, text="完"), dict(edge, text="了")],
+                       [dict(edge, text="チ"), dict(tail, text="ャー"), dict(outside, text="ジ")]):
+            rows[3:] = source
+            blocked, = self.refused(image, "background_conflict", **route)
+            self.assertTrue(blocked.get("background_risk") or blocked.get("background_join"))
+        moving = image.copy()
+        moving[:20] = 255
+        self.reader.side_effect = [rows[:3]+[tail], rows[:3]+[edge]]
+        self.band.reset_mock()
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image), Mock(image=moving)]
+        transfer.resume_complete()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+        transfer.visit.tap.assert_called_once()
+
     def test_unlocated_digit_across_bottom_needs_a_matching_prior_panel_on_every_frame(self):
         image, rows, (x, y, w, h), route = self.bound_heading()
         nonce = "00000000-0000-4000-8000-000000000003"

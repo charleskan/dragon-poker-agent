@@ -1328,6 +1328,20 @@ def _matched_panel(row):
             and all(row.get(k) is True for k in required))
 
 
+def _background_recheck(rows):
+    flags = {"background_risk", "background_join", "background_border"}
+    if not all(row.get("reference_match") is True for row in rows):
+        return False
+    if not any(row.keys() & flags for row in rows):
+        return True
+    first, last = rows[0], rows[-1]
+    return (len(rows) == 2 and not first.keys() & flags
+            and all(row.get(k) is True for row in rows for k in _HEADING_BODY)
+            and all(first.get(k) is True and k not in last for k in _BUTTON_READS)
+            and last.get("heading_extra_inside") is False and "background_join" not in last
+            and last.get("background_border") is True and last.get("background_risk") is False)
+
+
 def _operator_route(last, previous, receipt, now):
     if not valid_operator_receipt(receipt):
         return None
@@ -1349,8 +1363,7 @@ def _operator_route(last, previous, receipt, now):
         unreadable = ("panel_text", "button_text", "no_completion", "band_conflict", "button_read",
                       "ocr_timeout", "ocr_error")
         if probe == "background_conflict":
-            if not all(row.get("reference_match") is True
-                       and not row.keys() & {"background_risk", "background_join", "background_border"} for row in rows):
+            if not _background_recheck(rows):
                 return None
         elif probe not in unreadable:
             return None
@@ -1393,7 +1406,8 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     history = t.jobs.select_for_update().filter(created__gt=start).exclude(pk=current.pk if current else None)
     now = (current.created if current else timezone.now()).timestamp()
     route = reference = None
-    background_seen = needs_reference = False
+    backgrounds = set()
+    needs_reference = False
     for last in history.order_by("-created"):
         found = _operator_route(last, previous, receipt, now)
         if not found or last.actor_id != t.pool["owner"] or route and found != route:
@@ -1403,9 +1417,11 @@ def operator_receipt_probe(t, previous, receipt, current=None):
             return None if needs_reference else (found, reference)
         route, receipt, now = found, last.detail["operatorReceipt"], last.created.timestamp()
         if probe == "background_conflict":
-            if background_seen:
+            border = "background_border" in last.detail["transfer_checks"][-1]
+            if border in backgrounds:
                 return None
-            background_seen = needs_reference = True
+            backgrounds.add(border)
+            needs_reference = True
         elif all(row.get("panel_match") is True and row.get("heading_extra_inside") is False
                  and all(row.get(k) is True for k in _HEADING_BODY) for row in last.detail["transfer_checks"]):
             needs_reference = False

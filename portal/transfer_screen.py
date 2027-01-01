@@ -646,7 +646,7 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
         return p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= limit
 
     lines, outside, retained, extras = [], [], [], []
-    border_conflict = False
+    border = []
     for r in rows:
         if r is not button:
             area = pixels(r)
@@ -658,7 +658,7 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
             elif area.any():
                 if r["text"] and all(c in BUTTON_RIM for c in r["text"]):
                     continue
-                border_conflict = True
+                border.append(r)
             else:
                 outside.append(r["text"])
         retained.append(r)
@@ -703,6 +703,14 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
             checks["background_join"] = True
             return None, "background_conflict"
     risk = bool(background_conflict(outside))
+    border_conflict = bool(border)
+    if border and checks.get("panel_match") is True and checks.get("reference_match") is True:
+        border_conflict = False
+        for include_background in (False, True):
+            for include_tail in ((False, True) if extras and not failure else (False,)):
+                words = [r["text"] for r in rows if r in border or include_background and not pixels(r).any()
+                         or include_tail and r in extras]
+                risk |= bool(background_conflict(words))
     if border_conflict or risk:
         checks.update(background_border=border_conflict, background_risk=risk)
         return None, "background_conflict"
