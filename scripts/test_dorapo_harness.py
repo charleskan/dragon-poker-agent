@@ -29,6 +29,12 @@ class TestRefillSummary(TestCase):
                 item, = harness.recent_refills(scope, recent)
                 self.assertTrue(item["refill_observed"])
                 self.assertEqual((item["stp_pre_departure"], item["charge"]), (865, expected))
+            prior = str(uuid4())
+            recent.insert(1, dict(run, job_id=prior, result="incomplete"))
+            path.write_text(json.dumps(dict(state, handoffs={prior: dict(job_id=child, after=full)},
+                                            after=dict(full, stp=728), charge="compatible")))
+            resumed, = harness.recent_refills(scope, recent)
+            self.assertEqual((resumed["stp_after"], resumed["charge"]), (728, "compatible"))
             path.write_text(json.dumps(dict(state, refill_done_from=child)))
             self.assertEqual(harness.recent_refills(scope, recent), [])
 
@@ -213,6 +219,11 @@ class TestSeekShortage(IsolatedAsyncioTestCase):
             recover.reset_mock()
             harness.dorapo_recover_stp(source, nonce)
             recover.assert_called_once_with(harness._request, harness.token_path.parent, str(source), str(nonce), False)
+            recover.reset_mock()
+            prior = uuid4()
+            harness.dorapo_recover_stp(source, nonce, resume_from=prior)
+            recover.assert_called_once_with(harness._request, harness.token_path.parent, str(source), str(nonce), False,
+                                            resume_from=str(prior))
 
 
 class TestReattach(TestCase):

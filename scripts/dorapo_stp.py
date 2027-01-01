@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unicodedata import category, normalize
 from urllib.parse import urlsplit
+from uuid import UUID, uuid5
 
 import cv2 as cv
 import httpx
@@ -1124,10 +1125,23 @@ def attach(call, result, state, path):
                 and state.get("pre_departure") == _full_refill(state),
                 "resume_unconfirmed")
         options["refill_done_from"] = state["refill_done_from"]
-    resumed = call("start_test_run", stage_id=state["stage"], nonce=state["nonce"], rounds=1, **options)
+    nonce = state["nonce"]
+    prior = state.get("resume_pending")
+    if prior:
+        require(prior == state["job_id"] != result["source_job"] and valid_pre_departure(state, result["source_job"]),
+                "resume_unconfirmed")
+        options["refill_done_from"] = prior
+        nonce = str(uuid5(UUID(state.get("worker_nonce", nonce)), "stp"))
+    resumed = call("start_test_run", stage_id=state["stage"], nonce=nonce, rounds=1, **options)
     require(resumed.get("job_id") and resumed.get("id") == state["stage"]
-            and resumed["job_id"] != result["source_job"]
+            and resumed["job_id"] not in (result["source_job"], prior)
             and result.get("candidate", resumed["job_id"]) == resumed["job_id"], "resume_unconfirmed")
+    if prior:
+        record = {k: state.pop(k) for k in ("after", "after_source", "observed_at", "entry", "charge") if k in state}
+        state.setdefault("handoffs", {})[prior] = dict(record, job_id=resumed["job_id"])
+        state.pop("resume_pending")
+        state["worker_nonce"] = nonce
+        result.pop("after", None)
     state["job_id"] = result["job_id"] = resumed["job_id"]
     result["status"] = "worker_attached" if state.get("refill_done_from") else "battle_attached"
     result.pop("current", None)
@@ -1178,6 +1192,13 @@ def handoff(phone, call, stage, result, state, path):
             and 0 <= state["before"]["stp"] < state["cost"] == stage["stp"] <= state["before"]["maximum"]
             and (not state.get("attaching") or state.get("refill_done_from") == result["source_job"])
             and not any(state.get(k) for k in ("task", "uncertain", "job_id", "after")), "verify_departure")
+    _confirm_completion(call, phone, frames, stage, state, result["source_job"], observed)
+    state.update(refill_done_from=result["source_job"], attaching=True, pre_departure=result["current"])
+    save(path, state)
+    return attach(call, result, state, path)
+
+
+def _confirm_completion(call, phone, frames, stage, state, latest, observed):
     scope = call("get_test_scope")
     require(scope.get("all_stages") and scope.get("sync_role") and scope.get("original_device_available")
             and _matches_proof(scope, phone.device), "device_changed")
@@ -1189,9 +1210,52 @@ def handoff(phone, call, stage, result, state, path):
     require(len(evidence) == 2 and evidence[0] == evidence[1], "verify_departure")
     x, y, w, h = evidence[0][0]
     require(matches(frames[0][y:y+h, x:x+w], frames[1][y:y+h, x:x+w], .98), "screen_changed")
-    check(call, result["source_job"], stage["id"])
+    check(call, latest, stage["id"])
     require(time.monotonic() - observed < 12, "stale_frame")
-    state.update(refill_done_from=result["source_job"], attaching=True, pre_departure=result["current"])
+
+
+def _resume_worker(call, result, state, path, prior):
+    source, stage_id = result["source_job"], state["stage"]
+    require(prior == state["job_id"] != source and state.get("after", state["pre_departure"]) == state["pre_departure"]
+            and state.get("entry", "unknown") == state.get("charge", "unknown") == "unknown"
+            and state.get("resume_pending", prior) == prior and prior not in state.get("handoffs", {}), "resume_unconfirmed")
+    failed = call("get_job_log", job_id=prior, inspect_frames=True, metadata_only=True)
+    require(failed.get("job_id") == prior and failed.get("id") == stage_id and failed.get("action") == "run"
+            and failed.get("active") is False and failed.get("phase") == "off" and failed.get("result") == "incomplete"
+            and type(failed.get("count")) is int and failed["count"] == 1 and not failed.get("outcome_unknown")
+            and not failed.get("evidence_incomplete") and "operatorReceipt" not in failed
+            and failed.get("worker_control") == "vmos_session_v1" and re.fullmatch("[0-9a-f]{64}", failed.get("worker_version") or "")
+            and all(type(failed.get(k)) is int and failed[k] == 0 for k in ("sent", "done", "verified", "victories", "recovery_inputs"))
+            and failed.get("refill_stop") in ("source", "first_review", "identity", "changed", "panel"), "resume_unconfirmed")
+    status = call("get_test_diagnostics")
+    recent = status.get("recent", [])
+    require(recent, "not_available")
+    if recent[0].get("job_id") != prior:
+        candidate = recent[0]
+        require(state.get("resume_pending") == prior and len(recent) > 1 and recent[1].get("job_id") == prior
+                and candidate.get("id") == stage_id and candidate.get("action") == "run" and candidate.get("count") == 1,
+                "job_changed")
+        result["candidate"] = candidate["job_id"]
+        return attach(call, result, state, path)
+    require(status.get("blockers") == [], "not_available")
+    original = call("get_job_log", job_id=source)
+    require(original.get("job_id") == source and original.get("id") == stage_id and original.get("action") == "run"
+            and original.get("active") is False and original.get("result") == "incomplete" and original.get("count") == 1,
+            "job_changed")
+    scope = call("get_test_scope")
+    require(scope.get("original_device_available") and scope.get("all_stages") and scope.get("sync_role")
+            and _matches_proof(scope, state["device"]), "device_changed")
+    stages = [s for s in scope["stages"] if s["id"] == stage_id and not s.get("expired") and not s.get("unlock")]
+    require(len(stages) == 1 and stages[0]["level"] == state["level"] and stages[0]["stp"] == state["cost"], "stage_changed")
+    phone = Phone(path.parent, original, menu_frame(call, original), scope)
+    require(phone.device == state["device"], "device_changed")
+    observed = time.monotonic()
+    first = phone.frame()
+    time.sleep(.65)
+    frames = (first, phone.frame())
+    require(all(balance(f) == state["pre_departure"] for f in frames), "verify_departure")
+    _confirm_completion(call, phone, frames, stages[0], state, prior, observed)
+    state["resume_pending"] = prior
     save(path, state)
     return attach(call, result, state, path)
 
@@ -1457,7 +1521,7 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     save(path, state)
 
 
-def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
+def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False, resume_from=None):
     path = directory / f"stp-{job_id}.json"
     result = dict(source_job=job_id, nonce=nonce)
     try:
@@ -1465,6 +1529,15 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
         require(state["nonce"] == nonce, "use_original_nonce")
         require(not require_seek or not state["sent"] or state.get("seek_shortage") is True, "job_changed")
         result.update({k: state[k] for k in ("before", "after", "sent", "job_id", "tickets_before") if k in state})
+        if resume_from is not None:
+            require(not use_stone and not require_seek and valid_pre_departure(state, job_id)
+                    and state.get("job_id"), "resume_unconfirmed")
+            if state["job_id"] == resume_from:
+                return _resume_worker(call, result, state, path, resume_from)
+            child = state.get("handoffs", {}).get(resume_from, {}).get("job_id")
+            require(child, "resume_unconfirmed")
+            if child != state["job_id"]:
+                return dict(source_job=job_id, nonce=nonce, job_id=child, status="worker_attached", sent=state["sent"])
         inspect_refill = not use_stone and state.get("named_shortage") and state["sent"] == ["shortage"]
         if inspect_refill:
             require(not any(state.get(k) for k in ("attaching", "task", "uncertain", "job_id")), "inspect_only")

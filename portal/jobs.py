@@ -1545,25 +1545,84 @@ def matches_refill_request(job, source):
             and (not job.options or job.options.get("refillDoneFrom") == str(source)))
 
 
-def _refill_source(t, grant, source, key, stage, slot):
-    job = t.jobs.first()
-    if (not job or job.pk != source or grant.job_ids[-1:] != [str(source)] or job.actor_id != grant.user_id
-            or job.action != "run" or job.active or job.stop or job.command or not job.execution
-            or job.result != "incomplete" or uuid5(job.request_key, "stp") != key
-            or not job.created <= slot.updated <= job.updated or type(job.detail) is not dict):
-        return False
+REFILL_STOPS = {
+    "未能核實回體完成提示的單局來源。": "source",
+    "未能確認原角色的首次回體完成提示。": "identity",
+    "未能核實唯一的回體完成提示。": "panel",
+    "關卡或回體提示已改變。": "changed",
+    "未能核實首次回體提示，沒有重試。": "first_review",
+    "回體提示核對期間畫面中斷，沒有重試。": "interrupted",
+    "回體提示核對期間出現其他操作或戰鬥。": "activity",
+    "未能確認唯一免費關閉方式，沒有操作。": "dismissal",
+    "回體提示已改變，沒有操作。": "pre_input",
+    "未確認完成提示已關閉，沒有重按。": "not_closed",
+}
+
+
+def matches_refill_parent(job, parent):
+    return (matches_refill_request(job, parent.pk) and job.request_key == uuid5(parent.request_key, "stp")
+            and parent.updated < job.created)
+
+
+def _refill_unplayed(job, stage):
     data = job.detail
+    if (job.action != "run" or job.active or job.stop or job.command or not job.execution
+            or job.result != "incomplete" or type(data) is not dict):
+        return False
     usage = data.get("usage")
     return (data.get("phase") == "off" and data.get("id") == stage and data.get("workerControl") == "vmos_session_v1"
             and type(data.get("count")) is int and data["count"] == 1
             and all(type(data.get(k)) is int and data[k] == 0 for k in ("done", "sent", "verified", "victories"))
-            and not any(k in data for k in (*SINGLE_RUN_MODES, "retryOf", "operatorReceipt", "outcome_source"))
+            and not any(k in data for k in ("retryOf", "operatorReceipt", "outcome_source"))
             and not data.get("plays") and not data.get("outcome_unknown")
             and type(usage) is dict and usage
             and all(type(row) is dict and type(row.get("battle_ms", 0)) is int and not row.get("battle_ms")
-                    and not row.get("outcome") for row in usage.values())
-            and job.screen_incidents.filter(phase="menu").exists()
-            and not job.screen_incidents.filter(phase__in=("battle", "results")).exists())
+                    and not row.get("outcome") for row in usage.values()))
+
+
+def _refill_unsent(job):
+    data = job.detail
+    message, routes = data.get("message"), data.get("routes")
+    if (type(message) is not str or REFILL_STOPS.get(message) not in ("source", "identity", "panel", "changed", "first_review")
+            or type(data.get("worker_version")) is not str or not re.fullmatch("[0-9a-f]{64}", data["worker_version"])
+            or type(routes) is not dict or data.get("plays_truncated") or data.get("reuse_trace") or data.get("reuse_truncated")
+            or not data["usage"].keys() <= {"0", "1"}):
+        return False
+    activity = ("agentInputs", "codex", "vision", "jev", "calls", "jev_calls", "jev_nano_usd",
+                "jev_unpriced", "navigation", "wait", "input_tokens", "images_sent", "micro_usd", "unpriced",
+                "navigation_micro_usd", "outcome_micro_usd", "wait_micro_usd", "images_repeated",
+                "replayed", "replay_success", "nav_replays", "result_replays", "neutral_next_sent", "tier_sent",
+                "deal_sent", "deal_verified", "first_sent")
+    if any(type(row.get(k, 0)) is not int or row.get(k, 0) for row in (routes, *data["usage"].values()) for k in activity):
+        return False
+    rows = list(job.screen_incidents.values_list("phase", "attempts", "decisions")[:2])
+    if len(rows) != 1 or rows[0][:2] != ("menu", 0):
+        return False
+    decisions = rows[0][2]
+    return (type(decisions) is list and len(decisions) == 1 and type(decisions[0]) is dict
+            and decisions[0].get("called") is False and [decisions[0].get(k) for k in ("model", "action", "outcome", "reason")]
+            == ["local", "stop", "failed", "menu_unverified"])
+
+
+def _refill_source(t, grant, source, key, stage, slot):
+    child = None
+    history = t.jobs.select_for_update().order_by("-created", "-pk")
+    for expected, job in zip(reversed(grant.job_ids), history.iterator(chunk_size=8)):
+        if (expected != str(job.pk) or job.actor_id != grant.user_id or not _refill_unplayed(job, stage)):
+            return False
+        if child is None:
+            if job.pk != source or not job.created <= slot.updated <= job.updated or uuid5(job.request_key, "stp") != key:
+                return False
+        elif not matches_refill_parent(child, job):
+            return False
+        if "refillDone" not in job.detail:
+            return (not any(k in job.detail for k in (*SINGLE_RUN_MODES, "refillDoneFrom"))
+                    and job.screen_incidents.filter(phase="menu").exists()
+                    and not job.screen_incidents.filter(phase__in=("battle", "results")).exists())
+        if not _refill_unsent(job):
+            return False
+        child = job
+    return False
 
 
 def valid_run_modes(job):

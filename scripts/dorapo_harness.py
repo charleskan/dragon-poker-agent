@@ -732,10 +732,12 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
     return bounded(result)
 
 
-def _recover_stp(job_id, nonce, use_stone, *, require_seek=False):
+def _recover_stp(job_id, nonce, use_stone, *, require_seek=False, resume_from=None):
     try:
         with exclusive():
             options = {"require_seek": True} if require_seek else {}
+            if resume_from is not None:
+                options["resume_from"] = str(resume_from)
             return bounded(stp_tools().recover(_request, token_path.parent, str(job_id), str(nonce), use_stone, **options))
     except BlockingIOError:
         return {"error": "operator_busy"}
@@ -743,9 +745,9 @@ def _recover_stp(job_id, nonce, use_stone, *, require_seek=False):
         return {"error": "unavailable"}
 
 
-@server.tool(description="Inspect or recover STP after a failed single run on the original phone. The legacy use_stone=true enables one free or single-ticket refill and resume. Retry with the same nonce. No stone spending, purchases or revivals.")
-def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False) -> dict:
-    return _recover_stp(job_id, nonce, use_stone)
+@server.tool(description="Inspect or recover STP after a failed single run on the original phone. The legacy use_stone=true enables one free or single-ticket refill and resume. Retry with the same nonce. To resume once after a verified pre-input handoff failure, pass the original shortage job and nonce, resume_from=failed worker job and use_stone=false. No stone spending, purchases or revivals.")
+def dorapo_recover_stp(job_id: UUID, nonce: UUID, use_stone: StrictBool = False, resume_from: UUID | None = None) -> dict:
+    return _recover_stp(job_id, nonce, use_stone, resume_from=resume_from)
 
 
 @server.tool(description="Scan live events on the granted account. May incur rental and AI costs. Retry with the same nonce.")

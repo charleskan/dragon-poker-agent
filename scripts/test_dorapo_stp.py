@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import numpy as np
 
@@ -883,6 +883,83 @@ class TestClosedRefill(TestCase):
         self.assertEqual((receipt["status"], receipt["job_id"]), ("worker_attached", self.resume))
         self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
         phone.touch.assert_not_called()
+
+    def test_explicit_worker_resume_requires_a_stable_unspent_panel_and_reuses_one_intent(self):
+        nonce, child = uuid4(), str(uuid4())
+        self.run.update(result="incomplete", worker_version="a"*64, worker_control="vmos_session_v1",
+                        done=0, victories=0, sent=0, verified=0, recovery_inputs=0, refill_stop="panel")
+        self.scope["device_proof"] = dict(salt="a"*32, digest=stp.device_digest("a"*32, "original"))
+        self.scope["stages"][0].update(level="甲")
+        full = dict(self.state["before"], stp=105)
+        state = dict(self.state, nonce=str(nonce), named_shortage=self.source, refill_done_from=self.source,
+                     level="甲", header_band="preview", attaching=True, pre_departure=full, after=full,
+                     observed_at=self.run["updated"], after_source="retained_menu", entry="unknown", charge="unknown")
+        self.path.write_text(json.dumps(state))
+        self.balance.side_effect = None
+        self.balance.return_value = full
+        next_run = dict(self.run, job_id=child, active=True)
+        start = Mock(return_value={})
+
+        def send(method, **kw):
+            if method == "start_test_run":
+                return start(**kw)
+            if method == "get_job_log" and kw["job_id"] == child:
+                return next_run
+            return self.request(method, **kw)
+
+        def resume(prior=self.resume, use=False):
+            return stp.recover(send, self.root, self.source, str(nonce), use, resume_from=prior)["status"]
+
+        self.assertEqual(resume(None, True), "refill_observed")
+        self.assertEqual(resume(self.source), "resume_unconfirmed")
+        self.assertEqual(resume(use=True), "resume_unconfirmed")
+        for bad in (dict(refill_stop="pre_input"), dict(refill_stop="dismissal"), dict(refill_stop="interrupted"),
+                    dict(recovery_inputs=1), dict(verified=1), dict(active=True), dict(id="other"), dict(done=1)):
+            with patch.dict(self.run, bad):
+                self.assertEqual(resume(), "resume_unconfirmed")
+        with patch.dict(self.status, recent=[next_run, self.run, self.original]):
+            self.assertEqual(resume(), "job_changed")
+        with patch.dict(self.scope["stages"][0], level="乙"):
+            self.assertEqual(resume(), "stage_changed")
+        self.phone.assert_not_called()
+        with patch.object(stp, "_refill_view") as view:
+            self.balance.return_value = dict(full, stones=19)
+            self.assertEqual(resume(), "verify_departure")
+            self.balance.return_value = full
+            self.assertEqual(resume(), "verify_departure")
+            start.assert_not_called()
+            self.assertEqual(json.loads(self.path.read_text()), state)
+            view.side_effect = lambda *args, evidence: evidence.append(((10, 20, 50, 40), "done"))
+            self.assertEqual(resume(), "resume_unconfirmed")
+            self.assertEqual(json.loads(self.path.read_text()), dict(state, resume_pending=self.resume))
+        self.status["recent"].insert(0, next_run)
+        start.return_value = next_run
+        self.phone.reset_mock()
+        self.assertEqual(resume(None), "refill_observed")
+        self.assertEqual(resume(), "worker_attached")
+        self.assertEqual(resume(), "worker_attached")
+        with patch.dict(next_run, active=False, refill_stop="activity"):
+            self.assertEqual(resume(child), "resume_unconfirmed")
+        self.phone.assert_not_called()
+        self.assertEqual(start.call_args_list, [call(stage_id="level", nonce=str(uuid5(nonce, "stp")),
+                                                     rounds=1, refill_done_from=self.resume)]*2)
+        receipt = json.loads(self.path.read_text())
+        self.assertEqual((receipt["job_id"], receipt["worker_nonce"], receipt["nonce"]),
+                         (child, str(uuid5(nonce, "stp")), str(nonce)))
+        self.assertEqual(receipt["sent"], state["sent"])
+        self.assertEqual(receipt["handoffs"][self.resume]["after"], full)
+        self.assertNotIn("after", receipt)
+        next_run.update(active=False)
+        newer = str(uuid4())
+        start.return_value = dict(next_run, job_id=newer, active=True)
+        with patch.object(stp, "_refill_view", side_effect=view.side_effect):
+            self.assertEqual(resume(child), "worker_attached")
+        start.assert_called_with(stage_id="level", nonce=str(uuid5(uuid5(nonce, "stp"), "stp")),
+                                 rounds=1, refill_done_from=child)
+        self.assertEqual(resume(), "worker_attached")
+        self.assertEqual(start.call_count, 3)
+        self.assertEqual(json.loads(self.path.read_text())["handoffs"][child]["job_id"], newer)
+        self.phone.return_value.touch.assert_not_called()
 
     def test_pre_departure_refill_does_not_prove_entry_or_charge(self):
         self.original.update(done=0, sent=0, verified=0, victories=0, usage_total=dict(battle_ms=0))

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import re
 import secrets
 from typing import Literal
-from uuid import UUID, uuid5
+from uuid import UUID
 
 import httpx
 
@@ -28,8 +28,8 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import (RECOVERY_STATUS, catalogue_for, departure_report, independent_clear_row, late_caption_report,
-                   matches_home_request, reward_report, tier_revisit_report, valid_calendar_receipt,
+from .jobs import (RECOVERY_STATUS, REFILL_STOPS, catalogue_for, departure_report, independent_clear_row, late_caption_report,
+                   matches_home_request, matches_refill_parent, reward_report, tier_revisit_report, valid_calendar_receipt,
                    valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
@@ -111,21 +111,6 @@ LIVE_VIDEO_STOPS = {
     "串流未能正常運作，已確認關閉。": "stream_closed",
     "Agent 回報無法完成目前目標。": "decision_stopped",
     "未能辨認目前遊戲選單，沒有操作。": "menu_unknown",
-}
-
-
-REFILL_STOPS = {
-    "未能核實回體完成提示的單局來源。": "source",
-    "未能確認原角色的首次回體完成提示。": "identity",
-    "未能核實唯一的回體完成提示。": "panel",
-    "關卡或回體提示已改變。": "changed",
-    "未能核實首次回體提示，沒有重試。": "first_review",
-    "回體提示核對期間畫面中斷，沒有重試。": "interrupted",
-    "回體提示核對期間出現其他操作或戰鬥。": "activity",
-    "未能確認唯一免費關閉方式，沒有操作。": "dismissal",
-    "回體提示已改變，沒有操作。": "pre_input",
-    "未確認完成提示已關閉，沒有重按。": "not_closed",
-    **dict.fromkeys(LIVE_VIDEO_STOPS, "other"),
 }
 
 
@@ -1359,17 +1344,17 @@ def tools(*, test=False):
                     and job.detail.get("workerControl") == "vmos_session_v1"
                     and not job.stop and not job.command and result["id"] and "operatorReceipt" not in job.detail
                     and job.detail.get("refillDone") is True
-                    and type(message := job.detail.get("message")) is str and message in REFILL_STOPS):
+                    and type(message := job.detail.get("message")) is str
+                    and (message in REFILL_STOPS or message in LIVE_VIDEO_STOPS)):
                 grant = _grant(request)
                 origin = job.detail.get("refillDoneFrom")
                 if (grant.tenant.provider == "vmos" and (grant.all_stages or result["id"] in grant.stage_ids)
                         and type(origin) is str and origin in grant.job_ids and origin != str(job.pk)
                         and (source := _grant_jobs(grant).filter(pk=origin, action="run", active=False,
-                            detail__id=result["id"], detail__count=1, result="incomplete", updated__lt=job.created)
-                            .only("request_key").first())
-                        and _matches_run_modes(job, refill_done_from=source.pk)
-                        and job.request_key == uuid5(source.request_key, "stp")):
-                    result["refill_stop"] = REFILL_STOPS[message]
+                            detail__id=result["id"], detail__count=1, result="incomplete")
+                            .only("request_key", "updated").first())
+                        and matches_refill_parent(job, source)):
+                    result["refill_stop"] = REFILL_STOPS.get(message, "other")
             if (closed_run and metadata_only and result.get("count") == 1 and "worker_version" in result
                     and job.result in ("success", "incomplete", "stopped", "error")):
                 if job.detail.get("workerControl") == "vmos_session_v1":

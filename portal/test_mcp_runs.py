@@ -2564,6 +2564,51 @@ class TestRunTransport(TransactionTestCase):
         self.call("retry_test_run", **dict(retry, job_id=str(job.pk)), error=True)
         self.wake.assert_called_once()
 
+    def test_refill_continuation_checks_every_uninterrupted_unsent_parent(self):
+        args, retry = self.verified_test_phone()
+        root = Job.objects.get(pk=retry["job_id"])
+        root.detail.update(phase="off", workerControl="vmos_session_v1")
+        root.save()
+        slot = PoolSlot.objects.get(tenant=self.t)
+        decision = dict(model="local", action="stop", outcome="failed", reason="menu_unverified", called=False)
+        parent = root
+        history = []
+        for reason in ("未能核實唯一的回體完成提示。", "關卡或回體提示已改變。", "未能核實首次回體提示，沒有重試。"):
+            data = dict(root.detail, refillDone=True, refillDoneFrom=str(parent.pk), worker_version="a"*64,
+                        routes={"local": 1, "recovery": 1}, usage={"0": {}, "1": {"nav_menu_wait_window": 1}},
+                        message=reason)
+            parent = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete",
+                                        execution="worker", request_key=uuid5(parent.request_key, "stp"), detail=data)
+            self.grant.job_ids.append(str(parent.pk))
+            incident = ScreenIncident.objects.create(job=parent, phase="menu", decisions=[decision])
+            slot.save()
+            parent.save()
+            history.append((parent, incident))
+        self.grant.save()
+        args.update(refill_done_from=str(parent.pk), nonce=str(uuid5(parent.request_key, "stp")))
+        middle, incident = history[1]
+        for change in (dict(message="回體提示核對期間畫面中斷，沒有重試。"), dict(message="未確認完成提示已關閉，沒有重按。"),
+                       dict(message="未知"), dict(refillDoneFrom=str(root.pk)), dict(operatorReceipt={}),
+                       dict(routes={"agentInputs": 1}), dict(usage={"1": {"calls": 1}}), dict(verified=1)):
+            Job.objects.filter(pk=middle.pk).update(detail=dict(middle.detail, **change))
+            self.call("start_test_run", **args, error=True)
+        Job.objects.filter(pk=middle.pk).update(detail=middle.detail)
+        for obj, change in ((incident, dict(attempts=1)), (incident, dict(decisions=[dict(decision, called=True)])),
+                            (incident, dict(decisions=[decision, decision])), (incident, dict(phase="battle")),
+                            (middle, dict(request_key=uuid4())), (root, dict(detail=dict(root.detail, sent=1))),
+                            (self.grant, dict(job_ids=self.grant.job_ids[:2]+self.grant.job_ids[3:]))):
+            rows = type(obj).objects.filter(pk=obj.pk)
+            rows.update(**change)
+            self.call("start_test_run", **args, error=True)
+            rows.update(**{k: getattr(obj, k) for k in change})
+        self.wake.assert_not_called()
+        task = self.call("start_test_run", **args)
+        self.assertEqual(self.call("start_test_run", **args), task)
+        self.call("start_test_run", **dict(args, nonce=str(uuid4())), error=True)
+        self.assertEqual(Job.objects.get(pk=task["job_id"]).detail["refillDoneFrom"], str(parent.pk))
+        self.assertEqual(Job.objects.filter(tenant=self.t, result="incomplete").count(), len(history)+1)
+        self.wake.assert_called_once()
+
     def test_refill_stop_is_exact_and_scoped_to_historical_handoffs(self):
         _, retry = self.verified_test_phone()
         source = Job.objects.get(pk=retry["job_id"])
