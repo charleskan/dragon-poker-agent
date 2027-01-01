@@ -818,6 +818,72 @@ class TestClosedRefill(TestCase):
             self.assertEqual(receipt["status"], expected)
             self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
 
+    def test_free_completion_rechecks_the_same_panel_then_retries_only_the_worker_intent(self):
+        self.original.update(victories=0)
+        self.status["recent"] = [self.original]
+        self.scope["device_proof"] = dict(salt="a"*32, digest=stp.device_digest("a"*32, "original"))
+        stage = self.scope["stages"][0]
+        stage.update(event=True, title="祭", level="甲【鬼級】")
+        state = dict(self.state, named_shortage=self.source, header_band="departure", level=stage["level"])
+        del state["job_id"]
+        phone = self.phone.return_value
+        phone.capture.return_value = phone.base = self.frame
+        head = dict(text=stage["level"], x=120, y=114, w=150, h=20)
+        title = dict(head, text="スタミナ回復", y=520)
+        done = dict(head, text="スタミナが全回復しました！", y=564)
+        tail = dict(head, text="不明", y=640)
+        rows = [head, title, done, tail]
+        hole = np.array([(90, 500), (450, 500), (450, 735), (90, 735)], dtype=np.int32)
+        full = dict(state["before"], stp=105)
+        self.balance.side_effect = None
+        args = (phone, self.request, stage, dict(source_job=self.source), state, self.path)
+        with (patch.object(stp, "Reader") as reader, patch.object(stp, "SkillReader") as skills,
+              patch.object(stp, "read") as read, patch("portal.transfer_screen.red_boxes", return_value=[]),
+              patch("portal.transfer_screen.completion_panels", return_value=[(None, hole, None)]),
+              patch("portal.targets.infer_button") as infer):
+            reader.return_value.read.return_value = None
+            skills.return_value.battle_indicators.return_value = {}
+            infer.return_value.target_box = ()
+            for bad in (dict(full, stones=19), dict(full, stp=75)):
+                self.balance.return_value = bad
+                with self.assertRaisesRegex(stp.Halt, "verify_departure"):
+                    stp.handoff(*args)
+            read.assert_not_called()
+            self.balance.return_value = full
+            depart = dict(head, text="出発する", x=52, y=1097)
+            lobby = dict(head, text="メンバー募集中", y=225)
+            for message in ("OK", "閉じる", "画面をタップして閉じる", "不明"):
+                read.side_effect = [[head, dict(title, text="無料スタミナ回復"), done,
+                                     dict(tail, text=message), depart, lobby], [head]]
+                evidence = []
+                stp._refill_view(self.frame, stage, [stage], state, evidence=evidence)
+                self.assertEqual(len(evidence), 1)
+            self.assertEqual(stp._refill_center(self.frame, [dict(title, text="無料"), done])["center"], "refill_done")
+            infer.assert_not_called()
+            for bad in ([head, done, tail], [*rows, tail], [*rows, dict(tail, text="YES")],
+                        [*rows, dict(tail, text="復活")], [*rows, dict(tail, text="もう一度使用しますか？")],
+                        [*rows, dict(tail, text="OK"), dict(tail, text="閉じる")]):
+                read.side_effect = [rows, [head], bad, [head]]
+                with self.assertRaisesRegex(stp.Halt, "verify_departure"):
+                    stp.handoff(*args)
+            self.assertNotIn("attaching", state)
+            read.side_effect = [rows, [head], rows, [head]]
+            request = Mock(side_effect=[self.scope, self.status, {}])
+            with self.assertRaisesRegex(stp.Halt, "resume_unconfirmed"):
+                stp.handoff(phone, request, *args[2:])
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["pre_departure"], full)
+        self.assertEqual(saved["sent"], ["shortage", "free"])
+        self.assertNotIn("after", saved)
+        start = call("start_test_run", stage_id="level", nonce="retry", rounds=1, refill_done_from=self.source)
+        self.assertEqual(request.call_args_list[-1], start)
+        self.status["recent"] = [self.run, self.original]
+        request = Mock(side_effect=[self.status, self.run])
+        receipt = stp.recover(request, self.root, self.source, "retry", True)
+        self.assertEqual((receipt["status"], receipt["job_id"]), ("worker_attached", self.resume))
+        self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
+        phone.touch.assert_not_called()
+
     def test_unknown_return_is_not_a_loss_or_a_refill_trigger(self):
         self.loss_menu()
         self.run["outcome_unknown"] = True
@@ -908,6 +974,14 @@ class TestClosedRefill(TestCase):
         self.balance.return_value = dict(self.after, stp=101)
         self.assertEqual(self.recover()["after_source"], "retained_menu")
         self.phone.assert_not_called()
+
+    def test_worker_panel_diagnostic_only_returns_a_fixed_status(self):
+        box = ((90, 500, 360, 235), None, [])
+        with patch("portal.transfer_screen.refill_panel") as detect:
+            for pair, expected in (((box, box), "ready"), ((box, None), "changed"),
+                                   ((None, None), "rejected"), ((ValueError(),), "unavailable")):
+                detect.side_effect = pair
+                self.assertEqual(stp._worker_panel(self.frame, self.frame), expected)
 
     def test_live_overflow_requires_original_ack_and_identical_balance_without_any_input(self):
         self.original.update(victories=0)

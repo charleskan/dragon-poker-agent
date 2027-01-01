@@ -286,6 +286,19 @@ def completion_panels(image, box):
     return found
 
 
+def refill_panel(screen):
+    panels = completion_panels(screen, (270, 600, 1, 1))
+    if len(panels) != 1 or rectangles(screen):
+        return
+    (_, box), hole, _ = panels[0]
+    x, y, w, h = box
+    controls = [(a, b, width, height) for a, b, width, height in red_boxes(screen)
+                if width >= 45 and height >= 20 and inside(hole, a-width//2, b-height//2, width, height)]
+    if (150 <= w <= 510 and 70 <= h <= 420 and abs(x+w/2-270) <= 45
+            and abs(y+h/2-600) <= 80 and len(controls) <= 1):
+        return box, hole, controls
+
+
 def button_text_issue(row):
     word = row["text"]
     if word == "OK":

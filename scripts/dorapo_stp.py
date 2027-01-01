@@ -777,12 +777,12 @@ def _refill_center(frame, rows):
         center = "revival"
     elif re.search(r"購入|有償|決済|課金|支払|[竜龍]石|商品|交換|[¥$円]", text):
         center = "payment"
-    elif "無料" in text:
-        center = "free"
     elif "スタミナ不足" in text or "スタミナがありません" in text:
         center = "shortage"
     elif re.search(r"スタミナ(?:が|を)(?:全)?回復しました", text):
         center = "refill_done"
+    elif "無料" in text:
+        center = "free"
     elif match := re.fullmatch(r"(?:確認)?(?:ダンジョンを)?(開始|出発)(?:する|します)(?:か|[。、]?よろしいですか)?[?。]?", text):
         center = "start" if match[1] == "開始" else "departure"
     elif buttons or re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
@@ -825,7 +825,7 @@ def _completion_probe(frame, hole, seed, row):
     return "ok", (row, decision.target_box)
 
 
-def _completion_control(frame, rows):
+def _completion_control(frame, rows, *, evidence=None):
     from portal.transfer_screen import completion_panels, inside, panel_control, red_boxes
 
     def box(r):
@@ -845,21 +845,26 @@ def _completion_control(frame, rows):
            and y-h//2 > bottom and inside(hole, x-w//2, y-h//2, w, h)]
     result = dict(done_frame="unique", done_red=bool(red))
     controls = {"OK": "ok", "閉じる": "close", "とじる": "close", "クローズ": "close", "CLOSE": "close"}
-    others, unknown, context = [], [], set()
+    others, unknown, context, content = [], [], set(), []
     left, top, width, height = cv.boundingRect(hole)
     for r in rows:
         x, y, w, h = (r[k] for k in ("x", "y", "w", "h"))
         if r is seed or x+w <= left or y+h <= top or x >= left+width or y >= top+height:
             continue
         text = _literal(r["text"])
+        content.append(text)
         if not inside(hole, x, y, w, h):
             context.add("crossing")
         elif y+h <= seed["y"] and re.fullmatch(r"スタミナ(?:全)?回復(?:完了)?|回復完了|お知らせ", text):
+            if "title" in context:
+                context.add("choice")
             context.add("title")
         elif re.fullmatch(r"(?:STP|スタミナ)?(?:\+[0-9]+|[0-9]+→[0-9]+|[0-9]+回復)[!。]?", text):
             context.add("amount")
         elif re.search(r"購入|支払|有償|[竜龍]石|復活|チケット|再挑戦|交換|[¥$円]", text):
             context.add("risk")
+        elif re.search(r"\?|よろし|ですか|ますか|同意|承認|使用|回復する|回復させて|もう一度|残り[0-9]+回", text):
+            context.add("choice")
         elif text in controls:
             others.append(r)
         elif re.fullmatch(r"画面を(?:タップ|タッチ)(?:して閉じる|すると閉じます)[!。]?", text):
@@ -875,7 +880,7 @@ def _completion_control(frame, rows):
         result["done_context"] = ",".join(sorted(context))
     if "crossing" in context:
         result["done_probe"] = "crossing"
-    elif unknown:
+    elif unknown and evidence is None:
         if len(unknown) != 1 or red or others or context - {"title", "amount", "unknown"}:
             result["done_probe"] = "conflict"
         else:
@@ -886,12 +891,17 @@ def _completion_control(frame, rows):
         return dict(result, done_control="multiple")
     if others and others[0]["y"] <= bottom:
         return dict(result, done_control="conflict")
+    if red and others:
+        x, y, w, h = red[0]
+        if abs(box(others[0])[0]-x) > w//2 or abs(box(others[0])[1]-y) > h//2:
+            return dict(result, done_control="conflict")
+    if evidence is not None:
+        evidence.append(((left, top, width, height), _literal(seed["text"]), tuple(content)))
+        return result
     if not red:
         return dict(result, done_control=controls[_literal(others[0]["text"])] if others else
                     "unclear" if "unknown" in context else "none")
     x, y, w, h = red[0]
-    if others and (abs(box(others[0])[0]-x) > w//2 or abs(box(others[0])[1]-y) > h//2):
-        return dict(result, done_control="conflict")
     button = frame[y-h//2:y-h//2+h, x-w//2:x-w//2+w]
     try:
         detected = read(cv.resize(button, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC))
@@ -903,14 +913,15 @@ def _completion_control(frame, rows):
     return dict(result, done_control=controls.get(label, "unclear"))
 
 
-def _refill_view(frame, stage, stages, state):
+def _refill_view(frame, stage, stages, state, *, evidence=None):
     from portal.menus import SESSION_CONFLICT, UNSAFE, protected_game
 
     rows = read(frame)
-    details = _refill_center(frame, rows)
+    details = _refill_center(frame, rows) if evidence is None else {}
     labels = [_literal(r["text"]) for r in rows]
     text = "".join(labels)
     if (protected_game(rows) or SESSION_CONFLICT.search(text) or UNSAFE.search(text)
+            or evidence is not None and any(t in labels for t in ("YES", "NO", "はい", "いいえ", "キャンセル", "スタミナ不足"))
             or re.search(r"復活|再挑戦|蘇生|有償|[竜龍]石|商品|交換|[¥$円]", text)):
         return "risk", False, "none", details
     header = True
@@ -918,8 +929,10 @@ def _refill_view(frame, stage, stages, state):
         _check_named_header(frame, rows, stage, stages, state.copy(), None, "live")
     except Halt:
         header = False
-    if header and details["center"] == "refill_done":
-        details.update(_completion_control(frame, rows))
+    if header and (evidence is not None or details["center"] == "refill_done"):
+        details.update(_completion_control(frame, rows, evidence=evidence))
+    if evidence is not None:
+        return
     band = state["header_band"]
     if band == "departure":
         label, box = "出発する", (41, 1093, 282, 1135)
@@ -938,6 +951,17 @@ def _refill_view(frame, stage, stages, state):
     if re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
         return "dialog", header, "prompt", details
     return ("header_unavailable" if not header else "other" if control == "none" else band), header, control, details
+
+
+def _worker_panel(first, second):
+    try:
+        from portal.transfer_screen import refill_panel
+        boxes = [panel[0] if (panel := refill_panel(frame)) else None for frame in (first, second)]
+        if boxes[0] != boxes[1]:
+            return "changed"
+        return "ready" if boxes[0] else "rejected"
+    except Exception:
+        return "unavailable"
 
 
 def _live_overflow(call, directory, scope, job, phone, frame, current):
@@ -962,14 +986,15 @@ def _live_overflow(call, directory, scope, job, phone, frame, current):
     require(balance(second) == current, "stp_unclear")
     latest = call("get_test_scope")
     require(latest.get("original_device_available") and _matches_proof(latest, phone.device), "device_changed")
+    worker_panel = _worker_panel(frame, second)
     try:
         first, last = [_refill_view(im, stage, scope["stages"], state) for im in (frame, second)]
     except subprocess.TimeoutExpired:
-        return dict(observed="other")
+        return dict(observed="other", worker_panel=worker_panel)
     if first[:3] != last[:3]:
-        return dict(observed="changed")
+        return dict(observed="changed", worker_panel=worker_panel)
     stable = {key: value for key, value in first[3].items() if last[3].get(key) == value}
-    return dict(observed=first[0], header_match=first[1], control=first[2], **stable)
+    return dict(observed=first[0], header_match=first[1], control=first[2], worker_panel=worker_panel, **stable)
 
 
 def live_view(call, directory, scope, latest):
@@ -1070,14 +1095,26 @@ def check(call, job_id, stage_id):
             and job["phase"] == "off" and job["result"] == "incomplete" and job["victories"] == 0, "job_changed")
 
 
+def _full_refill(state):
+    before = state["before"]
+    return dict(before, stp=before["stp"] + before["maximum"])
+
+
 def attach(call, result, state, path):
     options = {"seek_shortage": True} if state.get("seek_shortage") else {}
+    if state.get("refill_done_from"):
+        require(not options and state["refill_done_from"] == state.get("named_shortage") == result["source_job"]
+                and state.get("attaching") and state["sent"] == ["shortage", "free"]
+                and not state.get("task") and not state.get("uncertain")
+                and state.get("pre_departure") == _full_refill(state),
+                "resume_unconfirmed")
+        options["refill_done_from"] = state["refill_done_from"]
     resumed = call("start_test_run", stage_id=state["stage"], nonce=state["nonce"], rounds=1, **options)
     require(resumed.get("job_id") and resumed.get("id") == state["stage"]
             and resumed["job_id"] != result["source_job"]
             and result.get("candidate", resumed["job_id"]) == resumed["job_id"], "resume_unconfirmed")
     state["job_id"] = result["job_id"] = resumed["job_id"]
-    result["status"] = "battle_attached"
+    result["status"] = "worker_attached" if state.get("refill_done_from") else "battle_attached"
     result.pop("current", None)
     save(path, state)
     return result
@@ -1091,7 +1128,10 @@ def refilled(state, after):
 
 def handoff(phone, call, stage, result, state, path):
     reader, skills = Reader(), SkillReader()
-    for _ in range(14):
+    frames = []
+    for i in range(14):
+        if i == 12:
+            observed = time.monotonic()
         frame = phone.capture()
         hud = skills.battle_indicators(frame)
         if reader.read(frame) or (hud.get("sp_label", 0) >= .90 and hud.get("cpu_seats", 0) >= 2):
@@ -1112,8 +1152,33 @@ def handoff(phone, call, stage, result, state, path):
                 return None
             if refilled(state, result["current"]):
                 result["refill_observed"] = True
-        time.sleep(.65)
-    raise Halt("verify_departure")
+                if (i >= 12 and state.get("named_shortage") == result["source_job"]
+                        and state["sent"] == ["shortage", "free"] and not state.get("seek_shortage")
+                        and result["current"] == _full_refill(state)):
+                    frames.append(frame)
+        if i < 13:
+            time.sleep(.65)
+    require(len(frames) == 2 and state.get("device") == phone.device and state.get("stage") == stage["id"]
+            and state.get("level") == stage["level"] and state.get("header_band") in ("preview", "departure")
+            and 0 <= state["before"]["stp"] < state["cost"] == stage["stp"] <= state["before"]["maximum"]
+            and (not state.get("attaching") or state.get("refill_done_from") == result["source_job"])
+            and not any(state.get(k) for k in ("task", "uncertain", "job_id", "after")), "verify_departure")
+    scope = call("get_test_scope")
+    require(scope.get("all_stages") and scope.get("sync_role") and scope.get("original_device_available")
+            and _matches_proof(scope, phone.device), "device_changed")
+    levels = [s for s in scope["stages"] if norm(_literal(s.get("level") or "")) == norm(_literal(stage["level"]))]
+    require(levels == [stage], "stage_changed")
+    evidence = []
+    for frame in frames:
+        _refill_view(frame, stage, scope["stages"], state, evidence=evidence)
+    require(len(evidence) == 2 and evidence[0] == evidence[1], "verify_departure")
+    x, y, w, h = evidence[0][0]
+    require(matches(frames[0][y:y+h, x:x+w], frames[1][y:y+h, x:x+w], .98), "screen_changed")
+    check(call, result["source_job"], stage["id"])
+    require(time.monotonic() - observed < 12, "stale_frame")
+    state.update(refill_done_from=result["source_job"], attaching=True, pre_departure=result["current"])
+    save(path, state)
+    return attach(call, result, state, path)
 
 
 def is_loss_menu(job):
@@ -1193,7 +1258,7 @@ def outcome(call, result, state, path):
     require(run.get("job_id") == state["job_id"], "resume_unconfirmed")
     result.update({k: run[k] for k in ("active", "result", "victories", "outcome_unknown", "id") if k in run})
     if run["active"]:
-        return dict(result, status="battle_attached")
+        return dict(result, status="worker_attached" if state.get("refill_done_from") else "battle_attached")
     if "cost" not in state:
         costs = [s["stp"] for s in call("get_test_scope").get("stages", []) if s["id"] == run["id"]]
         require(len(costs) == 1, "stage_unavailable")
@@ -1333,7 +1398,7 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
                 require(len(recent) > 1 and recent[1]["job_id"] == job_id and recent[0]["id"] == state["stage"]
                         and recent[0]["action"] == "run" and recent[0]["count"] == 1, "resume_unconfirmed")
                 result["candidate"] = recent[0]["job_id"]
-                require(use_stone and recent[0]["active"], "resume_unconfirmed")
+                require(use_stone and (recent[0]["active"] or state.get("refill_done_from") == job_id), "resume_unconfirmed")
                 return attach(call, result, state, path)
         job = call("get_job_log", job_id=job_id)
         seek = job.get("seek_shortage") is True
