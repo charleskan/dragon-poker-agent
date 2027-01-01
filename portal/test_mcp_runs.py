@@ -2310,13 +2310,15 @@ class TestRunTransport(TransactionTestCase):
                     self.assertEqual(report["login_probe"], "home")
                     self.call("retry_test_transfer", error=True, **args)
                     self.call("sync_test_role", error=True, nonce=args["nonce"])
-                    checks = dict(at_single=True, at_body=False, tap_crop=False)
+                    checks = dict(at_single=True, at_body=False, tap_crop=False, crop_login=True, crop_match=True,
+                                  crop_risk=False, at_template=False, at_flat=False)
                     check.detail.update(login_probe="at_mark", login_checks=checks)
                     check.save()
                     report = self.call("get_job_log", **log)
                     self.assertEqual(report["login_probe"], "at_mark")
                     self.assertEqual(report["login_checks"], checks)
-                    for invalid in ({}, [], dict(at_single=1), dict(header="private"), dict(checks, private=True)):
+                    for invalid in ({}, [], dict(at_single=1), dict(header="private"), dict(checks, private=True),
+                                    dict(checks, crop_login="private"), dict(checks, at_flat=0)):
                         check.detail["login_checks"] = invalid
                         check.save()
                         self.assertNotIn("login_checks", self.call("get_job_log", **log))

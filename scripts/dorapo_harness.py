@@ -22,7 +22,8 @@ LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wai
                           "home bonus reward ticket notice keyboard transfer_title fields other_screen credentials "
                           "session spend account at_mark choice currency draw ocr_error").split())
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
-                          "at_hud at_body").split())
+                          "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
+                          "at_word at_day at_gift at_tap at_template at_other at_flat").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "

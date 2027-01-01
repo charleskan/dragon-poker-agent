@@ -243,6 +243,57 @@ class VisitTests(TestCase):
             rows[:] = [dict(day, text="表示しない")]
             self.assertEqual(login_prompt(image), "unknown")
 
+    def test_calendar_crop_requires_the_day_anchor_and_keeps_both_risk_checks(self):
+        image = np.zeros((1200, 540, 3), np.uint8)
+        day = dict(x=60, y=435, w=300, h=80, text="ログイン3日目", confidence=.94)
+        gift = dict(day, y=875, text="ボーナスをプレゼント")
+        local = [day, gift]
+        full = []
+        with (patch("portal.vmos_panels.login_rows", side_effect=lambda im, **kw: full if im.shape == image.shape else local) as read,
+              patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.same", return_value=False) as anchor,
+              patch("portal.vmos_panels.line", return_value="TAPSCREEN") as line):
+            self.assertEqual(login_prompt(image), "unknown")
+            read.assert_called_once()
+            read.reset_mock()
+            anchor.return_value = True
+            checks = {}
+            self.assertEqual(login_prompt(image, checks=checks), "bonus")
+            self.assertEqual([c.args[0].shape for c in read.call_args_list], [(1200, 540, 3), (284, 480, 3)])
+            self.assertTrue(checks["crop_match"] and checks["tap_crop"])
+            self.assertFalse(checks["header"] or checks["crop_risk"])
+            line.return_value = "TAP"
+            self.assertEqual(login_prompt(image), "tap_wait")
+            line.return_value = "TAPSCREEN"
+            for altered in (dict(gift, y=510), dict(gift, confidence=.49), dict(gift, text="プレゼント")):
+                local[1] = altered
+                self.assertEqual(login_prompt(image), "calendar")
+            local[1] = gift
+            local.append(dict(day, text="購入"))
+            checks = {}
+            self.assertEqual(login_prompt(image, checks=checks), "spend")
+            self.assertTrue(checks["crop_risk"] and checks["crop_match"])
+            full.append(dict(day, text="@"))
+            self.assertEqual(login_prompt(image), "protected")
+            local.pop()
+            for y, zone in ((230, "at_template"), (500, "at_day"), (620, "at_gift"), (720, "at_tap"), (800, "at_other")):
+                x = 340 if zone == "at_tap" else 190
+                full[:] = [dict(day, text="@", x=x, y=y, w=15, h=15, single_word=True, words_complete=True,
+                               coin_mark_box=(x, y, 15, 15))]
+                checks = {}
+                self.assertEqual(login_prompt(image, checks=checks), "at_mark")
+                self.assertTrue(checks["at_word"] and checks[zone] and checks["at_flat"])
+                self.assertTrue(checks["crop_match"] and checks["tap_crop"])
+                self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+            image[799, 189, 0] = 1
+            self.assertEqual(login_prompt(image, checks=checks), "at_mark")
+            self.assertFalse(checks["at_flat"])
+            full[0]["words_complete"] = False
+            checks = {}
+            self.assertEqual(login_prompt(image, checks=checks), "at_mark")
+            self.assertFalse(checks["at_word"])
+            self.assertNotIn("at_flat", checks)
+
     def test_login_recovery_reports_only_the_latest_observed_checks_and_preserves_errors(self):
         self.configure_home_recheck()
         self.v.runner.resume_login = True

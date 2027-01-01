@@ -333,10 +333,13 @@ class TestTransfer(TestCase):
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual(result["login_probe"], "notice")
             self.assertTrue({"transfer_check_reason", "transfer_ack", "home_only"}.isdisjoint(result))
-            checks = dict(at_single=True, at_hud=False, tap_exact=False)
+            checks = dict(at_single=True, at_hud=False, tap_exact=False, crop_login=True, crop_day=True,
+                          crop_bonus=False, crop_gift=True, crop_match=False, crop_risk=False, at_word=False,
+                          at_day=False, at_gift=False, at_tap=False, at_template=True, at_other=False, at_flat=True)
             reply.update(login_probe="at_mark", login_checks=checks)
             self.assertEqual(harness.dorapo_job(key)["login_checks"], checks)
-            for invalid in ({}, [], dict(at_hud=0), dict(checks, private=True), dict(tap_exact="private")):
+            for invalid in ({}, [], dict(at_hud=0), dict(checks, private=True), dict(tap_exact="private"),
+                            dict(checks, crop_risk=0), dict(checks, at_word="private")):
                 reply["login_checks"] = invalid
                 self.assertNotIn("login_checks", harness.dorapo_job(key))
             reply["login_checks"] = checks

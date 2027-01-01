@@ -44,7 +44,9 @@ LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", 
                           "other_screen", "credentials", "session", "spend", "account", "at_mark", "choice",
                           "currency", "draw", "ocr_error"))
 LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gift", "tap_exact", "tap_crop",
-                          "at_single", "at_isolated", "at_hud", "at_body"))
+                          "at_single", "at_isolated", "at_hud", "at_body", "at_word", "at_day", "at_gift",
+                          "at_tap", "at_template", "at_other", "at_flat", "crop_login", "crop_day",
+                          "crop_bonus", "crop_gift", "crop_match", "crop_risk"))
 
 
 def crop(im, box):
@@ -287,14 +289,51 @@ def _login_risk(rows, text, panel):
     return risks.pop() if len(risks) == 1 else "protected" if risks else None
 
 
+def _login_mark(image, mark, checks):
+    x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
+    checks.update(at_isolated=clean(mark["text"]) == "@", at_hud=y+h <= 100, at_body=100 <= y < y+h <= 1050)
+    checks["at_word"] = (checks["at_isolated"] and mark.get("single_word") is True
+                         and mark.get("words_complete") is True and mark.get("coin_mark_box") == (x, y, w, h))
+    if not checks["at_word"]:
+        return
+    regions = {"at_day": (30, 398, 480, 201), "at_gift": (30, 592, 480, 95),
+               "at_tap": (288, 680, 234, 79), "at_template": BOXES["bonus"][2]}
+    for key, (left, top, width, height) in regions.items():
+        checks[key] = left <= x < x+w <= left+width and top <= y < y+h <= top+height
+    checks["at_other"] = not any(checks[k] for k in regions)
+    if 0 < x < x+w < 540 and 0 < y < y+h < 1200:
+        patch = image[y-1:y+h+1, x-1:x+w+1]
+        checks["at_flat"] = bool((patch == patch[0, 0]).all())
+
+
+def _login_calendar(image, checks):
+    rows = login_rows(crop(image, (30, 398, 480, 284)))
+    ordered = sorted(rows, key=lambda r: (r["y"], r["x"]))
+    risks = set()
+    for source in (rows, ordered):
+        text = "".join(clean(r["text"]) for r in source)
+        if risk := _login_risk(source, text, text):
+            risks.add(risk)
+    clear = [r for r in ordered if r["confidence"] >= .5]
+    upper = "".join(clean(r["text"]) for r in clear if (r["y"]+r["h"])*284 <= 201*1200)
+    lower = "".join(clean(r["text"]) for r in clear if r["y"]*284 >= 194*1200)
+    checks.update(crop_login="ログイン" in upper, crop_day=bool(re.search(r"[0-9]+日目", upper)),
+                  crop_bonus="ボーナス" in lower, crop_gift="プレゼント" in lower, crop_risk=bool(risks))
+    checks["crop_match"] = bool(checks["crop_login"] and checks["crop_day"]
+                                and re.search(r"ボーナス.{0,9}プレゼント", lower))
+    return risks.pop() if len(risks) == 1 else "protected" if risks else None
+
+
 def login_prompt(image, *, home=False, checks=None):
     if checks is None:
         checks = {}
+    else:
+        checks.clear()
     if rectangles(image):
         return "fields"
     if any(seen(image, k) for k in ("title", "download", "depart", "depart_414")):
         return "other_screen"
-    rows = login_rows(image)
+    rows = login_rows(image, mark_words=True)
     text = "".join(clean(r["text"]) for r in rows)
     panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
     hits = [k for k in LOGIN_PROMPTS if seen(image, k)]
@@ -313,12 +352,17 @@ def login_prompt(image, *, home=False, checks=None):
                   at_single=text.count("@") == 1)
     if checks["at_single"]:
         mark = next(r for r in rows if "@" in clean(r["text"]))
-        checks.update(at_isolated=clean(mark["text"]) == "@", at_hud=mark["y"]+mark["h"] <= 100,
-                      at_body=100 <= mark["y"] < mark["y"]+mark["h"] <= 1050)
-    if header and calendar and "bonus" not in hits:
+        _login_mark(image, mark, checks)
+    local_risk = None
+    if anchor:
+        local_risk = _login_calendar(image, checks)
+        if not checks["tap_exact"]:
+            checks["tap_crop"] = _login_tap_visible(image)
+    if (header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
         hits.append("bonus")
-    if risk := _login_risk(rows, text, panel if len(hits) == 1 else ""):
-        return risk
+    risk = _login_risk(rows, text, panel if len(hits) == 1 else "")
+    if local_risk or risk:
+        return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
     if len(hits) > 1:
         return "ambiguous"
     if not hits:
@@ -338,7 +382,8 @@ def login_prompt(image, *, home=False, checks=None):
         return "ambiguous"
     if checks["tap_exact"]:
         return "bonus"
-    checks["tap_crop"] = _login_tap_visible(image)
+    if "tap_crop" not in checks:
+        checks["tap_crop"] = _login_tap_visible(image)
     return "bonus" if checks["tap_crop"] else "tap_wait"
 
 
