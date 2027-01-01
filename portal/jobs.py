@@ -1317,12 +1317,15 @@ def _operator_route(last, previous, receipt, now):
     probe = last.detail.get("transfer_probe")
     if probe == "panel_crossing":
         return probe
-    if probe not in ("button_text", "no_completion"):
+    if probe not in ("button_text", "no_completion", "panel_text"):
         return None
     affix = dict(frame_single_word=True, frame_affix_p=True, frame_affix_s=False, frame_affix_other=False)
-    if probe == "no_completion":
+    if probe != "button_text":
         affix.update(text=True, frame_conflict=False)
-    if probe == "no_completion" or any(row.get("frame_other_symbol") is True or row.keys() & affix.keys() for row in rows):
+    if probe == "panel_text":
+        affix.update(heading_body_exact=True, heading_body_position=True, heading_body_confident=True,
+                     heading_extra_inside=True)
+    if probe != "button_text" or any(row.get("frame_other_symbol") is True or row.keys() & affix.keys() for row in rows):
         frame = rows[0]
         ordered = ("frame_extra", "frame_ordered_ok", "frame_pair", "frame_rim", "frame_other_symbol")
         legacy = probe == "button_text" and not frame.keys() & affix.keys()

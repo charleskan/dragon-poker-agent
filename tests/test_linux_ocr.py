@@ -16,6 +16,19 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
+    def test_rim_line_requires_every_original_word_to_be_complete_and_only_lines(self):
+        for words in ((word(1, "─"),), (word(1, "─━│"), word(2, "┃═║", 60))):
+            with self.subTest(words=words):
+                plain, = lines("\n".join(("header", *words)), 1080, 2400)
+                self.assertNotIn("_rim_line", plain)
+                self.assertEqual(marked(*words), [dict(plain, single_word=len(words) == 1, words_complete=True,
+                                                       _rim_line=True)])
+        for bad in (word(2, "", 60), word(2, "─", 60, w=1), word(2, "─", 50), word(3, "─", 60),
+                    word(2, " │ ", 60), word(2, "OK", 60), word(2, "│?", 60), word(2, "【】", 60),
+                    word(2, "一", 60), word(2, "ー", 60), word(2, "→", 60)):
+            with self.subTest(bad=bad):
+                self.assertNotIn("_rim_line", marked(word(1, "─"), bad)[0])
+
     def test_literal_button_requires_one_complete_raw_word(self):
         for text, affix in (("OK", None), ("[OK]", (True, False, False)), ("【OK】", (True, False, False)),
                             ("─━「OK」·•", (True, True, False)), ("|OK_", (True, True, False)),
@@ -175,7 +188,8 @@ class WordEvidenceTests(TestCase):
     @patch("drapo.stamina.subprocess.run")
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
-                                   b'"_literal_button":true,"_button_affix":[true,false,false],"coin_mark_box":[1,2,3,4]}]')
+                                   b'"_literal_button":true,"_button_affix":[true,false,false],'
+                                   b'"_rim_line":true,"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
-        self.assertTrue({"_literal_button", "_button_affix"}.isdisjoint(recognize(screen)[0]))
+        self.assertTrue({"_literal_button", "_button_affix", "_rim_line"}.isdisjoint(recognize(screen)[0]))

@@ -642,11 +642,48 @@ class TransferCompletion(TestCase):
             rows[-1] = extra
             inside, = self.refused(image, "panel_text", **route)
             self.assertTrue(inside["heading_extra_inside"] and inside["heading_body_exact"])
+            self.assertTrue(inside["band_ok"] and inside["button_ok"])
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 2)
+        self.band.reset_mock()
         for text in ("別", "0", "「OK」", "→", "$", "★"):
             rows[-1] = dict(edge, text=text)
             outside, = self.refused(image, "background_conflict", **route)
             self.assertFalse(outside["heading_extra_inside"])
         rows[-1:] = [dict(edge, y=1050, text="購"), edge, dict(edge, y=1070, text="入")]
+        self.refused(image, "background_conflict", **route)
+        self.band.assert_not_called()
+
+    def test_heading_tail_must_be_one_original_border_line_over_only_empty_space(self):
+        image, rows, _ = self.heading_panel(rim=True)
+        rows[2]["_literal_button"] = True
+        tail, = lines(tsv(("─", 250, 662, 32, 18, 98)).stdout.decode(), 1620, 3600, mark_words=True)
+        rows.append(tail)
+        route = dict(receipt=RECEIPT, route="panel_crossing")
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once()
+        rows.append(dict(tail, x=295))
+        multiple, = self.refused(image, "panel_text", **route)
+        self.assertFalse(multiple["tail_single"])
+        self.assertTrue(multiple["band_ok"] and multiple["button_ok"])
+        rows.pop()
+        for change in (dict(_rim_line=False), dict(text="別"), dict(y=647, h=24), dict(y=638, h=66)):
+            rows[-1] = dict(tail, **change)
+            check, = self.refused(image, "panel_text", **route)
+            self.assertTrue(check["tail_single"] and check["band_ok"] and check["button_ok"])
+            self.assertFalse(check["tail_below"] if "y" in change else check["tail_rim"])
+        rows[-1] = tail
+        for ink in ((160, 0, 0), (60, 60, 60)):
+            other = image.copy()
+            other[664:666, 261:264] = ink
+            marked, = self.refused(other, "panel_text", **route)
+            self.assertTrue(marked["tail_single"] and marked["tail_rim"] and marked["tail_below"])
+            self.assertFalse(marked["tail_blank"])
+        self.band.reset_mock()
+        rows[-1] = dict(tail, text="0")
+        self.refused(image, "panel_text", **route)
+        rows[-1:] = [dict(tail, text="購", y=1050), tail, dict(tail, text="入", y=1080)]
         self.refused(image, "background_conflict", **route)
         self.band.assert_not_called()
 

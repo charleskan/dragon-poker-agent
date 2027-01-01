@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS, literal_button
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS, RIM_LINES, literal_button
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -29,6 +29,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
     "frame_single_word", "frame_affix_p", "frame_affix_s", "frame_affix_other",
     "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
+    "tail_single", "tail_rim", "tail_below", "tail_blank",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -602,8 +603,28 @@ def panel_row(r, panel, top):
     return q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p
 
 
-def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks):
-    (_, b, _, _), (p, q, pw, _) = panel
+def bottom_line(image, r, area, bottom, button_bottom, checks):
+    x, y, w, h = r["x"], r["y"], r["w"], r["h"]
+    checks["tail_rim"] = r.get("_rim_line") is True and bool(r["text"]) and all(c in RIM_LINES for c in r["text"])
+    source = image[y:y+h, x:x+w]
+    inside = area == 2
+    edge = bottom-y
+    checks["tail_below"] = False
+    if 0 < edge < h:
+        bright = cv.inRange(source, (110,)*3, (255,)*3) != 0
+        border = inside[edge-1] & (area[edge] == 1) & bright[edge-1] & bright[edge]
+        checks["tail_below"] = bool(y >= button_bottom and 2*edge <= h and border.any())
+        inside[edge-1] &= ~border
+    checks["tail_blank"] = not (source[inside] >= 110).any()
+    if checks["tail_blank"] and inside.any():
+        end = int(np.flatnonzero(inside.any(axis=1))[-1])+1
+        edges = cv.Canny(image[y-1:y+end], 45, 110)[1:, x:x+w]
+        checks["tail_blank"] = not edges[inside[:end]].any()
+    return checks["tail_rim"] and checks["tail_below"] and checks["tail_blank"]
+
+
+def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, checks):
+    (_, b, _, _), (p, q, pw, ph) = panel
     mask = np.zeros((1200, 540), np.uint8)
     cv.drawContours(mask, [outer], 0, 1, cv.FILLED)
     cv.drawContours(mask, [hole], 0, 2, cv.FILLED)
@@ -612,13 +633,14 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks)
     def pixels(r):
         return mask[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]]
 
-    limit = min(top, cv.boundingRect(rim)[1])
+    _, rim_top, _, rim_height = cv.boundingRect(rim)
+    limit = min(top, rim_top)
 
     def placed(r):
         return p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= limit
 
-    lines, outside, retained = [], [], []
-    extra_inside = border_conflict = False
+    lines, outside, retained, extras = [], [], [], []
+    border_conflict = False
     for r in rows:
         if r is not button:
             area = pixels(r)
@@ -626,7 +648,7 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks)
                 if panel_row(r, panel, top):
                     lines.append(r)
                 else:
-                    extra_inside = True
+                    extras.append(r)
             elif area.any():
                 if r["text"] and all(c in BUTTON_RIM for c in r["text"]):
                     continue
@@ -644,9 +666,18 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks)
                   heading_body_confident=bool(inner) and all(r["text"] and .5 <= r["confidence"] <= 1 for r in inner),
                   heading_body_position=bool(inner) and all(placed(r) and (pixels(r) == 2).all() for r in inner)
                   and all(u["y"]+u["h"] <= v["y"] for u, v in zip(lines, lines[1:])),
-                  heading_extra_inside=extra_inside)
-    if extra_inside:
-        return None, "panel_text"
+                  heading_extra_inside=bool(extras))
+    failure = None
+    if extras:
+        checks["tail_single"] = len(extras) == 1
+        tail = extras[0]
+        if checks["tail_single"] and bottom_line(image, tail, pixels(tail), q+ph-1, rim_top+rim_height, checks):
+            retained = [r for r in retained if r is not tail]
+        else:
+            extra = "".join(r["text"] for r in extras)
+            if panel_control(extra) or SUBMIT.search(extra) or re.search(r"[\d←→↑↓▶◀<>¥$€£]", extra):
+                return None, "panel_text"
+            failure = "panel_text"
     if len(retained) != len(rows):
         clean_words = [r["text"] for r in retained]
         if completion_risk(clean_words) or MENU_UNSAFE.search("".join(clean_words)) or len(row_completions(retained)) > 1:
@@ -660,7 +691,6 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase, checks)
     if not match or phrase and phrase != match[1] or not checks["heading_body_confident"]:
         return None, "no_completion"
 
-    failure = None
     if (not placed(title) or not title["y"] <= q < title["y"]+title["h"]
             or not pixels(title).all() or not (pixels(title) == 2).any()):
         failure = "panel_crossing"
@@ -780,8 +810,8 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             if heading:
                 if shape or not checks.get("frame_button") or not checks.get("frame_covers"):
                     return reject(probe, reason or "button_text")
-                confirmed, failure = heading_sentence(rows, panel, hole, outer, band[0], face[4], top, phrase, checks)
-                if not confirmed or failure and not phrase:
+                confirmed, failure = heading_sentence(image, rows, panel, hole, outer, band[0], face[4], top, phrase, checks)
+                if not confirmed or failure in ("panel_crossing", "phrase_position") and not phrase:
                     return reject(probe, failure)
                 reason = failure or reason
                 if not same_ok or not literal:

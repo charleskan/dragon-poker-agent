@@ -7,6 +7,7 @@ import cv2 as cv
 PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
 PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
 BUTTON_RIM = PANEL_LAYOUT + "〔〕〖〗│┃═║‐–—、・"
+RIM_LINES = "─━│┃═║"
 
 
 def literal_button(text):
@@ -50,6 +51,8 @@ def _mark_words(row, source, key, words, width, height):
             for left, top, r, bottom, *_ in words)):
         return
     row["words_complete"] = True
+    if all(c in RIM_LINES for fields in raw for c in fields[-1]):
+        row["_rim_line"] = True
     if len(raw) == 1:
         text = raw[0][-1]
         if literal_button(text):
