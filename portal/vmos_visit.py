@@ -428,7 +428,8 @@ class VmosVisit(CloudVisit):
                 self._calendar_stats["tap_gap_expired"] = True
                 state.setdefault("login_checks", {}).update(self._calendar_stats)
                 last = previous = None
-            if last == cue and kind != "tap_wait":
+            pair = (cue, kind == "reward" and state.get("login_checks", {}).get("claim_reference") is True)
+            if last == pair and kind != "tap_wait":
                 def fresh():
                     self.check_frame(frame)
                     now = time.monotonic()
@@ -455,7 +456,7 @@ class VmosVisit(CloudVisit):
                 if calendar is not None and kind == "tap_wait":
                     last = previous = None
                 else:
-                    last, previous = cue, frame
+                    last, previous = pair, frame
                 state["login_probe"] = kind
                 if not pair_fresh or kind == "tap_wait":
                     self.pause(.35)

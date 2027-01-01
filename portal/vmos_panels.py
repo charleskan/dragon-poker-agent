@@ -58,7 +58,8 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_role_field", "at_stat_field", "at_stat_read", "at_hud_reference", "at_hud_match",
                           "at_upper", "at_profile", "at_gauge", "at_balance", "at_cross_field",
                           "gauge_match", "gauge_stp", "tap_seen", "tap_pair", "tap_frame_expired",
-                          "tap_gap_expired", "tap_pair_over_8s", "claim_panel", "claim_title", "claim_exact"))
+                          "tap_gap_expired", "tap_pair_over_8s", "claim_panel", "claim_title", "claim_exact",
+                          "claim_reference"))
 
 
 def crop(im, box):
@@ -533,18 +534,31 @@ def _calendar_region(image, rows, mark, checks, identity):
     return False
 
 
+_REWARD_CONTROL = "44757a9f3835fdd6c202477a1ecbeafe6bd1d7f7d301a8034dbc067e2632a915"
+
+
+def _reward_control(image):
+    digest = sha256(b"dorapo-login-reward-v1-ink180")
+    for box in (BOXES["reward"][0], BOXES["reward"][-1]):
+        mask = cv.inRange(crop(image, box), (180,)*3, (255,)*3)
+        digest.update(mask.tobytes())
+    return digest.hexdigest()
+
+
 def _claim_prompt(image, kind, panel, checks, after_bonus):
     checks["claim_panel"] = bool(panel)
     if not panel and (kind != "reward" or not after_bonus):
         return "unknown"
     button = crop(image, BOXES[kind][-1])
-    sources = (255-cv.cvtColor(button, cv.COLOR_BGR2GRAY), 255-cv.inRange(button, (190,)*3, (255,)*3))
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    reference = kind == "reward" and after_bonus and compare_digest(_reward_control(image), _REWARD_CONTROL)
+    checks["claim_reference"] = reference
+    sources = [255-cv.cvtColor(button, cv.COLOR_BGR2GRAY), 255-cv.inRange(button, (190,)*3, (255,)*3)]
+    if not panel or reference:
+        sources.append(255-cv.cvtColor(crop(image, BOXES[kind][0]), cv.COLOR_BGR2GRAY))
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
         reads = list(pool.map(lambda part: line(part, "jpn"), sources))
-    checks["claim_exact"] = any(re.fullmatch(r"受け?取[るり]!*", text) for text in reads)
-    if not panel:
-        title = crop(image, BOXES[kind][0])
-        reads.append(line(255-cv.cvtColor(title, cv.COLOR_BGR2GRAY), "jpn"))
+    checks["claim_exact"] = any(re.fullmatch(r"受け?取[るり]!*", text) for text in reads[:2])
+    if len(reads) == 3:
         checks["claim_title"] = bool(re.fullmatch("ログインボーナス!*", reads[-1]))
     for text in reads:
         risk = _login_risk([{"text": text}], text, text)
@@ -552,7 +566,7 @@ def _claim_prompt(image, kind, panel, checks, after_bonus):
             return risk
         if re.search(r"円|有料|支払|条件|必要|不可|できな|受け?取[られ]|しない|中止|戻る|閉じる|やめる|あとで|後で", text):
             return "protected"
-    return kind if checks["claim_exact"] and (panel or checks["claim_title"]) else "unknown"
+    return kind if reference or checks["claim_exact"] and (panel or checks["claim_title"]) else "unknown"
 
 
 def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None, after_bonus=False):

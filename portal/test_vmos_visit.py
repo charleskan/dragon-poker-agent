@@ -285,10 +285,50 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(image), "unknown")
             read.assert_not_called()
             for title, reason in (("ログインボーナス", "reward"), ("ボーナス", "unknown"), ("購入", "spend")):
-                read.side_effect = ["受取る", "", title]
+                read.side_effect = lambda part, lang: title if part.shape[1] == 390 else "受取る"
                 self.assertEqual(login_prompt(image, after_bonus=True, checks=checks), reason)
                 self.assertFalse(checks["claim_panel"])
                 self.assertEqual(checks["claim_title"], reason == "reward")
+
+    def test_login_reward_recognizes_both_ink_regions_only_after_bonus_and_keeps_all_vetoes(self):
+        from .vmos_panels import _reward_control
+
+        image = np.zeros((1200, 540, 3), np.uint8)
+        image[433:461, 160:384:5] = 220
+        image[779:823, 176:350:4] = 220
+        reference = _reward_control(image)
+        rows = [dict(x=60, y=435, w=300, h=80, text="表示", confidence=.94)]
+        hits, checks = {"reward"}, {}
+        with (patch("portal.vmos_panels.login_rows", return_value=rows),
+              patch("portal.vmos_panels.rectangles", return_value=[]),
+              patch("portal.vmos_panels.seen", side_effect=lambda _, k: k in hits),
+              patch("portal.vmos_panels.same", return_value=False),
+              patch("portal.vmos_panels._REWARD_CONTROL", reference),
+              patch("portal.vmos_panels.line", return_value="") as read):
+            self.assertEqual(login_prompt(image, checks=checks), "unknown")
+            self.assertFalse(checks["claim_reference"])
+            image[420, 80] = 160
+            self.assertEqual(login_prompt(image, after_bonus=True, checks=checks), "reward")
+            self.assertTrue(checks["claim_reference"])
+            self.assertFalse(checks["claim_exact"])
+            for y, x in ((435, 160), (790, 176)):
+                other = image.copy()
+                other[y, x] = 0
+                self.assertEqual(login_prompt(other, after_bonus=True, checks=checks), "unknown")
+                self.assertFalse(checks["claim_reference"])
+            for width in (390, 235):
+                read.side_effect = lambda part, lang: "購入" if part.shape[1] == width else ""
+                self.assertEqual(login_prompt(image, after_bonus=True), "spend")
+            read.side_effect = None
+            hits.add("ticket")
+            self.assertEqual(login_prompt(image, after_bonus=True), "ambiguous")
+            hits.remove("reward")
+            self.assertEqual(login_prompt(image, after_bonus=True), "unknown")
+            hits.clear()
+            self.assertEqual(login_prompt(image, after_bonus=True), "unknown")
+            hits.add("reward")
+            rows[0]["text"] = "購入"
+            self.assertEqual(login_prompt(image, after_bonus=True), "spend")
 
     def test_calendar_crop_requires_the_day_anchor_and_keeps_both_risk_checks(self):
         image = np.zeros((1200, 540, 3), np.uint8)
@@ -1427,7 +1467,7 @@ class VisitTests(TestCase):
             self.v.login_state(self.v.capture(), None, time.monotonic() + 20, before_transfer=True)
         self.decide.assert_not_called()
 
-    def timed_login_prompts(self, readings, *, write_delay=0):
+    def timed_login_prompts(self, readings, *, write_delay=0, reference_frames=()):
         self.configure_home_recheck()
         self.screens(*("home" if kind == "home" else "unknown" for _, _, kind in readings))
         capture = self.v.capture
@@ -1442,6 +1482,8 @@ class VisitTests(TestCase):
 
         def prompt(image, **kw):
             _, duration, kind = readings[capture.call_count-1]
+            if capture.call_count in reference_frames:
+                kw["checks"]["claim_reference"] = True
             now[0] += duration
             return kind
 
@@ -1489,3 +1531,11 @@ class VisitTests(TestCase):
                     self.v._resume_login()
                 self.v.phone.login_tap.assert_not_called()
                 self.v.pause.assert_called_with(.35)
+
+    def test_login_reward_never_pairs_a_reference_with_an_ordinary_frame_in_either_order(self):
+        self.timed_login_prompts([(0, 5, "reward"), (5, 5, "reward"), (10, 5, "reward"), (15, 5, "reward"),
+                                  (22, 0, "home")], reference_frames=(1, 3, 4))
+        self.v._resume_login()
+        self.v.phone.login_tap.assert_called_once()
+        self.assertEqual(self.inputs, [("reward", 4)])
+        self.assertEqual(self.lease["login_prompts"], ["reward"])

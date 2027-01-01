@@ -33,7 +33,7 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
                           "at_upper at_profile at_gauge at_balance at_cross_field gauge_match gauge_stp "
                           "tap_seen tap_pair tap_frame_expired tap_gap_expired tap_pair_over_8s "
-                          "claim_panel claim_title claim_exact").split())
+                          "claim_panel claim_title claim_exact claim_reference").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -1199,7 +1199,46 @@ def dorapo_plays(job_id: UUID, page: StrictInt = 1, page_size: StrictInt = 6) ->
     return result
 
 
-@server.tool(description="Read unique granted tiers, visible STP and clears. Optional marker and hand detection describe the retained JPEG, not subsequent live frames.")
+def _selection_candidate(data, job_id, row, stages, hits):
+    from portal.selection import selections
+
+    if (data.get("job_id") != str(job_id) or data.get("action") != "run" or data.get("active") is not False
+            or type(data.get("count")) is not int or data["count"] != 1 or data.get("moreIncidents") is not False
+            or row.get("has_image") is not True or type(row.get("incident_id")) is not int or row["incident_id"] < 1):
+        return None
+    records = row.get("selections")
+    taps = selections(records)
+    picks = [s for s in taps if s["target"] == "$difficulty"]
+    if (len(picks) != 1 or len(taps) != len(records)
+            or sum(r.get("phase") == "selection" or r.get("incident_id") == row["incident_id"]
+                   for r in data["incidents"]) != 1):
+        return None
+    tap, = picks
+    if (tap["count"] != 1 or tap["frame"] < 1 or not 273 <= tap["x"] < 531
+            or any(s[k] != tap[k] for s in taps for k in ("source", "seq", "frame", "x", "y"))):
+        return None
+    candidates = []
+    for item, label in hits:
+        if "y" in item:
+            anchor, method = item["y"], "badge"
+        else:
+            if "stars" in item or "★" in item.get("level", "") or type(label.get("y")) is not int:
+                return None
+            anchor, method = label["y"] + 30, "label"
+        if type(anchor) is not int:
+            return None
+        if 185 <= anchor - 35 <= tap["y"] <= anchor + 11 < 1098:
+            candidates.append((item["id"], anchor, method))
+    if len(candidates) != 1:
+        return None
+    stage, anchor, method = candidates[0]
+    allowed = [s["id"] for s in stages if type(s.get("id")) is str and s["id"]]
+    if allowed.count(stage) != 1 or allowed.count(data.get("id")) != 1:
+        return None
+    return dict(stage_id=stage, anchor=anchor, method=method, target_match=stage == data["id"])
+
+
+@server.tool(description="Read granted tiers, visible STP and clears. Selection candidates are retrospective matches against the current catalogue. Optional marker and hand detection describe the retained JPEG.")
 def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: StrictBool = False) -> dict:
     scope = request("get_test_scope")
     if not scope.get("sync_role"):
@@ -1214,7 +1253,14 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: S
     try:
         reader = stp_tools()
         frame = reader.decode(ref["jpeg"])
-        result = dict(incident_id=incident_id, observed_at=row["created"], tiers=reader.visible_tiers(frame, scope["stages"]))
+        stages = scope["stages"]
+        result = dict(incident_id=incident_id, observed_at=row["created"])
+        if row["phase"] == "selection":
+            hits = reader.tier_hits(frame, stages, reader.read(frame))
+            result.update(tiers=[item for item, _ in hits[:10]], retrospective_only=True,
+                          selection_candidate=_selection_candidate(data, job_id, row, stages, hits))
+        else:
+            result["tiers"] = reader.visible_tiers(frame, stages)
         if inspect_marker:
             result["retained_jpeg"] = reader.marker_evidence(frame)
         return bounded(result)

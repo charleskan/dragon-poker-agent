@@ -566,6 +566,81 @@ class TestTransfer(TestCase):
             self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
 
 
+class TestSelectionCandidate(TestCase):
+    def setUp(self):
+        self.job = uuid4()
+        self.stages = [dict(id="easy"), dict(id="hard")]
+        self.tap = dict(target="$difficulty", source="model", round=1, x=400, y=538, frame=875, seq=5, count=1)
+        self.row = dict(incident_id=14, phase="selection", has_image=True, created="time", selections=[self.tap])
+        self.data = dict(job_id=str(self.job), action="run", active=False, count=1, id="hard",
+                         moreIncidents=False, incidents=[self.row])
+        self.hits = [(dict(id="easy", y=422, stp=40), dict(text="private", y=508)),
+                     (dict(id="hard", y=537, stp=40), dict(text="private", y=506))]
+        self.reader = self.enterContext(patch.object(harness, "stp_tools")).return_value
+        self.reader.tier_hits.return_value = self.hits
+        self.request = self.enterContext(patch.object(harness, "request"))
+
+    def evidence(self):
+        self.request.side_effect = [dict(sync_role=True, stages=self.stages), self.data, dict(jpeg=b"data")]
+        return harness.dorapo_tier_evidence(self.job, 14)
+
+    def test_badge_anchor_uses_the_single_retained_tap_even_when_costs_match(self):
+        self.row["selections"].append(dict(self.tap, target="row_context"))
+        expected = dict(stage_id="hard", method="badge", anchor=537, target_match=True)
+        self.assertEqual(self.evidence(), dict(incident_id=14, observed_at="time", retrospective_only=True,
+                                               tiers=[v for v, _ in self.hits], selection_candidate=expected))
+        self.reader.decode.assert_called_once_with(b"data")
+        self.reader.read.assert_called_once_with(self.reader.decode.return_value)
+        self.reader.tier_hits.assert_called_once_with(self.reader.decode.return_value, self.stages,
+                                                      self.reader.read.return_value)
+        self.reader.visible_tiers.assert_not_called()
+        self.request.assert_called_with("get_job_screenshot", job_id=str(self.job), incident_id=14)
+
+    def test_named_row_reports_a_different_target_and_never_uses_ordinal_or_cost(self):
+        self.hits[:] = [(dict(id="hard", stp=40), dict(y=392, text="private")),
+                        (dict(id="easy", clears=2), dict(y=508, text="private"))]
+        self.assertEqual(self.evidence()["selection_candidate"],
+                         dict(stage_id="easy", method="label", anchor=538, target_match=False))
+        self.hits[1][0]["level"] = "rank 金★4"
+        self.assertIsNone(self.evidence()["selection_candidate"])
+        self.hits[1][0].pop("level")
+        self.stages.pop(0)
+        self.assertIsNone(self.evidence()["selection_candidate"])
+
+    def test_uniqueness_precedes_the_ten_row_display_limit(self):
+        self.hits[:] = [(dict(id=str(i), y=220+i*20), {}) for i in range(10)] + self.hits[1:]
+        evidence = self.evidence()
+        self.assertEqual(len(evidence["tiers"]), 10)
+        self.assertEqual(evidence["selection_candidate"]["stage_id"], "hard")
+        self.hits.append((dict(id="easy"), dict(y=510)))
+        self.assertIsNone(self.evidence()["selection_candidate"])
+
+    def test_incomplete_or_conflicting_receipts_never_choose_a_stage(self):
+        original = self.data
+        for change in (dict(job_id=str(uuid4())), dict(moreIncidents=True), dict(moreIncidents=None),
+                       dict(count=True), dict(count=2), dict(action="sync"), dict(active=True),
+                       dict(incidents=[self.row, dict(self.row, incident_id=15)])):
+            self.data = dict(original, **change)
+            self.assertIsNone(self.evidence()["selection_candidate"])
+        self.data = original
+        for change in (dict(count=2), dict(frame=0), dict(seq=0), dict(x=272), dict(x=531),
+                       dict(y=501), dict(y=549), dict(target="row_context")):
+            self.row["selections"] = [dict(self.tap, **change)]
+            self.assertIsNone(self.evidence()["selection_candidate"])
+        for change in (dict(source="replay"), dict(frame=32), dict(seq=3), dict(x=402), dict(y=537)):
+            self.row["selections"] = [self.tap, dict(self.tap, target="row_context", **change)]
+            self.assertIsNone(self.evidence()["selection_candidate"])
+        for extra in (self.tap, {}, dict(self.tap, seq=True)):
+            self.row["selections"] = [self.tap, extra]
+            self.assertIsNone(self.evidence()["selection_candidate"])
+
+    def test_non_selection_keeps_existing_tier_readout(self):
+        self.row["phase"] = "event_run"
+        self.reader.visible_tiers.return_value = [self.hits[0][0]]
+        self.assertEqual(self.evidence(), dict(incident_id=14, observed_at="time", tiers=[self.hits[0][0]]))
+        self.reader.tier_hits.assert_not_called()
+
+
 class TestReplay(TestCase):
     def test_play_pages_can_shrink_without_losing_evidence(self):
         key = uuid4()
