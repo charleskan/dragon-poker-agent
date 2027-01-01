@@ -346,6 +346,33 @@ def visible_tiers(frame, stages, lines=None):
     return [v for v, _ in tier_hits(frame, stages, read(frame) if lines is None else lines)][:10]
 
 
+def _refill_checks(rows):
+    body = "\n".join(r["text"] for r in rows if 540 < r["y"] < 600)
+    panel = "\n".join(r["text"] for r in rows if 490 < r["y"] < 711)
+    checks = {}
+    if re.search(r"[竜龍]石", body):
+        checks["stone_unit"] = True
+    if re.search(r"スタミナ(?:を|の)?(?:全)?回復", body):
+        checks["stamina_refill"] = True
+    if re.search(r"商品|ショップ|購入|販売|パック|ガチャ|交換|ストア", panel):
+        checks["product"] = True
+    if re.search(r"復活|蘇生|コンティニュー|再挑戦", panel):
+        checks["revival"] = True
+    if re.search(r"[¥￥$＄€£円]|決済|課金|有償|支払|チャージ|Google Play", panel):
+        checks["payment"] = True
+    if re.search(r"[.,．，][ \t]*\d", panel):
+        checks["decimal"] = True
+    if re.search(r"[+＋−－-][ \t]*\d", panel):
+        checks["signed_price"] = True
+    other_unit = "payment" in checks or re.search(r"無料|チケット|コイン|メダル|枚", panel)
+    if len(re.findall(r"\d+", panel)) > 1 or ("stone_unit" in checks and other_unit):
+        checks["mixed_price"] = True
+    if (re.search(r"[竜龍]石を?[ 　]*[1１][ 　]*個", body)
+            and checks.keys().isdisjoint(("mixed_price", "decimal", "signed_price", "product", "revival"))):
+        checks["single_stone"] = True
+    return checks
+
+
 def choose(frame, base, stage, stages, state, diagnostics=None):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
@@ -404,6 +431,8 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
             if len(tickets) == 1 and find("全回復チケット1枚でスタミナを全回復させて", 575, 600):
                 state["tickets_before"] = tickets[0]
                 return "ticket", yes
+            if diagnostics is not None and (checks := _refill_checks(rows)):
+                diagnostics["refill_checks"] = checks
             raise Halt("unrecognized_refill")
         require(ordinary(rows), "unrecognized_shortage")
         return "shortage", yes

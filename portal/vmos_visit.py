@@ -351,11 +351,12 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
 
-    def _login_prompt(self, image, home, receipt=None):
+    def _login_prompt(self, image, home, receipt=None, references=()):
         state = self.runner.current
         checks = {}
         try:
-            kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity)
+            kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity,
+                                references=references)
         except (Unrecognized, OSError, subprocess.SubprocessError, UnicodeError):
             state["login_probe"] = "ocr_error"
             raise
@@ -378,6 +379,10 @@ class VmosVisit(CloudVisit):
         self._calendar_stats = {}
         submitted = False
         until = min(self.navigation_deadline, time.monotonic()+120)
+        references = ()
+        if calendar is not None:
+            from .calendar_reference import reference_huds
+            references = reference_huds(self.runner, self.identity)
         while time.monotonic() < until:
             state.pop("login_probe", None)
             state.pop("login_checks", None)
@@ -393,7 +398,7 @@ class VmosVisit(CloudVisit):
                 state["login_probe"] = "identity"
                 break
             home = seen(frame.image, "home") and not _blocked(frame.image)
-            kind = self._login_prompt(frame.image, home, None if submitted else calendar)
+            kind = self._login_prompt(frame.image, home, None if submitted else calendar, references)
             if home and kind == "home":
                 return frame
             if calendar is not None and (submitted or kind not in ("bonus", "tap_wait")):

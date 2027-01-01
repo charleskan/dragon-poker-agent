@@ -55,6 +55,8 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_bounded", "at_region_bounded", "at_aligned", "at_separated", "at_region_clear",
                           "at_full_missing", "at_full_near", "at_full_separated", "at_region_separated",
                           "at_region_isolated", "at_region_missing", "at_region_near",
+                          "at_role_field", "at_stat_field", "at_stat_read", "at_hud_reference", "at_hud_match",
+                          "at_upper", "at_profile", "at_gauge", "at_balance", "at_cross_field",
                           "tap_seen", "tap_pair"))
 
 
@@ -424,7 +426,59 @@ def _clear_hud(rows):
             and _login_risk(scrubbed, plain, plain) is None)
 
 
-def _calendar_region(image, rows, mark, checks):
+def _same_hud_field(a, b):
+    from .targets import _detail, _same_strokes
+
+    return bool(a.shape == b.shape and min(a.shape) >= 4 and min(a.std(), b.std()) >= 12
+                and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
+                and _same_strokes(b, _detail(a), None))
+
+
+def _known_calendar_field(image, word, second, identity, references, checks):
+    from .vmos_hud import _read, evidence_balance, read_stats
+
+    x, y, r, b = min(word[0], second[0]), min(word[1], second[1]), max(word[2], second[2]), max(word[3], second[3])
+
+    def inside(left, top, right, bottom):
+        return left <= x < r <= right and top <= y < b <= bottom
+
+    hud = cv.cvtColor(image[:100], cv.COLOR_BGR2GRAY)
+    checks["at_role_field"] = inside(18, 43, 126, 63)
+    if checks["at_role_field"] and _same_hud_field(identity.label, hud[43:63, 18:126]):
+        return _same_hud_field(identity.label[y-43:b-43, x-18:r-18], hud[y:b, x:r])
+    stat = None
+    if inside(38, 63, 126, 80):
+        stat = "level" in read_stats(image)
+    elif inside(38, 79, 136, 98):
+        stat = "bag" in read_stats(image)
+    elif inside(182, 82, 294, 97):
+        stat = evidence_balance(image, {}) is not None
+    elif inside(447, 63, 534, 80):
+        stat = bool(re.fullmatch(r"0|[1-9][0-9]{0,7}", _read(image[63:80, 447:534])))
+    checks["at_stat_field"] = stat is not None
+    if stat is not None:
+        checks["at_stat_read"] = stat
+    checks["at_hud_reference"] = bool(references)
+    cells = (("at_upper", 0, 0, 108, 40), ("at_upper", 144, 0, 540, 40),
+             ("at_profile", 0, 40, 137, 100), ("at_gauge", 137, 40, 446, 100), ("at_balance", 446, 40, 540, 100))
+    for key, left, top, right, bottom in cells:
+        if not inside(left, top, right, bottom):
+            continue
+        checks[key] = True
+        for prior in references:
+            old = cv.cvtColor(prior, cv.COLOR_BGR2GRAY)
+            if (_same_hud_field(old[top:bottom, left:right], hud[top:bottom, left:right])
+                    and _same_hud_field(old[y:b, x:r], hud[y:b, x:r])):
+                checks["at_hud_match"] = True
+                return True
+        if references:
+            checks["at_hud_match"] = False
+        return False
+    checks["at_cross_field"] = True
+    return False
+
+
+def _calendar_region(image, rows, mark, checks, identity, references):
     checks["at_row_contact"] = bool(_CONTACT.search(clean(mark["text"])))
     x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
     for area in _CALENDAR_HUD:
@@ -461,13 +515,15 @@ def _calendar_region(image, rows, mark, checks):
         checks["at_separated"] = checks.get("at_full_separated") is True and checks["at_region_separated"]
         ordered = sorted(region, key=lambda r: (r["_row_raw"][1], r["_row_raw"][0]))
         checks["at_region_clear"] = _clear_hud(region) and _clear_hud(ordered)
-        return (checks["at_bounded"] and checks["at_aligned"] and checks["at_separated"]
-                and checks["at_contact"] and not checks["at_row_contact"] and not checks["at_region_contact"]
-                and checks["at_region_clear"])
+        if (not checks["at_bounded"] or not checks["at_aligned"] or not checks["at_contact"]
+                or checks["at_row_contact"] or checks["at_region_contact"] or not checks["at_region_clear"]
+                or checks.get("at_full_missing") is not False or checks.get("at_region_missing") is not False):
+            return False
+        return checks["at_separated"] or _known_calendar_field(image, word, second, identity, references, checks)
     return False
 
 
-def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):
+def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None, references=()):
     if checks is None:
         checks = {}
     else:
@@ -519,7 +575,7 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None)
     if receipt is not None and checks["at_single"]:
         valid = _calendar_mark(mark, text, checks)
         if not valid and checks["at_fixed"] and risk == "at_mark":
-            valid = _calendar_region(image, rows, mark, checks)
+            valid = _calendar_region(image, rows, mark, checks, identity, references)
         if valid and risk == "at_mark":
             scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)

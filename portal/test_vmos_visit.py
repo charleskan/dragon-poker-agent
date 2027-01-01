@@ -448,8 +448,10 @@ class VisitTests(TestCase):
                 self.assertEqual(login_prompt(image, **options), "at_mark")
                 self.assertFalse(any(k.startswith("at_region_") for k in checks))
 
-    def split_hud(self):
+    def split_hud(self, *, known=False):
         rows, local, _ = self.calendar_receipt()
+        if not known:
+            self.enterContext(patch("portal.vmos_panels._known_calendar_field", return_value=False))
         rows[0].update(text="5@", words_complete=False, _row_raw=(48, 90, 164, 122, 1080, 2400),
                        _at_raw=(130, 90, 164, 122, 1080, 2400))
         rows.append(dict(x=72, y=195, w=40, h=20, text="7", confidence=.9,
@@ -539,6 +541,73 @@ class VisitTests(TestCase):
             self.v._resume_login()
         self.assertEqual(self.v.runner.current["login_probe"], "ocr_error")
         self.v.phone.login_tap.assert_not_called()
+
+    def test_calendar_nearby_lines_require_the_original_unchanged_role_field(self):
+        from .vmos_panels import _known_calendar_field
+
+        rows, region = self.split_hud(known=True)
+        rows[1].update(_row_raw=(166, 90, 230, 122, 1080, 2400))
+        region.extend([dict(text="別", _row_raw=(166, 10, 175, 42, 1080, 120)),
+                       dict(text="7", _row_raw=(178, 10, 199, 42, 1080, 120))])
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        self.assertTrue(checks["at_full_near"] and checks["at_region_near"] and checks["at_role_field"])
+        self.assertEqual(login_prompt(image, identity=self.v.identity), "at_mark")
+        saved = region.pop(1)
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        region.insert(1, saved)
+        rows[1].pop("_row_raw")
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        rows[1].update(_row_raw=(166, 90, 230, 122, 1080, 2400))
+        rows[0]["text"] = "a@b"
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        rows[0]["text"] = "5@"
+        changed = image.copy()
+        changed[45:61, 65:82] ^= 255
+        self.assertNotEqual(login_prompt(changed, **options), "bonus")
+        box = (65, 45, 82, 61)
+        self.assertFalse(_known_calendar_field(changed, box, box, self.v.identity, (), {}))
+
+    def test_calendar_history_uses_the_same_cell_and_character_on_both_reads(self):
+        from .vmos_panels import _known_calendar_field
+
+        self.calendar_receipt()
+        image = self.v.capture().image
+        image[0:40, :108] = np.random.default_rng(9).integers(0, 256, (40, 108, 3), dtype=np.uint8)
+        old = image[:100].copy()
+        box = (45, 10, 58, 25)
+        def matches(ref, second=box):
+            return _known_calendar_field(image, box, second, self.v.identity, (ref,), {})
+        self.assertTrue(matches(old, (46, 10, 58, 25)))
+        self.assertFalse(matches(old, (45, 10, 109, 25)))
+        self.assertFalse(matches(np.roll(old, 1, axis=1)))
+        changed = old.copy()
+        changed[12:18, 48:54] ^= 255
+        self.assertFalse(matches(changed))
+        old[:40, :108] = image[:40, :108] = 100
+        self.assertFalse(matches(old))
+
+    def test_calendar_stat_decoding_does_not_use_a_lower_stone_counter_or_unread_bag_icon(self):
+        from .vmos_panels import _known_calendar_field
+
+        self.calendar_receipt()
+        image = self.v.capture().image
+        image[63:80, 447:534:2] = 255
+        checks = {}
+        def clear(box):
+            checks.clear()
+            return _known_calendar_field(image, box, box, self.v.identity, (), checks)
+        with patch("portal.vmos_hud.read_stats", return_value={"stones": 5, "bag": 20}):
+            self.assertFalse(clear((12, 82, 28, 96)))
+            self.assertFalse(checks["at_stat_field"])
+            with patch("portal.vmos_hud._read", return_value=""):
+                self.assertFalse(clear((455, 65, 490, 78)))
+                self.assertFalse(checks["at_stat_read"])
+            with patch("portal.vmos_hud._read", return_value="5"):
+                self.assertFalse(clear((455, 65, 490, 78)))
+                self.assertTrue(checks["at_stat_read"])
 
     def test_calendar_receipt_stops_at_another_prompt_or_a_changed_second_frame(self):
         self.calendar_receipt()

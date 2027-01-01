@@ -297,6 +297,59 @@ class TestNamedTiers(TestCase):
         with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
             stp.choose(self.frame, self.frame, dict(self.stage, level="星空の試練 金★1"), self.stages, state)
 
+    def refill_rows(self, *body):
+        return [dict(text="スタミナ不足", y=510), *(dict(text=text, y=550+35*i) for i, text in enumerate(body)),
+                dict(text="ダンジョンを開始します", y=610), dict(text="よろしいですか", y=630),
+                dict(text="NO", x=100, y=669), dict(text="YES", x=380, y=669)]
+
+    def test_unknown_refill_reports_only_observed_literal_flags_and_never_dispatches(self):
+        for body, flags in (
+            ((), ()),
+            (("private",), ()),
+            (("竜石1個でスタミナを全回復",), ("stone_unit", "single_stone", "stamina_refill")),
+            (("龍石を１個", "スタミナを回復"), ("stone_unit", "single_stone", "stamina_refill")),
+            (("竜石10個",), ("stone_unit",)),
+            (("竜石1", "個"), ("stone_unit",)),
+            (("竜石－１個",), ("stone_unit", "signed_price")),
+            (("竜石0.1個",), ("stone_unit", "decimal", "mixed_price")),
+            (("竜石１．０個",), ("stone_unit", "decimal", "mixed_price")),
+            (("竜石1個", "チケット1枚"), ("stone_unit", "mixed_price")),
+            (("商品購入 竜石1個", "￥100"), ("stone_unit", "product", "payment", "mixed_price")),
+            (("竜石1個", "コンティニュー"), ("stone_unit", "revival")),
+        ):
+            with self.subTest(body=body):
+                self.read.reset_mock()
+                self.read.side_effect = [self.refill_rows(*body), [dict(text=self.stage["level"])]]
+                phone = Mock(device="original", base=self.frame)
+                phone.frame.return_value = self.frame
+                state = dict(stage=self.stage["id"], cost=self.stage["stp"], sent=["shortage"], device=phone.device)
+                current = dict(stp=5, maximum=100, stones=20)
+                verify, result = Mock(), {}
+                with patch.object(stp, "balance", return_value=current), patch.object(stp, "save") as save:
+                    with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
+                        stp.advance(phone, self.stage, self.stages, result, state, None, True, verify)
+                expected = dict(current=current)
+                if flags:
+                    expected["refill_checks"] = dict.fromkeys(flags, True)
+                self.assertEqual(result, expected)
+                self.assertTrue(all(v is True for v in result.get("refill_checks", {}).values()))
+                self.assertEqual(state["sent"], ["shortage"])
+                self.assertEqual(self.read.call_count, 2)
+                phone.frame.assert_called_once_with()
+                verify.assert_not_called()
+                save.assert_not_called()
+                phone.touch.assert_not_called()
+
+    def test_known_refills_do_not_collect_unknown_refill_flags(self):
+        for method, body in (("free", ("1日全回復無料残り1回", "スタミナを全回復させて")),
+                             ("ticket", ("全回復チケット残り3枚", "全回復チケット1枚でスタミナを全回復させて"))):
+            rows = self.refill_rows(*body)
+            self.read.side_effect = [rows, [dict(text=self.stage["level"])]]
+            state, result = dict(sent=["shortage"]), {}
+            step = stp.choose(self.frame, self.frame, self.stage, self.stages, state, result)
+            self.assertEqual(step, (method, rows[-1]))
+            self.assertEqual(result, {})
+
     def test_same_price_rows_use_the_full_name_and_wider_original_box(self):
         rows = [self.b, self.price, self.a]
         for i, stage in enumerate(self.stages):

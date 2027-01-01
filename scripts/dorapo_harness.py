@@ -5,6 +5,8 @@ import re
 import sys
 from base64 import b64decode
 from contextlib import contextmanager
+from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
@@ -27,7 +29,9 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_icon role_match at_fixed at_complete at_contact at_row_contact at_region_mark "
                           "at_region_contact at_region_complete at_bounded at_region_bounded at_aligned "
                           "at_separated at_region_clear at_full_missing at_full_near at_full_separated "
-                          "at_region_separated at_region_isolated at_region_missing at_region_near tap_seen tap_pair").split())
+                          "at_region_separated at_region_isolated at_region_missing at_region_near "
+                          "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
+                          "at_upper at_profile at_gauge at_balance at_cross_field tap_seen tap_pair").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -356,6 +360,46 @@ def _outcome_review(data):
         return dict(reason="truncated", defeat=defeats[0][2])
 
 
+def _cost_outcome(data, reviews, *, terminal=False):
+    status, done, wins = data.get("result"), data.get("done"), data.get("victories")
+    failed = status in ("stopped", "incomplete", "error")
+    if terminal and failed and type(done) is int and done in (0, 1):
+        return False
+    if review := _outcome_review(data):
+        reviews[data["job_id"]] = review
+    elif data.get("outcome_unknown", False) is False and type(done) is int and done in (0, 1):
+        if status == "success" and done == 1 and type(wins) is int and wins in (0, 1):
+            return True
+        if failed:
+            return False
+
+
+def _priced(rows, usage):
+    if not isinstance(rows, dict) or not rows or not isinstance(usage, dict):
+        return False
+    billed = usage.get("micro_usd")
+    for row in rows.values():
+        if not isinstance(row, dict) or not row or row.get("unpriced"):
+            return False
+        price = row.get("micro_usd", 0)
+        if type(price) is not int or price < 0 or (
+            (price or any(row.get(k) for k in ("calls", "navigation", "wait", "outcome")))
+            and (row.get("unpriced") != 0 or "micro_usd" not in row)
+        ):
+            return False
+    return type(billed) is int and billed >= 0 and billed == sum(row.get("micro_usd", 0) for row in rows.values())
+
+
+def _ceiling(first, cost, outcome):
+    if outcome is None:
+        return None
+    if not outcome:
+        return 0
+    if not first:
+        return 50 if cost == 0 else 0
+    return 50 * max(0, first - cost) / first
+
+
 @server.tool(description="Cost ceiling only, never acceptance. Supply three chronological single-round same-stage job groups, including retries and handoffs, and all setup scan IDs including failures. Charges full setup to these three trials.")
 def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
     if len(trials) != 3 or not all(trials):
@@ -389,33 +433,12 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
                 if not stage or data.get("id") != stage or data.get("action") != "run" or data.get("count") != 1:
                     return {"error": "expected_same_stage_single_round"}
                 if key == group[-1]:
-                    status, done, wins = data.get("result"), data.get("done"), data.get("victories")
-                    outcome = None
-                    if review := _outcome_review(data):
-                        reviews[str(key)] = review
-                    elif data.get("outcome_unknown", False) is False and type(done) is int and done in (0, 1):
-                        if status == "success" and done == 1 and type(wins) is int and wins in (0, 1):
-                            outcome = True
-                        elif status in ("stopped", "incomplete", "error"):
-                            outcome = False
-                    outcomes.append(outcome)
+                    outcomes.append(_cost_outcome(data, reviews))
                 elif data.get("done") != 0:
                     return {"error": "extra_round"}
             rows = data.get("usage") or {}
             usage = data.get("usage_total") or {}
-            if not isinstance(rows, dict) or not rows or not isinstance(usage, dict):
-                return {"error": "unknown_cost", "job_id": str(key)}
-            billed = usage.get("micro_usd")
-            for row in rows.values():
-                if not isinstance(row, dict) or not row or row.get("unpriced"):
-                    return {"error": "unknown_cost", "job_id": str(key)}
-                price = row.get("micro_usd", 0)
-                if type(price) is not int or price < 0 or (
-                    (price or any(row.get(k) for k in ("calls", "navigation", "wait", "outcome")))
-                    and (row.get("unpriced") != 0 or "micro_usd" not in row)
-                ):
-                    return {"error": "unknown_cost", "job_id": str(key)}
-            if type(billed) is not int or billed < 0 or billed != sum(row.get("micro_usd", 0) for row in rows.values()):
+            if not _priced(rows, usage):
                 return {"error": "unknown_cost", "job_id": str(key)}
             for name, total in costs.items():
                 value = usage.get(name)
@@ -435,20 +458,134 @@ def dorapo_cost_bound(trials: list[list[UUID]], scans: list[UUID]) -> dict:
         result["unavailable"] = "incomplete_trial"
     if not outcomes[0]:
         return result
-    bounds = []
-    for outcome, cost in zip(outcomes[1:], (second, third)):
-        if outcome is None:
-            bounds.append(None)
-        elif not outcome:
-            bounds.append(0)
-        elif baseline:
-            bounds.append(50 * max(0, 3 * (first - cost)) / baseline)
-        else:
-            bounds.append(50 if cost == 0 else 0)
+    bounds = [_ceiling(baseline, 3 * cost + setup, outcome)
+              for outcome, cost in zip(outcomes[1:], (second, third))]
     result["per_revisit_upper_bounds"] = bounds
     if None not in bounds:
         result["score_upper_bound"] = sum(bounds) / 2
     return result
+
+
+def _exact(cost):
+    return int(cost) if cost.denominator == 1 else str(cost)
+
+
+def _bill(data):
+    rows = data.get("usage")
+    total = data.get("usage_total")
+    total = total if type(total) is dict else {}
+    parts = [row for row in rows.values() if type(row) is dict] if type(rows) is dict else []
+    amounts = [row.get("micro_usd") for row in parts]
+    known = sum(n for n in amounts if type(n) is int and n >= 0)
+    billed = total.get("micro_usd")
+    if type(billed) is int and billed >= 0:
+        known = min(known, billed) if parts else billed
+    closed = data.get("evidence_incomplete") is not True
+    complete = closed and _priced(rows, total) and total.get("unpriced", 0) == 0
+    meter = _jev(total) if closed else {}
+    return known, complete, meter
+
+
+@server.tool(description="Conditional cost ceilings only. Supply up to ten groups of three trials, with run IDs including retries in order. Each scan is [job ID, predeclared beneficiary trial indices] using zero-based flattened trial order. Include failures. Costs in micro-USD use exact n/d strings for fractions. Registration, autonomy and reuse are not verified.")
+def dorapo_batch_cost(groups: list[list[list[UUID]]], scans: list[tuple[UUID, list[StrictInt]]]) -> dict:
+    if not 1 <= len(groups) <= 10 or any(len(group) != 3 or not all(group) for group in groups):
+        return {"error": "three_trials_per_group_required"}
+    trials = [trial for group in groups for trial in group]
+    setup = [key for key, _ in scans]
+    ids = setup + [key for trial in trials for key in trial]
+    if len(set(ids)) != len(ids):
+        return {"error": "duplicate_job"}
+    for _, targets in scans:
+        if (not targets or any(type(i) is not int or not 0 <= i < len(trials) for i in targets)
+                or len(set(targets)) != len(targets)):
+            return {"error": "invalid_beneficiaries"}
+    logs, times, prices, unknown, versions = {}, {}, {}, set(), set()
+    jev = dict(known_nano_usd=0, unpriced_calls=0, missing_jobs=0)
+    for key in ids:
+        data = request("get_job_log", job_id=str(key), metadata_only=True)
+        if data.get("job_id") != str(key) or data.get("active") is not False:
+            return {"error": "job_unavailable_or_active", "job_id": str(key)}
+        try:
+            created, updated = (datetime.fromisoformat(data[k]) for k in ("created", "updated"))
+            if not created.tzinfo or not updated.tzinfo or created > updated:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            return {"error": "unknown_or_overlapping_times"}
+        times[key] = created, updated
+        logs[key] = data
+        version = data.get("worker_version")
+        versions.add(version if type(version) is str and re.fullmatch("[0-9a-f]{64}", version) else None)
+        prices[key], complete, meter = _bill(data)
+        if not complete:
+            unknown.add(key)
+        jev["known_nano_usd"] += meter.get("jev_nano_usd", 0)
+        jev["unpriced_calls"] += meter.get("jev_unpriced", 0)
+        jev["missing_jobs"] += int(not meter)
+    intervals = sorted(times.values())
+    if any(a[1] > b[0] for a, b in zip(intervals, intervals[1:])):
+        return {"error": "unknown_or_overlapping_times"}
+    totals = [Fraction(sum(prices[k] for k in trial)) for trial in trials]
+    direct = [int(cost) for cost in totals]
+    priced = [not unknown.intersection(trial) for trial in trials]
+    for key, targets in scans:
+        if logs[key].get("action") != "events":
+            return {"error": "expected_scan"}
+        for i in targets:
+            if times[key][1] > times[trials[i][-1]][0]:
+                return {"error": "late_scan"}
+            totals[i] += Fraction(prices[key], len(targets))
+            priced[i] &= key not in unknown
+    version = next(iter(versions)) if len(versions) == 1 else None
+    result = dict(scope="conditional_supplied_jobs", worker_version=version, known_micro_usd=sum(prices.values()),
+                  known_scan_micro_usd=sum(prices[k] for k in setup), unknown_jobs=len(unknown), jev=jev,
+                  groups=[], pairs=0)
+    base = later = Fraction()
+    ceilings = []
+    review = {}
+    comparable = bool(version)
+    prices_known = True
+    for n, group in enumerate(groups):
+        stage = logs[group[0][0]].get("id")
+        end = None
+        outcomes = []
+        for trial in group:
+            for key in trial:
+                data = logs[key]
+                if (not stage or data.get("id") != stage or data.get("action") != "run"
+                        or type(data.get("count")) is not int or data["count"] != 1):
+                    return {"error": "expected_same_stage_single_round"}
+                if end and times[key][0] < end:
+                    return {"error": "unknown_or_overlapping_times"}
+                end = times[key][1]
+                if key != trial[-1] and (type(data.get("done")) is not int or data["done"] != 0):
+                    return {"error": "extra_round"}
+            outcomes.append(_cost_outcome(data, review, terminal=True))
+        span = slice(3*n, 3*n+3)
+        costs, valid = totals[span], priced[span]
+        detail = dict(run_known_micro_usd=direct[span], known_micro_usd=list(map(_exact, costs)),
+                      priced=valid, outcomes=outcomes)
+        result["groups"].append(detail)
+        if not outcomes[0]:
+            comparable &= outcomes[0] is False
+            continue
+        result["pairs"] += 2
+        base += 2 * costs[0]
+        later += costs[1] + costs[2]
+        comparable &= None not in outcomes
+        prices_known &= all(valid)
+        bounds = [_ceiling(costs[0], costs[i], outcomes[i])
+                  if version and (outcomes[i] is False or valid[0] and valid[i]) else None
+                  for i in (1, 2)]
+        detail["upper_bounds"] = [float(v) if v is not None else None for v in bounds]
+        ceilings.extend(bounds)
+    if comparable and result["pairs"]:
+        if prices_known:
+            result.update(paired_baseline_micro_usd=_exact(base), paired_revisit_micro_usd=_exact(later))
+            if base:
+                result["savings_fraction"] = float(1 - later / base)
+        if None not in ceilings:
+            result["score_upper_bound"] = float(sum(ceilings) / len(ceilings))
+    return bounded(result)
 
 
 @server.tool(description="Review the last ten authorized jobs across stages and builds, three per page. Scan coverage may be partial.")
@@ -695,8 +832,12 @@ def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume", "r
         return {"error": "unavailable"}
 
 
-@server.tool(description="Read pre-task memory digests, model and game versions, and ordered observations on the authorized test phone. Seen is positive evidence only. Absence does not prove novelty.")
-def dorapo_trial(job_id: UUID) -> dict:
+@server.tool(description="Read the pre-task memory digests, models and ordered observations. Pages start at zero. Match the digest across pages. Listed and seen apply to this page only and absence does not prove novelty.")
+def dorapo_trial(job_id: UUID, page: StrictInt = 0) -> dict:
+    from hashlib import sha256
+
+    if type(page) is not int or page < 0:
+        return {"error": "invalid_page"}
     project_path()
     from drapo.trial import trial_evidence
     data = request("get_job_log", job_id=str(job_id), metadata_only=True)
@@ -704,8 +845,22 @@ def dorapo_trial(job_id: UUID) -> dict:
     if data.get("job_id") == str(job_id):
         settled = (data.get("active") is False and data.get("result") == "success"
                    and data.get("scanPartial") is False)
-        result.update(trial_evidence(data.get("action"), data, settled=settled))
-    return result
+        evidence = trial_evidence(data.get("action"), data, settled=settled)
+        if scan := evidence.get("scan_observations"):
+            start = page * 8
+            total = len(scan["rows"])
+            if page and start >= total:
+                return {"error": "invalid_page"}
+            digest = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            scan["rows"] = scan["rows"][start:start+8]
+            visible = {r["family"] for r in scan["rows"]}
+            for key in ("seen", "listed"):
+                evidence["memory_start"][key] = [v for v in evidence["memory_start"][key] if v in visible]
+            result.update(page=page, total=total, has_more=start+8 < total, digest=digest)
+        elif page:
+            return {"error": "invalid_page"}
+        result.update(evidence)
+    return bounded(result)
 
 
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")

@@ -38,6 +38,19 @@ class TestTrial(TestCase):
                 self.assertNotIn("scan_observations", harness.dorapo_trial(key))
             scan["rows"] = [row, row]
             self.assertNotIn("memory_start", harness.dorapo_trial(key))
+            scan["rows"] = [dict(row, ordinal=i+1, family=f"{i:064x}", stage=f"scan-{i:024x}") for i in range(9)]
+            families = [r["family"] for r in scan["rows"]]
+            call_api.return_value["memory_start"].update(seen=families, listed=families)
+            first, last = harness.dorapo_trial(key), harness.dorapo_trial(key, 1)
+            self.assertEqual((first["total"], first["has_more"], last["has_more"]), (9, True, False))
+            self.assertEqual(first["digest"], last["digest"])
+            self.assertEqual(first["memory_start"]["seen"], families[:8])
+            self.assertEqual(last["memory_start"]["listed"], families[8:])
+            self.assertEqual(last["scan_observations"]["rows"][0]["ordinal"], 9)
+            scan["rows"][0]["access"] = "locked"
+            self.assertNotEqual(harness.dorapo_trial(key, 1)["digest"], last["digest"])
+            for page in (-1, True, 2):
+                self.assertEqual(harness.dorapo_trial(key, page), {"error": "invalid_page"})
 
 
 class TestSeekShortage(IsolatedAsyncioTestCase):
@@ -873,3 +886,120 @@ class TestCostBound(TestCase):
         self.assertEqual(data["total_micro_usd"], 150)
         self.assertEqual(data["per_revisit_upper_bounds"], [37.5, 0])
         self.assertEqual(data["savings_fraction"], -.375)
+
+
+class TestBatchCost(TestCase):
+    def job(self, cost, **fields):
+        fields.setdefault("worker_version", "a"*64)
+        return TestCostBound.job(self, cost, **fields)
+
+    def setUp(self):
+        self.logs = {}
+        def read(name, *, job_id, metadata_only):
+            self.assertEqual((name, metadata_only), ("get_job_log", True))
+            return self.logs[job_id]
+        self.read = self.enterContext(patch.object(harness, "request", side_effect=read))
+
+    def test_weighted_beneficiaries_preserve_fractional_microdollars(self):
+        scan = self.job(10, action="events")
+        more = self.job(7, action="events", result="incomplete")
+        group = [[self.job(30)], [self.job(3)], [self.job(7)]]
+        data = harness.dorapo_batch_cost([group], [(scan, [0, 1, 2]), (more, [1, 2])])
+        self.assertEqual(self.read.call_count, len(self.logs))
+        self.assertEqual(data["known_micro_usd"], 57)
+        self.assertEqual(data["groups"][0]["known_micro_usd"], ["100/3", "59/6", "83/6"])
+        self.assertEqual(data["paired_baseline_micro_usd"], "200/3")
+        self.assertEqual(data["paired_revisit_micro_usd"], "71/3")
+        self.assertEqual(data["score_upper_bound"], 32.25)
+        self.assertAlmostEqual(data["savings_fraction"], .645)
+        self.assertEqual(data["scope"], "conditional_supplied_jobs")
+
+    def test_shared_scan_and_retries_include_failed_first_group_without_scoring_it(self):
+        scan = self.job(10, action="events")
+        failed = dict(result="incomplete", done=0, victories=0)
+        a = [[self.job(11, **failed)], [self.job(7)], [self.job(5)]]
+        b = [[self.job(5, id="new", **failed), self.job(15, id="new")],
+             [self.job(2, id="new")], [self.job(3, id="new")]]
+        data = harness.dorapo_batch_cost([a, b], [(scan, list(range(6)))])
+        first, second = data["groups"]
+        self.assertEqual((self.read.call_count, data["known_micro_usd"], data["pairs"]), (8, 58, 2))
+        self.assertEqual(first["outcomes"], [False, True, True])
+        self.assertNotIn("upper_bounds", first)
+        self.assertEqual(second["run_known_micro_usd"], [20, 2, 3])
+        self.assertEqual(data["paired_baseline_micro_usd"], "130/3")
+        self.assertAlmostEqual(data["savings_fraction"], 21/26)
+
+    def test_missing_prices_and_jev_have_independent_lower_bounds(self):
+        paid = dict(micro_usd=9, calls=2, unpriced=1, jev_calls=2, jev_nano_usd=23, jev_unpriced=1)
+        group = [[self.job(20)], [self.job(9, usage={"1": paid}, usage_total=paid)],
+                 [self.job(3, evidence_incomplete=True)]]
+        data = harness.dorapo_batch_cost([group], [])
+        self.assertEqual((data["known_micro_usd"], data["unknown_jobs"]), (32, 2))
+        self.assertEqual(data["groups"][0]["priced"], [True, False, False])
+        self.assertEqual(data["jev"], dict(known_nano_usd=23, unpriced_calls=1, missing_jobs=2))
+        self.assertNotIn("score_upper_bound", data)
+        self.assertNotIn("savings_fraction", data)
+
+    def test_zero_baseline_and_ten_group_costs(self):
+        group = [[self.job(0)], [self.job(0)], [self.job(1)]]
+        data = harness.dorapo_batch_cost([group], [])
+        self.assertEqual(data["groups"][0]["upper_bounds"], [50, 0])
+        self.assertNotIn("savings_fraction", data)
+        self.logs.clear()
+        groups = [[[self.job(n, id=str(i))] for n in (100, 10, 10)] for i in range(10)]
+        full = harness.dorapo_batch_cost(groups, [])
+        self.assertEqual((full["pairs"], full["known_micro_usd"], full["score_upper_bound"]), (20, 1200, 45))
+
+    def test_failed_revisit_has_zero_ceiling_even_if_price_and_outcome_are_unknown(self):
+        paid = dict(micro_usd=4, calls=2, unpriced=1)
+        for status in ("incomplete", "stopped", "error"):
+            failed = dict(result=status, done=0, victories=0, outcome_unknown=True)
+            group = [[self.job(100)], [self.job(4, usage={"1": paid}, usage_total=paid, **failed)], [self.job(20)]]
+            data = harness.dorapo_batch_cost([group], [])
+            self.assertEqual(data["groups"][0]["outcomes"], [True, False, True])
+            self.assertEqual(data["groups"][0]["upper_bounds"], [0, 40])
+            self.assertEqual((data["score_upper_bound"], data["known_micro_usd"]), (20, 124))
+            self.assertNotIn("savings_fraction", data)
+
+    def test_unknown_success_cannot_certify_a_revisit_or_first_success(self):
+        unknown = dict(result="success", done=1, outcome_unknown=True, victories=0)
+        for position in (0, 1):
+            group = [[self.job(n, **(unknown if i == position else {}))] for i, n in enumerate((100, 10, 20))]
+            data = harness.dorapo_batch_cost([group], [])
+            detail = data["groups"][0]
+            self.assertIsNone(detail["outcomes"][position])
+            self.assertEqual(data["pairs"], 2 if position else 0)
+            if position:
+                self.assertEqual(detail["upper_bounds"], [None, 40])
+            self.assertNotIn("score_upper_bound", data)
+            self.assertNotIn("savings_fraction", data)
+
+    def test_missing_unknown_and_mixed_worker_keep_costs_without_comparison(self):
+        group = [[self.job(100)], [self.job(10)], [self.job(20)]]
+        for version in ("b"*64, "mixed", "unknown", None):
+            self.logs[str(group[-1][0])]["worker_version"] = version
+            data = harness.dorapo_batch_cost([group], [])
+            self.assertEqual(data["known_micro_usd"], 130)
+            self.assertIsNone(data["worker_version"])
+            self.assertEqual(data["groups"][0]["upper_bounds"], [None, None])
+            self.assertNotIn("score_upper_bound", data)
+            self.assertNotIn("savings_fraction", data)
+
+    def test_invalid_share_and_repeated_ids_are_rejected_before_reads(self):
+        scan = self.job(10, action="events")
+        group = [[self.job(1)] for _ in range(3)]
+        for targets in ([], [0, 0], [False], [-1], [3]):
+            self.assertEqual(harness.dorapo_batch_cost([group], [(scan, targets)])["error"], "invalid_beneficiaries")
+        self.assertEqual(harness.dorapo_batch_cost([group, group], [])["error"], "duplicate_job")
+        self.assertEqual(harness.dorapo_batch_cost([group], [(scan, [0]), (scan, [1])])["error"], "duplicate_job")
+        self.read.assert_not_called()
+
+    def test_late_scan_cannot_reprice_a_completed_trial(self):
+        first = self.job(30)
+        late = self.job(10, action="events")
+        group = [[first], [self.job(0)], [self.job(0)]]
+        self.assertEqual(harness.dorapo_batch_cost([group], [(late, [0, 1, 2])])["error"], "late_scan")
+        data = harness.dorapo_batch_cost([group], [(late, [1, 2])])
+        self.assertEqual(data["groups"][0]["known_micro_usd"], [30, 5, 5])
+        self.logs[str(first)]["created"] = "invalid"
+        self.assertEqual(harness.dorapo_batch_cost([group], [])["error"], "unknown_or_overlapping_times")
