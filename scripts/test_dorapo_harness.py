@@ -920,6 +920,27 @@ class TestReplay(TestCase):
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"],
                                  dict(caption_close_assist=1, micro_usd=0))
 
+    def test_refill_stop_only_projects_a_known_reason_from_the_requested_closed_worker_run(self):
+        key = uuid4()
+        data = dict(job_id=str(key), id="level", action="run", active=False, result="incomplete", phase="off",
+                    count=1, done=0, worker_version="a"*64)
+        with patch.object(harness, "request") as request:
+            for reason in ("source", "identity", "panel", "changed", "first_review", "interrupted",
+                           "activity", "dismissal", "pre_input", "not_closed", "other"):
+                request.reset_mock()
+                request.return_value = dict(data, refill_stop=reason)
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["refill_stop"], reason)
+                request.assert_called_once_with("get_job_log", job_id=str(key), inspect_frames=True)
+                self.assertNotIn("refill_stop", harness.dorapo_job(key))
+            for change in (dict(job_id=str(uuid4())), dict(active=True), dict(action="events"), dict(count=True),
+                           dict(phase="paused"), dict(result="success"), dict(id=None),
+                           dict(operatorReceipt={}), dict(worker_version="mixed"), dict(evidence_incomplete=True),
+                           dict(refill_stop="private"), dict(refill_stop=[])):
+                request.return_value = dict(data, refill_stop="source") | change
+                self.assertNotIn("refill_stop", harness.dorapo_job(key, inspect_frames=True))
+            request.return_value = data
+            self.assertNotIn("refill_stop", harness.dorapo_job(key, inspect_frames=True))
+
     def test_departure_identity_requires_a_closed_inspected_single_run_and_exact_pair(self):
         key = uuid4()
         data = dict(action="run", active=False, result="success", count=1, done=1, worker_version="a"*64,

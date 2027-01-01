@@ -1018,9 +1018,16 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
             success = data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
-            inspected_worker = (inspect_frames is True and success and "operatorReceipt" not in data
-                                and type(data.get("worker_version")) is str
-                                and re.fullmatch("[0-9a-f]{64}", data["worker_version"]))
+            worker = (inspect_frames is True and "operatorReceipt" not in data
+                      and type(data.get("worker_version")) is str
+                      and re.fullmatch("[0-9a-f]{64}", data["worker_version"]))
+            if (worker and data.get("job_id") == str(job_id) and data.get("phase") == "off"
+                    and data.get("result") == "incomplete" and data.get("id") and not data.get("evidence_incomplete")):
+                stop = data.get("refill_stop")
+                if type(stop) is str and stop in ("source", "identity", "panel", "changed", "first_review",
+                                                   "interrupted", "activity", "dismissal", "pre_input", "not_closed", "other"):
+                    result["refill_stop"] = stop
+            inspected_worker = worker and success
             identity, seq = data.get("departure_identity"), data.get("departure_seq")
             if (inspected_worker and type(identity) is str and identity in ("matched", "mismatch", "ambiguous", "unreadable")
                     and type(seq) is int and 1 <= seq < 2**53):

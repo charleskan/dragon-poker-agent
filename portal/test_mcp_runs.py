@@ -2529,6 +2529,31 @@ class TestRunTransport(TransactionTestCase):
         self.call("retry_test_run", **dict(retry, job_id=str(job.pk)), error=True)
         self.wake.assert_called_once()
 
+    def test_refill_stop_is_exact_and_scoped_to_historical_handoffs(self):
+        _, retry = self.verified_test_phone()
+        source = Job.objects.get(pk=retry["job_id"])
+        data = dict(id="grass", count=1, phase="off", workerControl="vmos_session_v1", worker_version="a"*64,
+                    refillDone=True, refillDoneFrom=str(source.pk), message="未能核實唯一的回體完成提示。")
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete",
+                                 request_key=uuid5(source.request_key, "stp"), detail=data)
+        self.grant.job_ids.extend([str(job.pk), str(uuid4())])
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True, metadata_only=True)
+        result = self.call("get_job_log", **args)
+        self.assertEqual(result["refill_stop"], "panel")
+        self.assertIsNone(result["message"])
+        self.assertNotIn("refill_stop", self.call("get_job_log", **dict(args, inspect_frames=False)))
+        self.assertEqual(self.call("get_job_log", **dict(args, metadata_only=False))["refill_stop"], "panel")
+        for change in (dict(message=data["message"]+"x"), dict(message=None), dict(workerControl=None),
+                       dict(refillDone=False), dict(refillDoneFrom=str(uuid4())), dict(phase="paused")):
+            Job.objects.filter(pk=job.pk).update(detail=dict(data, **change))
+            self.assertNotIn("refill_stop", self.call("get_job_log", **args))
+        Job.objects.filter(pk=job.pk).update(detail=dict(data, message="未確認完成提示已關閉，沒有重按。"))
+        self.assertEqual(self.call("get_job_log", **args)["refill_stop"], "not_closed")
+        self.grant.job_ids.remove(str(source.pk))
+        self.grant.save()
+        self.assertNotIn("refill_stop", self.call("get_job_log", **args))
+
     def test_revisit_requires_one_explicit_new_round_and_its_own_nonce(self):
         args, retry = self.verified_test_phone()
         start = dict(args, tier_revisit=True)
