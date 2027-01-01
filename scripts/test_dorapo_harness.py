@@ -577,7 +577,14 @@ class TestSelectionCandidate(TestCase):
         self.hits = [(dict(id="easy", y=422, stp=40), dict(text="private", y=508)),
                      (dict(id="hard", y=537, stp=40), dict(text="private", y=506))]
         self.reader = self.enterContext(patch.object(harness, "stp_tools")).return_value
-        self.reader.tier_hits.return_value = self.hits
+        self.selection = [("easy", 422, "badge"), ("hard", 537, "badge")]
+
+        def collect(frame, stages, rows, *, selection):
+            selection.extend(self.selection)
+            return self.hits
+
+        self.reader.tier_hits.side_effect = collect
+        self.reader.visible_tiers.return_value = [item for item, _ in self.hits]
         self.request = self.enterContext(patch.object(harness, "request"))
 
     def evidence(self):
@@ -592,28 +599,27 @@ class TestSelectionCandidate(TestCase):
         self.reader.decode.assert_called_once_with(b"data")
         self.reader.read.assert_called_once_with(self.reader.decode.return_value)
         self.reader.tier_hits.assert_called_once_with(self.reader.decode.return_value, self.stages,
-                                                      self.reader.read.return_value)
+                                                      self.reader.read.return_value, selection=self.selection)
         self.reader.visible_tiers.assert_not_called()
         self.request.assert_called_with("get_job_screenshot", job_id=str(self.job), incident_id=14)
 
     def test_named_row_reports_a_different_target_and_never_uses_ordinal_or_cost(self):
-        self.hits[:] = [(dict(id="hard", stp=40), dict(y=392, text="private")),
-                        (dict(id="easy", clears=2), dict(y=508, text="private"))]
+        self.selection[:] = [("hard", 422, "label"), ("easy", 538, "label")]
         self.assertEqual(self.evidence()["selection_candidate"],
                          dict(stage_id="easy", method="label", anchor=538, target_match=False))
-        self.hits[1][0]["level"] = "rank 金★4"
-        self.assertIsNone(self.evidence()["selection_candidate"])
-        self.hits[1][0].pop("level")
         self.stages.pop(0)
         self.assertIsNone(self.evidence()["selection_candidate"])
 
     def test_uniqueness_precedes_the_ten_row_display_limit(self):
-        self.hits[:] = [(dict(id=str(i), y=220+i*20), {}) for i in range(10)] + self.hits[1:]
+        self.hits[:] = [(dict(id=str(i), y=220+i*20), {}) for i in range(10)]
+        self.selection[:] = [(str(i), 220+i*20, "badge") for i in range(10)] + self.selection[1:]
         evidence = self.evidence()
         self.assertEqual(len(evidence["tiers"]), 10)
         self.assertEqual(evidence["selection_candidate"]["stage_id"], "hard")
-        self.hits.append((dict(id="easy"), dict(y=510)))
-        self.assertIsNone(self.evidence()["selection_candidate"])
+        for extra in (("easy", 537, "badge"), ("easy", 540, "label"), ("hard", 700, "label")):
+            self.selection.append(extra)
+            self.assertIsNone(self.evidence()["selection_candidate"])
+            self.selection.pop()
 
     def test_incomplete_or_conflicting_receipts_never_choose_a_stage(self):
         original = self.data
@@ -633,6 +639,8 @@ class TestSelectionCandidate(TestCase):
         for extra in (self.tap, {}, dict(self.tap, seq=True)):
             self.row["selections"] = [self.tap, extra]
             self.assertIsNone(self.evidence()["selection_candidate"])
+
+        self.reader.tier_hits.assert_not_called()
 
     def test_non_selection_keeps_existing_tier_readout(self):
         self.row["phase"] = "event_run"

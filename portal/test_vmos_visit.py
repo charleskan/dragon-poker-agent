@@ -330,6 +330,51 @@ class VisitTests(TestCase):
             rows[0]["text"] = "購入"
             self.assertEqual(login_prompt(image, after_bonus=True), "spend")
 
+    def test_gift_notice_requires_both_public_regions_prior_reward_and_no_conflicting_controls(self):
+        from .vmos_panels import _gift_notice, seen
+
+        im = np.zeros((1200, 540, 3), np.uint8)
+        im[515:553, 108:431:5] = 230
+        im[580:602, 249:291:4] = 228
+        heading = dict(x=125, y=424, w=290, h=32, text="ログインボーナス", confidence=.92)
+        gift = dict(heading, y=529, text="プレゼントから受け取ってね")
+        control = dict(heading, x=250, w=40, y=574, text="OK")
+        rows, checks, conflicts = [heading, gift, control], {}, set()
+
+        def detect(frame, key):
+            return seen(frame, key) if key == "reward_ack" else key in conflicts
+
+        with (patch("portal.vmos_panels._GIFT_NOTICE", _gift_notice(im)),
+              patch("portal.vmos_panels.login_rows", return_value=rows),
+              patch("portal.vmos_panels.seen", side_effect=detect),
+              patch("portal.vmos_panels.same", return_value=False),
+              patch("portal.vmos_panels.rectangles", return_value=[]),
+              patch("portal.vmos_panels._login_tap_visible", return_value=False) as tap):
+            self.assertEqual(login_prompt(im, home=True), "unknown")
+            opts = dict(after_reward=True, checks=checks)
+            self.assertEqual(login_prompt(im, **opts), "reward_ack")
+            self.assertTrue(checks["gift_notice"] and checks.keys() <= LOGIN_CHECKS)
+            for y, x in ((520, 108), (590, 249)):
+                other = im.copy()
+                other[y, x] = 0
+                self.assertEqual(login_prompt(other, **opts), "calendar")
+                self.assertFalse(checks["gift_notice"])
+            for key in ("ticket", "reminder", "milestone", "notice", "reward"):
+                conflicts.add(key)
+                self.assertEqual(login_prompt(im, **opts), "ambiguous")
+                conflicts.clear()
+            tap.return_value = True
+            self.assertEqual(login_prompt(im, **opts), "calendar")
+            tap.return_value = False
+            for word, reason in (("消費", "spend"), ("ガチャ", "draw"), ("キャンセル", "choice"),
+                                 ("OK", "ambiguous"), ("3日目", "ambiguous"), ("TAP SCREEN", "ambiguous")):
+                rows[:] = [heading, gift, control, dict(control, text=word)]
+                self.assertEqual(login_prompt(im, **opts), reason)
+            rows[:] = [heading, gift, dict(control, x=88)]
+            self.assertEqual(login_prompt(im, **opts), "ambiguous")
+            rows[:] = [control]
+            self.assertEqual(login_prompt(im, home=True, **opts), "unknown")
+
     def test_calendar_crop_requires_the_day_anchor_and_keeps_both_risk_checks(self):
         image = np.zeros((1200, 540, 3), np.uint8)
         day = dict(x=60, y=435, w=300, h=80, text="ログイン3日目", confidence=.94)

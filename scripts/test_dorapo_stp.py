@@ -111,6 +111,21 @@ class TestRankedPrice(TestCase):
         self.read.side_effect = [crop, red]
         return stp.visible_tiers(self.frame, [self.stage], [self.heading, *full])
 
+    def test_selection_uses_a_badge_even_when_price_is_unreadable(self):
+        self.read.return_value = []
+        selection = []
+        hits = stp.tier_hits(self.frame, [self.stage], [self.heading, dict(self.price, text="STP最大114?")],
+                             selection=selection)
+        self.assertEqual(hits, [])
+        self.assertEqual(selection, [("rank", 537, "badge")])
+        self.read.assert_called_once()
+        for badges, level in (([], self.stage["level"]), ([(537, "金★2銀★8")], self.stage["level"]),
+                              ([(537, "金★2銀★8")], "曜日 木曜限定 金2銀8")):
+            self.badges.return_value = badges
+            selection = []
+            stp.tier_hits(self.frame, [self.stage], [dict(self.heading, text=level)], selection=selection)
+            self.assertEqual(selection, [])
+
     def test_only_complete_independent_prices_supply_the_amount(self):
         result = self.tiers([self.price], [self.crop], [self.red])
         self.assertEqual(result, [dict(id="rank", level=self.stage["level"], stp=114, stars="金★2銀★8", y=537)])
@@ -349,6 +364,13 @@ class TestNamedTiers(TestCase):
             step = stp.choose(self.frame, self.frame, self.stage, self.stages, state, result)
             self.assertEqual(step, (method, rows[-1]))
             self.assertEqual(result, {})
+
+    def test_selection_keeps_all_named_anchors_before_price_filtering(self):
+        rows = [dict(self.a, text=stage["level"], y=274+115*i) for i, stage in enumerate(self.stages)]
+        self.read.return_value = []
+        selection = []
+        self.assertEqual(stp.tier_hits(self.frame, self.stages, rows, selection=selection), [])
+        self.assertEqual(selection, [(stage["id"], 304+115*i, "label") for i, stage in enumerate(self.stages)])
 
     def test_same_price_rows_use_the_full_name_and_wider_original_box(self):
         rows = [self.b, self.price, self.a]

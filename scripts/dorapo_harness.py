@@ -21,7 +21,7 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
-                          "home bonus reward ticket notice keyboard transfer_title fields other_screen credentials "
+                          "home bonus reward reward_ack ticket notice keyboard transfer_title fields other_screen credentials "
                           "session spend account at_mark choice currency draw ocr_error calendar_mismatch").split())
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
                           "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
@@ -33,7 +33,7 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
                           "at_upper at_profile at_gauge at_balance at_cross_field gauge_match gauge_stp "
                           "tap_seen tap_pair tap_frame_expired tap_gap_expired tap_pair_over_8s "
-                          "claim_panel claim_title claim_exact claim_reference").split())
+                          "claim_panel claim_title claim_exact claim_reference gift_notice").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -1199,7 +1199,7 @@ def dorapo_plays(job_id: UUID, page: StrictInt = 1, page_size: StrictInt = 6) ->
     return result
 
 
-def _selection_candidate(data, job_id, row, stages, hits):
+def _selection_tap(data, job_id, row):
     from portal.selection import selections
 
     if (data.get("job_id") != str(job_id) or data.get("action") != "run" or data.get("active") is not False
@@ -1217,18 +1217,15 @@ def _selection_candidate(data, job_id, row, stages, hits):
     if (tap["count"] != 1 or tap["frame"] < 1 or not 273 <= tap["x"] < 531
             or any(s[k] != tap[k] for s in taps for k in ("source", "seq", "frame", "x", "y"))):
         return None
-    candidates = []
-    for item, label in hits:
-        if "y" in item:
-            anchor, method = item["y"], "badge"
-        else:
-            if "stars" in item or "★" in item.get("level", "") or type(label.get("y")) is not int:
-                return None
-            anchor, method = label["y"] + 30, "label"
-        if type(anchor) is not int:
-            return None
-        if 185 <= anchor - 35 <= tap["y"] <= anchor + 11 < 1098:
-            candidates.append((item["id"], anchor, method))
+    return tap
+
+
+def _selection_candidate(data, tap, stages, selection):
+    if (any(type(y) is not int or method not in ("badge", "label") for _, y, method in selection)
+            or len({key for key, _, _ in selection}) != len(selection)
+            or len({y for _, y, _ in selection}) != len(selection)):
+        return None
+    candidates = [item for item in selection if 185 <= item[1] - 35 <= tap["y"] <= item[1] + 11 < 1098]
     if len(candidates) != 1:
         return None
     stage, anchor, method = candidates[0]
@@ -1255,12 +1252,16 @@ def dorapo_tier_evidence(job_id: UUID, incident_id: StrictInt, inspect_marker: S
         frame = reader.decode(ref["jpeg"])
         stages = scope["stages"]
         result = dict(incident_id=incident_id, observed_at=row["created"])
-        if row["phase"] == "selection":
-            hits = reader.tier_hits(frame, stages, reader.read(frame))
+        tap = _selection_tap(data, job_id, row) if row["phase"] == "selection" else None
+        if tap:
+            selection = []
+            hits = reader.tier_hits(frame, stages, reader.read(frame), selection=selection)
             result.update(tiers=[item for item, _ in hits[:10]], retrospective_only=True,
-                          selection_candidate=_selection_candidate(data, job_id, row, stages, hits))
+                          selection_candidate=_selection_candidate(data, tap, stages, selection))
         else:
             result["tiers"] = reader.visible_tiers(frame, stages)
+            if row["phase"] == "selection":
+                result.update(retrospective_only=True, selection_candidate=None)
         if inspect_marker:
             result["retained_jpeg"] = reader.marker_evidence(frame)
         return bounded(result)

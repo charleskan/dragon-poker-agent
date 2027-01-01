@@ -40,8 +40,10 @@ BOXES = {
 _DOWNLOAD_CONTROLS = ((208, 438, 133, 23), (127, 624, 111, 48), (299, 622, 103, 49))
 _DOWNLOAD_LINES = ((134, 484, 270, 25), (134, 509, 270, 23), (134, 532, 270, 29))
 BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward": (266, 800),
-           "ticket": (265, 749), "notice": (494, 373), "reminder": (273, 681), "milestone": (272, 682)}
-LOGIN_PROMPTS = ("bonus", "reward", "ticket", "notice")
+           "reward_ack": (270, 590), "ticket": (265, 749), "notice": (494, 373),
+           "reminder": (273, 681), "milestone": (272, 682)}
+LOGIN_TEMPLATES = ("bonus", "reward", "ticket", "notice")
+LOGIN_PROMPTS = (*LOGIN_TEMPLATES, "reward_ack")
 LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
                           "repeat", "stale", "ack", "timeout", "home", "keyboard", "transfer_title", "fields",
                           "other_screen", "credentials", "session", "spend", "account", "at_mark", "choice",
@@ -59,7 +61,7 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_upper", "at_profile", "at_gauge", "at_balance", "at_cross_field",
                           "gauge_match", "gauge_stp", "tap_seen", "tap_pair", "tap_frame_expired",
                           "tap_gap_expired", "tap_pair_over_8s", "claim_panel", "claim_title", "claim_exact",
-                          "claim_reference"))
+                          "claim_reference", "gift_notice"))
 
 
 def crop(im, box):
@@ -244,6 +246,8 @@ def seen(im, name):
         return False
     if name == "download":
         return download_point(im) is not None
+    if name == "reward_ack":
+        return compare_digest(_gift_notice(im), _GIFT_NOTICE)
     boxes, expected = BOXES[name], patterns()[name]
     if not boxes or len(boxes) != len(expected):
         return False
@@ -535,6 +539,14 @@ def _calendar_region(image, rows, mark, checks, identity):
 
 
 _REWARD_CONTROL = "44757a9f3835fdd6c202477a1ecbeafe6bd1d7f7d301a8034dbc067e2632a915"
+_GIFT_NOTICE = "db9ac564d941d34620ff877fbdd06bda68e6d80b2f51bcebca2a1255159d3d79"
+
+
+def _gift_notice(image):
+    digest = sha256(b"dorapo-gift-notice-v1-ink220")
+    for box in ((55, 490, 430, 75), (194, 565, 152, 58)):
+        digest.update(cv.inRange(crop(image, box), (220,)*3, (255,)*3).tobytes())
+    return digest.hexdigest()
 
 
 def _reward_control(image):
@@ -569,7 +581,7 @@ def _claim_prompt(image, kind, panel, checks, after_bonus):
     return kind if reference or checks["claim_exact"] and (panel or checks["claim_title"]) else "unknown"
 
 
-def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None, after_bonus=False):
+def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None, after_bonus=False, after_reward=False):
     if checks is None:
         checks = {}
     else:
@@ -595,7 +607,10 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
         rows = login_rows(image, mark_words=True)
     text = "".join(clean(r["text"]) for r in rows)
     panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
-    hits = [k for k in LOGIN_PROMPTS if seen(image, k)]
+    hits = [k for k in LOGIN_TEMPLATES if seen(image, k)]
+    gift_notice = seen(image, "reward_ack")
+    if gift_notice or after_reward:
+        checks["gift_notice"] = gift_notice
     clear = [r for r in rows if 100 <= r["y"] < 680 and r["confidence"] >= .5]
     days = [r for r in clear if re.search(r"[0-9]+日目", clean(r["text"]))]
     split = any("ログイン" in clean(day["text"]) and day["y"]+day["h"] <= gift["y"]
@@ -617,7 +632,7 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
             checks["tap_crop"] = _login_tap_visible(image)
     if (receipt is not None or header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
         hits.append("bonus")
-    risk = _login_risk(rows, text, panel if len(hits) == 1 else "")
+    risk = _login_risk(rows, text, panel if len(hits) == 1 or gift_notice else "")
     if receipt is not None and checks["at_single"]:
         valid = _calendar_mark(mark, text, checks)
         if not valid and checks["at_fixed"] and risk == "at_mark":
@@ -627,6 +642,17 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)
     if local_risk or risk:
         return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
+    if gift_notice:
+        if (hits or receipt is not None or calendar or taps or seen(image, "reminder") or seen(image, "milestone")):
+            return "ambiguous"
+        if not after_reward or not header or not gift:
+            return "unknown"
+        oks = [r for r in rows if clean(r["text"]).upper() == "OK"]
+        if len(oks) > 1 or any(not (194 <= r["x"]+r["w"]/2 < 346 and 565 <= r["y"]+r["h"]/2 < 623) for r in oks):
+            return "ambiguous"
+        if _login_tap_visible(image):
+            return "calendar"
+        return "reward_ack"
     if len(hits) > 1:
         return "ambiguous"
     if not hits:

@@ -355,8 +355,9 @@ class VmosVisit(CloudVisit):
         state = self.runner.current
         checks = {}
         try:
+            recorded = self.rental.lease.get("login_prompts", [])
             kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity,
-                                after_bonus="bonus" in self.rental.lease.get("login_prompts", []))
+                                after_bonus="bonus" in recorded, after_reward="reward" in recorded)
         except (Unrecognized, OSError, subprocess.SubprocessError, UnicodeError):
             state["login_probe"] = "ocr_error"
             raise
@@ -412,7 +413,7 @@ class VmosVisit(CloudVisit):
                 break
             state["login_probe"] = "stale"
             gauge = calendar is not None and state.get("login_checks", {}).get("gauge_match") is True
-            pair_fresh = gauge or (calendar is None and kind in ("reward", "ticket"))
+            pair_fresh = gauge or (calendar is None and kind in ("reward", "ticket", "reward_ack"))
             try:
                 self.check_frame(frame)
             except StaleTap:

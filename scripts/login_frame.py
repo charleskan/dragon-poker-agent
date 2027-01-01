@@ -7,10 +7,10 @@ import numpy as np
 from drapo.registration import clean
 from portal.menus import normalize
 from portal.transfer_screen import rectangles
-from portal.vmos_panels import BOXES, BUTTONS, LOGIN_PROMPTS, _login_risk, crop, feature, patterns, same, seen
+from portal.vmos_panels import BOXES, BUTTONS, LOGIN_TEMPLATES, _login_risk, crop, feature, patterns, same, seen
 
 
-_TEMPLATES = (*LOGIN_PROMPTS, "reminder", "milestone", "home")
+_TEMPLATES = (*LOGIN_TEMPLATES, "reminder", "milestone", "home")
 _CROPS = ("reward", "ticket", "notice")
 _BUTTONS = {"ok": "OK", "close": "閉じる", "receive": "受け取る", "confirm": "確認",
             "next": "次へ", "tap": "TAP!?SCREEN!?"}
@@ -20,7 +20,7 @@ _WORDS = {"notice": "お知らせ|おしらせ|告知", "login_bonus": "ログ�
 _REGION = (*_BUTTONS, *_WORDS, "button_unique", "button_multiple", "unreadable", "risk")
 _RISKS = ("credentials", "session", "at_mark", "spend", "draw", "account", "currency", "choice", "protected")
 LOGIN_FLAGS = frozenset((
-    "blocked", "home", "other_screen", "fields", "popup", "button_shifted", "ocr_error",
+    "blocked", "home", "other_screen", "fields", "popup", "button_shifted", "ocr_error", "template_reward_ack",
     *(f"risk_{name}" for name in _RISKS),
     *(f"template_{name}" for name in _TEMPLATES),
     *(f"template_{name}_{i}" for name in _TEMPLATES for i in range(len(BOXES[name]))),
@@ -75,7 +75,9 @@ def inspect_login(image, read) -> dict[str, bool]:
                 flags[f"template_{name}_{i}"] = bool(same(feature(crop(im, box)), ref))
             flags[f"template_{name}"] = all(flags[f"template_{name}_{i}"] for i in range(len(BOXES[name])))
         flags["other_screen"] = any(seen(im, name) for name in ("title", "download", "depart", "depart_414"))
-        flags["popup"] = any(flags[f"template_{name}"] for name in BUTTONS if name in _TEMPLATES)
+        flags["template_reward_ack"] = bool(seen(im, "reward_ack"))
+        flags["popup"] = flags["template_reward_ack"] or any(
+            flags[f"template_{name}"] for name in BUTTONS if name in _TEMPLATES)
         flags["blocked"] = flags["other_screen"] or flags["popup"]
         flags["home"] = flags["template_home"] and not flags["blocked"]
         _inspect(flags, read(im), "")

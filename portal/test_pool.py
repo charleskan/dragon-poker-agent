@@ -1984,6 +1984,46 @@ class PoolTest(TestCase):
         self.assertEqual(taps, [dict(op="tap", x=2*x, y=2*y)])
         self.assertEqual(self.cloud.submissions, orders)
 
+    def test_reward_ack_requires_an_earlier_reward_and_cannot_replay_after_an_unknown_reply(self):
+        from .vmos_runtime import _LoginReader
+
+        grant, original, _, _ = self.downloaded_transfer(events=True)
+        task = jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=True, resume_login=True)
+        grant.job_ids.append(str(task.pk))
+        grant.save()
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.recheck_home = rental.runner.resume_login = True
+        rental.runner.vmos_transfer = rental.runner.vmos_download = False
+        rental.prepare()
+        taps = []
+
+        def act(action, *, frame, before_input):
+            before_input()
+            taps.append(Tenant.objects.get(pk=self.t.pk).handover["vmos"]["login_prompts"])
+
+        phone = Mock()
+        phone.act.side_effect = act
+        reader = _LoginReader(phone, rental)
+        with self.assertRaises(InventoryError):
+            reader.login_tap("reward_ack", frame=Mock(), before_input=Mock())
+        self.assertNotIn("login_prompts", rental.lease)
+        rental.update(login_prompt="reward")
+        rental.update(login_prompt="ticket")
+        self.assertIsNone(reader.login_tap("reward_ack", frame=Mock(), before_input=Mock()))
+        with self.assertRaises(InventoryError):
+            reader.login_tap("reward_ack", frame=Mock(), before_input=Mock())
+        self.assertEqual(taps, [["reward", "ticket", "reward_ack"]])
+        rental.update(login_prompt="notice")
+        self.assertEqual(rental.lease["login_prompts"], ["reward", "ticket", "reward_ack", "notice"])
+        for sent in (["reward_ack"], ["reward_ack", "reward"], ["reward", "reward_ack", "reward_ack"]):
+            with self.subTest(sent=sent):
+                rental.lease["login_prompts"] = sent
+                rental.t.save(update_fields=["handover"])
+                with self.assertRaises(InventoryError):
+                    rental.update(login_prompt="notice")
+
     def test_confirmed_transfer_rechecks_only_home_until_identity_verified(self):
         from . import pool
 

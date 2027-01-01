@@ -74,6 +74,17 @@ class LoginFrameTests(TestCase):
         self.seen.side_effect = lambda im, name: name == "depart"
         self.assertTrue({"fields", "other_screen", "blocked"} <= self.inspect())
 
+    def test_reward_ack_blocks_home_without_template_cells_or_text(self):
+        self.refs["home"] = [True]*3
+        self.seen.side_effect = lambda im, name: name == "reward_ack"
+        flags = self.inspect()
+        self.assertTrue({"template_reward_ack", "template_home", "popup", "blocked", "unreadable"} <= flags)
+        self.assertFalse({"home", "other_screen", "template_reward"} & flags)
+        self.assertFalse(any(key.startswith("template_reward_ack_") for key in login.LOGIN_FLAGS))
+        self.assertNotIn("button_shifted", self.inspect([token("OK")]))
+        self.seen.side_effect = None
+        self.assertFalse({"template_reward_ack", "popup", "blocked"} & self.inspect())
+
     def test_invalid_frame_and_reader_failure_disclose_no_text(self):
         read = Mock(side_effect=RuntimeError("private"))
         for image in (None, self.image[:, :0], self.image[:500], self.image[:, :, 0], self.image):

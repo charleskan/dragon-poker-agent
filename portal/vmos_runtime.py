@@ -338,7 +338,9 @@ class Rental:
                         and type(login_prompt) is str and login_prompt in LOGIN_PROMPTS
                         and type(sent) is list and all(type(k) is str and k in LOGIN_PROMPTS for k in sent)
                         and len(set(sent)) == len(sent) and login_prompt not in sent)
-                changes["login_prompts"] = [*sent, login_prompt]
+                prompts = [*sent, login_prompt]
+                require("reward_ack" not in prompts or "reward" in prompts[:prompts.index("reward_ack")])
+                changes["login_prompts"] = prompts
                 event = f"準備操作一次免費登入提示 · {login_prompt}"
             if not changes and not device:
                 return

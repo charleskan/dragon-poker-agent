@@ -253,7 +253,7 @@ def _red_price(frame, anchor, full, crop, red, zoom=None):
         return anchor, complete[1], xs, ys
 
 
-def tier_hits(frame, stages, lines, *, for_stage=None):
+def tier_hits(frame, stages, lines, *, for_stage=None, selection=None):
     levels, joined = _named_rows(stages, lines)
     labels = [r for r in lines if 244 < r["x"] and 155 < r["y"] < 1098]
     rows = [(norm(r["text"]), r["y"]) for r in labels]
@@ -301,6 +301,11 @@ def tier_hits(frame, stages, lines, *, for_stage=None):
         stage = candidates[0]
         item = dict(id=stage["id"], level=stage["level"][:80])
         anchor = cy if ranked else y + 30
+        if selection is not None:
+            if ranked and stage["level"].endswith(" " + badge):
+                selection.append((stage["id"], anchor, "badge"))
+            elif not ranked and not stars and "★" not in stage["level"] and "★" not in label["text"]:
+                selection.append((stage["id"], anchor, "label"))
         if ranked:
             full = _price_slot(lines, cy)
             crop = _price_slot(costs, cy, cropped=True)
