@@ -654,6 +654,11 @@ def _grant_jobs(grant):
     return Job.objects.filter(tenant_id=grant.tenant_id, actor_id=grant.user_id, action__in=grant.actions, pk__in=grant.job_ids)
 
 
+def _transfer_source(history, previous, home_only):
+    source = history.filter(pk=previous, active=False, action__in=("run", "events")).values_list("action", "result").first()
+    return source is not None and (source[1] == "incomplete" or source[0] == "run" and not home_only)
+
+
 def _jobs(request, job_id):
     if request.app.state.test:
         return _grant_jobs(_grant(request)).filter(pk=job_id)
@@ -682,10 +687,11 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
     history = _grant_jobs(grant)
-    if type(home_only) is not bool or home_only and (
-            action != "sync" or not isinstance(previous, UUID)
-            or not history.filter(pk=previous, action="run", active=False, result="incomplete").exists()):
-        raise HTTPException(409, "Home verification requires the original incomplete run")
+    if type(home_only) is not bool or home_only and action != "sync":
+        raise HTTPException(409, "Invalid home verification request")
+    if action == "sync" and (home_only or previous is not None) and (
+            not isinstance(previous, UUID) or not _transfer_source(history, previous, home_only)):
+        raise HTTPException(409, "Recheck requires the original granted run or event scan")
     if home_only and (not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
         raise HTTPException(403, "Home verification outside grant")
     if action == "run" and previous:
@@ -1018,7 +1024,7 @@ def tools(*, test=False):
             return _mutate(request, _start, None, nonce, "sync")
 
         @service.post("/sync/{job_id}/retry/{nonce}", operation_id="retry_test_transfer",
-                      description="Verify the granted role on the original phone without renting, transferring again or starting a run. "
+                      description="Use the original run or event scan UUID to verify the granted role on the original phone without renting, transferring again or starting a run. "
                                   "Only supply checked_job (prior sync UUID) and observed_at (Unix seconds) together after "
                                   "verifying the full transfer completion message and a single OK on two fresh frames of that phone.")
         def retry_transfer(request: Request, job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
@@ -1026,7 +1032,7 @@ def tools(*, test=False):
             return _mutate(request, _start, None, nonce, "sync", job_id, checked_job=checked_job, observed_at=observed_at)
 
         @service.post("/sync/{job_id}/verify-home/{nonce}", operation_id="verify_test_home",
-                      description="Use the original run UUID after transfer confirmation and a recorded download request. Briefly open and close ADB "
+                      description="Use the original run or event scan UUID after transfer confirmation and a recorded download request. Briefly open and close ADB "
                                   "to read the original phone's home screen without game input. Successful role verification "
                                   "updates the binding and resumes automatic management. Reuse the nonce on retries.")
         def verify_home(request: Request, job_id: UUID, nonce: UUID):
@@ -1120,18 +1126,17 @@ def tools(*, test=False):
                     from .replay_frame import scan_sources
                     path = scan_sources(grant.tenant)
             result = _log(job)
-            if (test and job.action == "sync" and isinstance(job.detail, dict) and "recheckHome" in job.detail
-                    and (origin := job.detail.get("recheckTransfer")) in _grant(request).job_ids
-                    and matches_home_request(job, True, origin)):
+            recheck = (test and job.action == "sync" and isinstance(job.detail, dict)
+                       and isinstance(origin := job.detail.get("recheckTransfer"), str)
+                       and origin in (grant := _grant(request)).job_ids
+                       and _transfer_source(_grant_jobs(grant), origin, "recheckHome" in job.detail))
+            if recheck and "recheckHome" in job.detail and matches_home_request(job, True, origin):
                 result["home_only"] = True
-            if (test and inspect_frames and job.action == "sync" and not job.active
-                    and matches_home_request(job, False, None)
-                    and isinstance(job.detail.get("recheckTransfer"), str)
-                    and job.detail["recheckTransfer"] in (job_ids := _grant(request).job_ids)):
+            if recheck and inspect_frames and not job.active and matches_home_request(job, False, None):
                 from .pool import transfer_not_attempted
                 receipt = job.detail.get("operatorReceipt")
                 if (type(receipt) is dict and receipt.keys() == {"job", "at"}
-                        and type(receipt["at"]) is int and receipt["job"] in job_ids):
+                        and type(receipt["at"]) is int and receipt["job"] in grant.job_ids):
                     result["operator_checked"] = True
                 message = job.detail.get("message")
                 reason = message.removesuffix(" 已暫停管理。") if type(message) is str else ""

@@ -568,7 +568,7 @@ def dorapo_retry_scan(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("retry_test_scan", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 
 
-@server.tool(description="Recheck the original phone. Supply checked_job and observed_at (Unix seconds) only after independent operator confirmation of one clear transfer success prompt and one OK on two live frames. Reuse the nonce on retries.")
+@server.tool(description="Recheck the original phone using the interrupted run or event scan ID. Supply checked_job and observed_at (Unix seconds) only after independent operator confirmation of one clear transfer success prompt and one OK on two live frames. Reuse the nonce on retries.")
 def dorapo_retry_transfer(job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
                           observed_at: StrictInt | None = None) -> dict:
     options = {}
@@ -579,7 +579,7 @@ def dorapo_retry_transfer(job_id: UUID, nonce: UUID, checked_job: UUID | None = 
     return dict(job(request("retry_test_transfer", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
 
 
-@server.tool(description="Create a separate home verification job for the interrupted run ID after transfer confirmation and recorded download intent. Briefly enable and disable ADB to read the original phone without input. Success updates the role binding and resumes automatic management.")
+@server.tool(description="Create a separate home verification job for the interrupted run or event scan ID after transfer confirmation and recorded download intent. Briefly enable and disable ADB to read the original phone without input. Success updates the role binding and resumes automatic management.")
 def dorapo_verify_home(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("verify_test_home", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 

@@ -2250,6 +2250,55 @@ class TestRunTransport(TransactionTestCase):
             self.call("retry_test_transfer", error=True, job_id=str(uuid4()), nonce=args["nonce"])
             start.assert_called_once_with(self.grant, "sync", check.request_key, source.pk)
 
+    def test_event_transfer_and_home_recheck_both_permissions_even_on_nonce_reuse(self):
+        from .pool_api import new_pool
+
+        self.t.provider = "vmos"
+        self.t.handover = dict(pool=dict(new_pool(self.owner), saved=True, bound=True, paused=True))
+        self.t.save()
+        failed, scan = [Job.objects.create(tenant=self.t, actor=self.owner, action="events", active=False,
+                                           result=result, detail=dict(phase="paused", done=0))
+                        for result in ("error", "incomplete")]
+        origin = str(scan.pk)
+        self.grant.pool_grant = self.t.pool["grant"]
+        self.grant.job_ids = [str(failed.pk), origin]
+        self.grant.sync_role = self.grant.scan_events = True
+        self.grant.save()
+        for tool, field in (("retry_test_transfer", "transfer_ack"), ("verify_test_home", "home_only")):
+            home = tool == "verify_test_home"
+            nonce = uuid4()
+            args = dict(job_id=origin, nonce=str(nonce))
+            with self.subTest(tool=tool), patch.object(jobs, "start_test_operation") as start:
+                self.call(tool, error=True, job_id=str(failed.pk), nonce=str(nonce))
+                self.call(tool, error=True, job_id=str(uuid4()), nonce=str(nonce))
+                for permission in ("scan_events", "sync_role"):
+                    setattr(self.grant, permission, False)
+                    self.grant.save()
+                    self.call(tool, error=True, **args)
+                    setattr(self.grant, permission, True)
+                self.grant.save()
+                start.assert_not_called()
+                marker = dict(recheckTransfer=origin)
+                if home:
+                    marker["recheckHome"] = True
+                check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                           active=False, result="success" if home else "incomplete", detail=marker)
+                start.return_value = check
+                result = self.call(tool, **args)
+                self.assertEqual(result["job_id"], str(check.pk))
+                self.assertEqual(self.call(tool, **args), result)
+                start.assert_called_once_with(self.grant, "sync", nonce, scan.pk, **({"home_only": True} if home else {}))
+                log = dict(job_id=str(check.pk), inspect_frames=True)
+                self.assertIn(field, self.call("get_job_log", **log))
+                self.grant.refresh_from_db()
+                self.grant.scan_events = False
+                self.grant.save()
+                self.call(tool, error=True, **args)
+                self.assertNotIn(field, self.call("get_job_log", **log))
+                self.grant.scan_events = True
+                self.grant.save()
+                start.assert_called_once()
+
     def test_home_verification_is_bound_to_the_granted_run_and_its_own_nonce(self):
         from fastapi import HTTPException
         from .mcp_server import _start

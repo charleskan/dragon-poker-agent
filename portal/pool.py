@@ -66,14 +66,14 @@ def _transfer_grant(t, user, previous, current):
     if not t.pool.get("grant") or not user.is_superuser or not user.has_usable_password():
         return
     grant = MCPTestGrant.objects.filter(user=user, tenant=t, pool_grant=t.pool["grant"], sync_role=True).only(
-        "job_ids", "expires", "all_stages", "stage_ids").first()
+        "job_ids", "expires", "all_stages", "stage_ids", "scan_events", "sync_role").first()
     if (not grant or grant.expires and grant.expires <= timezone.now()
             or grant.job_ids.count(str(previous)) != 1 or current and grant.job_ids[-1] != str(current)):
         return
     tail = grant.job_ids[grant.job_ids.index(str(previous)):]
     if current:
-        latest = t.jobs.order_by("-created").values_list("pk", flat=True)[:len(tail)]
-        if list(map(str, latest)) != tail[::-1]:
+        latest = t.jobs.order_by("-created").values_list("pk", "action")[:len(tail)]
+        if [str(pk) for pk, action in latest if action in grant.actions] != tail[::-1]:
             return
     return grant, tail
 
@@ -518,7 +518,7 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_o
             or any(a.updated >= b.created for a, b in zip(chain, chain[1:]))):
         raise denied
     pending = chain.pop() if current else None
-    if not chain or chain[0].action != "run" or (inspect or home_only) and len(chain) < 2:
+    if not chain or chain[0].action not in ("run", "events") or (inspect or home_only) and len(chain) < 2:
         raise denied
     source, last = chain[0], chain[-1]
     if any(j.actor_id != user.pk or j.execution in ("", "starting") or j.active or j.result != "incomplete"
@@ -531,10 +531,20 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_o
     if any(j.action != "sync" or j.detail.get("recheckTransfer") != str(previous) for j in chain[1:]):
         raise denied
     data = source.detail
-    if (type(data.get("count")) is not int or data["count"] != 1
-            or not data.get("id") or not (grant.all_stages or data["id"] in grant.stage_ids)
-            or any(r.get("battle_ms") or r.get("outcome") for r in data.get("usage", {}).values())
-            or source.screen_incidents.filter(phase__in=("battle", "results", "selection", "loss_return")).exists()):
+    if type(data.get("count")) is not int or data["count"] != 1:
+        raise denied
+    if source.action == "events":
+        usage = data.get("usage", {})
+        if (not grant.scan_events or data.get("requestedAction") != "events" or data.get("id") != "grass"
+                or any(k in data for k in ("scanStage", "scanPartial", "activityCount", "tierCount", "runnableTierCount"))
+                or type(usage) is not dict or not usage.keys() <= {"0"}
+                or any(type(row) is not dict or any(type(v) is not int or v != 0 for v in row.values())
+                       for row in (data.get("routes", {}), *usage.values()))
+                or source.screen_incidents.exclude(phase__in=("login", "transfer", "unknown")).exists()):
+            raise denied
+    elif (not data.get("id") or not (grant.all_stages or data["id"] in grant.stage_ids)
+          or any(r.get("battle_ms") or r.get("outcome") for r in data.get("usage", {}).values())
+          or source.screen_incidents.filter(phase__in=("battle", "results", "selection", "loss_return")).exists()):
         raise denied
     slots = list(slots.filter(state="quarantined", sponsor=user, owner=None, job=None, tenant=None,
                               updated__range=(last.created, last.updated))[:2])

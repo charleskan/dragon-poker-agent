@@ -1087,7 +1087,7 @@ class PoolTest(TestCase):
         self.assertEqual(original.t.device, rental.t.device)
         self.assertEqual(len(self.cloud.submissions), 4)
 
-    def paused_transfer(self):
+    def paused_transfer(self, *, events=False):
         from .models import MCPTestGrant
 
         self.link(self.t)
@@ -1096,8 +1096,10 @@ class PoolTest(TestCase):
         self.u.save()
         PoolSlot.objects.update(expires=timezone.now()-timedelta(minutes=1))
         grant = MCPTestGrant.objects.create(user=self.u, tenant=self.t, auth_hash=self.u.get_session_auth_hash(),
-            pool_grant=self.t.pool["grant"], sync_role=True, stage_ids=["grass"], rounds=1)
-        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+            pool_grant=self.t.pool["grant"], sync_role=True, scan_events=events,
+            stage_ids=["other"] if events else ["grass"], rounds=1)
+        task = (jobs.start_test_operation(grant, "events", uuid4()) if events else
+                jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant))
         grant.job_ids = [str(task.pk)]
         grant.save()
         self.cloud.created = pad("replacement")
@@ -1109,6 +1111,90 @@ class PoolTest(TestCase):
         self.t.refresh_from_db()
         self.assertTrue(self.t.pool["paused"])
         return grant, job.pk, PoolSlot.objects.get(device=rental.t.device)
+
+    def test_scan_transfer_recheck_rejects_any_scan_navigation_or_battle_progress(self):
+        from . import pool
+
+        grant, original, slot = self.paused_transfer(events=True)
+        scan = Job.objects.get(pk=original)
+        scan.screen_incidents.create(phase="transfer")
+        self.assertEqual(pool.transfer_retry_slot(self.t, self.u, original), slot)
+        for change in (dict(requestedAction="run"), dict(id="other"), dict(count=2), dict(done=1),
+                       dict(sent=1), dict(verified=1), dict(victories=1), dict(scanStage="events"),
+                       dict(scanPartial=False), dict(activityCount=0), dict(tierCount=1), dict(runnableTierCount=1),
+                       dict(routes={"agentInputs": 1}), dict(usage={"1": {}}), dict(usage={"0": {"navigation": 1}}),
+                       dict(usage={"0": {"battle_ms": 1}})):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=original).update(detail=scan.detail | change)
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                transaction.set_rollback(True)
+        for phase in ("events", "event_run", "selection", "battle", "results"):
+            with self.subTest(phase=phase), transaction.atomic():
+                scan.screen_incidents.create(phase=phase)
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original)
+                transaction.set_rollback(True)
+        self.assertFalse(self.t.jobs.filter(active=True).exists())
+
+    def test_scan_transfer_ack_then_home_stays_on_the_original_slot_and_rechecks_consent(self):
+        from . import pool
+        from .provision import SetupError
+
+        grant, original, slot = self.paused_transfer(events=True)
+        orders = list(self.cloud.submissions)
+        with patch("portal.pool_secret.read", side_effect=AssertionError("unexpected transfer credentials")):
+            for home in (False, True):
+                with self.assertRaises(Problem):
+                    jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=not home)
+                task = jobs.start_test_operation(grant, "sync", uuid4(), original, home_only=home)
+                grant.job_ids.append(str(task.pk))
+                grant.save()
+                with transaction.atomic():
+                    type(grant).objects.filter(pk=grant.pk).update(scan_events=False)
+                    with self.assertRaises(pool.RecoveryRequired):
+                        pool.allocate(task, self.cloud.offer())
+                    transaction.set_rollback(True)
+                job, rental = self.claim()
+                opts = job.options
+                self.assertEqual((job.pk, job.action, opts["sameSlot"], opts["recheckTransfer"]),
+                                 (task.pk, "sync", str(slot.pk), str(original)))
+                self.assertNotIn("recheckScan", opts)
+                self.assertFalse(opts["rentVmos"] or opts["vmosTransfer"])
+                self.assertIs(opts["vmosDownload"], not home)
+                self.assertIs(opts.get("recheckHome", False), home)
+                rental.runner.same_slot, rental.runner.recheck_transfer = str(slot.pk), str(original)
+                rental.runner.recheck_home = home
+                rental.runner.vmos_transfer, rental.runner.vmos_download = False, not home
+                rental.prepare()
+                self.assertEqual(rental.t.device, slot.device)
+                with transaction.atomic():
+                    type(grant).objects.filter(pk=grant.pk).update(scan_events=False)
+                    self.assertFalse(pool.granted(rental.t, job, closing=True))
+                    with self.assertRaises(SetupError):
+                        rental.update(**({"verified": True} if home else {"transfer_ack_sent": True}))
+                    transaction.set_rollback(True)
+                if not home:
+                    rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
+                    rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
+                    rental.update(download_sent=True, event="確認一次已核對的遊戲資源下載")
+                else:
+                    rental.update(verified=True)
+                    with transaction.atomic():
+                        type(grant).objects.filter(pk=grant.pk).update(scan_events=False)
+                        jobs.persist(job, rental.runner, "end", dict(result="success", phase="off", done=0),
+                                     {"state": "leased"}, rental.t.profile)
+                        self.assertEqual(Job.objects.get(pk=job.pk).result, "incomplete")
+                        self.assertEqual(PoolSlot.objects.get(pk=slot.pk).state, "quarantined")
+                        transaction.set_rollback(True)
+                self.complete(job, rental)
+                self.t.refresh_from_db()
+                slot.refresh_from_db()
+                self.assertIs(self.t.pool["paused"], not home)
+                self.assertEqual(self.cloud.submissions, orders)
+                self.assertEqual((job.result, slot.state, self.t.device), ("success", "idle", slot.device) if home
+                                 else ("incomplete", "quarantined", None))
+        self.assertEqual(Job.objects.get(pk=original).result, "incomplete")
 
     def test_transfer_recheck_returns_only_the_original_verified_device(self):
         from .provision import SetupError
