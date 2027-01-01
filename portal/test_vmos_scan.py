@@ -14,7 +14,7 @@ from .menus import UnsafeMenu
 from .scan_cache import fingerprint
 from .scan_stars import star_conflict
 from .test_vmos_navigation import Phone, screen
-from .vmos_scan import activity_snapshot, record, scan
+from .vmos_scan import activity_snapshot, record, scan, scan_family
 from .vmos_visit import VmosVisit
 from .visual_memory import Memory
 
@@ -50,6 +50,13 @@ class AgentScan(TestCase):
     def report(self, *levels, title=None, until=None):
         return tool("record_event", event=dict(title=title or self.title, until=until, levels=list(levels)))
 
+    @property
+    def evidence(self):
+        return self.visit.runner.current["scan_observations"]
+
+    def track_scan(self):
+        self.visit.runner.track_memory = True
+
     def test_no_ocr_free_navigation_reordering_and_cross_account_visibility(self):
         self.visit.runner.screen_log.counts = {}
         self.agent.side_effect = [
@@ -69,6 +76,7 @@ class AgentScan(TestCase):
         self.a.refresh_from_db()
         self.assertEqual(self.a.activities, self.visit.activities)
         self.assertEqual(self.visit.runner.current["tierCount"], 4)
+        self.assertNotIn("scan_observations", self.visit.runner.current)
         self.assertEqual(self.visit.runner.current["runnableTierCount"], 4)
         mine = [q for q in catalogue_for(self.a).values() if q.event]
         self.assertEqual([(q.difficulty, q.stp) for q in mine], [("EX+",120), ("初",5), ("VIP", 9), ("hidden", None)])
@@ -90,9 +98,13 @@ class AgentScan(TestCase):
         self.assertEqual([q.difficulty for q in catalogue_for(self.a).values() if q.event], ["EX+", "初"])
 
     def test_interrupted_scan_saves_before_next_decision_and_rejects_replaced_worker(self):
+        self.track_scan()
         self.agent.side_effect = [self.report(tier("EX", 30), until=self.until), UnsafeMenu("stop")]
         with self.assertRaises(UnsafeMenu):
             scan(self.visit)
+        self.assertFalse(self.evidence["complete"])
+        self.assertFalse(self.evidence["home"])
+        self.assertTrue(self.evidence["error"])
         self.a.refresh_from_db()
         self.assertEqual(self.a.activities["observations"][0]["levels"], [tier("EX", 30)])
         self.assertEqual(self.a.activities["exploring"], [[self.title, self.until, ["EX"]]])
@@ -192,7 +204,20 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 4)
         self.assertEqual(self.agent.call_count, 3)
 
+    def test_reread_keeps_first_observation_per_source(self):
+        self.track_scan()
+        report = self.report(tier("初", 5)).event
+        cached = self.report(tier("初", 5, "unknown")).event
+        self.agent.side_effect = [tool("finish", events=(report, report))]
+        with patch("portal.vmos_scan.ScanCache.lookup", return_value=[cached]):
+            scan(self.visit)
+        stage, = self.visit.activities["keys"]
+        self.assertEqual([(r["stage"], r["source"], r["access"]) for r in self.evidence["rows"]],
+                         [(stage, "cache", "unknown"), (stage, "model", "open")])
+
     def test_public_scan_replay_skips_only_unchanged_screens(self):
+        self.track_scan()
+
         def run(tenant, banners, decisions):
             self.agent.reset_mock()
             self.agent.side_effect = decisions
@@ -220,10 +245,20 @@ class AgentScan(TestCase):
         finish = tool("finish")
         frames = [30,30,90,90,150,150,30]
         cold = run(self.a, frames, [tap, swipe, back, finish])
+        family = scan_family(self.title)
+        keys = self.visit.activities["keys"]
+        self.assertEqual(self.evidence, dict(complete=True, home=True, error=False, rows=[
+            dict(family=family, stage=keys[0], source="model", access="locked"),
+            dict(family=family, stage=keys[1], source="model", access="open"),
+        ]))
+        self.assertNotIn("scan_observations", self.visit.activities)
         self.assertEqual(cold["new_tiers"], 2)
         self.assertEqual((cold["tier_reports"], cold["reported_rows"]), (2, 2))
         self.assertEqual(self.agent.call_count, 4)
         warm = run(self.b, frames, [finish])
+        self.assertEqual(self.evidence["rows"], [
+            dict(family=family, stage=key, source="cache", access="unknown") for key in keys
+        ])
         self.assertEqual(self.agent.call_count, 1)
         self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
         self.assertEqual((warm["cache_moves"], warm["empty_cache_moves"]), (3, 1))
@@ -234,6 +269,7 @@ class AgentScan(TestCase):
             tool("back", shared=True, events=(self.report(tier("神", 20)).event,)), finish])
         self.assertEqual(self.agent.call_count, 2)
         self.assertEqual(changed["new_tiers"], 1)
+        self.assertEqual([row["source"] for row in self.evidence["rows"]], ["cache", "model"])
         data = self.visit.activities
         self.assertEqual([data["events"][k]["level"] for k in data["keys"]], ["初", "神"])
 
@@ -267,6 +303,7 @@ class AgentScan(TestCase):
         self.assertFalse(self.visit.phone.actions)
 
     def test_prior_tiers_do_not_mask_entrances_checked_this_visit(self):
+        self.track_scan()
         self.visit.runner.screen_log.counts = {}
         data = {}
         record(data, self.report(tier("old", 10), title="A").event)
@@ -280,6 +317,14 @@ class AgentScan(TestCase):
         self.assertIn('"pending":["B"]', self.agent.call_args_list[2].kwargs["goal"])
         counts = self.visit.runner.screen_log.counts
         self.assertEqual((counts["checked_titles"], counts["checked_tiers"], counts["listed_pending"]), (1, 1, 1))
+        self.assertEqual(scan_family(" Ａ　"), scan_family("A"))
+        self.assertEqual([(row["family"], row["stage"]) for row in self.evidence["rows"]], [
+            (scan_family("B"), None), (scan_family("A"), None),
+            (scan_family("A"), self.visit.activities["keys"][0]),
+        ])
+        self.assertFalse(self.evidence["complete"])
+        self.assertFalse(self.evidence["error"])
+        self.assertTrue(self.evidence["home"])
 
     def test_resuming_preserves_first_star_spelling_and_only_reported_rows(self):
         original = [tier("月 （銀★4）", 48), tier("月 銀★8", 78), tier("月 金★2銀★8", 114), tier("月 金★6銀★4", 138)]
@@ -364,6 +409,7 @@ class AgentScan(TestCase):
         self.assertFalse(self.visit.scan_error)
 
     def test_unclear_repeated_labels_never_overwrite_a_valid_row_or_force_more_retries(self):
+        self.track_scan()
         report = self.report(tier("初", 10), tier("月", 20), tier("月", 30)).event
         self.agent.side_effect = [tool("finish", events=(report,)), tool("finish", events=(report,))]
         scan(self.visit)
@@ -371,6 +417,8 @@ class AgentScan(TestCase):
         self.assertEqual(self.visit.activities["observations"][0]["levels"], [tier("初", 10)])
         self.assertTrue(self.visit.scan_error)
         self.assertFalse(self.visit.activities["scanCache"]["pages"])
+        self.assertTrue(self.evidence["error"])
+        self.assertFalse(self.evidence["complete"])
 
     def test_scan_reports_model_cost_without_catalogue_changes(self):
         self.agent.side_effect = [tool("tap", points=(300, 600)), tool("finish")]

@@ -26,7 +26,8 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_word at_day at_gift at_tap at_template at_other at_flat calendar_match at_name "
                           "at_icon role_match at_fixed at_complete at_contact at_row_contact at_region_mark "
                           "at_region_contact at_region_complete at_bounded at_region_bounded at_aligned "
-                          "at_separated at_region_clear tap_seen tap_pair").split())
+                          "at_separated at_region_clear at_full_missing at_full_near at_full_separated "
+                          "at_region_separated at_region_isolated at_region_missing at_region_near tap_seen tap_pair").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -60,6 +61,8 @@ DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed 
               "nav_strokes_deferred nav_mixed_strokes_deferred "
               "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "
               "nav_next_identity nav_next_hud nav_next_changed "
+              "load_rotations load_recorded_ms load_resume_ms first_verified_ms last_verified_ms "
+              "neutral_review_ms return_confirmed_ms "
               "live_prepares live_check_ms live_auth_ms live_frames live_frame_ms live_hand_expired "
               "hud_waits hud_hands hud_resumed hud_expiries same_hand_blocked nav_weak_marker_no_hand nav_strong_marker_no_hand nav_window_rejected "
               "nav_menu_wait_window nav_menu_wait_motion nav_menu_wait_identity nav_menu_wait_header nav_menu_reject nav_menu_reject_changed "
@@ -690,6 +693,19 @@ def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume", "r
         return {"error": "operator_busy"}
     except (OSError, ValueError, ImportError):
         return {"error": "unavailable"}
+
+
+@server.tool(description="Read pre-task memory digests, model and game versions, and ordered observations on the authorized test phone. Seen is positive evidence only. Absence does not prove novelty.")
+def dorapo_trial(job_id: UUID) -> dict:
+    project_path()
+    from drapo.trial import trial_evidence
+    data = request("get_job_log", job_id=str(job_id), metadata_only=True)
+    result = job(data)
+    if data.get("job_id") == str(job_id):
+        settled = (data.get("active") is False and data.get("result") == "success"
+                   and data.get("scanPartial") is False)
+        result.update(trial_evidence(data.get("action"), data, settled=settled))
+    return result
 
 
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")

@@ -1165,6 +1165,19 @@ def tools(*, test=False):
                     from .replay_frame import scan_sources
                     path = scan_sources(grant.tenant)
             result = _log(job)
+            if (test and metadata_only and job.action in ("events", "run")
+                    and "worker_version" in result and "memory_start" in job.detail):
+                from drapo.trial import trial_evidence
+                grant = _grant(request)
+                if job.action == "events" and grant.all_stages and grant.scan_events:
+                    from .vmos_scan import scan_family
+                    allowed = {k: scan_family(q.jp) for k, q in catalogue_for(grant.tenant).items()
+                               if q.vmos_event and not q.unlock and not q.expired()}
+                    settled = (not job.active and job.result == "success" and not job.stop and not job.command
+                               and job.detail.get("scanPartial") is False)
+                    result.update(trial_evidence(job.action, job.detail, allowed=allowed, settled=settled))
+                elif job.action == "run" and (grant.all_stages or job.detail.get("id") in grant.stage_ids):
+                    result.update(trial_evidence(job.action, job.detail))
             recheck = (test and job.action == "sync" and isinstance(job.detail, dict)
                        and isinstance(origin := job.detail.get("recheckTransfer"), str)
                        and origin in (grant := _grant(request)).job_ids

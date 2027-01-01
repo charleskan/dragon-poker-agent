@@ -562,11 +562,6 @@ class MenuSession:
             return False
         trace_selection = (cue == "battle" and self.phase == "event_run"
                            and getattr(self.log, "trace_selection", False) is True)
-        if trace_selection and not self.selection_incomplete:
-            try:
-                self.log.record_selections([s.selection for s, _ in self.completed if s.selection and not s.detour])
-            except Exception:
-                self.selection_incomplete = True
         writer = flush = None
         if cue == "battle" and self.phase == "event_run" and hasattr(type(self.log), "verified_batch"):
             writer, flush = self.log.verified_batch()
@@ -576,6 +571,7 @@ class MenuSession:
             if prior.origin == "unresolved" or (prior.edge and prior.edge.get("bound") == "row_context" and cue != "battle"):
                 continue
             if self.memory is not None:
+                token = None
                 if prior.wait:
                     wait = prior.wait
                     self.memory.wait_result(wait.goal, wait.vector, wait.elapsed_ms, cue, prior.vector, wait.replay)
@@ -583,7 +579,7 @@ class MenuSession:
                 if prior.replay is not None:
                     self.memory.replayed(verified=True)
                     if trace and prior.origin == "local" and not prior.win_box:
-                        trace(self.memory, prior.replay, "replay_verified", prior.action)
+                        token = trace(self.memory, prior.replay, "replay_verified", prior.action)
                 edge = None
                 if prior.edge:
                     following = self.completed[index + 1][0] if index + 1 < len(self.completed) else None
@@ -603,13 +599,22 @@ class MenuSession:
                                             replay=None if prior.win_box else prior.replay)
                 if (verified is not None and learned and not prior.win_box
                         and self.memory.counts.get("verified", 0) > verified):
-                    trace(self.memory, learned, "model_verified", prior.action)
+                    token = trace(self.memory, learned, "model_verified", prior.action)
+                if trace_selection and prior.action == "tap" and prior.selection and isinstance(token, str):
+                    receipt = prior.selection[1]
+                    if (prior.origin, receipt.get("source")) in (("model", "model"), ("local", "replay")):
+                        receipt["source_key"] = token
                 if after is None and prior.win_box and cue == "menu" and learned:
                     from .settlement import remember_return
                     remember_return(self, learned, prior)
             self._local(prior.action, "verified", writer=writer)
         if flush:
             flush()
+        if trace_selection and not self.selection_incomplete:
+            try:
+                self.log.record_selections([s.selection for s, _ in self.completed if s.selection and not s.detour])
+            except Exception:
+                self.selection_incomplete = True
         if trace_selection and not self.selection_incomplete:
             with suppress(Exception):
                 from .tier_prefix import capture_prefix

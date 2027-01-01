@@ -2640,6 +2640,48 @@ class TestRunTransport(TransactionTestCase):
         self.assertTrue(recent["scanTimeout"])
         self.assertEqual(recent["scanStage"], "difficulty")
 
+    def test_trial_observations_stay_within_the_test_catalogue_and_keep_their_positions(self):
+        from drapo import jev, vision_agent
+        from drapo.quests import Quest
+        from .cloud_vision import event_key
+        from .vmos_scan import scan_family
+
+        name = "試験"
+        family = scan_family(name)
+        key = event_key(dict(jp=name, level="初級"), vmos=True)
+        target = Quest(key, name, name, 0, difficulty="初級", vmos_event=True)
+        start = dict(game_version="4150", hints=True, jev=jev.MODEL, vision=vision_agent.MODEL,
+                     loaded="a"*64, available="b"*64, scan_cache="c"*64, seen=["d"*64, family], listed=["d"*64])
+        row = dict(family=family, stage=key, source="model", access="open")
+        evidence = dict(complete=True, home=True, error=False, rows=[
+            dict(row, family="d"*64), dict(row, stage=None), row])
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="events", active=False, result="success",
+                                 options={}, detail=dict(worker_version="a"*64, memory_start=start, scanPartial=False,
+                                                         scan_observations=evidence))
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.scan_events = self.grant.all_stages = True
+        self.grant.save()
+        opts = dict(job_id=str(job.pk), metadata_only=True)
+        with patch("portal.mcp_server.catalogue_for", return_value={key: target}):
+            self.assertNotIn("memory_start", self.call("get_job_log", job_id=str(job.pk)))
+            result = self.call("get_job_log", **opts)
+            self.assertEqual(result["memory_start"]["seen"], [family])
+            self.assertEqual(result["memory_start"]["listed"], [])
+            report = result["scan_observations"]
+            self.assertEqual([r["ordinal"] for r in report["rows"]], [2, 3])
+            self.assertTrue(report["filtered"])
+            self.assertFalse(report["complete"])
+            evidence["rows"].pop(0)
+            job.save()
+            result = self.call("get_job_log", **opts)
+            self.assertTrue(result["scan_observations"]["complete"])
+            job.result = "incomplete"
+            job.save()
+            self.assertFalse(self.call("get_job_log", **opts)["scan_observations"]["complete"])
+            self.grant.all_stages = False
+            self.grant.save()
+            self.assertNotIn("memory_start", self.call("get_job_log", **opts))
+
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"

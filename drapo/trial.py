@@ -1,0 +1,68 @@
+import re
+
+
+def _digest(value):
+    return type(value) is str and re.fullmatch("[a-f0-9]{64}", value)
+
+
+def trial_evidence(action, data, *, allowed=None, settled=False):
+    from .jev import MODEL as jev
+    from .vision_agent import MODEL as vision
+
+    if action not in ("events", "run") or type(data) is not dict or not _digest(data.get("worker_version")):
+        return {}
+    scan = action == "events"
+    memory = data.get("memory_start")
+    keys = {"game_version", "jev", "vision", "hints", "loaded", "available"}
+    if scan:
+        keys.update(("scan_cache", "seen", "listed"))
+    if (type(memory) is not dict or memory.keys() != keys or memory["jev"] != jev or memory["vision"] != vision
+            or type(memory["game_version"]) is not str or not re.fullmatch("[1-9][0-9]{0,9}", memory["game_version"])
+            or type(memory["hints"]) is not bool or not _digest(memory["loaded"]) or not _digest(memory["available"])):
+        return {}
+    if not scan:
+        return {"memory_start": memory} if type(data.get("count")) is int and data["count"] == 1 else {}
+    if not _digest(memory["scan_cache"]):
+        return {}
+    for hits in (memory["seen"], memory["listed"]):
+        if (type(hits) is not list or len(hits) > 512
+                or not all(_digest(family) for family in hits) or len(set(hits)) != len(hits)):
+            return {}
+    report = data.get("scan_observations")
+    flags = ("home", "complete", "error")
+    if report is None and allowed is not None:
+        report = dict(home=False, complete=False, error=True, rows=[])
+    if (type(report) is not dict or not all(type(report.get(k)) is bool for k in flags)
+            or type(report.get("rows")) is not list or len(report["rows"]) > 512):
+        return {}
+    filtered = False
+    if allowed is None:
+        if type(report.get("filtered")) is not bool:
+            return {}
+        filtered = report["filtered"]
+    rows, last = [], 0
+    families = set(allowed.values()) if allowed is not None else None
+    for index, row in enumerate(report["rows"], 1):
+        if type(row) is not dict or not {"family", "stage", "access", "source"} <= row.keys():
+            return {}
+        stage, family = row["stage"], row["family"]
+        if (not _digest(family) or row["source"] not in ("model", "cache", "unknown")
+                or row["access"] not in ("open", "locked", "unknown")
+                or stage is not None and (type(stage) is not str or not re.fullmatch("scan-[0-9a-f]{24}", stage))):
+            return {}
+        if allowed is not None:
+            if family not in families or stage is not None and allowed.get(stage) != family:
+                filtered = True
+                continue
+        else:
+            index = row.get("ordinal")
+            if type(index) is not int or not last < index <= 512 or not filtered and index != last+1:
+                return {}
+        last = index
+        rows.append(dict(ordinal=index, family=family, stage=stage, source=row["source"], access=row["access"]))
+    visible = {r["family"] for r in rows}
+    complete = bool(settled and rows and not filtered and report["complete"] and report["home"] and not report["error"])
+    return dict(memory_start=dict(memory, seen=[f for f in memory["seen"] if f in visible],
+                                  listed=[f for f in memory["listed"] if f in visible]),
+                scan_observations=dict(complete=complete, home=report["home"], error=report["error"],
+                                       filtered=filtered, rows=rows))

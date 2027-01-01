@@ -528,7 +528,8 @@ def _source(memory, grant, tiers, names, as_of, *, exclude_job=None):
                 or not prior.created <= ref.created <= prior.updated):
             return
         tap, key = taps[0], rows[0]["key"]
-        if rows[0] != dict(round=1, action="tap", key=key, kind=tap["source"] + "_verified"):
+        if ("source_key" in ref.decisions[0] and tap.get("source_key") != key
+                or rows[0] != dict(round=1, action="tap", key=key, kind=tap["source"] + "_verified")):
             return
         if tap["source"] == "model":
             fallback = ref, tap, key

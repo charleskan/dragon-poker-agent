@@ -2313,6 +2313,28 @@ class PoolTest(TestCase):
         verified["events"] = {key: tier}
         return verified
 
+    def test_pool_interruption_preserves_pre_action_memory_evidence(self):
+        from .experiment import start_memory
+
+        self.publish_image()
+        self.link(self.t)
+        recorded = []
+
+        def interrupt(args):
+            runner = args.inspect_account.runner
+            runner.track_memory = True
+            start_memory(runner)
+            recorded.append(dict(runner.current["memory_start"]))
+            runner.memory.record("home", "dungeon", "everyone")
+            raise Unrecognized("scan interrupted")
+
+        job = self.offline_task("events", interrupt, closed=False)
+        self.assertEqual(job.result, "incomplete", job.detail)
+        self.assertEqual(job.detail["memory_start"], recorded[0])
+        self.assertEqual(recorded[0]["game_version"], "321")
+        self.assertNotIn("memory_start", jobs.job_info(job, True))
+        self.assertFalse(self.t.transitions.exists())
+
     def test_only_verified_pool_close_shares_menu_hint_and_event_cost(self):
         from .models import StageKnowledge
 

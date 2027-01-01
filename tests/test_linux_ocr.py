@@ -24,7 +24,7 @@ class WordEvidenceTests(TestCase):
             tsv = "\n".join(("header", *words))
             plain, = marked(*words)
             self.assertIs(plain["words_complete"], False)
-            self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(plain))
+            self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(plain))
             self.assertEqual(lines(tsv, 1080, 2400, calendar_bounds=True), lines(tsv, 1080, 2400))
             row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
             self.assertEqual(row, dict(plain, _row_raw=(*bounds, 1080, 2400), _at_raw=(*at, 1080, 2400)))
@@ -34,13 +34,11 @@ class WordEvidenceTests(TestCase):
                     word(2, "x", 60, confidence=-1), word(2, "x", 60, confidence=101),
                     word(2, "x", 60, confidence="nan"), word(2, "x", 60, confidence="1_2"),
                     word(2, "x", 60, w=0), word(2, "x", 1070), word(2, "x", 60, y=2390),
-                    word(3, "x", 60), word(1, "x", 60), word("bad", "x", 60), "5\t1\t3\t2\t1",
-                    word(2, "x", 20, 60), word(2, "x", 24), word(2, "x", 24, 48), word(2, "x", 26, 30),
-                    word(2, "x", 27, 4), word(2, "x", 5, 10)):
+                    word(3, "x", 60), word(1, "x", 60), word("bad", "x", 60), "5\t1\t3\t2\t1"):
             with self.subTest(bad=bad):
                 tsv = "\n".join(("header", word(1, "@"), bad, word(1, "OK", line=2)))
                 row, other = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
-                self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(row))
+                self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(row))
                 self.assertNotIn("_at_raw", other)
                 self.assertEqual(other, dict(marked(word(1, "OK"))[0], _row_raw=(24, 2088, 56, 2120, 1080, 2400)))
         for words in ((word(1, "@"), word(2, "＠", 60)), (word(1, "@＠"),)):
@@ -48,6 +46,29 @@ class WordEvidenceTests(TestCase):
             row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
             self.assertIn("_row_raw", row)
             self.assertNotIn("_at_raw", row)
+
+    def test_calendar_extent_covers_every_word_when_only_horizontal_order_fails(self):
+        for second, limits in ((word(2, "x", 20, 60), (20, 80)), (word(2, "x", 24), (24, 56)),
+                               (word(2, "x", 24, 48), (24, 72)), (word(2, "x", 26, 30), (24, 56)),
+                               (word(2, "x", 27, 4), (24, 56)), (word(2, "x", 5, 10), (5, 56))):
+            with self.subTest(second=second):
+                words = word(1, "@"), second
+                tsv = "\n".join(("header", *words))
+                plain, = marked(*words)
+                self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(plain))
+                row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+                self.assertEqual(row, dict(plain, _extent_raw=(limits[0], 2088, limits[1], 2120, 1080, 2400)))
+
+    def test_calendar_extent_cannot_hide_a_near_word_or_incomplete_line(self):
+        words = (word(1, "a", 900, y=2000), word(2, "b", 28, y=94), word(3, "c", 700, y=2100))
+        tsv = "\n".join(("header", *words))
+        row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+        self.assertEqual(row, dict(marked(*words)[0], _extent_raw=(28, 94, 932, 2132, 1080, 2400)))
+        for bad in (word(4, ""), word(4, "a b"), word(4, "x", confidence=101), word(5, "x"),
+                    word(4, "x", w=0), word(4, "x", 1079), word(1, "", line=2)):
+            with self.subTest(bad=bad):
+                rows = lines(tsv+"\n"+bad, 1080, 2400, mark_words=True, calendar_bounds=True)
+                self.assertEqual(rows, marked(*words, bad))
 
     def test_entire_filtered_line_invalidates_all_calendar_bounds(self):
         for dropped in (word(1, "", line=2), word(1, "a", line=2, confidence=-1),
@@ -60,7 +81,7 @@ class WordEvidenceTests(TestCase):
                 self.assertEqual(len(rows), 2)
                 self.assertTrue(rows[0]["words_complete"] and rows[1]["_literal_button"])
                 for row in rows:
-                    self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(row))
+                    self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(row))
 
     @patch.dict("os.environ", DRAPO_OCR="tesseract")
     @patch("drapo.linux_ocr.subprocess.run")
@@ -70,7 +91,7 @@ class WordEvidenceTests(TestCase):
         row, = recognize(screen, mark_words=True, calendar_bounds=True)
         self.assertEqual(row["_at_raw"], (11, 8, 23, 48, 216, 80))
         self.assertEqual(row["_row_raw"], row["_at_raw"])
-        self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(recognize(screen, mark_words=True)[0]))
+        self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(recognize(screen, mark_words=True)[0]))
 
     def test_non_ok_words_have_outward_rounded_boxes_only_with_complete_evidence(self):
         row, = marked(word(1, "ＯＫ"), word(2, "Ｘ", 61, y=2091))
@@ -253,10 +274,10 @@ class WordEvidenceTests(TestCase):
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
                                    b'"_literal_button":true,"_button_affix":[true,false,false],'
-                                   b'"_row_raw":[1,2,3,4,5,6],"_at_raw":[1,2,3,4,5,6],'
+                                   b'"_row_raw":[1,2,3,4,5,6],"_at_raw":[1,2,3,4,5,6],"_extent_raw":[1,2,3,4,5,6],'
                                    b'"_other_letter_boxes":[[1,2,3,4]],"_digit_end":true,"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
         self.assertEqual(recognize(screen, mark_words=True, calendar_bounds=True), [dict(text="OK")])
-        self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(recognize(screen)[0]))
+        self.assertTrue({"_row_raw", "_at_raw", "_extent_raw"}.isdisjoint(recognize(screen)[0]))
         self.assertTrue({"_literal_button", "_button_affix", "_digit_top", "_digit_end", "_other_letter_boxes"}.isdisjoint(recognize(screen)[0]))

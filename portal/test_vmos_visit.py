@@ -503,6 +503,35 @@ class VisitTests(TestCase):
         self.assertFalse(self.v.runner.current["login_checks"]["tap_pair"])
         self.v.phone.login_tap.assert_not_called()
 
+    def test_calendar_extent_only_excludes_distant_rows_and_direction_requires_same_baseline(self):
+        rows, region = self.split_hud()
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        part = rows[1]
+        rows[1] = dict(part, _row_raw=None, _extent_raw=part["_row_raw"])
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        left = (4, 90, 46, 122, 1080, 2400)
+        rows[1]["_extent_raw"] = left
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        self.assertTrue(checks["at_full_near"] and checks["at_region_separated"])
+        rows[1] = dict(part, _row_raw=left)
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        for raw in ((4, 70, 46, 102, 1080, 2400), (4, 90, 52, 122, 1080, 2400), None):
+            rows[1] = dict(part, _row_raw=raw)
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            self.assertIs(checks["at_full_missing"], raw is None)
+        rows[1] = part
+        region[0]["text"] = "@"
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        self.assertTrue(checks["at_full_separated"] and checks["at_region_isolated"])
+        self.assertFalse(checks["at_region_separated"])
+        rows[0]["text"] = region[0]["text"] = "@3"
+        rows[:] = [dict(part, _row_raw=(165, 90, 185, 122, 1080, 2400)), rows[0]]
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        rows[0]["_row_raw"] = left
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+
     def test_calendar_tap_ocr_error_is_not_a_dark_frame(self):
         _, _, taps = self.calendar_receipt()
         taps.side_effect = Unrecognized("ocr")

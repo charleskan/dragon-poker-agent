@@ -43,6 +43,8 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
               "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",
               "nav_next_identity", "nav_next_hud", "nav_next_changed",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries", "same_hand_blocked",
+              "load_rotations", "load_recorded_ms", "load_resume_ms", "first_verified_ms", "last_verified_ms",
+              "neutral_review_ms", "return_confirmed_ms",
               "live_prepares", "live_check_ms", "live_auth_ms", "live_frames", "live_frame_ms", "live_hand_expired",
               "nav_weak_marker_no_hand", "nav_strong_marker_no_hand", "nav_window_rejected", "nav_live_tap_rejected", "nav_menu_confirmed",
               "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_motion_confirmed", "nav_menu_wait_identity", "nav_menu_wait_header",
@@ -299,6 +301,7 @@ class ScreenLog:
         if len(self.reuse_trace) == self.reuse_trace.maxlen:
             self.reuse_truncated = True
         self.reuse_trace.append(dict(round=int(self.round), key=token, kind=kind, action=action))
+        return token
 
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})

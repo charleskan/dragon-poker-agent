@@ -32,6 +32,7 @@ def text_lines(data, *, digits=False, reader=READER, timeout=None, mark_words=Fa
     for row in rows:
         row.pop("_row_raw", None)
         row.pop("_at_raw", None)
+        row.pop("_extent_raw", None)
         if mark_words:
             row.pop("single_word", None)
     return rows

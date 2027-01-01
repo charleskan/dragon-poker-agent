@@ -99,8 +99,31 @@ class ScreenObserver:
         self.transition_until = 0
         self.hud_until = hud_until
         self.entry_ack = entry_ack
+        self.loading_frame = None
         self.hud_frame = None
         self.entry_extended = False
+
+    def loading(self, window, image, session, identity, hud, seq):
+        prior, self.loading_frame = self.loading_frame, None
+        step = session.pending
+        if (not self.entry_ack or self.entry_ack[0] is not step or self.entry_ack[1] != seq
+                or session.phase != "event_run" or session.frames or session.selection_incomplete
+                or not step or step.action != "tap" or step.detour or not step.tap_ack or step.tap_ack[0] != seq):
+            return False
+        edge = step.tap_ack[1]
+        if edge.get("object") != "battle" and edge.get("target") != "出発する":
+            return False
+        picks = [s.selection[1]["seq"] for s, _ in session.completed
+                 if not s.detour and s.selection and "$difficulty" in s.selection[0]]
+        if len(picks) != 1 or type(picks[0]) is not int or not 0 < picks[0] < seq:
+            return False
+        item = window.items[-1]
+        if (item.cue != "unknown" or item.sequence != seq or item.at <= step.sent_at
+                or not self.strong_hud(hud, image) or identity.owns(image) is not True):
+            return False
+        self.loading_frame = item
+        return (len(window.items) > 1 and prior is window.items[-2] and prior.epoch == item.epoch
+                and prior.sequence == seq and prior.at < item.at and prior.number < item.number)
 
     def end_hud(self, memory, reason, *, battle):
         if self.hud_until:

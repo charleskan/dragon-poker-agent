@@ -30,6 +30,11 @@ class SelectionEvidence(SimpleTestCase):
             self.assertEqual(selections([{**rule, **changes}]), [])
         for source in ("model", "replay"):
             self.assertEqual(selections([dict(rule, source=source)]), [dict(tap, source=source)])
+            verified = dict(tap, source=source, source_key="cb" * 16)
+            self.assertEqual(selections([dict(verified, text="PRIVATE")]), [verified])
+            self.assertEqual(selections([dict(tap, source=source)]), [dict(tap, source=source)])
+            for key in (None, "0"*31, "G"*32, False):
+                self.assertEqual(selections([dict(verified, source_key=key)]), [])
 
 
 @override_settings(CLOUD=True, LOCAL=False, ORIGIN=ORIGIN, ORIGIN_HOST="testserver", PASSWORD_HASHERS=FAST)

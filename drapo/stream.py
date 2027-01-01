@@ -612,6 +612,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     confirmed=cards_at_departure=0
     restarts=past_frames=past_drops=0
     navigation_actions = 0
+    recording = getattr(latest, "recording", None)
+    track_load = (navigating and trace_selection and runs.limit == 1 and reopen is not None
+                  and getattr(args, "pool_guard", False) is True and not hasattr(args, "live_source")
+                  and not live_guarded(phone) and phone.screen_log is screen_log and type(screen_log.counts) is dict
+                  and type(recording) is tuple and len(recording) == 2 and type(recording[0]) is float
+                  and recording[0] <= began and recording[1] == 175)
+    rotate = False
+    rotating_at = None
+
+    def stamp(key, start=began):
+        if track_load:
+            screen_log.counts[key] = round((time.monotonic() - start) * 1000)
     rejected_menu = None
     sp_mode=getattr(args,'sp','off')
     from .strategies import STRATEGIES
@@ -714,9 +726,18 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 await asyncio.to_thread(require_foreground,phone,screen_log)
                 checked=time.monotonic()
             timeout=max(.01,min(deadline-time.monotonic(),5 if number else 16))
-            try:
-                number,video,at=await latest.get(number,timeout)
-            except (asyncio.TimeoutError,VideoLost) as error:
+            fault = None
+            if rotate:
+                now = time.monotonic()
+                if (latest.error or latest.number != number or not 0 <= now-last_frame <= window.max_age
+                        or now >= recording[0]+recording[1] or deadline-now < 6):
+                    rotate = False
+            if not rotate:
+                try:
+                    number,video,at=await latest.get(number,timeout)
+                except (asyncio.TimeoutError,VideoLost) as error:
+                    fault = "video_lost" if isinstance(error, VideoLost) else "timeout"
+            if rotate or fault:
                 first_board = None
                 ticket = None
                 if clear_probe:
@@ -731,18 +752,28 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         ticket = gap_ticket(learning.menu_session)
                     observe_clear(None)
                 if time.monotonic()>=deadline or stop.is_set():break
-                budget=2+int((time.monotonic()-began)//180)
-                if not reopen or restarts>=budget or deadline-time.monotonic()<6:
-                    raise RuntimeError('No fresh video frames') from None
-                restarts+=1
-                event(device=phone.name, reconnect=restarts,
-                      reconnect_reason="video_lost" if isinstance(error, VideoLost) else "timeout")
+                if rotate:
+                    if phone.sequence != seq:
+                        raise NavigationIncomplete("入戰前操作序號已變更。")
+                    rotating_at = time.monotonic()
+                    nav_count("load_rotations")
+                    stamp("load_recorded_ms", recording[0])
+                else:
+                    budget=2+int((time.monotonic()-began)//180)
+                    if not reopen or restarts>=budget or deadline-time.monotonic()<6:
+                        raise RuntimeError('No fresh video frames') from None
+                    restarts+=1
+                    event(device=phone.name, reconnect=restarts, reconnect_reason=fault)
                 if screen_log is not None:
                     screen_log.remember(None)
                 cue = None
                 renewed=await reopen()
                 past_frames+=latest.number
                 past_drops+=latest.dropped
+                if rotate and (renewed is latest or phone.sequence != seq
+                               or not rotating_at <= renewed.recording[0] <= time.monotonic()
+                               or renewed.recording[1] != recording[1]):
+                    raise NavigationIncomplete("入戰前未能確認新畫面來源。")
                 latest=renewed
                 number=last_frame=0
                 window.reset(time.monotonic(),reconnect=True)
@@ -761,7 +792,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         observer = ScreenObserver(hud_until=observer.hud_until)
                         if battle_tick:
                             battle_tick(None)
-                        learning.menu_session.discard_frames()
+                        if rotate:
+                            learning.menu_session.predicted = None
+                        else:
+                            learning.menu_session.discard_frames()
                     else:
                         learning.reset()
                     first_miss = outcome_sample = previous_menu = None
@@ -777,6 +811,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 unknown_at=None
                 gate.previous=gate.last_y=None
                 runs.still=runs.since=None
+                rotate = False
                 continue
             if at-last_frame<.065:
                 continue
@@ -791,6 +826,22 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             tick=time.monotonic()
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            if track_load and not restarts and window.items and window.items[-1].number == number:
+                if rotating_at is not None:
+                    if "load_resume_ms" not in screen_log.counts:
+                        stamp("load_resume_ms", rotating_at)
+                elif (not board and not runs.started and not runs.finished and not runs.in_battle and not runs.returning
+                      and not learning.battle_seen and not learning.loss_return and not victory and entry_session is None
+                      and not count and not pending and not watching and locked_hand is None and menu_step is None
+                      and not discarded_result and (not discarded_request or discarded_request.done())
+                      and not (assist and (assist.task or assist.response or assist.watching))
+                      and not router.counts.get("agentInputs") and screen_log.round == "1"
+                      and not getattr(screen_log, "seek_shortage", False) and type(phone.sequence) is int
+                      and phone.sequence == frame.seq == seq and not stop.is_set() and not finished()):
+                    with suppress(Exception):
+                        rotate = observer.loading(window, frame.image, learning.menu_session, identity, battle_indicators, seq)
+                    if rotate:
+                        continue
             win_return = (navigating and learning.menu_session.phase == 'results'
                           and learning.menu_session.win_confirmed and learning.menu_session.pending is not None)
             if navigating and (runs.returning or win_return) and board:
@@ -1067,6 +1118,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     unverified('timer_elapsed' if expired else 'no_confirmation', at, usable and not board)
                 elif usable and at>=sent_at and not board and pending.played(reader,frame.image,at if fresh else None):
                     confirmed+=1
+                    if confirmed == 1:
+                        stamp("first_verified_ms")
+                    stamp("last_verified_ms")
                     played_slot=slot
                     if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
@@ -1211,6 +1265,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         menu_step = None
                         continue
                     verify_menu_input()
+                    stamp("return_confirmed_ms")
                     if single_finish and neutral and session.pending.source in (RESULTS_GOAL, "loss_return"):
                         with suppress(Exception):
                             screen_log.note_pair_return(seq - int(session.pending.source == "loss_return"), restarts)
@@ -1333,6 +1388,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             and decision.choice == "tap" and session.result_tap == "neutral"):
                         with suppress(Exception):
                             if identity.owns(frame.image):
+                                stamp("neutral_review_ms")
                                 sealed = screen_log.seal_caption(menu_step.review_caption,
                                                                  menu_step.review_epoch != window.epoch,
                                                                  seq=seq, connection=restarts)

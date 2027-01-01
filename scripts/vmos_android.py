@@ -116,9 +116,10 @@ class V08(Android):
         require(self.size == (720, 1600))
         loop = asyncio.get_running_loop()
         latest = Latest()
+        latest.recording = time.monotonic(), 175
         proc = subprocess.Popen(
             [self.bin, "-s", self.name, "exec-out", "screenrecord", "--output-format=h264",
-             "--size", "540x1200", "--bit-rate", "5000000", "--time-limit", "175", "-"],
+             "--size", "540x1200", "--bit-rate", "5000000", "--time-limit", str(latest.recording[1]), "-"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=child_env(),
         )
         finished = threading.Event()

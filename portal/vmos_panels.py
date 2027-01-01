@@ -53,6 +53,8 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_name", "at_icon", "role_match", "at_fixed", "at_complete", "at_contact",
                           "at_row_contact", "at_region_mark", "at_region_contact", "at_region_complete",
                           "at_bounded", "at_region_bounded", "at_aligned", "at_separated", "at_region_clear",
+                          "at_full_missing", "at_full_near", "at_full_separated", "at_region_separated",
+                          "at_region_isolated", "at_region_missing", "at_region_near",
                           "tap_seen", "tap_pair"))
 
 
@@ -383,25 +385,35 @@ def _calendar_bounds(row, key, area=(0, 0, 540, 1200)):
             left+(r*width+w-1)//w, top+(b*height+h-1)//h)
 
 
-def _separate_rows(rows, mark, box, area=(0, 0, 540, 1200)):
+def _separate_rows(rows, mark, box, checks, prefix, area=(0, 0, 540, 1200)):
     token = clean(mark["text"])
     if token == "@":
         return False
     x, y, r, b = box
+    missing = near = False
     for other in rows:
         if other is mark:
             continue
         part = clean(other["text"])
-        if not (_CONTACT.search(token+part) or _CONTACT.search(part+token)):
+        on_right, on_left = _CONTACT.search(token+part), _CONTACT.search(part+token)
+        if not (on_right or on_left):
             continue
-        near = _calendar_bounds(other, "_row_raw", area)
-        if not near:
-            return False
-        l2, t2, r2, b2 = near
+        ordered = _calendar_bounds(other, "_row_raw", area)
+        extent = ordered or _calendar_bounds(other, "_extent_raw", area)
+        if not extent:
+            missing = True
+            continue
+        l2, t2, r2, b2 = extent
         height = max(b-y, b2-t2)
-        if max(t2-b, y-b2) < height and max(l2-r, x-r2) < 2*height:
-            return False
-    return True
+        if max(t2-b, y-b2) >= height or max(l2-r, x-r2) >= 2*height:
+            continue
+        if ordered and 2*y <= t2+b2 < 2*b and 2*t2 <= y+b < 2*b2:
+            if (r <= l2 and not on_right) or (r2 <= x and not on_left):
+                continue
+        near = True
+    checks[prefix+"_missing"] = missing
+    checks[prefix+"_near"] = near
+    return not (missing or near)
 
 
 def _clear_hud(rows):
@@ -424,7 +436,7 @@ def _calendar_region(image, rows, mark, checks):
         checks["at_bounded"] = bool(bounds and word and left <= bounds[0] <= word[0] < word[2] <= bounds[2] <= left+width
                                     and top <= bounds[1] <= word[1] < word[3] <= bounds[3] <= top+height)
         if checks["at_bounded"]:
-            checks["at_separated"] = _separate_rows(rows, mark, bounds)
+            checks["at_full_separated"] = _separate_rows(rows, mark, bounds, checks, "at_full")
         try:
             region = login_rows(crop(image, area), mark_words=True, calendar_bounds=True)
         except Exception:
@@ -444,8 +456,9 @@ def _calendar_region(image, rows, mark, checks):
         checks["at_aligned"] = bool(word and second and all(
             region_box[i] <= second[i] < second[i+2] <= region_box[i+2]
             and a[i]*2 <= b[i]+b[i+2] < a[i+2]*2 for a, b in ((word, second), (second, word)) for i in (0, 1)))
-        if checks.get("at_separated"):
-            checks["at_separated"] = _separate_rows(region, other, region_box, area)
+        checks["at_region_isolated"] = clean(other["text"]) == "@"
+        checks["at_region_separated"] = _separate_rows(region, other, region_box, checks, "at_region", area)
+        checks["at_separated"] = checks.get("at_full_separated") is True and checks["at_region_separated"]
         ordered = sorted(region, key=lambda r: (r["_row_raw"][1], r["_row_raw"][0]))
         checks["at_region_clear"] = _clear_hud(region) and _clear_hud(ordered)
         return (checks["at_bounded"] and checks["at_aligned"] and checks["at_separated"]

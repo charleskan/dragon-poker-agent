@@ -512,11 +512,18 @@ class TierRule(TestCase):
         trace.record_reuse(self.memory, key, "model_verified", "tap")
         ref.job.detail["reuse_trace"] = list(trace.reuse_trace)
         Job.objects.filter(pk=ref.job_id).update(detail=ref.job.detail)
-        ref.decisions[0].update(x=381, source="model")
+        ref.decisions[0].update(x=381, source="model", source_key=trace.reuse_trace[0]["key"])
         ref.save()
         rule = propose(self.session, self.image)
         self.assertEqual((rule["ref"], rule["key"], rule["points"]),
                          (ref.pk, trace.reuse_trace[0]["key"], (706, 375)))
+
+    def test_mismatched_selection_key_does_not_fall_back(self):
+        ref = self.refs[-1]
+        ref.decisions[0]["source_key"] = "0"*32
+        ref.save()
+        self.assertIsNone(propose(self.session, self.image))
+        self.ocr.assert_not_called()
 
     def test_ambiguous_difficulty_proof_does_not_fall_back(self):
         ref = self.refs[0]

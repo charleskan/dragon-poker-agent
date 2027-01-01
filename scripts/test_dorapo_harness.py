@@ -8,6 +8,38 @@ from uuid import uuid4, uuid5
 from scripts import dorapo_harness as harness
 
 
+class TestTrial(TestCase):
+    def test_trial_requires_the_requested_job_and_typed_memory_and_scan_evidence(self):
+        from drapo import jev, vision_agent
+
+        key = uuid4()
+        family = "f"*64
+        memory = dict(available="a"*64, loaded="b"*64, jev=jev.MODEL, vision=vision_agent.MODEL,
+                      game_version="12345", hints=True)
+        data = dict(job_id=str(key), action="run", count=1, active=False, result="success",
+                    worker_version="c"*64, memory_start=memory)
+        with patch.object(harness, "request", return_value=data) as call_api:
+            self.assertEqual(harness.dorapo_trial(key)["memory_start"], memory)
+            call_api.assert_called_once_with("get_job_log", job_id=str(key), metadata_only=True)
+            self.assertNotIn("memory_start", harness.dorapo_trial(uuid4()))
+            for patch_data in (dict(count=True), dict(worker_version="mixed"),
+                               dict(memory_start=dict(memory, hints=1)), dict(memory_start=dict(memory, extra="private")),
+                               dict(memory_start=dict(memory, available="private"))):
+                call_api.return_value = dict(data, **patch_data)
+                self.assertNotIn("memory_start", harness.dorapo_trial(key))
+            row = dict(ordinal=1, source="model", access="open", stage="scan-"+"a"*24, family=family)
+            scan = dict(complete=True, home=True, error=False, rows=[row], filtered=False)
+            call_api.return_value = dict(data, action="events", scan_observations=scan, scanPartial=False,
+                                         memory_start=dict(memory, seen=[family], listed=[], scan_cache="a"*64))
+            self.assertEqual(harness.dorapo_trial(key)["scan_observations"], scan)
+            for invalid in (dict(row, source="private"), dict(row, ordinal=True), dict(row, ordinal=2),
+                            dict(row, family="name"), dict(row, stage="private"), dict(row, access=1)):
+                scan["rows"] = [invalid]
+                self.assertNotIn("scan_observations", harness.dorapo_trial(key))
+            scan["rows"] = [row, row]
+            self.assertNotIn("memory_start", harness.dorapo_trial(key))
+
+
 class TestSeekShortage(IsolatedAsyncioTestCase):
     async def test_seeking_requires_explicit_recovery_and_preserves_old_nonce_bindings(self):
         plain, seek = uuid4(), uuid4()

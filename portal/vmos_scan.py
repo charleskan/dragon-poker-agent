@@ -1,14 +1,19 @@
 from datetime import datetime, timezone
+from hashlib import sha256
 from time import monotonic
 
 from drapo.discovery import snapshot
-from drapo.registration import Unrecognized
+from drapo.registration import Unrecognized, clean
 from .cloud_vision import event_key
 from .menu_session import device_action
 from .scan_cache import ScanCache, conflicting_tiers, fingerprint, tier_key, tier_name
 from .scan_context import scan_goal
 from .scan_stars import star_conflict
 from .vmos_observer import same_menu
+
+
+def scan_family(title):
+    return sha256(clean(title).encode()).hexdigest()
 
 
 def existing_name(levels, name, cost, access):
@@ -66,7 +71,14 @@ class Exploration:
     def __init__(self, visit):
         self.visit = visit
         prior = visit.prior_activities
-        self.cache = ScanCache(visit.runner.tenant, visit.memory.version, prior)
+        start = vars(visit.runner).pop("memory_scan", None) if getattr(visit.runner, "track_memory", False) is True else None
+        self.cache = start[0] if start else ScanCache(visit.runner.tenant, visit.memory.version, prior)
+        self.evidence = None
+        if getattr(visit.runner, "track_memory", False) is True:
+            self.observed = set()
+            self.evidence = visit.runner.current["scan_observations"] = dict(
+                complete=False, home=False, error=True, rows=[])
+            self.baseline = start[1] if start else None
         self.catalogue = {}
         labels = {}
         for report in prior.get("observations", []):
@@ -88,7 +100,18 @@ class Exploration:
     def count(self, key, amount):
         self.counts[key] = self.counts.get(key, 0) + amount
 
-    def merge(self, screen, reports):
+    def observe(self, title, report, labels, source):
+        family = scan_family(title)
+        for level in report["levels"] or [None]:
+            stage = event_key(dict(jp=title, level=labels[level["name"].strip()]), vmos=True) if level else None
+            key = family, stage, source
+            if key not in self.observed:
+                self.observed.add(key)
+                access = level.get("access") if level else None
+                self.evidence["rows"].append(dict(family=family, stage=stage, source=source,
+                                                  access=access if access in ("open", "locked") else "unknown"))
+
+    def merge(self, screen, reports, source):
         changed = False
         invalid_date = False
         for report in reports:
@@ -99,6 +122,10 @@ class Exploration:
                 key, labels = record(self.catalogue, report)
                 invalid_date = True
             title, until = key
+            if self.evidence is not None:
+                if self.baseline:
+                    self.baseline(title, until, labels.values())
+                self.observe(title, report, labels, source)
             if report["levels"]:
                 self.title = title
                 self.checked.add(title)
@@ -135,6 +162,8 @@ class Exploration:
     def finish(self):
         visit = self.visit
         visit.scan_home = True
+        if self.evidence is not None:
+            self.evidence["home"] = True
         visit.scan_stage = "done"
         catalogue = {
             key: {n: tier for n, tier in self.catalogue[key].items() if n in names}
@@ -148,6 +177,11 @@ class Exploration:
         visit.activities = dict(activity_snapshot(catalogue, visit.memory.version), complete=True,
                                 **self.cache.snapshot(complete=True))
         visit.checkpoint_scan()
+        if self.evidence is not None:
+            covered = all((title, name) in self.checked_tiers
+                          for (title, _), levels in catalogue.items() for name in levels)
+            self.evidence.update(error=bool(visit.scan_error),
+                                 complete=not visit.scan_error and covered and self.listed <= self.checked)
 
 
 def scan(visit):
@@ -174,7 +208,7 @@ def scan(visit):
         if cached:
             if progress.cache.is_public(screen):
                 progress.count("public_hits", 1)
-            cached_change = progress.merge(screen, cached)
+            cached_change = progress.merge(screen, cached, "cache")
         if cached_change or last and last[0] != screen:
             last = None
             redirected = False
@@ -213,7 +247,8 @@ def scan(visit):
                 level for level in r["levels"]
                 if tier_key(r, level) not in conflicts
             ]) for r in reports)
-        changed = reports and progress.merge(screen, reports)
+        source = "model" if session.review_source == "model" else "cache" if from_cache else "unknown"
+        changed = reports and progress.merge(screen, reports, source)
         if unverified:
             for title, name in progress.checked_tiers:
                 unverified.pop((title, tier_name(name)), None)

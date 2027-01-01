@@ -62,6 +62,10 @@ class OfflineStream:
             finish_round=finish_round,
             router=Router(), report=lambda **event: self.events.append(event))
         self.phone = Mock(path="/offline")
+        if hasattr(self, "recording"):
+            args.pool_guard = True
+            self.phone.sequence = self.frame.seq
+            self.phone.screen_log = self.log
         self.phone.call.return_value = {"data": {"foreground": True}}
         self.phone.cmd.return_value = b"mInputShown=false"
         def acknowledge(action, *, frame, before_input=None):
@@ -200,6 +204,92 @@ class ShortageInput(OfflineStream, SimpleTestCase):
 
 
 class PlayMenus(OfflineStream, SimpleTestCase):
+    def departure(self):
+        from drapo.stream_menu import ScreenObserver
+        from .menu_session import Step
+
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
+        session = self.route.menu_session
+        session.phase = "event_run"
+        pick = Step("event_run", "tap", selection=(("$difficulty",), {"seq": 4}))
+        session.completed = [(pick, b"changed")]
+        session.pending = Step("event_run", "tap", tap_ack=(7, {"object": "battle"}), sent_at=10.)
+        return ScreenObserver(entry_ack=(session.pending, 7))
+
+    def test_loading_needs_adjacent_owned_hud_frames_after_target_ack(self):
+        from drapo.window import FrameWindow
+
+        window = FrameWindow()
+        observer = self.departure()
+        session = self.route.menu_session
+        image = self.frame.image
+        def check(n, *, seq=7, cue="unknown", seats=2):
+            at = 10. + n / 4
+            window.push(image, at=at, received=at, number=n, sequence=seq, cue=cue)
+            return observer.loading(window, image, session, self.identity,
+                                    lambda im: {"cpu_seats": seats, "sp_label": .93}, seq)
+
+        self.assertFalse(check(1))
+        self.assertFalse(check(2, cue="hand"))
+        self.assertFalse(check(3))
+        self.assertFalse(check(4, seats=1))
+        self.assertFalse(check(5))
+        self.identity.owns.return_value = False
+        self.assertFalse(check(6))
+        self.identity.owns.return_value = True
+        self.assertFalse(check(7))
+        self.assertTrue(check(8))
+        window.reset(reconnect=True)
+        self.assertFalse(check(9))
+        session.pending.tap_ack[1].clear()
+        self.assertFalse(check(10))
+        session.pending.tap_ack[1]["target"] = "出発する"
+        self.assertFalse(check(11))
+        self.assertTrue(check(12))
+        session.completed.clear()
+        self.assertFalse(check(13))
+        self.assertFalse(check(14, seq=8))
+
+    async def test_load_rotation_keeps_the_ack_and_does_not_spend_a_reconnect(self):
+        from drapo.stream import VideoLost
+        from drapo.stream_menu import ScreenObserver
+
+        observer = self.departure()
+        observer.strong_hud = lambda *args: True
+        step = self.route.menu_session.pending
+        self.recording, self.error = (10., 175), None
+        self.log.counts = {}
+        self.log.trace_selection, self.log.round, self.log.seek_shortage = True, "1", False
+        reader = SimpleNamespace(read=lambda _: None, detail={"marker": .92})
+        stop, sources = Event(), []
+        async def reopen():
+            self.now += .5
+            source = SimpleNamespace(number=0, dropped=0, error=None, recording=(self.now, 175))
+            sources.append(source)
+            async def get(previous, timeout):
+                self.assertEqual(previous, source.number)
+                if source.number:
+                    raise VideoLost()
+                self.now += .25
+                source.number += 1
+                if len(sources) == 2:
+                    stop.set()
+                return source.number, self.frame.image, self.now
+            source.get = get
+            return source
+
+        with patch("drapo.stream_menu.ScreenObserver", side_effect=[observer, ScreenObserver(), ScreenObserver()]):
+            await self.run_stream(reader=reader, reopen=reopen, stop=stop)
+        self.assertEqual(len(sources), 2)
+        self.assertIs(self.route.menu_session.pending, step)
+        self.assertEqual(self.log.counts["load_rotations"], 1)
+        self.assertEqual(self.log.counts["load_recorded_ms"], 500)
+        self.assertEqual(self.log.counts["load_resume_ms"], 750)
+        self.assertEqual(self.events[-1]["reconnects"], 1)
+        self.assertEqual(self.events[-1]["completed"], 0)
+        self.phone.act.assert_not_called()
+
     async def test_duplicate_video_frame_cannot_confirm_a_play(self):
         stop = Event()
         hand = Board((2, 3, 4), (11, 10, 6, 3), 737, .97)

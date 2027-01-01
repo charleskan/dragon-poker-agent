@@ -23,17 +23,24 @@ def _box(x, y, right, bottom, width, height):
 
 def _calendar_bounds(row, raw, words, width, height):
     left = right = -1
+    ordered = True
     at = None
     for index, (fields, word) in enumerate(zip(raw, words), 1):
         if (not all(v.isascii() and v.isdecimal() for v in fields[1:10]) or fields[5] != str(index)
                 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", fields[10]) or not 0 <= word[4] <= 100
-                or not fields[-1].isprintable() or fields[-1].split() != [word[5]] or fields[-1] != word[5]
-                or word[0] <= left or word[2] <= right):
+                or not fields[-1].isprintable() or fields[-1].split() != [word[5]] or fields[-1] != word[5]):
             return
+        if word[0] <= left or word[2] <= right:
+            ordered = False
         left, right = word[0], word[2]
         if "@" in normalize("NFKC", word[5]):
             at = (*word[:4], width, height)
-    row["_row_raw"] = (words[0][0], min(w[1] for w in words), right, max(w[3] for w in words), width, height)
+    bounds = (min(w[0] for w in words), min(w[1] for w in words),
+              max(w[2] for w in words), max(w[3] for w in words), width, height)
+    if not ordered:
+        row["_extent_raw"] = bounds
+        return
+    row["_row_raw"] = bounds
     if at and normalize("NFKC", row["text"]).count("@") == 1:
         row["_at_raw"] = at
 

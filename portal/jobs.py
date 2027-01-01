@@ -1121,6 +1121,9 @@ def _tier_reused_slot(job, runner):
 def execute(job, runner, choice):
     close_old_connections()
     runner.round_offset = job.detail.get("done", 0) if job.options.get("pool") else 0
+    runner.track_memory = (settings.CLOUD and job.options.get("testRun") is True
+                           and (job.action == "events" or job.action == "run" and choice["count"] == 1)
+                           and "memory_start" not in job.detail)
     pinned_run = False
     if job.action == "run" and _trace_plays(job):
         runner.play_trace = PlayTrace(runner.round_offset, job.detail.get("sent", 0))

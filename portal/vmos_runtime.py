@@ -859,6 +859,9 @@ class VMOS:
             if log := getattr(args, "screen_log", None):
                 from .game_memory import game_version
                 runner.memory.set_version(game_version(self.t))
+                if getattr(runner, "track_memory", False) is True:
+                    from .experiment import start_memory
+                    start_memory(runner)
                 log.game = getattr(runner.memory, "game", None)
                 if not resume:
                     phone.screen_log = log

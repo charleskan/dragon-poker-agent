@@ -1,6 +1,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import numpy as np
 from django.test import SimpleTestCase
@@ -8,6 +9,7 @@ from django.test import SimpleTestCase
 from drapo.quests import Quest
 from drapo.vision_agent import RecoveryDecision
 from .menu_session import MenuSession, Step, device_action
+from .screen_log import ScreenLog
 from .targets import binding, describe, digest, match_target
 from .test_targets import menu
 from .tier_prefix import match_return
@@ -47,6 +49,45 @@ class TierPrefixTest(SimpleTestCase):
         self.session.pending = steps[-1]
         self.assertTrue(self.session.observed(cue))
         return self.log.tier_prefix
+
+    def test_selection_links_only_its_own_verified_tap(self):
+        log = ScreenLog(None, "")
+        log.round = "1"
+        self.log.record_reuse = log.record_reuse
+        memory = self.session.memory
+        memory.tenant.pk, memory.version = uuid4(), "42"
+        key = ("scope", "cue", "tap", "battle")
+        swipe = ("scope", "cue", "swipe", "battle")
+        memory.counts, memory.confirmed, memory.borrowed = {}, {key, swipe}, set()
+
+        def learn(source, vector, *args, **kwargs):
+            if vector == b"model":
+                memory.counts["verified"] = 1
+            return key
+
+        def step(seq, origin, source, **extra):
+            receipt = dict(seq=seq, source=source)
+            if source == "rule":
+                receipt.update(source_key="a"*32, reference_id=42)
+            return Step("scope", "tap", origin.encode(), origin=origin,
+                        selection=(("$difficulty",), receipt, self.listing, None), **extra)
+
+        memory.learn.side_effect = learn
+        self.observe(step(1, "model", "model"), step(2, "model", "model"),
+                     step(3, "local", "replay", replay=key),
+                     step(4, "local", "replay", replay=("entry", 55)),
+                     step(5, "local", "model", replay=key),
+                     replace(step(6, "local", "replay", replay=swipe), action="swipe"),
+                     step(7, "rule", "rule"))
+        token = log.reuse_trace[0]["key"]
+        self.assertEqual(list(log.reuse_trace)[:-1], [
+            dict(round=1, action="tap", key=token, kind=kind)
+            for kind in ("model_verified", "replay_verified", "replay_verified")
+        ])
+        self.assertEqual(log.reuse_trace[-1]["action"], "swipe")
+        receipts = [selection[1] for selection in self.log.record_selections.call_args.args[0]]
+        self.assertEqual([r.get("source_key") for r in receipts], [token, None, token, None, None, None, "a"*32])
+        self.assertEqual(receipts[-1]["reference_id"], 42)
 
     def test_matches_only_the_returned_entrance_and_preserves_the_selection(self):
         prior = Step("loadout", "swipe", b"vector")

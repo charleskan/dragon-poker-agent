@@ -63,6 +63,7 @@ def recognize(screen, *, mark_words=False, calendar_bounds=False):
             if not calendar_bounds or not mark_words or "single_word" not in row:
                 row.pop("_row_raw", None)
                 row.pop("_at_raw", None)
+                row.pop("_extent_raw", None)
             if not mark_words or "single_word" not in row:
                 row.pop("_literal_button", None)
                 row.pop("_button_affix", None)
