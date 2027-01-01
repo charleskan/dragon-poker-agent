@@ -998,6 +998,28 @@ class TestClosedRefill(TestCase):
                                  (",".join(sorted([category, "title"])), control))
             self.assertEqual(observe(dict(close, x=72))["done_context"], "crossing")
             self.assertEqual(observe(close, dict(close, text="OK"))["done_control"], "multiple")
+            unknown = dict(close, text="不明")
+            with patch("portal.targets.infer_button") as infer:
+                self.assertEqual(observe(dict(unknown, y=520))["done_probe"], "above")
+                self.assertEqual(observe(dict(unknown, y=570))["done_probe"], "body")
+                self.assertEqual(observe(unknown, close)["done_probe"], "conflict")
+                self.assertEqual(observe(unknown, unknown)["done_probe"], "conflict")
+                infer.assert_not_called()
+                infer.return_value.target_box = ()
+                self.assertEqual(observe(unknown)["done_probe"], "no_box")
+                infer.return_value.target_box = (100, 520, 600, 560)
+                self.assertEqual(observe(unknown)["done_probe"], "crossing")
+                infer.return_value.target_box = (400, 520, 600, 560)
+                other = np.array([(100, 615), (195, 615), (195, 655), (100, 655)], dtype=np.int32)
+                with patch.object(stp.cv, "findContours", return_value=([other], None)):
+                    self.assertEqual(observe(unknown)["done_probe"], "second")
+                read.assert_not_called()
+                with patch.object(stp.cv, "findContours", return_value=([], None)):
+                    for label, expected in (("【ＯＫ】", "ok"), ("OK1", "unclear"), ("OK確認", "unclear")):
+                        read.return_value = [dict(text=label)]
+                        self.assertEqual(observe(title, unknown)["done_probe"], expected)
+                    self.assertEqual(read.call_count, 3)
+                read.reset_mock()
             red.return_value = [(270, 650, 106, 50), (270, 704, 106, 40)]
             self.assertEqual(observe()["done_control"], "multiple")
             red.return_value = red.return_value[:1]

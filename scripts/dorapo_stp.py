@@ -792,6 +792,39 @@ def _refill_center(frame, rows):
     return dict(center=center, buttons=",".join(sorted(buttons)) or "none", panel=panel)
 
 
+def _completion_probe(frame, hole, seed, row):
+    from drapo.linux_ocr import literal_button
+    from drapo.vision_agent import RecoveryDecision
+    from portal.targets import infer_button
+    from portal.transfer_screen import inside
+
+    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+    bottom = seed["y"] + seed["h"]
+    if y <= bottom:
+        return ("above" if y+h <= seed["y"] else "body"), None
+    point = round((x+w/2)/.54), round((y+h/2)/1.2)
+    decision = infer_button(RecoveryDecision("tap", None, None, None, points=point), frame)
+    if not decision.target_box:
+        return "no_box", None
+    left, top, right, end = (round(n*s) for n, s in zip(decision.target_box, (.54, 1.2, .54, 1.2)))
+    if not (bottom < top <= y < y+h <= end and left <= x < x+w <= right
+            and inside(hole, left, top, right-left, end-top)):
+        return "crossing", None
+    gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    for contour in cv.findContours(cv.Canny(gray, 60, 150), cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)[0]:
+        a, b, width, height = cv.boundingRect(contour)
+        if (b > bottom and width >= 2*height and height >= 24 and cv.contourArea(contour) >= .9*width*height
+                and inside(hole, a, b, width, height) and not (a <= x+w/2 < a+width and b <= y+h/2 < b+height)):
+            return "second", None
+    try:
+        lines = read(cv.resize(frame[top:end, left:right], None, fx=3, fy=3, interpolation=cv.INTER_CUBIC))
+    except subprocess.TimeoutExpired:
+        return "timeout", None
+    if len(lines) != 1 or not literal_button(normalize("NFKC", lines[0]["text"]).strip()):
+        return "unclear", None
+    return "ok", (row, decision.target_box)
+
+
 def _completion_control(frame, rows):
     from portal.transfer_screen import completion_panels, inside, panel_control, red_boxes
 
@@ -812,7 +845,7 @@ def _completion_control(frame, rows):
            and y-h//2 > bottom and inside(hole, x-w//2, y-h//2, w, h)]
     result = dict(done_frame="unique", done_red=bool(red))
     controls = {"OK": "ok", "閉じる": "close", "とじる": "close", "クローズ": "close", "CLOSE": "close"}
-    others, context = [], set()
+    others, unknown, context = [], [], set()
     left, top, width, height = cv.boundingRect(hole)
     for r in rows:
         x, y, w, h = (r[k] for k in ("x", "y", "w", "h"))
@@ -837,8 +870,16 @@ def _completion_control(frame, rows):
             context.add("choice")
         else:
             context.add("unknown")
+            unknown.append(r)
     if context:
         result["done_context"] = ",".join(sorted(context))
+    if "crossing" in context:
+        result["done_probe"] = "crossing"
+    elif unknown:
+        if len(unknown) != 1 or red or others or context - {"title", "amount", "unknown"}:
+            result["done_probe"] = "conflict"
+        else:
+            result["done_probe"], _ = _completion_probe(frame, hole, seed, unknown[0])
     if context & {"risk", "choice", "crossing"}:
         return dict(result, done_control="conflict")
     if len(red) > 1 or len(others) > 1:
