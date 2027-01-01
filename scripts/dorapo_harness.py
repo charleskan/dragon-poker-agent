@@ -1126,6 +1126,22 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                             "retained_target_gates", "retained_stp", "retained_clear", "navigation_motion"))
 
 
+@server.tool(description="Compare three ordered single runs of the same target. Check the first teaching against later replay receipts and separately recompute the first comparable card choices. Diagnostic only. No device input or new model calls.")
+def dorapo_compare_trials(first: UUID, second: UUID, third: UUID) -> dict:
+    project_path()
+    from scripts.dorapo_reuse import compare_trials
+
+    if len({first, second, third}) != 3:
+        return {"error": "duplicate_job"}
+    rows = []
+    for key in (first, second, third):
+        row = request("get_job_log", job_id=str(key), inspect_frames=True, metadata_only=True)
+        if row.get("job_id") != str(key) or row.get("active") is not False:
+            return {"error": "job_unavailable_or_active", "job_id": str(key)}
+        rows.append(row)
+    return bounded(compare_trials(*rows, outcome_review=_outcome_review))
+
+
 @server.tool(description="Read 1–6 retained card choices per page. Restart at page 1 after changing page_size. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")
 def dorapo_plays(job_id: UUID, page: StrictInt = 1, page_size: StrictInt = 6) -> dict:
     project_path()

@@ -44,10 +44,23 @@ class CalendarFrameTests(TestCase):
         self.assertEqual(self.classify(), (digest, True))
         self.assertEqual([c.args[0].shape[:2] for c in self.read.call_args_list], list(self.data))
         self.assertNotEqual(digest, calendar.calendar_digest(im, "other", gauges=True))
-        for key in ([], [token("TAP")], [token("TAP"), token("SCREEN")], [token("TAP SCREEN?")],
-                    [token("TAP SCREEN", .49)]):
+        for key in ([], [token("TAP")], [token("TAP"), token("SCREEN")], [token("TAP SCREEN?")]):
             self.data[93, 552] = key
             self.assertEqual(self.classify(), (digest, False))
+
+    def test_uncertain_exact_tap_requires_a_second_exact_and_confident_scale(self):
+        self.data[93, 552] = [token("TAP SCREEN", .49)]
+        self.data[186, 1104] = [token("TAP! SCREEN!", .5)]
+        digest = calendar.calendar_digest(self.image, "test", gauges=True)
+        self.assertEqual(self.classify(), (digest, True))
+        for result in ([], [token("TAPSCREEN", .49)], [token("TAP")], [token("TAP"), token("SCREEN")]):
+            self.data[186, 1104] = result
+            self.assertEqual(self.classify(), (digest, False))
+        self.data[186, 1104] = [token("TAPSCREEN"), token("購入", .01)]
+        self.assertIsNone(self.classify())
+        self.data[93, 552] = [token("TAP")]
+        self.data[186, 1104] = [token("TAPSCREEN")]
+        self.assertEqual(self.classify(), (digest, False))
 
     def test_rejects_other_prompts_and_bad_capture_before_ocr(self):
         self.rectangles.return_value = [True]

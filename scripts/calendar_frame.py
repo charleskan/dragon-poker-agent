@@ -14,6 +14,7 @@ from portal.vmos_panels import BOXES, _login_risk, calendar_digest, crop, featur
 _GAUGES = (("HP", 40, 63), ("EXP", 61, 82), ("STP", 80, 100))
 _LABEL = re.compile(r"(?<![A-Z])(?:HP|EXP|STP)(?![A-Z])")
 _DAY = re.compile(r"[0-9]+日目")
+_TAP = re.compile(r"TAP!?SCREEN!?", re.I)
 
 
 def _tokens(read, image, scale=1, interpolation=cv.INTER_LINEAR):
@@ -29,6 +30,17 @@ def _tokens(read, image, scale=1, interpolation=cv.INTER_LINEAR):
 def _clear(row):
     value = row["confidence"]
     return type(value) in (float, int) and .5 <= value <= 1
+
+
+def _bright(im, read):
+    region = crop(im, BOXES["bonus"][0])
+    for scale in (3, 6):
+        key, text = _tokens(read, region, scale)
+        if len(key) != 1 or not _TAP.fullmatch(text):
+            return False
+        if _clear(key[0]):
+            return True
+    return False
 
 
 def _gauges(im, read):
@@ -67,12 +79,11 @@ def classify(image, nonce: str, read):
             return None
         _, panel = _tokens(read, im[398:682, 30:510], 3)
         _, hud = _tokens(read, im[:100], 3)
-        key, text = _tokens(read, crop(im, BOXES["bonus"][0]), 3)
+        lit = _bright(im, read)
         day, = _DAY.findall(days[0]["text"])
         if (not hud or day not in _DAY.findall(panel)
                 or not all(k in panel for k in ("ログイン", "ボーナス", "プレゼント")) or not _gauges(im, read)):
             return None
-        lit = len(key) == 1 and _clear(key[0]) and bool(re.fullmatch("TAP!?SCREEN!?", text, re.I))
         return calendar_digest(im, nonce, gauges=True), lit
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError, cv.error):
         return None

@@ -9,6 +9,23 @@ from scripts import dorapo_harness as harness
 
 
 class TestTrial(TestCase):
+    def test_comparison_reads_the_requested_closed_jobs_in_order_and_reviews_outcomes(self):
+        ids = [uuid4() for _ in range(3)]
+        rows = [dict(job_id=str(key), active=False) for key in ids]
+        report = {"scope": "diagnostic_only"}
+        with patch.object(harness, "request", side_effect=rows) as read, \
+                patch("scripts.dorapo_reuse.compare_trials", return_value=report) as compare:
+            self.assertEqual(harness.dorapo_compare_trials(ids[0], ids[1], ids[0]), {"error": "duplicate_job"})
+            read.assert_not_called()
+            self.assertEqual(harness.dorapo_compare_trials(*ids), report)
+            self.assertEqual(read.call_args_list, [call("get_job_log", job_id=str(key), inspect_frames=True,
+                                                       metadata_only=True) for key in ids])
+            compare.assert_called_once_with(*rows, outcome_review=harness._outcome_review)
+        for row in (rows[1], dict(rows[0], active=True), dict(error="unavailable")):
+            with patch.object(harness, "request", return_value=row) as read:
+                self.assertEqual(harness.dorapo_compare_trials(*ids)["error"], "job_unavailable_or_active")
+                read.assert_called_once()
+
     def test_trial_requires_the_requested_job_and_typed_memory_and_scan_evidence(self):
         from drapo import jev, vision_agent
 
