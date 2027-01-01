@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 from uuid import UUID
 
-from scripts.calendar_frame import classify
+from scripts.calendar_frame import bright_control, classify
 from scripts.vmos_android import connect
 
 
@@ -35,21 +35,27 @@ def _operator_io():
 def _observe(phone, nonce, read):
     prior = None
     for attempt in range(18):
-        if attempt:
+        if attempt and prior is None:
             time.sleep(.42)
         shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
         if not shown or any(v != b"false" for v in shown):
             return None
         stamp = int(time.time())
-        result = classify(phone.observe().image, nonce, read)
-        if result is None:
+        image = phone.observe().image
+        if not bright_control(image, read):
+            prior = None
+            continue
+        if prior is None:
+            prior = image, stamp
+            continue
+        first, observed = prior
+        a = classify(first, nonce, read)
+        b = classify(image, nonce, read)
+        if not a or not b or a[1] is not True or b[1] is not True or a[0] != b[0]:
             return None
-        proof, lit = result
-        if type(lit) is not bool or not re.fullmatch("[0-9a-f]{64}", proof):
+        if not re.fullmatch("[0-9a-f]{64}", a[0]):
             return None
-        if lit and prior and prior[0] == proof:
-            return prior
-        prior = (proof, stamp) if lit else None
+        return a[0], observed
     return None
 
 

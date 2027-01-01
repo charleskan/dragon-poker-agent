@@ -32,8 +32,8 @@ def _clear(row):
     return type(value) in (float, int) and .5 <= value <= 1
 
 
-def _bright(im, read):
-    region = crop(im, BOXES["bonus"][0])
+def bright_control(image, read):
+    region = crop(normalize(image), BOXES["bonus"][0])
     for scale in (3, 6):
         key, text = _tokens(read, region, scale)
         if len(key) != 1 or not _TAP.fullmatch(text):
@@ -79,7 +79,7 @@ def classify(image, nonce: str, read):
             return None
         _, panel = _tokens(read, im[398:682, 30:510], 3)
         _, hud = _tokens(read, im[:100], 3)
-        lit = _bright(im, read)
+        lit = bright_control(im, read)
         day, = _DAY.findall(days[0]["text"])
         if (not hud or day not in _DAY.findall(panel)
                 or not all(k in panel for k in ("ログイン", "ボーナス", "プレゼント")) or not _gauges(im, read)):

@@ -31,6 +31,7 @@ class CalendarOperatorTests(TestCase):
         self.digest = "a" * 64
         self.reply = dict(job_id=str(self.created), action="sync", resume_login=True, active=True, result="pending")
         self.connect = self.enterContext(patch.object(calendar, "connect", side_effect=self.connection))
+        self.bright = self.enterContext(patch.object(calendar, "bright_control", return_value=True))
         self.classify = self.enterContext(patch.object(calendar, "classify", return_value=(self.digest, True)))
         self.enterContext(patch.object(calendar.time, "sleep"))
         self.clock = self.enterContext(patch.object(calendar.time, "time", return_value=1000))
@@ -67,8 +68,9 @@ class CalendarOperatorTests(TestCase):
         self.assertFalse(list(self.directory.iterdir()))
 
     def test_two_consecutive_lit_frames_and_private_intent_before_submit(self):
-        self.classify.side_effect = [(self.digest, True), (self.digest, False), ("b"*64, True),
-                                     (self.digest, True), (self.digest, True)]
+        self.bright.side_effect = [True, False, False, True, True]
+        frames = [SimpleNamespace(image=object()) for _ in range(5)]
+        self.phone.observe.side_effect = frames
         self.clock.side_effect = [1000, 1001, 1002, 1003, 1004, 1005]
         expected = dict(job_id=str(self.job), calendar_proof=self.digest, observed_at=1003)
 
@@ -85,7 +87,8 @@ class CalendarOperatorTests(TestCase):
         self.assertEqual(sink.getvalue(), "")
         self.assertEqual([name for name, _ in self.calls], ["get_test_scope", "get_test_scope", "resume_test_login"])
         self.assertEqual(self.phone.observe.call_count, 5)
-        self.classify.assert_called_with(self.phone.observe.return_value.image, str(self.nonce), self.tools.read)
+        self.assertEqual([c.args for c in self.classify.call_args_list],
+                         [(f.image, str(self.nonce), self.tools.read) for f in frames[-2:]])
 
     def test_lost_reply_reuses_exact_intent_and_rejects_different_job(self):
         def lost(name, **params):
@@ -147,12 +150,15 @@ class CalendarOperatorTests(TestCase):
         self.rejected()
 
     def test_dark_timeout_and_unknown_never_submit(self):
-        self.classify.return_value = (self.digest, False)
+        self.bright.return_value = False
         self.rejected()
-        self.assertEqual(self.classify.call_count, 18)
-        self.classify.side_effect = [(self.digest, True), None]
-        self.rejected()
-        self.assertEqual(self.classify.call_count, 20)
+        self.assertEqual(self.bright.call_count, 18)
+        self.classify.assert_not_called()
+        self.bright.return_value = True
+        for second in (None, ("b"*64, True), (self.digest, False), (self.digest, 1)):
+            self.classify.side_effect = [(self.digest, True), second]
+            self.rejected()
+        self.assertEqual(self.classify.call_count, 8)
 
     def test_sdk_added_only_for_operator_connection(self):
         with patch.object(calendar.shutil, "which", return_value=None), patch.object(calendar.os, "access", return_value=True):
