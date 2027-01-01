@@ -1516,6 +1516,8 @@ class PoolTest(TestCase):
                        dict(transfer_probe="background_conflict"), dict(transfer_probe="unknown"),
                        dict(transfer_checks=[{k: v for k, v in frame.items() if k != "panel_match"}]),
                        dict(transfer_checks=[dict(frame, panel_match=1)]),
+                       dict(transfer_checks=[dict(frame, reference_match=False)]),
+                       dict(transfer_checks=[dict(frame, frame_center_conflict=True)]),
                        dict(transfer_checks=[frame, dict(frame, panel_match=False)]),
                        *(dict(transfer_checks=[dict(frame, **{k: True})]) for k in
                          ("tail_control", "tail_submit", "tail_symbol", "tail_digit", "frame_danger", "pair"))):
@@ -1546,6 +1548,59 @@ class PoolTest(TestCase):
                 rental.update(transfer_ack_sent=True)
             transaction.set_rollback(True)
         self.assertFalse(rental.lease.get("transfer_ack_sent"))
+
+    def test_background_conflict_can_be_observed_once_with_both_matches_and_an_earlier_clean_reference(self):
+        grant, original, slot, source, proof = self.panel_proof_source()
+        ref = self.append_matched_panel(grant, original, slot, source, proof)
+        last = self.append_matched_panel(grant, original, slot, ref, "b"*64)
+        frame, = last.detail["transfer_checks"]
+        frame["reference_match"] = True
+        last.detail["transfer_probe"] = "background_conflict"
+        Job.objects.filter(pk=last.pk).update(detail=last.detail)
+        for change in (dict(panel_match=False), dict(reference_match=False), dict(frame_danger=True),
+                       dict(background_risk=True), dict(background_join=True), dict(background_border=True)):
+            with self.subTest(change=change), transaction.atomic():
+                changed = dict(last.detail, transfer_checks=[{**frame, **change}])
+                Job.objects.filter(pk=last.pk).update(detail=changed)
+                with self.assertRaises(Problem):
+                    self.launch_checked_transfer(grant, original, last, proof="c"*64)
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            PoolSlot.objects.filter(pk=slot.pk).update(receipt=dict(slot.receipt, transfer_ack_sent=True))
+            with self.assertRaises(Problem):
+                self.launch_checked_transfer(grant, original, last, proof="c"*64)
+            transaction.set_rollback(True)
+        self.launch_checked_transfer(grant, original, last, proof="c"*64)
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        self.assertEqual(rental.operator_reference, (str(ref.request_key), proof))
+        clean, = ref.detail["transfer_checks"]
+        with transaction.atomic():
+            changed = dict(ref.detail, transfer_checks=[dict(clean, heading_body_position=False)])
+            Job.objects.filter(pk=ref.pk).update(detail=changed)
+            with self.assertRaises(InventoryError):
+                rental.update(transfer_ack_sent=True)
+            transaction.set_rollback(True)
+        self.assertFalse(rental.lease.get("transfer_ack_sent"))
+        detail = dict(result="incomplete", phase="off", done=0,
+                      transfer_probe="background_conflict", transfer_checks=[frame])
+        jobs.persist(job, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+        self.age_transfer(slot, job, 98)
+        with self.assertRaises(Problem):
+            self.launch_checked_transfer(grant, original, job, proof="d"*64)
+        Job.objects.filter(pk=job.pk).update(detail=dict(job.detail, transfer_probe="panel_text"))
+        ref.refresh_from_db()
+        with transaction.atomic():
+            changed = dict(ref.detail, transfer_checks=[dict(clean, heading_body_exact=False)])
+            Job.objects.filter(pk=ref.pk).update(detail=changed)
+            with self.assertRaises(Problem):
+                self.launch_checked_transfer(grant, original, job, proof="d"*64)
+            transaction.set_rollback(True)
+        task = self.launch_checked_transfer(grant, original, job, proof="d"*64)
+        self.assertEqual(task.options["operatorProbe"], "panel_crossing")
 
     def test_lower_edge_digit_recheck_pins_the_latest_clean_reference_until_intent(self):
         grant, original, slot, source, proof = self.panel_proof_source()

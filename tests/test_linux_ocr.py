@@ -26,9 +26,13 @@ class WordEvidenceTests(TestCase):
         rim = word(1, "─")
         digit = word(2, "３", 60, y=2101)
         self.assertEqual(marked(rim, digit)[0]["_digit_top"], 1050)
+        self.assertEqual(marked(word(1, "0", h=17), word(2, "─", 60))[0]["_digit_end"], 1053)
         self.assertEqual(marked(rim, digit, word(3, "②", 100, y=2098))[0]["_digit_top"], 1049)
         for invalid in (word(2, "一", 60), word(2, "1", 60), word(3, "3", 60, y=2101)):
             self.assertNotIn("_digit_top", marked(rim, invalid)[0])
+        partial, = marked(word(1, "0", h=17), word(3, "─", 60))
+        self.assertFalse(partial["words_complete"])
+        self.assertEqual(partial["_digit_end"], 1053)
 
     def test_literal_button_requires_one_complete_raw_word(self):
         for text, affix in (("OK", None), ("[OK]", (True, False, False)), ("【OK】", (True, False, False)),
@@ -149,7 +153,10 @@ class WordEvidenceTests(TestCase):
                       (word(1, "1234", 60, 90), word(2, "5678", 152, 94, y=2091, h=31))):
             with self.subTest(words=words):
                 plain, = lines("\n".join(("header", *words)), 1080, 2400)
-                self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=True)])
+                expected = dict(plain, single_word=False, words_complete=True)
+                if plain["y"] + plain["h"] > 1060:
+                    expected["_digit_end"] = 1060
+                self.assertEqual(marked(*words), [expected])
 
     def test_overflow_requires_all_four_native_edges_inside_the_published_row(self):
         for words in ((word(1, "1234", 60, 90), word(2, "5678", 151, 114)),
@@ -190,7 +197,7 @@ class WordEvidenceTests(TestCase):
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
                                    b'"_literal_button":true,"_button_affix":[true,false,false],'
-                                   b'"_other_letter_boxes":[[1,2,3,4]],"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
+                                   b'"_other_letter_boxes":[[1,2,3,4]],"_digit_end":true,"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
-        self.assertTrue({"_literal_button", "_button_affix", "_digit_top", "_other_letter_boxes"}.isdisjoint(recognize(screen)[0]))
+        self.assertTrue({"_literal_button", "_button_affix", "_digit_top", "_digit_end", "_other_letter_boxes"}.isdisjoint(recognize(screen)[0]))

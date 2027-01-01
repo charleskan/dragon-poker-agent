@@ -1317,7 +1317,8 @@ _BUTTON_READS = ("band_single", "band_ok", "band_inside", "band_covers", "band_c
 
 
 def _matched_panel(row):
-    if row.get("panel_match") is not True or row.get("crop_danger", False) is not False:
+    if (row.get("panel_match") is not True or row.get("reference_match", True) is not True
+            or row.get("crop_danger", False) is not False or row.get("frame_center_conflict", False) is not False):
         return False
     risks = ("tail_control", "tail_submit", "tail_symbol")
     if row.get("tail_digit", False) is False:
@@ -1347,7 +1348,13 @@ def _operator_route(last, previous, receipt, now):
     if any("panel_match" in row for row in rows) or type(prior) is dict and "proof" in prior:
         unreadable = ("panel_text", "button_text", "no_completion", "band_conflict", "button_read",
                       "ocr_timeout", "ocr_error")
-        if (probe in unreadable and "proof" in receipt
+        if probe == "background_conflict":
+            if not all(row.get("reference_match") is True
+                       and not row.keys() & {"background_risk", "background_join", "background_border"} for row in rows):
+                return None
+        elif probe not in unreadable:
+            return None
+        if ("proof" in receipt
                 and valid_operator_receipt(prior) and "proof" in prior and prior["proof"] != receipt["proof"]
                 and all(_matched_panel(row) for row in rows)):
             return "panel_crossing"
@@ -1386,17 +1393,24 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     history = t.jobs.select_for_update().filter(created__gt=start).exclude(pk=current.pk if current else None)
     now = (current.created if current else timezone.now()).timestamp()
     route = reference = None
+    background_seen = needs_reference = False
     for last in history.order_by("-created"):
         found = _operator_route(last, previous, receipt, now)
         if not found or last.actor_id != t.pool["owner"] or route and found != route:
             return None
-        if last.detail["transfer_probe"] == "panel_crossing" or "operatorReceipt" not in last.detail:
-            return found, reference
+        probe = last.detail["transfer_probe"]
+        if probe == "panel_crossing" or "operatorReceipt" not in last.detail:
+            return None if needs_reference else (found, reference)
         route, receipt, now = found, last.detail["operatorReceipt"], last.created.timestamp()
-        if reference is None and all(row.get("panel_match") is True and row.get("heading_extra_inside") is False
-                                     and all(row.get(k) is True for k in _HEADING_BODY)
-                                     for row in last.detail["transfer_checks"]):
-            reference = str(last.request_key), receipt["proof"]
+        if probe == "background_conflict":
+            if background_seen:
+                return None
+            background_seen = needs_reference = True
+        elif all(row.get("panel_match") is True and row.get("heading_extra_inside") is False
+                 and all(row.get(k) is True for k in _HEADING_BODY) for row in last.detail["transfer_checks"]):
+            needs_reference = False
+            if reference is None:
+                reference = str(last.request_key), receipt["proof"]
     return None
 
 

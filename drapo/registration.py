@@ -61,6 +61,7 @@ def recognize(screen, *, mark_words=False):
                 row.pop("_literal_button", None)
                 row.pop("_button_affix", None)
                 row.pop("_digit_top", None)
+                row.pop("_digit_end", None)
                 row.pop("_other_letter_boxes", None)
                 if mark_words:
                     row.pop("words_complete", None)

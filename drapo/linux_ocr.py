@@ -22,11 +22,16 @@ def _box(x, y, right, bottom, width, height):
 
 def _mark_words(row, source, key, words, width, height):
     raw = source[key]
+    end_x, end_y = row["x"] + row["w"], row["y"] + row["h"]
+    digits = [w for w in words if any(c.isdecimal() for c in normalize("NFKC", w[5]))]
+    digit_top = min((1200 * word[1] // height for word in digits), default=0)
+    digit_end = min(((1200 * word[3]+height-1)//height for word in digits), default=end_y)
+    if digit_end < end_y:
+        row["_digit_end"] = digit_end
     row["single_word"] = len(raw) == 1 and len(raw[0][-1].split()) == 1
     row["words_complete"] = False
     if len(raw) != len(words) or any(key[:i] in source for i in range(len(key))):
         return
-    end_x, end_y = row["x"] + row["w"], row["y"] + row["h"]
     if end_x > 540 or end_y > 1200:
         return
     overflow = False
@@ -57,8 +62,6 @@ def _mark_words(row, source, key, words, width, height):
             others.append((x, y, (540*right+width-1)//width-x, (1200*bottom+height-1)//height-y))
     if others:
         row["_other_letter_boxes"] = tuple(others)
-    digit_top = min((1200 * word[1] // height for word in words
-                     if any(c.isdecimal() for c in normalize("NFKC", word[5]))), default=0)
     if digit_top > row["y"]:
         row["_digit_top"] = digit_top
     if len(raw) == 1:

@@ -33,7 +33,7 @@ TRANSFER_CHECKS = frozenset((
     "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
     "tail_single", "tail_below", "tail_rim", "tail_blank", "panel_match", "tail_control", "tail_submit",
     "tail_digit", "tail_symbol", "tail_digit_outside", "tail_clear",
-    "frame_center_conflict", "reference_match",
+    "frame_center_conflict", "reference_match", "background_border", "background_risk", "background_join",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -690,16 +690,21 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
                 digit = tail.get("_digit_top")
                 checks["tail_digit_outside"] = (type(digit) is int and q+ph <= digit < tail["y"]+tail["h"])
             if (checks["tail_clear"] and not background_conflict([extra])
-                    and (not checks["tail_digit"] or checks["tail_digit_outside"] or checks.get("reference_match") is True)):
+                    and (not checks["tail_digit"] or tail.get("_digit_end", tail["y"]+tail["h"]) > q+ph
+                         and (checks["tail_digit_outside"] or checks.get("reference_match") is True))):
                 if background_conflict([r["text"] for r in rows if r is tail or not pixels(r).any()]):
+                    checks["background_risk"] = True
                     return None, "background_conflict"
                 retained = [r for r in retained if r is not tail]
                 failure = None
     if len(retained) != len(rows):
         clean_words = [r["text"] for r in retained]
         if completion_risk(clean_words) or MENU_UNSAFE.search("".join(clean_words)) or len(row_completions(retained)) > 1:
+            checks["background_join"] = True
             return None, "background_conflict"
-    if border_conflict or background_conflict(outside):
+    risk = bool(background_conflict(outside))
+    if border_conflict or risk:
+        checks.update(background_border=border_conflict, background_risk=risk)
         return None, "background_conflict"
     if not title or not .5 <= title["confidence"] <= 1:
         return None, "panel_crossing"

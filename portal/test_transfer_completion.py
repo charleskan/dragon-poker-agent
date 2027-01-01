@@ -652,6 +652,7 @@ class TransferCompletion(TestCase):
             rows[-1] = dict(edge, text=text)
             outside, = self.refused(image, "background_conflict", **route)
             self.assertFalse(outside["heading_extra_inside"])
+            self.assertTrue(outside["background_border"])
         rows[-1:] = [dict(edge, y=1050, text="購"), edge, dict(edge, y=1070, text="入")]
         self.refused(image, "background_conflict", **route)
         self.band.assert_not_called()
@@ -728,7 +729,7 @@ class TransferCompletion(TestCase):
         self.body.return_value = [tail]
         self.refused(image, "panel_text", **route)
         self.body.return_value = []
-        for change in (dict(text="$0"), dict(text="←0"), dict(text="完了0"), dict(y=647, h=24)):
+        for change in (dict(_digit_end=y+h), dict(text="$0"), dict(text="←0"), dict(text="完了0"), dict(y=647, h=24)):
             rows[-1] = dict(tail, **change)
             self.refused(image, "panel_text", **route)
         rows[-1] = tail
@@ -790,7 +791,8 @@ class TransferCompletion(TestCase):
             rows[-1] = dict(tail, text=text, _digit_top=y+h)
             self.refused(image, "panel_text", **route)
         rows[-1:] = [dict(tail, text="チャー", y=1050), dict(tail, text="ジ")]
-        self.refused(image, "background_conflict", **route)
+        risk, = self.refused(image, "background_conflict", **route)
+        self.assertTrue(risk["background_risk"])
         rows.pop(-2)
         rows[-1] = dict(tail, text="─0", _digit_top=y+h)
         transfer = self.resume(**route)
