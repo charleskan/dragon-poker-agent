@@ -1299,25 +1299,31 @@ def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, v
                    video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
 
 
-def operator_receipt_valid(t, previous, receipt, current=None):
+def operator_receipt_probe(t, previous, receipt, current=None):
     if type(receipt) is not dict or receipt.keys() != {"job", "at"} or type(receipt["at"]) is not int:
-        return False
-    last = t.jobs.exclude(pk=current.pk if current else None).first()
+        return None
+    last = t.jobs.select_for_update().exclude(pk=current.pk if current else None).first()
     now = (current.created if current else timezone.now()).timestamp()
     if (not last or last.action != "sync" or last.active or last.result != "incomplete" or type(last.detail) is not dict
             or str(last.pk) != receipt["job"] or last.detail.get("recheckTransfer") != str(previous)
-            or not last.updated.timestamp() <= receipt["at"] <= now <= receipt["at"] + 90
-            or last.detail.get("transfer_probe") != "button_text"):
-        return False
+            or not last.updated.timestamp() <= receipt["at"] <= now <= receipt["at"] + 90):
+        return None
+    probe = last.detail.get("transfer_probe")
     rows = last.detail.get("transfer_checks")
-    required = ("panel red rim wings glyphs glyph_pair frame_single frame_button frame_covers "
-                "band_single band_ok band_inside band_covers band_center "
-                "button_single button_ok button_inside button_covers button_center").split()
+    required = "panel red rim wings glyphs glyph_pair frame_single frame_button frame_covers".split()
     veto = "control digit crossing external frame_control frame_danger frame_numeric_or_jp frame_other_text".split()
-    return (type(rows) is list and 1 <= len(rows) <= 2
-            and all(type(row) is dict and all(row.get(k) is True for k in required)
-                    and all(row.get(k) is False for k in veto) for row in rows)
-            and rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True)
+    if (type(rows) is not list or not 1 <= len(rows) <= 2
+            or not all(type(row) is dict and all(row.get(k) is True for k in required)
+                       and all(row.get(k) is False for k in veto) for row in rows)):
+        return None
+    if probe == "panel_crossing" and all("pair" not in row and "fresh" not in row for row in rows):
+        return probe
+    local = ("band_single band_ok band_inside band_covers band_center "
+             "button_single button_ok button_inside button_covers button_center").split()
+    if (probe == "button_text" and rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True
+            and all(row.get(k) is True for row in rows for k in local)):
+        return probe
+    return None
 
 
 def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, home_only=False):
@@ -1479,9 +1485,9 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                         or transfer not in grant.job_ids):
                     raise Problem("未授權核對引繼原機。", 403)
                 recovery = transfer_retry_slot(t, request.user, transfer, home_only=home_only)
-                if operator_receipt is not None and (
-                        grant.job_ids[-1] != operator_receipt["job"]
-                        or not operator_receipt_valid(t, transfer, operator_receipt)):
+            if operator_receipt is not None:
+                operator_probe = transfer and operator_receipt_probe(t, transfer, operator_receipt)
+                if not operator_probe or grant.job_ids[-1] != operator_receipt["job"]:
                     raise Problem("未能核對最近一次原機回執或回執已過期。", 409)
             if retry_run:
                 from .pool import navigation_retry_slot, update
@@ -1625,7 +1631,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                              **mode_options,
                              **({"recheckHome": True, "vmosDownload": False, "vmosTransfer": False,
                                  "rentVmos": False} if home_only else {}),
-                             **({"operatorReceipt": operator_receipt} if operator_receipt is not None else {}),
+                             **({"operatorReceipt": operator_receipt, "operatorProbe": operator_probe}
+                                if operator_receipt is not None else {}),
                              **({"recheckTransfer": transfer} if transfer is not None else
                                 {"recheckScan": str(recheck)} if recheck else {}),
                              **({"allocation": lease["order"]} if sponsored else {}),

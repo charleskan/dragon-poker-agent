@@ -239,6 +239,7 @@ class Rental:
         self.t, self.runner, self.client = tenant, runner, client
         self.stop = client.stop = runner.stop
         self.just_restored = False
+        self.operator_probe = None
 
     @property
     def lease(self):
@@ -279,11 +280,19 @@ class Rental:
                         and changes.keys() <= {"installed_code", "verified"}
                         and ("verified" not in changes or
                              changes["verified"] is True and lease.get("verified", False) is False))
-            if receipt is not None or "operatorReceipt" in job.options or "operatorReceipt" in job.detail:
+            if (receipt is not None or self.operator_probe is not None or "operatorProbe" in job.options
+                    or "operatorReceipt" in job.options or "operatorReceipt" in job.detail):
+                route = job.options.get("operatorProbe")
                 require(previous and type(receipt) is dict and receipt.keys() == {"job", "at"}
                         and type(receipt["at"]) is int and type(receipt["job"]) is str and receipt["job"]
+                        and route in ("button_text", "panel_crossing") and self.operator_probe in (None, route)
                         and all(data.get("operatorReceipt") == receipt and type(data["operatorReceipt"]["at"]) is int
                                 for data in (job.options, job.detail)))
+                if self.operator_probe is None:
+                    from .jobs import operator_receipt_probe
+                    require(not changes.get("transfer_ack_sent")
+                            and operator_receipt_probe(t, previous, receipt, current=job) == route)
+                    self.operator_probe = route
             if previous is not None or "recheckTransfer" in job.options:
                 opts = job.options
                 require(previous and opts.get("recheckTransfer") == previous and job.action == "sync"
@@ -316,8 +325,8 @@ class Rental:
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
                 if receipt is not None and changes.get("transfer_ack_sent"):
-                    from .jobs import operator_receipt_valid
-                    require(operator_receipt_valid(t, previous, receipt, current=job)
+                    from .jobs import operator_receipt_probe
+                    require(operator_receipt_probe(t, previous, receipt, current=job) == self.operator_probe
                             and 0 <= time.time() - receipt["at"] <= 180)
                 if changes.get("transfer_confirmed"):
                     require(lease.get("transfer_sent") and not lease.get("transfer_confirmed"))

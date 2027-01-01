@@ -8,11 +8,13 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
+from drapo.linux_ocr import PANEL_LAYOUT, PANEL_MARKS
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
 
 OPERATOR_RECHECK = object()
+OPERATOR_HEADING = object()
 TRANSFER_CHECKS = frozenset((
     "panel", "red", "rim", "wings", "glyphs", "text", "external", "crossing",
     "control", "strong", "digit", "center", "fragment", "words", "crop1", "crop2",
@@ -53,11 +55,11 @@ CONFIRM = re.compile(r"(?:本当に)?機種変更を(?:行って|実行して|�
 COMPLETE = re.compile(
     r"(?:ユーザー情報の?変更|機種変更|引き?継ぎ)(?:が|は)?完了(?:致しました|いたしました|しました)?(?=[。!！]|$)"
 )
+SUCCESS_TITLE = re.compile(r"ユーザー情報の?変更完了")
+SUCCESS_BODY = re.compile(r"(ユーザー情報の?変更(?:が|は)?完了(?:致しました|いたしました|しました))[。!！]?")
 SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
 BUTTON_CONTROL = re.compile(r"yes|no|cancel|close|back|はい|戻る|閉じる|次へ|決定|同意|[xyn×✕]", re.I)
 BRACKET_OK = frozenset(("(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"))
-PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
-PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
 IME = {
     "com.google.android.inputmethod.latin",
     "com.android.inputmethod.latin",
@@ -273,7 +275,7 @@ def completion_panels(image, box):
             continue
 
         if inside(hole, x-w//2, y-h//2, w, h):
-            found.append((((a, b, width, height), inner), hole))
+            found.append((((a, b, width, height), inner), hole, outer))
     return found
 
 
@@ -593,6 +595,47 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
+def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
+    (a, b, width, height), (p, q, pw, _) = panel
+    lines, outside = [], []
+    for r in rows:
+        if r is button:
+            continue
+        if r["x"] < a+width and a < r["x"]+r["w"] and r["y"] < b+height and b < r["y"]+r["h"]:
+            lines.append(r)
+        else:
+            outside.append(r["text"])
+    rest = "".join(outside)
+    if (completion_risk(outside) or MENU_UNSAFE.search(rest) or SUBMIT.search(rest) or panel_control(rest)
+            or any(panel_control(s) for s in outside) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest)):
+        return
+    lines.sort(key=lambda r: r["y"])
+    if (len(lines) < 2 or any(not (.5 <= r["confidence"] <= 1 and r["text"]
+            and p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= top) for r in lines)
+            or any(u["y"]+u["h"] > v["y"] for u, v in zip(lines, lines[1:]))):
+        return
+    title, *inner = lines
+    text = "".join(r["text"] for r in inner)
+    match = SUCCESS_BODY.fullmatch(text)
+    if (not SUCCESS_TITLE.fullmatch(title["text"]) or not title["y"] <= q < title["y"]+title["h"]
+            or not match or phrase and phrase != match[1]):
+        return
+    mask = np.zeros((1200, 540), np.uint8)
+    cv.drawContours(mask, [outer], 0, 1, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 2, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 1, 1)
+
+    def pixels(r):
+        return mask[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]]
+
+    if (not pixels(title).all() or not (pixels(title) == 2).any()
+            or not all((pixels(r) == 2).all() for r in inner)):
+        return
+    cv.drawContours(mask, [rim], 0, 3, cv.FILLED)
+    if (pixels(button) == 3).all():
+        return title["text"], text, match[1]
+
+
 def panel_phrase(image, rows, panel, hole, top, phrase):
     p, q, pw, _ = panel[1]
     body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
@@ -661,9 +704,10 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             return BLOCKED
     else:
         panels = completion_panels(image, boxes[0])
-        if len(panels) > 1 or not panels and probe.get("operator") is OPERATOR_RECHECK:
+        heading = probe.get("operator") is OPERATOR_HEADING
+        if len(panels) > 1 or not panels and (heading or probe.get("operator") is OPERATOR_RECHECK):
             return reject(probe, "panel_missing")
-        panel, hole = panels[0] if panels else ((), None)
+        panel, hole, outer = panels[0] if panels else ((), None, None)
         top = y - h // 2
         band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
         checks = probe["checks"] = {"panel": bool(panel)}
@@ -686,11 +730,22 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                          and checks["frame_covers"] and checks["frame_print"])
             if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
                 return reject(probe, reason)
-            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase)
-            if failure:
-                if failure == "panel_missing":
-                    checks["panel"] = False
-                return reject(probe, failure)
+            route = ()
+            if heading:
+                if (reason or not same_ok or band[0].get("_literal_button") is not True
+                        or band[0]["text"].strip(PANEL_LAYOUT) != "OK"):
+                    return reject(probe, reason or "button_text")
+                confirmed = heading_sentence(rows, panel, hole, outer, band[0], face[4], min(top, bounds[1]), phrase)
+                if not confirmed:
+                    return reject(probe, "panel_crossing")
+                title, text, phrase = confirmed
+                route = ("heading", title, text)
+            else:
+                phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase)
+                if failure:
+                    if failure == "panel_missing":
+                        checks["panel"] = False
+                    return reject(probe, failure)
             if not phrase:
                 probe["missing_phrase"] = True
                 return UNKNOWN
@@ -706,7 +761,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             if reason or not location or not word:
                 return reject(probe, reason or ("band_conflict" if not location else "button_read"))
             return Page("complete", (x, y), completion=phrase, completion_box=boxes[0],
-                        completion_panel=(*panel, bounds, tuple(glyphs), location, word))
+                        completion_panel=(*panel, bounds, tuple(glyphs), location, word, *route))
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
     first = line(ink, "eng", scale=6)
