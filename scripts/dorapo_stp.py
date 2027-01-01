@@ -821,7 +821,7 @@ def _completion_probe(frame, hole, seed, row):
     return "ok", (row, decision.target_box)
 
 
-def _completion_control(frame, rows, *, evidence=None):
+def _completion_control(frame, rows, *, evidence=None, diagnostic=None):
     from portal.transfer_screen import completion_panels, inside, panel_control, red_boxes
 
     def box(r):
@@ -842,6 +842,7 @@ def _completion_control(frame, rows, *, evidence=None):
     result = dict(done_frame="unique", done_red=bool(red))
     controls = {"OK": "ok", "閉じる": "close", "とじる": "close", "クローズ": "close", "CLOSE": "close"}
     others, unknown, context, content = [], [], set(), []
+    title = None
     left, top, width, height = cv.boundingRect(hole)
     for r in rows:
         x, y, w, h = (r[k] for k in ("x", "y", "w", "h"))
@@ -855,6 +856,7 @@ def _completion_control(frame, rows, *, evidence=None):
             if "title" in context:
                 context.add("choice")
             context.add("title")
+            title = r
         elif re.fullmatch(r"(?:STP|スタミナ)?(?:\+[0-9]+|[0-9]+→[0-9]+|[0-9]+回復)[!。]?", text):
             context.add("amount")
         elif re.search(r"購入|支払|有償|[竜龍]石|復活|チケット|再挑戦|交換|[¥$円]", text):
@@ -894,6 +896,9 @@ def _completion_control(frame, rows, *, evidence=None):
     if evidence is not None:
         evidence.append(((left, top, width, height), _literal(seed["text"]), tuple(content)))
         return result
+    if diagnostic is not None:
+        hint = unknown[0] if len(unknown) == 1 and unknown[0]["y"] >= bottom else None
+        diagnostic.append((hole, {name: box(row) for name, row in (("done", seed), ("title", title), ("hint", hint)) if row}))
     if not red:
         return dict(result, done_control=controls[_literal(others[0]["text"])] if others else
                     "unclear" if "unknown" in context else "none")
@@ -909,7 +914,7 @@ def _completion_control(frame, rows, *, evidence=None):
     return dict(result, done_control=controls.get(label, "unclear"))
 
 
-def _refill_view(frame, stage, stages, state, *, evidence=None):
+def _refill_view(frame, stage, stages, state, *, evidence=None, diagnostic=None):
     from portal.menus import SESSION_CONFLICT, UNSAFE, protected_game
 
     rows = read(frame)
@@ -926,7 +931,7 @@ def _refill_view(frame, stage, stages, state, *, evidence=None):
     except Halt:
         header = False
     if header and (evidence is not None or details["center"] == "refill_done"):
-        details.update(_completion_control(frame, rows, evidence=evidence))
+        details.update(_completion_control(frame, rows, evidence=evidence, diagnostic=diagnostic))
     if evidence is not None:
         return
     band = state["header_band"]
@@ -949,15 +954,51 @@ def _refill_view(frame, stage, stages, state, *, evidence=None):
     return ("header_unavailable" if not header else "other" if control == "none" else band), header, control, details
 
 
-def _worker_panel(first, second):
+def _red_region(frame, control, bands):
+    from portal.transfer_screen import _control_edges
+
+    left, top, right, bottom = _control_edges(control)
+    hits = []
+    for name, box in bands.items():
+        l, t, r, b = _control_edges(box)
+        if l < right and r > left and t < bottom and b > top:
+            hits.append(name)
+    mask = cv.inRange(frame[top:bottom, left:right], (0, 0, 116), (95, 100, 255))
+    _, _, w, h = control
+    parts = cv.connectedComponentsWithStats(mask)[2][1:]
+    large = sum(rw >= .75*w and rh >= .75*h and abs(x+rw//2-w//2) <= w//8 for x, _, rw, rh, _ in parts)
+    return dict(red_overlap="mixed" if len(hits) > 1 else hits[0] if hits else "other",
+                red_fill="solid" if large == 1 else "scattered" if len(parts) and not large else "unknown")
+
+
+def _worker_panel(first, second, diagnostic):
+    from portal.transfer_screen import check_refill_panel, inside, red_boxes
+
+    result = dict(worker_panel="unavailable", worker_red="unknown")
     try:
-        from portal.transfer_screen import refill_panel
-        boxes = [panel[0] if (panel := refill_panel(frame)) else None for frame in (first, second)]
-        if boxes[0] != boxes[1]:
-            return "changed"
-        return "ready" if boxes[0] else "rejected"
+        anchor, reason = check_refill_panel(first)
+        current, error = check_refill_panel(second, anchor)
+        if not anchor or not current:
+            changed = reason != error
+            result.update(worker_panel="changed" if changed else "rejected", worker_red="changed" if changed else "unknown")
+            if (reason == error == "controls" and len(diagnostic) == 2
+                    and all(abs(a-b) <= 2 for a, b in zip(*(cv.boundingRect(row[0]) for row in diagnostic)))
+                    and all(inside(hole, 270, 600, 1, 1) and sum(
+                        w >= 45 and h >= 20 and inside(hole, x-w//2, y-h//2, w, h)
+                        for x, y, w, h in red_boxes(im)) > 1 for im, (hole, _) in zip((first, second), diagnostic))):
+                result["worker_red"] = "multiple"
+            return result
+        result["worker_panel"] = "ready"
+        if len(diagnostic) != 2 or not all(np.array_equal(panel[1], row[0])
+                                           for panel, row in zip((anchor, current), diagnostic)):
+            return result
+        if not anchor[2]:
+            return dict(result, worker_red="none")
+        a, b = [_red_region(im, panel[2][0], row[1])
+                for im, panel, row in zip((first, second), (anchor, current), diagnostic)]
+        return dict(result, worker_red="one", **a) if a == b else dict(result, worker_red="changed")
     except Exception:
-        return "unavailable"
+        return result
 
 
 def _overflow_receipt(call, directory, job, reference):
@@ -1007,15 +1048,15 @@ def _live_overflow(call, directory, scope, job, phone, frame, current, reference
     require(balance(second) == current, "stp_unclear")
     latest = call("get_test_scope")
     require(latest.get("original_device_available") and _matches_proof(latest, phone.device), "device_changed")
-    worker_panel = _worker_panel(frame, second)
+    diagnostic = []
     try:
-        first, last = [_refill_view(im, stage, scope["stages"], state) for im in (frame, second)]
+        first, last = [_refill_view(im, stage, scope["stages"], state, diagnostic=diagnostic) for im in (frame, second)]
     except subprocess.TimeoutExpired:
-        return dict(observed="other", worker_panel=worker_panel)
+        return dict(observed="other", **_worker_panel(frame, second, []))
     if first[:3] != last[:3]:
-        return dict(observed="changed", worker_panel=worker_panel)
+        return dict(observed="changed", **_worker_panel(frame, second, []))
     stable = {key: value for key, value in first[3].items() if last[3].get(key) == value}
-    return dict(observed=first[0], header_match=first[1], control=first[2], worker_panel=worker_panel, **stable)
+    return dict(observed=first[0], header_match=first[1], control=first[2], **_worker_panel(frame, second, diagnostic), **stable)
 
 
 def live_view(call, directory, scope, latest):
