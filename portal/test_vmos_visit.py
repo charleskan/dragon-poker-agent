@@ -330,6 +330,86 @@ class VisitTests(TestCase):
             rows[0]["text"] = "購入"
             self.assertEqual(login_prompt(image, after_bonus=True), "spend")
 
+    def test_login_ticket_variable_contents_need_fixed_layout_and_verified_claim(self):
+        from .vmos_panels import BOXES, crop, feature, seen, ticket_layout
+
+        full = np.zeros((1200, 540, 3), np.uint8)
+        boxes = BOXES["ticket"]
+        for box in boxes:
+            crop(full, box)[:] = 90
+        crop(full, boxes[4])[:, ::4] = 180
+        ref = [feature(crop(full, box)) for box in boxes]
+        control = sha256(cv.inRange(crop(full, boxes[4]), (180,)*3, (255,)*3).tobytes()).hexdigest()
+        row = dict(x=90, y=461, w=345, h=48, text="報酬", confidence=.94)
+        rows, checks, hits = [row], {}, set()
+        opts = dict(home=True, checks=checks)
+
+        def detect(frame, key):
+            return seen(frame, key) if key == "ticket" else key in hits
+
+        with (patch("portal.vmos_panels.patterns", return_value=dict(ticket=ref, bonus=ref[:3])),
+              patch("portal.vmos_panels.seen", side_effect=detect),
+              patch("portal.vmos_panels.rectangles", return_value=[]),
+              patch("portal.vmos_panels._login_tap_visible", return_value=False),
+              patch("portal.vmos_panels.login_rows", return_value=rows),
+              patch("portal.vmos_panels._TICKET_CONTROL", control),
+              patch("portal.vmos_panels.line", return_value="") as read):
+            self.assertTrue(seen(full, "ticket"))
+            self.assertEqual(login_prompt(full, **opts), "ticket")
+            for index, word in ((3, "報酬"), (2, "表示")):
+                im = full.copy()
+                crop(im, boxes[index])[:] = 70
+                if index == 2:
+                    crop(im, boxes[3])[:] = 90
+                row["text"] = word
+                self.assertFalse(seen(im, "ticket"))
+                self.assertTrue(ticket_layout(im))
+                self.assertEqual(login_prompt(im, **opts), "unknown")
+                read.side_effect = ["", "受け取る"] if index == 3 else ["受け取る", ""]
+                self.assertEqual(login_prompt(im, **opts), "ticket")
+                self.assertTrue(checks["claim_panel"] and checks["claim_exact"])
+                read.side_effect = None
+            for word in ("受取る", "受け取り", "受け取る場合"):
+                read.return_value = word
+                self.assertEqual(login_prompt(im, **opts), "unknown")
+            read.return_value = ""
+            for index in (0, 1, 4):
+                other = im.copy()
+                crop(other, boxes[index])[:] = 0
+                self.assertFalse(ticket_layout(other))
+                self.assertNotEqual(login_prompt(other, after_bonus=True), "ticket")
+            read.side_effect = ["受け取る", "受け取らない"]
+            self.assertEqual(login_prompt(im, **opts), "protected")
+            read.side_effect = None
+            opts["after_bonus"] = True
+            for key in ("reward", "notice", "reward_ack", "reminder", "milestone"):
+                hits.add(key)
+                self.assertEqual(login_prompt(im, **opts), "ambiguous")
+                hits.clear()
+            row["text"] = "3日目"
+            self.assertIn(login_prompt(im, **opts), ("ambiguous", "calendar"))
+            for word in ("OK", "受け取る"):
+                row["text"] = word
+                self.assertEqual(login_prompt(im, **opts), "ambiguous")
+            row["text"] = "購入"
+            self.assertEqual(login_prompt(im, **opts), "spend")
+            rows.clear()
+            read.return_value = "受け取る"
+            self.assertEqual(login_prompt(im, home=True), "unknown")
+            read.return_value = ""
+            crop(im, boxes[0])[0, 0] = 180
+            crop(im, boxes[4])[0, 1] = 179
+            self.assertEqual(login_prompt(im, **opts), "ticket")
+            self.assertTrue(checks["claim_reference"])
+            self.assertFalse(checks["claim_panel"] or checks["claim_exact"])
+            read.return_value = "購入"
+            self.assertEqual(login_prompt(im, **opts), "spend")
+            read.return_value = ""
+            crop(im, boxes[4])[0, 1] = 180
+            self.assertTrue(ticket_layout(im))
+            self.assertEqual(login_prompt(im, **opts), "unknown")
+            self.assertFalse(checks["claim_reference"])
+
     def test_gift_notice_requires_both_public_regions_prior_reward_and_no_conflicting_controls(self):
         from .vmos_panels import BOXES, _gift_control, _ink_profile, crop, feature, patterns, same, seen
 
@@ -400,6 +480,7 @@ class VisitTests(TestCase):
         full = []
         with (patch("portal.vmos_panels.login_rows", side_effect=lambda im, **kw: full if im.shape == image.shape else local) as read,
               patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.ticket_layout", return_value=False),
               patch("portal.vmos_panels.same", return_value=False) as anchor,
               patch("portal.vmos_panels.line", return_value="TAPSCREEN") as line):
             self.assertEqual(login_prompt(image), "unknown")
@@ -1576,6 +1657,28 @@ class VisitTests(TestCase):
         self.assertEqual(self.inputs, [("reward", 4)])
         checks = self.v.runner.current["login_checks"]
         self.assertTrue(checks["tap_frame_expired"] and checks["tap_gap_expired"])
+
+    def test_ticket_layout_blocks_home_when_all_other_cues_are_absent(self):
+        from .vmos_visit import _blocked
+
+        image = object()
+        with (patch("portal.vmos_visit.seen", return_value=False) as seen,
+              patch("portal.vmos_visit.ticket_layout", return_value=True) as layout):
+            self.assertTrue(_blocked(image))
+            layout.assert_called_once_with(image)
+            layout.return_value = False
+            self.assertFalse(_blocked(image))
+            seen.return_value = True
+            self.assertTrue(_blocked(image))
+            self.assertEqual(layout.call_count, 2)
+
+    def test_login_ticket_never_pairs_a_reference_with_an_ordinary_frame_in_either_order(self):
+        self.timed_login_prompts([(0, 5, "ticket"), (5, 5, "ticket"), (10, 5, "ticket"), (15, 5, "ticket"),
+                                  (22, 0, "home")], reference_frames=(1, 3, 4))
+        self.v._resume_login()
+        self.v.phone.login_tap.assert_called_once()
+        self.assertEqual(self.inputs, [("ticket", 4)])
+        self.assertEqual(self.lease["login_prompts"], ["ticket"])
 
     def test_login_ticket_never_retries_after_the_lease_write_expires_the_last_frame(self):
         self.timed_login_prompts([(0, 5, "ticket"), (5, 5, "ticket")], write_delay=4)

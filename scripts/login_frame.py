@@ -7,7 +7,9 @@ import numpy as np
 from drapo.registration import clean
 from portal.menus import normalize
 from portal.transfer_screen import rectangles
-from portal.vmos_panels import BOXES, BUTTONS, LOGIN_TEMPLATES, _login_risk, crop, feature, patterns, same, seen
+from portal.vmos_panels import (
+    BOXES, BUTTONS, LOGIN_TEMPLATES, TICKET_ANCHORS, _login_risk, crop, feature, patterns, same, seen,
+)
 
 
 _TEMPLATES = (*LOGIN_TEMPLATES, "reminder", "milestone", "home")
@@ -78,6 +80,7 @@ def inspect_login(image, read) -> dict[str, bool]:
         flags["template_reward_ack"] = bool(seen(im, "reward_ack"))
         flags["popup"] = flags["template_reward_ack"] or any(
             flags[f"template_{name}"] for name in BUTTONS if name in _TEMPLATES)
+        flags["popup"] |= all(flags[f"template_ticket_{i}"] for i in TICKET_ANCHORS)
         flags["blocked"] = flags["other_screen"] or flags["popup"]
         flags["home"] = flags["template_home"] and not flags["blocked"]
         _inspect(flags, read(im), "")

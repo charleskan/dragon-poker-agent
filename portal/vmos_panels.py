@@ -44,6 +44,7 @@ BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward":
            "reward_ack": (270, 590), "ticket": (265, 749), "notice": (494, 373),
            "reminder": (273, 681), "milestone": (272, 682)}
 LOGIN_TEMPLATES = ("bonus", "reward", "ticket", "notice")
+TICKET_ANCHORS = (0, 1, 4)
 LOGIN_PROMPTS = (*LOGIN_TEMPLATES, "reward_ack")
 LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
                           "repeat", "stale", "ack", "timeout", "home", "keyboard", "transfer_title", "fields",
@@ -270,6 +271,12 @@ def seen(im, name):
 
 def name_strip(image):
     return normalize(image)[43:63, 18:126]
+
+
+def ticket_layout(image):
+    if image.shape != (1200, 540, 3):
+        return False
+    return all(same(feature(crop(image, BOXES["ticket"][i])), patterns()["ticket"][i]) for i in TICKET_ANCHORS)
 
 
 def login_identity_changed(image, identity):
@@ -547,6 +554,12 @@ def _calendar_region(image, rows, mark, checks, identity):
 
 
 _REWARD_CONTROL = "44757a9f3835fdd6c202477a1ecbeafe6bd1d7f7d301a8034dbc067e2632a915"
+_TICKET_CONTROL = "638139ceba27e839f2442fc15bbf775ff1550571d1b7719edca62a435a115345"
+
+
+def _ticket_control(image):
+    button = crop(image, BOXES["ticket"][-1])
+    return sha256(cv.inRange(button, (180,)*3, (255,)*3).tobytes()).hexdigest()
 
 
 def _gift_control(image):
@@ -562,19 +575,22 @@ def _reward_control(image):
     return digest.hexdigest()
 
 
-def _claim_prompt(image, kind, panel, checks, after_bonus):
+def _claim_prompt(image, kind, panel, checks, after_bonus, *, variant=False):
     checks["claim_panel"] = bool(panel)
-    if not panel and (kind != "reward" or not after_bonus):
+    reference = kind == "reward" and after_bonus and compare_digest(_reward_control(image), _REWARD_CONTROL)
+    if variant and kind == "ticket" and after_bonus:
+        reference = compare_digest(_ticket_control(image), _TICKET_CONTROL)
+    checks["claim_reference"] = reference
+    if not panel and not reference and (kind != "reward" or not after_bonus):
         return "unknown"
     button = crop(image, BOXES[kind][-1])
-    reference = kind == "reward" and after_bonus and compare_digest(_reward_control(image), _REWARD_CONTROL)
-    checks["claim_reference"] = reference
     sources = [255-cv.cvtColor(button, cv.COLOR_BGR2GRAY), 255-cv.inRange(button, (190,)*3, (255,)*3)]
-    if not panel or reference:
+    if kind == "reward" and (not panel or reference):
         sources.append(255-cv.cvtColor(crop(image, BOXES[kind][0]), cv.COLOR_BGR2GRAY))
     with ThreadPoolExecutor(max_workers=len(sources)) as pool:
         reads = list(pool.map(lambda part: line(part, "jpn"), sources))
-    checks["claim_exact"] = any(re.fullmatch(r"受け?取[るり]!*", text) for text in reads[:2])
+    claim = r"受け取る!*" if variant else r"受け?取[るり]!*"
+    checks["claim_exact"] = any(re.fullmatch(claim, text) for text in reads[:2])
     if len(reads) == 3:
         checks["claim_title"] = bool(re.fullmatch("ログインボーナス!*", reads[-1]))
     for text in reads:
@@ -613,6 +629,9 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
     text = "".join(clean(r["text"]) for r in rows)
     panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
     hits = [k for k in LOGIN_TEMPLATES if seen(image, k)]
+    variant = receipt is None and "ticket" not in hits and ticket_layout(image)
+    if variant:
+        hits.append("ticket")
     gift_notice = seen(image, "reward_ack")
     if gift_notice or after_reward:
         checks["gift_notice"] = gift_notice
@@ -637,7 +656,7 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
             checks["tap_crop"] = _login_tap_visible(image)
     if (receipt is not None or header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
         hits.append("bonus")
-    risk = _login_risk(rows, text, panel if len(hits) == 1 or gift_notice else "")
+    risk = _login_risk(rows, text, panel if len(hits) == 1 or gift_notice or variant else "")
     if receipt is not None and checks["at_single"]:
         valid = _calendar_mark(mark, text, checks)
         if not valid and checks["at_fixed"] and risk == "at_mark":
@@ -660,6 +679,15 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
         return "reward_ack"
     if len(hits) > 1:
         return "ambiguous"
+    if variant:
+        if calendar or taps or seen(image, "reminder") or seen(image, "milestone"):
+            return "ambiguous"
+        controls = [r for r in rows if re.fullmatch(r"受け?取[るり]!*|OK", clean(r["text"]), re.I)]
+        if len(controls) > 1 or any(clean(r["text"]).upper() == "OK"
+                                    or not (150 <= r["x"]+r["w"]/2 < 381 and 708 <= r["y"]+r["h"]/2 < 791)
+                                    for r in controls):
+            return "ambiguous"
+        return _claim_prompt(image, "ticket", panel, checks, after_bonus, variant=True)
     if not hits:
         if header or calendar or taps:
             return "calendar"

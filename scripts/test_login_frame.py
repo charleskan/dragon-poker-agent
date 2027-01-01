@@ -74,6 +74,20 @@ class LoginFrameTests(TestCase):
         self.seen.side_effect = lambda im, name: name == "depart"
         self.assertTrue({"fields", "other_screen", "blocked"} <= self.inspect())
 
+    def test_ticket_anchors_block_home_even_when_the_ticket_and_count_change(self):
+        self.refs["home"] = [True]*3
+        for item, count in ((False, False), (False, True), (True, False), (True, True)):
+            self.refs["ticket"] = [True, True, item, count, True]
+            flags = self.inspect()
+            self.assertTrue({"template_home", "popup", "blocked"} <= flags)
+            self.assertNotIn("home", flags)
+            self.assertEqual("template_ticket" in flags, item and count)
+        for missing in (0, 1, 4):
+            self.refs["ticket"] = [i != missing for i in range(5)]
+            flags = self.inspect()
+            self.assertIn("home", flags)
+            self.assertFalse({"template_ticket", "popup", "blocked"} & flags)
+
     def test_reward_ack_blocks_home_without_template_cells_or_text(self):
         self.refs["home"] = [True]*3
         self.seen.side_effect = lambda im, name: name == "reward_ack"

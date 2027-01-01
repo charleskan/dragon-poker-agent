@@ -19,7 +19,7 @@ from .menu_session import MenuSession, WAIT, device_action
 from .menus import UnsafeMenu
 from .models import Job, Tenant
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_panels import BUTTONS, LOGIN_PROMPTS, login_identity_changed, login_prompt, name_strip, seen
+from .vmos_panels import BUTTONS, LOGIN_PROMPTS, login_identity_changed, login_prompt, name_strip, seen, ticket_layout
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
@@ -38,7 +38,7 @@ _RETURN = {
 
 
 def _blocked(image):
-    return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414"))
+    return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414")) or ticket_layout(image)
 
 
 class StaleTap(Unrecognized):
@@ -429,7 +429,7 @@ class VmosVisit(CloudVisit):
                 self._calendar_stats["tap_gap_expired"] = True
                 state.setdefault("login_checks", {}).update(self._calendar_stats)
                 last = previous = None
-            pair = (cue, kind == "reward" and state.get("login_checks", {}).get("claim_reference") is True)
+            pair = (cue, kind in ("reward", "ticket") and state.get("login_checks", {}).get("claim_reference") is True)
             if last == pair and kind != "tap_wait":
                 def fresh():
                     self.check_frame(frame)
