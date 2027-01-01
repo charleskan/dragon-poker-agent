@@ -59,6 +59,7 @@ def recognize(screen, *, mark_words=False):
             row = dict(source, text=clean(source["text"]))
             if not mark_words or "single_word" not in row:
                 row.pop("_literal_button", None)
+                row.pop("_button_affix", None)
                 if mark_words:
                     row.pop("words_complete", None)
                     row.pop("coin_mark_box", None)

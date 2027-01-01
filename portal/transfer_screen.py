@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import PANEL_LAYOUT, PANEL_MARKS
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -27,6 +27,7 @@ TRANSFER_CHECKS = frozenset((
     "crop_marks", "crop_letters", "crop_numeric_or_jp", "crop_danger",
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
+    "frame_single_word", "frame_affix_p", "frame_affix_s", "frame_affix_other",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -476,7 +477,7 @@ def panel_control(word):
             or bool(re.search(r"[?@×✕✖]|取消|中止|次|認証|発行", text)))
 
 
-def frame_button(band, bounds, glyphs, checks):
+def frame_button(band, bounds, glyphs, checks, *, literal_rim=False):
     checks["frame_single"] = len(band) == 1
     if not checks["frame_single"]:
         return False
@@ -512,7 +513,7 @@ def frame_button(band, bounds, glyphs, checks):
     fragment = checks["frame_print"] and len(letters) == 1 and (
         letters.upper() in ("O", "K") or checks["frame_layout"] and 0 <= r["confidence"] < .5)
     layout = checks["frame_layout"] and "".join(c for c in word if c not in PANEL_LAYOUT) in ("", "O", "K", "OK")
-    checks["frame_opposed"] = checks["frame_control"] or not (known or fragment or layout)
+    checks["frame_opposed"] = checks["frame_control"] or not (known or fragment or layout or literal_rim)
     checks["frame_conflict"] = checks["frame_opposed"] or not (known or checks.get("frame_rim", False))
     return checks["frame_button"] and checks["frame_covers"] and not checks["frame_conflict"]
 
@@ -720,7 +721,17 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             checks["frame_control"] = True
             return reject(probe, "panel_control")
         shape, glyphs, bounds, face = panel_button(image, panel, boxes[0], band, checks) if panel else (None, [], (), ())
-        same_ok = frame_button(band, bounds, glyphs, checks)
+        literal = False
+        if heading and len(band) == 1:
+            r = band[0]
+            if type(r.get("single_word")) is bool:
+                checks["frame_single_word"] = r["single_word"]
+            affix = r.get("_button_affix")
+            if type(affix) is tuple and len(affix) == 3 and all(type(v) is bool for v in affix):
+                checks["frame_affix_p"], checks["frame_affix_s"], checks["frame_affix_other"] = affix
+            marks = BUTTON_RIM if checks.get("frame_rim") is True else PANEL_LAYOUT
+            literal = r.get("_literal_button") is True and r["text"].strip(marks) == "OK"
+        same_ok = frame_button(band, bounds, glyphs, checks, literal_rim=literal and checks.get("frame_rim") is True)
         issue = panel_text(panel, boxes[0], band, glyphs, same_ok, checks)
         reason = shape or issue
         if reason and (checks["control"] or checks["digit"] or checks.get("frame_danger")):
@@ -732,8 +743,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                 return reject(probe, reason)
             route = ()
             if heading:
-                if (reason or not same_ok or band[0].get("_literal_button") is not True
-                        or band[0]["text"].strip(PANEL_LAYOUT) != "OK"):
+                if reason or not same_ok or not literal:
                     return reject(probe, reason or "button_text")
                 confirmed = heading_sentence(rows, panel, hole, outer, band[0], face[4], min(top, bounds[1]), phrase)
                 if not confirmed:

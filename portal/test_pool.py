@@ -1242,10 +1242,8 @@ class PoolTest(TestCase):
         self.assertEqual(Job.objects.get(pk=original).result, "incomplete")
         self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original).pk, job.pk)
 
-    def checked_transfer(self, *, heading=False):
-        from django.db.models import F
-
-        grant, original, slot = self.paused_transfer()
+    def checked_transfer(self, *, heading=False, events=False):
+        grant, original, slot = self.paused_transfer(events=events)
         task = jobs.start_test_operation(grant, "sync", uuid4(), original)
         grant.job_ids.append(str(task.pk))
         grant.save()
@@ -1265,13 +1263,21 @@ class PoolTest(TestCase):
         detail = dict(result="incomplete", phase="off", done=0,
                       transfer_probe="panel_crossing" if heading else "button_text", transfer_checks=[checks])
         jobs.persist(checked, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
-        lag = timedelta(seconds=2)
+        self.age_transfer(slot, checked, 2)
+        return grant, original, slot, checked
+
+    def age_transfer(self, slot, checked, seconds):
+        from django.db.models import F
+
+        lag = timedelta(seconds=seconds)
         self.t.jobs.update(created=F("created")-lag, updated=F("updated")-lag)
         PoolSlot.objects.filter(pk=slot.pk).update(updated=F("updated")-lag)
         Audit.objects.filter(tenant=self.t).update(at=F("at")-lag)
         checked.refresh_from_db()
+        if "operatorReceipt" in checked.detail:
+            checked.detail["operatorReceipt"]["at"] -= seconds
+            Job.objects.filter(pk=checked.pk).update(detail=checked.detail)
         slot.refresh_from_db()
-        return grant, original, slot, checked
 
     def launch_checked_transfer(self, grant, original, checked):
         task = jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk,
@@ -1355,6 +1361,68 @@ class PoolTest(TestCase):
             rental.update(transfer_ack_sent=True)
         rental.update(transfer_confirmed=True)
         self.assertTrue(rental.lease["transfer_confirmed"])
+
+    def checked_heading_retry(self):
+        grant, original, slot, prior = self.checked_transfer(heading=True, events=True)
+        self.launch_checked_transfer(grant, original, prior)
+        last, rental = self.claim()
+        rental.runner.same_slot = last.options["sameSlot"]
+        rental.runner.recheck_transfer = last.options["recheckTransfer"]
+        rental.runner.operator_receipt = last.options["operatorReceipt"]
+        rental.prepare()
+        self.assertEqual(rental.operator_probe, "panel_crossing")
+        frame = dict(prior.detail["transfer_checks"][0], frame_extra=True, frame_ordered_ok=True,
+                     frame_other_letter=False, frame_other_symbol=True, frame_print=False)
+        detail = dict(result="incomplete", phase="off", done=0, transfer_probe="button_text", transfer_checks=[frame])
+        jobs.persist(last, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
+        self.age_transfer(slot, last, 98)
+        prior.refresh_from_db()
+        return grant, original, slot, prior, last
+
+    def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_both_receipts(self):
+        grant, original, slot, prior, last = self.checked_heading_retry()
+        task = self.launch_checked_transfer(grant, original, last)
+        self.assertEqual(task.options["operatorProbe"], "panel_crossing")
+        self.assertEqual(task.options["operatorReceipt"]["job"], str(last.pk))
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        self.assertEqual((rental.operator_probe, rental.t.device), ("panel_crossing", slot.device))
+        for source in (prior, last):
+            with self.subTest(source=source.pk), transaction.atomic():
+                Job.objects.filter(pk=source.pk).update(detail=dict(source.detail, transfer_probe="danger"))
+                with self.assertRaises(InventoryError):
+                    rental.update(transfer_ack_sent=True)
+                transaction.set_rollback(True)
+        self.assertFalse(rental.lease.get("transfer_ack_sent"))
+        rental.update(transfer_ack_sent=True)
+        self.assertTrue(rental.lease["transfer_ack_sent"])
+
+    def test_checked_heading_retry_requires_the_direct_safe_crossing_and_only_one_ordered_frame(self):
+        grant, original, _, prior, last = self.checked_heading_retry()
+        receipt = last.detail["operatorReceipt"]
+        frame, = last.detail["transfer_checks"]
+        before, = prior.detail["transfer_checks"]
+        for source, change in (
+                (prior, dict(transfer_probe="button_text")),
+                (prior, dict(transfer_checks=[dict(before, crossing=True)])),
+                (prior, dict(recheckTransfer=str(uuid4()))),
+                (last, dict(operatorReceipt=None)),
+                (last, dict(operatorReceipt=dict(receipt, job=str(original)))),
+                (last, dict(operatorReceipt=dict(receipt, at=receipt["at"]-91))),
+                (last, dict(transfer_checks=[frame, frame])),
+                (last, dict(transfer_checks=[dict(frame, frame_other_letter=True)])),
+                (last, dict(transfer_checks=[dict(frame, digit=True)])),
+                (last, dict(transfer_checks=[dict(frame, fresh=False)])),
+                *((last, dict(transfer_checks=[dict(frame, **{k: False})])) for k in
+                  ("frame_extra", "frame_ordered_ok", "frame_pair", "frame_rim", "frame_other_symbol"))):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=source.pk).update(detail={**source.detail, **change})
+                with self.assertRaises(Problem):
+                    self.launch_checked_transfer(grant, original, last)
+                transaction.set_rollback(True)
 
     def downloaded_transfer(self):
         from . import pool

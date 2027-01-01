@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
+from drapo.linux_ocr import lines
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
@@ -533,11 +534,12 @@ class TransferCompletion(TestCase):
         self.assertTrue(check["band_covers"] and check["crop_conflict"])
         line.assert_not_called()
 
-    def heading_panel(self):
-        image, rows, line = self.panel()
+    def heading_panel(self, *, rim=False):
+        image, rows, line = self.framed_label("OK│") if rim else self.panel()
         rows[0].update(text="ユーザー情報の変更完了", y=457)
         rows[1].update(text=PHRASE + "。")
-        rows[2] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97, _literal_button=True)
+        if not rim:
+            rows[2] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97, _literal_button=True)
         return image, rows, line
 
     def test_only_the_heading_receipt_can_use_two_verified_heading_and_body_frames(self):
@@ -565,6 +567,44 @@ class TransferCompletion(TestCase):
             transfer.visit.rental.receive.assert_not_called()
         self.body.assert_not_called()
         line.assert_not_called()
+
+    def test_heading_requires_a_single_literal_word_on_the_physical_rim_and_a_separate_title(self):
+        image, rows, _ = self.heading_panel(rim=True)
+        width = rows[2]["w"]
+        route = dict(receipt=RECEIPT, route="panel_crossing")
+
+        def label(*tokens):
+            rows[2], = lines(tsv(*tokens).stdout.decode(), 1620, 3600, mark_words=True)
+
+        label(("OK│", 222, 614, width, 17, 96))
+        old, = self.refused(image, "panel_crossing", receipt=RECEIPT)
+        self.assertTrue(old["frame_conflict"])
+        self.assertNotIn("frame_single_word", old)
+        rows[0]["y"] = 493
+        title, = self.refused(image, "panel_crossing", **route)
+        self.assertFalse(title["frame_conflict"])
+        self.assertTrue(title["frame_single_word"] and title["frame_affix_s"])
+        rows[0]["y"] = 457
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+        self.band.reset_mock()
+        label(("OK│", 222, 614, 79, 17, 96))
+        short, = self.refused(image, "button_text", **route)
+        self.assertFalse(short["frame_rim"])
+        label(("OK", 222, 614, 79, 17, 96), ("│", 301, 614, width-79, 17, 96))
+        split, = self.refused(image, "button_text", **route)
+        self.assertTrue(split["frame_rim"])
+        self.assertFalse(split["frame_single_word"])
+        self.assertNotIn("frame_affix_s", split)
+        for text, flags in (("OK!", (True, False, False)), ("OK$", (False, True, False)),
+                            ("OK→", (False, True, False)), ("OKA", (False, False, True))):
+            label((text, 222, 614, width, 17, 96))
+            check, = self.refused(image, "button_text", **route)
+            self.assertEqual(tuple(check["frame_affix_" + k] for k in ("p", "s", "other")), flags)
+        self.band.assert_not_called()
 
     def test_heading_rejects_normalized_ok_without_literal_evidence(self):
         image, rows, _ = self.heading_panel()

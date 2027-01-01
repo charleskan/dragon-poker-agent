@@ -1,11 +1,12 @@
 import subprocess
 from collections import defaultdict
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 import cv2 as cv
 
 PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
 PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
+BUTTON_RIM = PANEL_LAYOUT + "〔〕〖〗│┃═║‐–—、・"
 
 
 def _box(x, y, right, bottom, width, height):
@@ -42,8 +43,13 @@ def _mark_words(row, source, key, words, width, height):
             for left, top, r, bottom, *_ in words)):
         return
     row["words_complete"] = True
-    if len(raw) == 1 and raw[0][-1].strip(PANEL_LAYOUT) == "OK":
-        row["_literal_button"] = True
+    if len(raw) == 1:
+        text = raw[0][-1]
+        if text.strip(BUTTON_RIM) == "OK":
+            row["_literal_button"] = True
+        if text != "OK" and text.count("OK") == 1:
+            kinds = {category(c)[0] for c in text.replace("OK", "")}
+            row["_button_affix"] = ("P" in kinds, "S" in kinds, bool(kinds - {"P", "S"}))
     if words[0][5] in ("@", "＠") and marks == 1:
         row["coin_mark_box"] = first_box
 

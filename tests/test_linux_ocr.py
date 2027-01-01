@@ -3,8 +3,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from drapo.linux_ocr import lines
-from drapo.registration import recognize
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, lines
+from drapo.registration import clean, recognize
 
 
 def word(n, text, x=24, w=32, confidence=95, line=1, *, y=2088, h=32):
@@ -17,16 +17,48 @@ def marked(*words):
 
 class WordEvidenceTests(TestCase):
     def test_literal_button_requires_one_complete_raw_word(self):
-        for text in ("OK", "[OK]", "【OK】", "─━「OK」·•", "|OK_", "OK。"):
+        for text, affix in (("OK", None), ("[OK]", (True, False, False)), ("【OK】", (True, False, False)),
+                            ("─━「OK」·•", (True, True, False)), ("|OK_", (True, True, False)),
+                            ("OK。", (True, False, False))):
             with self.subTest(text=text):
                 plain, = lines("header\n"+word(1, text), 1080, 2400)
-                self.assertNotIn("_literal_button", plain)
-                self.assertEqual(marked(word(1, text)), [dict(plain, single_word=True, words_complete=True,
-                                                              _literal_button=True)])
+                self.assertTrue({"_literal_button", "_button_affix"}.isdisjoint(plain))
+                expected = dict(plain, single_word=True, words_complete=True, _literal_button=True)
+                if affix:
+                    expected["_button_affix"] = affix
+                self.assertEqual(marked(word(1, text)), [expected])
         for words in ((word(1, "O"), word(2, "K", 60)), (word(1, "OK"), word(2, "", 60)),
                       (word(1, "OK", w=1),), (word(2, "OK"),), (word(1, "OK", confidence=101),)):
             with self.subTest(words=words):
                 self.assertNotIn("_literal_button", marked(*words)[0])
+
+    def test_button_rim_survives_normalization_and_only_wraps_contiguous_ok(self):
+        extra = "〔〕〖〗│┃═║‐–—、・"
+        self.assertEqual(set(BUTTON_RIM) - set(PANEL_LAYOUT), set(extra))
+        for mark in extra:
+            with self.subTest(mark=mark):
+                text = f"【{mark}OK{mark}】"
+                row, = marked(word(1, text))
+                self.assertIs(row["_literal_button"], True)
+                self.assertEqual(clean(row["text"]).strip(BUTTON_RIM), "OK")
+                self.assertNotEqual(clean(row["text"]).strip(PANEL_LAYOUT), "OK")
+                self.assertNotIn("_literal_button", marked(word(1, f"O{mark}K"))[0])
+        for mark in "¥￥$€£/\\／?!？！→←↑↓▶◀×✕✓+@#*○〇0ⅠIＯKー一":
+            with self.subTest(mark=mark):
+                self.assertNotIn("_literal_button", marked(word(1, f"│OK{mark}│"))[0])
+        self.assertNotIn("_literal_button", marked(word(1, "│O"), word(2, "K│", 60))[0])
+
+    def test_raw_affix_categories_do_not_authorize_the_button(self):
+        for text, flags in (("OK?", (True, False, False)), ("¥OK", (False, True, False)),
+                            ("OK0", (False, False, True)), (" OK ", (False, False, True)),
+                            ("【OK→X】", (True, True, True))):
+            with self.subTest(text=text):
+                row, = marked(word(1, text))
+                self.assertEqual(row["_button_affix"], flags)
+                self.assertNotIn("_literal_button", row)
+        for words in ((word(1, "【ＯＫ】"),), (word(1, "OK-OK"),), (word(1, "?OK", w=1),),
+                      (word(1, "OK"), word(2, "?", 60)), (word(1, "?OK"), word(2, "", 60))):
+            self.assertNotIn("_button_affix", marked(*words)[0])
 
     @patch.dict("os.environ", DRAPO_OCR="tesseract")
     @patch("drapo.linux_ocr.subprocess.run")
@@ -131,7 +163,7 @@ class WordEvidenceTests(TestCase):
     @patch("drapo.stamina.subprocess.run")
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
-                                   b'"_literal_button":true,"coin_mark_box":[1,2,3,4]}]')
+                                   b'"_literal_button":true,"_button_affix":[true,false,false],"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
-        self.assertNotIn("_literal_button", recognize(screen)[0])
+        self.assertTrue({"_literal_button", "_button_affix"}.isdisjoint(recognize(screen)[0]))
