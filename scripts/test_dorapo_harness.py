@@ -349,6 +349,25 @@ class TestTransfer(TestCase):
             reply.update(home_only=True, login_probe="bonus")
             self.assertTrue({"resume_login", "home_only", "login_probe", "login_checks"}.isdisjoint(harness.dorapo_job(key)))
 
+    def test_calendar_check_requires_a_pair_and_never_echoes_the_proof(self):
+        source, nonce, proof, at = uuid4(), uuid4(), "ab"*32, 1800000000
+        checks = dict(calendar_match=False, role_match=True, at_icon=False, at_name=True)
+        reply = dict(action="sync", resume_login=True, calendar_checked=True, calendar_proof=proof, observed_at=at,
+                     login_probe="calendar_mismatch", login_checks=checks)
+        with patch.object(harness, "request", return_value=reply) as send:
+            for value, when in ((proof, None), (None, at), (proof.upper(), at), (proof, True), (proof, 0)):
+                self.assertEqual(harness.dorapo_resume_login(source, nonce, value, when),
+                                 {"error": "invalid_calendar_check"})
+            send.assert_not_called()
+            result = harness.dorapo_resume_login(source, nonce, proof, at)
+            send.assert_called_once_with("resume_test_login", job_id=str(source), nonce=str(nonce),
+                                         calendar_proof=proof, observed_at=at)
+            self.assertIs(result["calendar_checked"], True)
+            self.assertEqual(result["login_checks"], checks)
+            self.assertFalse({"calendar_proof", "observed_at"}.intersection(result))
+            reply["calendar_checked"] = 1
+            self.assertNotIn("calendar_checked", harness.dorapo_job(source))
+
     def test_home_only_sync_does_not_report_transfer_diagnostics(self):
         row = dict(action="sync", active=False, result="incomplete", home_only=True, transfer_check_reason="blocked",
                    transfer_ack="not_attempted", transfer_probe="danger", operator_checked=True, transfer_checks=[dict(red=True)])

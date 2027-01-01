@@ -351,11 +351,11 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
 
-    def _login_prompt(self, image, home):
+    def _login_prompt(self, image, home, receipt=None):
         state = self.runner.current
         checks = {}
         try:
-            kind = login_prompt(image, home=home, checks=checks)
+            kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity)
         except (Unrecognized, OSError, subprocess.SubprocessError, UnicodeError):
             state["login_probe"] = "ocr_error"
             raise
@@ -369,6 +369,8 @@ class VmosVisit(CloudVisit):
         from .vmos_unknown import keyboard_hidden
         state = self.runner.current
         last = previous = None
+        calendar = getattr(self.rental, "operator_calendar", None)
+        submitted = False
         until = min(self.navigation_deadline, time.monotonic()+120)
         while time.monotonic() < until:
             state.pop("login_probe", None)
@@ -385,9 +387,11 @@ class VmosVisit(CloudVisit):
                 state["login_probe"] = "identity"
                 break
             home = seen(frame.image, "home") and not _blocked(frame.image)
-            kind = self._login_prompt(frame.image, home)
+            kind = self._login_prompt(frame.image, home, None if submitted else calendar)
             if home and kind == "home":
                 return frame
+            if calendar is not None and (submitted or kind not in ("bonus", "tap_wait")):
+                break
             if kind not in (*LOGIN_PROMPTS, "tap_wait"):
                 break
             cue = "bonus" if kind == "tap_wait" else kind
@@ -413,10 +417,11 @@ class VmosVisit(CloudVisit):
                 if type(seq) is not int or seq != frame.seq+1:
                     break
                 self.sequence = seq
+                submitted = True
                 last = previous = None
                 self.pause(1.3)
             else:
-                last, previous = cue, frame
+                last, previous = (kind if calendar is not None else cue), frame
                 state["login_probe"] = kind
                 self.pause(.35)
         else:

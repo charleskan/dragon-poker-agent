@@ -242,6 +242,7 @@ class Rental:
         self.operator_probe = None
         self.operator_panel = None
         self.operator_reference = None
+        self.operator_calendar = None
 
     @property
     def lease(self):
@@ -279,6 +280,18 @@ class Rental:
             if login or "resumeLogin" in job.options or "resumeLogin" in job.detail:
                 require(login and home and job.options.get("resumeLogin") is True
                         and job.detail.get("resumeLogin") is True and not self.just_restored)
+            calendar = getattr(self.runner, "calendar_receipt", None)
+            if (calendar is not None or self.operator_calendar is not None
+                    or "calendarReceipt" in job.options or "calendarReceipt" in job.detail):
+                from .jobs import valid_calendar_receipt
+                require(login and valid_calendar_receipt(calendar) and job.request_key
+                        and job.options.get("calendarReceipt") == job.detail.get("calendarReceipt") == calendar
+                        and 0 <= job.created.timestamp() - calendar["at"] <= 120)
+                evidence = str(job.request_key), calendar["proof"]
+                if self.operator_calendar is None:
+                    require(login_prompt is None)
+                    self.operator_calendar = evidence
+                require(self.operator_calendar == evidence)
             if home or "recheckHome" in job.options or "recheckHome" in job.detail:
                 require(home and previous and job.options.get("recheckHome") is True
                         and job.detail.get("recheckHome") is True and receipt is None
@@ -347,6 +360,8 @@ class Rental:
                 if login_prompt is not None:
                     require(slot.expires and slot.expires.timestamp() > time.time()
                             and lease.get("expires") == slot.expires.isoformat() and lease.get("assigned") == slot.device)
+                    if calendar is not None:
+                        require(login_prompt == "bonus" and 0 <= time.time() - calendar["at"] <= 240)
                 if receipt is not None and changes.get("transfer_ack_sent"):
                     checked = operator_receipt_probe(t, previous, receipt, current=job)
                     require(checked == (self.operator_probe, self.operator_reference)

@@ -20,10 +20,11 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
                           "home bonus reward ticket notice keyboard transfer_title fields other_screen credentials "
-                          "session spend account at_mark choice currency draw ocr_error").split())
+                          "session spend account at_mark choice currency draw ocr_error calendar_mismatch").split())
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
                           "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
-                          "at_word at_day at_gift at_tap at_template at_other at_flat").split())
+                          "at_word at_day at_gift at_tap at_template at_other at_flat calendar_match at_name "
+                          "at_icon role_match").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -153,6 +154,8 @@ def job(data):
             summary["home_only"] = True
         if data.get("resume_login") is True and "home_only" not in data:
             summary["resume_login"] = True
+            if data.get("calendar_checked") is True:
+                summary["calendar_checked"] = True
             probe = data.get("login_probe")
             if type(probe) is str and probe in LOGIN_PROBES:
                 summary["login_probe"] = probe
@@ -609,9 +612,16 @@ def dorapo_verify_home(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("verify_test_home", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 
 
-@server.tool(description="After a confirmed transfer and download request, dismiss recognized login bonus, reward, ticket or notice panels on the original phone and verify the role at home. Use the original run or scan ID and reuse this nonce on retries.")
-def dorapo_resume_login(job_id: UUID, nonce: UUID) -> dict:
-    return dict(job(request("resume_test_login", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
+@server.tool(description="After a confirmed transfer and download request, dismiss recognized login bonus, reward, ticket or notice panels on the original phone and verify the role at home. Use the original run or scan ID and reuse this nonce on retries. Supply calendar_proof and observed_at together only for an independently verified login bonus calendar.")
+def dorapo_resume_login(job_id: UUID, nonce: UUID, calendar_proof: str | None = None,
+                        observed_at: StrictInt | None = None) -> dict:
+    options = {}
+    if calendar_proof is not None or observed_at is not None:
+        if (type(calendar_proof) is not str or not re.fullmatch(r"[0-9a-f]{64}", calendar_proof)
+                or type(observed_at) is not int or not 1 <= observed_at < 2**63):
+            return {"error": "invalid_calendar_check"}
+        options.update(calendar_proof=calendar_proof, observed_at=observed_at)
+    return dict(job(request("resume_test_login", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
 
 
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")

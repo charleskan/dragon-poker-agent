@@ -820,6 +820,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("operatorReceipt", None)
+    data.pop("calendarReceipt", None)
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
@@ -834,7 +835,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
         if (getattr(runner, "live_video", None) is not True or not _live_runner(job, runner)
                 or not valid_live_video_stats(data["liveVideoStats"])):
             data.pop("liveVideoStats")
-    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "resumeLogin", *SINGLE_RUN_MODES):
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "resumeLogin",
+                "calendarReceipt", *SINGLE_RUN_MODES):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -1312,6 +1314,11 @@ def valid_operator_receipt(receipt):
             or receipt.keys() == {"job", "at", "proof"} and valid_panel_proof(receipt["proof"])))
 
 
+def valid_calendar_receipt(receipt):
+    return (type(receipt) is dict and receipt.keys() == {"at", "proof"}
+            and type(receipt["at"]) is int and 1 <= receipt["at"] < 2**63 and valid_panel_proof(receipt["proof"]))
+
+
 _HEADING_BODY = ("heading_body_exact", "heading_body_position", "heading_body_confident")
 _BUTTON_READS = ("band_single", "band_ok", "band_inside", "band_covers", "band_center",
                  "button_single", "button_ok", "button_inside", "button_covers", "button_center")
@@ -1432,11 +1439,15 @@ def operator_receipt_probe(t, previous, receipt, current=None):
 
 
 def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, proof=None,
-                         home_only=False, resume_login=False):
+                         home_only=False, resume_login=False, calendar_proof=None):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
-    receipt = None
-    if checked_job is not None or observed_at is not None or proof is not None:
+    receipt = calendar = None
+    if calendar_proof is not None:
+        if checked_job is not None or proof is not None:
+            raise Problem("登入提示與引繼核對資料不可混用。", 400)
+        calendar = {"proof": calendar_proof, "at": observed_at}
+    elif checked_job is not None or observed_at is not None or proof is not None:
         if (home_only or action != "sync" or not previous or not isinstance(checked_job, UUID)
                 or type(observed_at) is not int or proof is not None and not valid_panel_proof(proof)):
             raise Problem("引繼核對資料不完整。", 400)
@@ -1445,14 +1456,14 @@ def start_test_operation(grant, action, nonce, previous=None, *, checked_job=Non
             receipt["proof"] = proof
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
-                   operator_receipt=receipt, home_only=home_only, resume_login=resume_login)
+                   operator_receipt=receipt, home_only=home_only, resume_login=resume_login, calendar_receipt=calendar)
 
 
 def matches_home_request(job, home_only, origin, resume_login=False):
     if (type(home_only) is not bool or type(resume_login) is not bool
             or type(job.detail) is not dict or type(job.options) is not dict):
         return False
-    if not resume_login and ("resumeLogin" in job.detail or "resumeLogin" in job.options):
+    if not resume_login and any(k in job.detail or k in job.options for k in ("resumeLogin", "calendarReceipt")):
         return False
     if not home_only:
         return not resume_login and "recheckHome" not in job.detail and "recheckHome" not in job.options
@@ -1463,13 +1474,17 @@ def matches_home_request(job, home_only, origin, resume_login=False):
         if any(job.options.get(k) is not False for k in ("vmosDownload", "vmosTransfer", "rentVmos")):
             return False
         fields.append(job.options)
+    if any("calendarReceipt" in data for data in fields):
+        if not all(valid_calendar_receipt(data.get("calendarReceipt"))
+                   and data["calendarReceipt"] == job.detail.get("calendarReceipt") for data in fields):
+            return False
     return all(data.get("recheckHome") is True and data.get("recheckTransfer") == origin
                and (not resume_login or data.get("resumeLogin") is True)
                and "operatorReceipt" not in data for data in fields)
 
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
-            resume_login=False, video_probe=False, seek_shortage=False, live_video=False):
+            resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
@@ -1485,6 +1500,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
         raise Problem("只可為已授權的原機單局測試指定一種模式。", 403)
     if type(resume_login) is not bool or resume_login and home_only is not True:
         raise Problem("只可在已核對的原機接續登入。", 403)
+    if calendar_receipt is not None and (not resume_login or not valid_calendar_receipt(calendar_receipt)):
+        raise Problem("登入獎勵核對資料不完整。", 400)
     if type(home_only) is not bool or home_only and (
             not settings.CLOUD or not grant or not grant.pool_grant or grant.user_id != request.user.pk
             or grant.tenant_id != tid or action != "sync" or action not in grant.actions
@@ -1582,6 +1599,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                         not matches_live_request(previous, live_video) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
+                        previous.detail.get("calendarReceipt") != calendar_receipt or
                         previous.detail.get("requestedAction", previous.action) != action):
                     raise Problem("請重新提交本次工作。", 409)
                 if grant and (str(previous.pk) not in grant.job_ids or action == "run" and (previous.detail.get("id") != data["id"]
@@ -1732,6 +1750,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                     first["recheckHome"] = True
                     if resume_login:
                         first["resumeLogin"] = mode_options["resumeLogin"] = True
+                        if calendar_receipt is not None:
+                            first["calendarReceipt"] = mode_options["calendarReceipt"] = calendar_receipt
                 if operator_receipt is not None:
                     first["operatorReceipt"] = operator_receipt
             if pooled:
@@ -1758,6 +1778,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                                 if vm_link else {})) if settings.CLOUD else {},
                 detail=first,
             )
+            if calendar_receipt is not None and not 0 <= job.created.timestamp() - calendar_receipt["at"] <= 120:
+                raise Problem("登入獎勵觀測時間無效或已過期。", 409)
             if not settings.CLOUD:
                 runner.configure_agent(job, choice, control, limit)
                 runner.job_id = job.pk

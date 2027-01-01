@@ -83,7 +83,7 @@ def granted(t, job, *, closing=False):
             and job.tenant_id == t.pk and operator(t, job.actor)
             and (closing or not t.pool.get("removing"))):
         return False
-    if any(k in job.options or k in job.detail for k in ("recheckHome", "resumeLogin")):
+    if any(k in job.options or k in job.detail for k in ("recheckHome", "resumeLogin", "calendarReceipt")):
         from .jobs import matches_home_request
         if not matches_home_request(job, True, job.options.get("recheckTransfer"), job.options.get("resumeLogin", False)):
             return False
@@ -576,6 +576,10 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_o
         if (job.detail.get("recheckHome", False) is not confirmed or confirmed and "operatorReceipt" in job.detail
                 or "resumeLogin" in job.detail and (not confirmed or job.detail["resumeLogin"] is not True)):
             raise denied
+        if "calendarReceipt" in job.detail:
+            from .jobs import matches_home_request
+            if not matches_home_request(job, True, str(previous), resume_login=True):
+                raise denied
         expected.append((pinned, job))
         if home_only and not confirmed and len(trail) > len(expected) and trail[len(expected)][0] == receipt[0]:
             expected.extend((name, job) for name in receipt)
@@ -604,7 +608,7 @@ def allocate(job, offer=None):
     pinned = job.options.get("sameSlot")
     transfer = job.options.get("recheckTransfer")
     home_only = job.options.get("recheckHome", False)
-    if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome", "resumeLogin")):
+    if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome", "resumeLogin", "calendarReceipt")):
         if not granted(t, job) or job.options.get("revision") != t.revision:
             raise RecoveryRequired()
     elif not _can_transfer(t):

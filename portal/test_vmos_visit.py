@@ -1,4 +1,5 @@
 from datetime import timedelta
+from hashlib import sha256
 import json
 import os
 from threading import Event
@@ -293,6 +294,91 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(image, checks=checks), "at_mark")
             self.assertFalse(checks["at_word"])
             self.assertNotIn("at_flat", checks)
+
+    def calendar_receipt(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        self.screens("unknown", "unknown", "unknown", "home", "home")
+        capture = self.v.capture
+
+        def owned():
+            frame = capture()
+            if self.names[frame.image[0, 0, 0]] == "unknown":
+                frame.image[114:680, 25:515] = 0
+            frame.image[43:63, 18:126] = self.v.identity.label[:, :, None]
+            return frame
+
+        self.v.capture = Mock(side_effect=owned)
+        nonce = "00000000-0000-4000-8000-000000000004"
+        digest = sha256(b"dorapo-calendar-v1\0" + nonce.encode() + b"\0" + bytes(566*490*3)).hexdigest()
+        self.v.rental.operator_calendar = (nonce, digest)
+        self.enterContext(patch("portal.vmos_panels.same", side_effect=lambda feature, _: feature[0] == 0))
+        self.enterContext(patch("portal.vmos_panels.seen", return_value=False))
+        taps = self.enterContext(patch("portal.vmos_panels._login_tap_visible", return_value=True))
+        rows = [dict(x=24, y=45, w=58, h=16, text="役@名", words_complete=True, confidence=.9)]
+        local = []
+        self.enterContext(patch("portal.vmos_panels.login_rows", side_effect=lambda im, **kw:
+                                local if im.shape[1] == 480 else rows if im[0, 0, 0] == 0 else []))
+        return rows, local, taps
+
+    def test_calendar_receipt_requires_two_matching_visible_prompts_and_only_taps_bonus(self):
+        _, _, taps = self.calendar_receipt()
+        taps.side_effect = [False, True, True, False, False]
+        self.v.phone.login_tap.return_value = {"seq": 4}
+        self.v.bind()
+        self.v.phone.login_tap.assert_called_once()
+        call = self.v.phone.login_tap.call_args
+        self.assertEqual((call.args, call.kwargs["frame"].seq), (("bonus",), 3))
+        self.assertTrue(self.lease["verified"])
+        self.v.phone.act.assert_not_called()
+        self.decide.assert_not_called()
+
+    def test_calendar_receipt_stops_at_another_prompt_or_a_changed_second_frame(self):
+        self.calendar_receipt()
+        first, second = self.v.capture(), self.v.capture()
+        second.image[679, 514, 0] ^= 1
+        self.v.sequence = 0
+
+        def capture():
+            self.v.sequence += 1
+            return first if self.v.sequence == 1 else second if self.v.sequence == 2 else SimpleNamespace(
+                image=first.image, seq=self.v.sequence, captured=time.monotonic())
+
+        self.v.capture = Mock(side_effect=capture)
+        with self.assertRaises(Unrecognized):
+            self.v.bind()
+        self.assertEqual(self.v.runner.current["login_probe"], "calendar_mismatch")
+        self.v.phone.login_tap.assert_not_called()
+        self.v.sequence = 0
+        second.image[679, 514, 0] ^= 1
+        with patch("portal.vmos_visit.login_prompt", side_effect=["bonus", "bonus", "reward"]):
+            self.v.phone.login_tap.return_value = {"seq": 3}
+            with self.assertRaises(Unrecognized):
+                self.v.bind()
+            self.v.phone.login_tap.assert_called_once()
+            self.assertNotIn("verified", self.lease)
+
+    def test_calendar_requires_anchor_role_and_no_unexplained_mark_or_risk(self):
+        rows, local, _ = self.calendar_receipt()
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        self.assertEqual(login_prompt(image), "at_mark")
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        self.assertTrue(checks["calendar_match"] and checks["at_name"] and checks["role_match"])
+        self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+        with patch("portal.vmos_panels.same", return_value=False):
+            self.assertEqual(login_prompt(image, **options), "calendar_mismatch")
+        with patch.object(self.v.identity, "owns", return_value=False):
+            self.assertEqual(login_prompt(image, **options), "identity")
+        mark = rows[0]
+        for change in (dict(y=400), dict(x=17), dict(words_complete=False), dict(text="a@b"),
+                       dict(text="a@example.org"), dict(text="購@入"), dict(text="名@@名")):
+            rows[:] = [dict(mark, **change)]
+            self.assertNotEqual(login_prompt(image, **options), "bonus")
+        rows[:] = [mark]
+        local.append(dict(mark, text="支払い"))
+        self.assertEqual(login_prompt(image, **options), "spend")
 
     def test_login_recovery_reports_only_the_latest_observed_checks_and_preserves_errors(self):
         self.configure_home_recheck()

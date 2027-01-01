@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from hashlib import sha256
+from hmac import compare_digest
 import json
 from pathlib import Path
 import re
@@ -42,11 +45,12 @@ LOGIN_PROMPTS = ("bonus", "reward", "ticket", "notice")
 LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
                           "repeat", "stale", "ack", "timeout", "home", "keyboard", "transfer_title", "fields",
                           "other_screen", "credentials", "session", "spend", "account", "at_mark", "choice",
-                          "currency", "draw", "ocr_error"))
+                          "currency", "draw", "ocr_error", "calendar_mismatch"))
 LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gift", "tap_exact", "tap_crop",
                           "at_single", "at_isolated", "at_hud", "at_body", "at_word", "at_day", "at_gift",
                           "at_tap", "at_template", "at_other", "at_flat", "crop_login", "crop_day",
-                          "crop_bonus", "crop_gift", "crop_match", "crop_risk"))
+                          "crop_bonus", "crop_gift", "crop_match", "crop_risk", "calendar_match",
+                          "at_name", "at_icon", "role_match"))
 
 
 def crop(im, box):
@@ -324,7 +328,31 @@ def _login_calendar(image, checks):
     return risks.pop() if len(risks) == 1 else "protected" if risks else None
 
 
-def login_prompt(image, *, home=False, checks=None):
+def _calendar_rows(image, receipt, identity, checks):
+    nonce, proof = receipt
+    digest = sha256(b"dorapo-calendar-v1\0" + nonce.encode("ascii") + b"\0" + image[114:680, 25:515].tobytes())
+    checks["calendar_match"] = compare_digest(digest.hexdigest(), proof)
+    checks["role_match"] = bool(identity and identity.owns(image))
+    if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
+        return None, None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        local = pool.submit(_login_calendar, image, checks)
+        tap = pool.submit(_login_tap_visible, image)
+        rows = login_rows(image, mark_words=True)
+        checks["tap_crop"] = tap.result()
+        return rows, local.result()
+
+
+def _calendar_mark(mark, text, checks):
+    from .diagnostic_image import _observed_slot
+
+    x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
+    checks["at_icon"] = _observed_slot(clean(mark["text"]), mark) == "coin_icon"
+    checks["at_name"] = (mark.get("words_complete") is True and 18 <= x < x+w <= 126 and 43 <= y < y+h <= 63)
+    return checks["at_name"] and not re.search(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]", text)
+
+
+def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):
     if checks is None:
         checks = {}
     else:
@@ -333,7 +361,19 @@ def login_prompt(image, *, home=False, checks=None):
         return "fields"
     if any(seen(image, k) for k in ("title", "download", "depart", "depart_414")):
         return "other_screen"
-    rows = login_rows(image, mark_words=True)
+    anchor = same(feature(crop(image, BOXES["bonus"][2])), patterns()["bonus"][2])
+    local_risk = None
+    if receipt is not None:
+        checks["day_template"] = bool(anchor)
+        rows, local_risk = _calendar_rows(image, receipt, identity, checks)
+        if not checks["role_match"]:
+            return "identity"
+        if rows is None:
+            return "calendar_mismatch"
+        if not rows:
+            return "unknown"
+    else:
+        rows = login_rows(image, mark_words=True)
     text = "".join(clean(r["text"]) for r in rows)
     panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
     hits = [k for k in LOGIN_PROMPTS if seen(image, k)]
@@ -342,7 +382,6 @@ def login_prompt(image, *, home=False, checks=None):
     split = any("ログイン" in clean(day["text"]) and day["y"]+day["h"] <= gift["y"]
                 and re.search(r"ボーナス.{0,9}プレゼント", clean(gift["text"])) for day in days for gift in clear)
     header = split or any("ログインボーナス" in clean(r["text"]) for r in clear)
-    anchor = same(feature(crop(image, BOXES["bonus"][2])), patterns()["bonus"][2])
     calendar = bool(days) or anchor
     taps = [r for r in rows if re.fullmatch(r"TAP!?SCREEN!?", clean(r["text"]), re.I)]
     misplaced = any(not (288 <= r["x"]+r["w"]/2 < 522 and 680 <= r["y"]+r["h"]/2 < 759) for r in taps)
@@ -353,14 +392,17 @@ def login_prompt(image, *, home=False, checks=None):
     if checks["at_single"]:
         mark = next(r for r in rows if "@" in clean(r["text"]))
         _login_mark(image, mark, checks)
-    local_risk = None
-    if anchor:
+    if anchor and receipt is None:
         local_risk = _login_calendar(image, checks)
         if not checks["tap_exact"]:
             checks["tap_crop"] = _login_tap_visible(image)
-    if (header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
+    if (receipt is not None or header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
         hits.append("bonus")
     risk = _login_risk(rows, text, panel if len(hits) == 1 else "")
+    if receipt is not None and checks["at_single"]:
+        if _calendar_mark(mark, text, checks) and risk == "at_mark":
+            scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
+            risk = _login_risk(scrubbed, text.replace("@", ""), panel)
     if local_risk or risk:
         return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
     if len(hits) > 1:
@@ -380,7 +422,7 @@ def login_prompt(image, *, home=False, checks=None):
         return "unknown"
     if len(taps) > 1 or misplaced:
         return "ambiguous"
-    if checks["tap_exact"]:
+    if checks["tap_exact"] and receipt is None:
         return "bonus"
     if "tap_crop" not in checks:
         checks["tap_crop"] = _login_tap_visible(image)

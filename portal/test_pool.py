@@ -1788,6 +1788,68 @@ class PoolTest(TestCase):
         self.assertFalse(pool.transfer_not_attempted(job))
         return grant, original, slot, job
 
+    def test_calendar_receipt_binds_login_to_one_bonus_nonce_and_observation_window(self):
+        from .provision import SetupError
+
+        grant, original, slot, downloaded = self.downloaded_transfer(events=True)
+        nonce, proof, now = uuid4(), "a9"*32, int(time.time())
+        receipt = dict(proof=proof, at=now-70)
+        params = dict(home_only=True, resume_login=True, calendar_proof=proof, observed_at=receipt["at"])
+        for change in (dict(home_only=False), dict(resume_login=False), dict(calendar_proof=None),
+                       dict(calendar_proof=proof.upper()), dict(calendar_proof=proof[:-1]), dict(observed_at=None),
+                       dict(observed_at=True), dict(observed_at=now-121), dict(observed_at=now+60),
+                       dict(checked_job=downloaded.pk), dict(proof=proof)):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, **(params | change))
+        task = jobs.start_test_operation(grant, "sync", nonce, original, **params)
+        grant.job_ids.append(str(task.pk))
+        grant.save()
+        self.assertEqual(task.detail["calendarReceipt"], receipt)
+        self.assertEqual(task.options["calendarReceipt"], receipt)
+        for change in (dict(calendar_proof="0"*64), dict(observed_at=now-69),
+                       dict(calendar_proof=None, observed_at=None)):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, **(params | change))
+        job, rental = self.claim()
+        self.assertEqual(job.options["sameSlot"], str(slot.pk))
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.recheck_home = rental.runner.resume_login = True
+        rental.runner.vmos_transfer = rental.runner.vmos_download = False
+        with self.assertRaises(InventoryError):
+            rental.update()
+        rental.runner.calendar_receipt = job.options["calendarReceipt"]
+        rental.prepare()
+        self.assertEqual(rental.operator_calendar, (str(nonce), proof))
+        with self.assertRaises(InventoryError):
+            rental.update(login_prompt="reward")
+        with patch("portal.vmos_runtime.time.time", return_value=receipt["at"]+241), self.assertRaises(InventoryError):
+            rental.update(login_prompt="bonus")
+        with transaction.atomic():
+            Job.objects.filter(pk=job.pk).update(request_key=uuid4())
+            with self.assertRaises(InventoryError):
+                rental.update(login_prompt="bonus")
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            tampered = dict(job.detail, calendarReceipt=dict(receipt, at=now))
+            Job.objects.filter(pk=job.pk).update(detail=tampered)
+            with self.assertRaises(SetupError):
+                rental.update(login_prompt="bonus")
+            transaction.set_rollback(True)
+        self.assertNotIn("login_prompts", rental.lease)
+        rental.update(login_prompt="bonus")
+        self.assertEqual(rental.lease["login_prompts"], ["bonus"])
+        rental.update(verified=True)
+        jobs.persist(job, rental.runner, "end", dict(done=0, phase="off", result="success", calendarReceipt={}),
+                     {"state": "leased"}, self.t.profile)
+        job.refresh_from_db()
+        self.assertEqual(job.result, "success")
+        self.assertEqual(job.detail["calendarReceipt"], receipt)
+        self.assertFalse(job.options)
+        self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original, **params).pk, task.pk)
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", nonce, original, home_only=True, resume_login=True)
+
     def test_resume_login_requires_explicit_consent_and_keeps_intent_after_an_unknown_reply(self):
         from .provision import SetupError
         from .vmos_panels import BUTTONS

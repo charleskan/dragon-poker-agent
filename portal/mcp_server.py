@@ -17,6 +17,7 @@ from fastapi_mcp import FastApiMCP
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ImageContent
+from pydantic import StrictInt
 
 from drapo.quests import CATALOGUE
 from drapo.semantic import GROUPS, HANDLERS
@@ -26,7 +27,8 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, valid_operator_receipt, verified_plays
+from .jobs import (RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, valid_calendar_receipt,
+                   valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -673,7 +675,8 @@ def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=F
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
-           panel_proof=None, home_only=False, resume_login=False, video_probe=False, seek_shortage=False, live_video=False):
+           panel_proof=None, home_only=False, resume_login=False, calendar_proof=None,
+           video_probe=False, seek_shortage=False, live_video=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
@@ -684,7 +687,13 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             action != "run" or previous is not None or type(rounds) is not int or rounds != 1
             or grant.tenant.provider != "vmos" or not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
         raise HTTPException(403, "This option requires one new test round on the granted phone")
-    if ((checked_job is None) != (observed_at is None)
+    calendar = None
+    if calendar_proof is not None:
+        calendar = dict(proof=calendar_proof, at=observed_at)
+        if (not resume_login or checked_job is not None or panel_proof is not None
+                or not valid_calendar_receipt(calendar) or not 1 <= observed_at < 2**63):
+            raise HTTPException(409, "Calendar check requires a login resume and both observation fields")
+    elif ((checked_job is None) != (observed_at is None)
             or panel_proof is not None and (checked_job is None or not jobs.valid_panel_proof(panel_proof))
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
@@ -708,6 +717,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         origin = str(previous) if previous else None
         if (prior.action != action or not matches_home_request(prior, home_only, origin, resume_login=resume_login)
                 or action == "sync" and (prior.detail.get("recheckTransfer") != origin
+                                         or prior.detail.get("calendarReceipt") != calendar
                                          or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
                                         or prior.detail.get("retryOf") != origin
@@ -732,8 +742,11 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             raise HTTPException(409, "Test run options mismatch")
     elif home_only:
         options = {"resume_login": True} if resume_login else {}
+        if calendar is not None:
+            options.update(calendar_proof=calendar_proof, observed_at=observed_at)
         job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True, **options)
-        if not matches_home_request(job, True, str(previous), resume_login=resume_login):
+        if (not matches_home_request(job, True, str(previous), resume_login=resume_login)
+                or job.detail.get("calendarReceipt") != calendar):
             raise HTTPException(409, "Home verification job mismatch")
     elif checked_job is not None:
         job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at, **proof)
@@ -1053,8 +1066,13 @@ def tools(*, test=False):
                       description="After confirmed transfer and download request on the original phone, dismiss recognized login bonus, "
                                   "reward, ticket or notice panels and verify the role at home. Use the original run or event scan UUID. "
                                   "Successful verification resumes automatic management. Reuse the nonce on retries.")
-        def resume_login(request: Request, job_id: UUID, nonce: UUID):
-            return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True, resume_login=True),
+        def resume_login(request: Request, job_id: UUID, nonce: UUID,
+                         calendar_proof: str | None = Body(None, embed=True, description="Nonce-bound proof for a verified login bonus calendar only"),
+                         observed_at: StrictInt | None = Body(None, embed=True, description="Calendar observation in Unix seconds")):
+            if {"calendar_proof", "observed_at"}.intersection(request.query_params):
+                raise HTTPException(400, "Calendar evidence belongs in the request body")
+            return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True, resume_login=True,
+                                calendar_proof=calendar_proof, observed_at=observed_at),
                         resume_login=True)
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
@@ -1153,6 +1171,8 @@ def tools(*, test=False):
                 if matches_home_request(job, True, origin, resume_login=True):
                     from .vmos_panels import LOGIN_CHECKS, LOGIN_PROBES
                     result["resume_login"] = True
+                    if valid_calendar_receipt(job.detail.get("calendarReceipt")):
+                        result["calendar_checked"] = True
                     probe = job.detail.get("login_probe")
                     if type(probe) is str and probe in LOGIN_PROBES:
                         result["login_probe"] = probe
@@ -1363,6 +1383,8 @@ class _DrapoMCP(FastApiMCP):
             expected.add("device_proof")
         if tool_name == "retry_test_transfer" and "panel_proof" in arguments and {"checked_job", "observed_at"} <= arguments.keys():
             expected.add("panel_proof")
+        if tool_name == "resume_test_login" and {"calendar_proof", "observed_at"}.intersection(arguments):
+            expected.update(("calendar_proof", "observed_at"))
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -1389,7 +1411,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "device_proof":
                 if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
                     raise ValueError("Invalid device proof")
-            elif key == "panel_proof":
+            elif key in ("panel_proof", "calendar_proof"):
                 if not jobs.valid_panel_proof(value):
                     raise ValueError("Invalid panel proof")
             elif key in ("incident_id", "reference_incident_id", "observed_at"):

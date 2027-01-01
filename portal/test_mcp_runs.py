@@ -2336,6 +2336,52 @@ class TestRunTransport(TransactionTestCase):
                 self.grant.save()
                 start.assert_called_once()
 
+    def test_resume_login_binds_private_calendar_evidence_to_nonce(self):
+        from .pool_api import new_pool
+
+        self.t.provider = "vmos"
+        self.t.handover = dict(pool=dict(new_pool(self.owner), saved=True, bound=True, paused=True))
+        self.t.save()
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="events", active=False, result="incomplete")
+        origin, nonce = str(source.pk), uuid4()
+        self.grant.pool_grant = self.t.pool["grant"]
+        self.grant.job_ids = [origin]
+        self.grant.sync_role = self.grant.scan_events = True
+        self.grant.save()
+        tool, proof, at = "resume_test_login", "ab"*32, int((timezone.now() - timedelta(days=1)).timestamp())
+        schema = next(item["inputSchema"] for item in self.rpc().json()["result"]["tools"] if item["name"] == tool)
+        self.assertEqual(set(schema["properties"]), {"job_id", "nonce", "calendar_proof", "observed_at"})
+        self.assertEqual(set(schema["required"]), {"job_id", "nonce"})
+        args = dict(job_id=origin, nonce=str(nonce))
+        evidence = dict(calendar_proof=proof, observed_at=at)
+        with patch.object(jobs, "start_test_operation") as start:
+            for bad in (dict(calendar_proof=proof), dict(observed_at=at),
+                        *(dict(evidence, calendar_proof=p) for p in (None, True, proof.upper(), proof[:-1], proof+"0", "g"*64)),
+                        *(dict(evidence, observed_at=v) for v in (None, True, 0, -1, 2**63, str(at)))):
+                reply = self.rpc(name=tool, **args, **bad)
+                self.assertTrue(reply.json()["result"]["isError"])
+                self.assertNotIn(proof, reply.text)
+            start.assert_not_called()
+            checks = dict(calendar_match=False, at_name=True, at_icon=False, role_match=True)
+            marker = dict(recheckTransfer=origin, recheckHome=True, resumeLogin=True, login_probe="calendar_mismatch",
+                          login_checks=checks, calendarReceipt=dict(proof=proof, at=at))
+            check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                       active=False, result="incomplete", detail=marker)
+            start.return_value = check
+            result = self.call(tool, **args, **evidence)
+            self.assertEqual(self.call(tool, **args, **evidence), result)
+            for changed in ({}, dict(evidence, observed_at=at+1), dict(evidence, calendar_proof="cd"*32)):
+                self.call(tool, error=True, **args, **changed)
+            self.call("verify_test_home", error=True, **args)
+            self.call("retry_test_transfer", error=True, **args)
+            start.assert_called_once_with(self.grant, "sync", nonce, source.pk, home_only=True, resume_login=True, **evidence)
+        log = self.call("get_job_log", job_id=str(check.pk))
+        self.assertIs(log["calendar_checked"], True)
+        self.assertEqual(log["login_checks"], checks)
+        for value in (proof, str(at), "calendarReceipt", "calendar_proof", "observed_at"):
+            self.assertNotIn(value, str((result, log)))
+        self.assertFalse(Audit.objects.filter(note__contains=proof).exists())
+
     def test_home_verification_is_bound_to_the_granted_run_and_its_own_nonce(self):
         from fastapi import HTTPException
         from .mcp_server import _start
