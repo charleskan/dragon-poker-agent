@@ -275,16 +275,14 @@ class TestTransfer(TestCase):
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             body = dict(body_phrase=True, body_boxes=True, body_crossing=False, body_mixed=True,
-                        body_outside=False, body_inside=False, body_inner_match=True, body_separate=True,
-                        body_decor=False, body_local_match=False, triple_complete=True, triple_same=True,
-                        triple_frame_ok=True, triple_conflict=False, triple_crossing=True, triple_band_ok=False,
-                        triple_button_ok=True, triple_timely=True, triple_error=False)
+                        body_outside=False, body_inside=False, native_valid=True, native_surface=True,
+                        native_text=True, native_complete=False, native_ok=False)
             row.update(transfer_probe="panel_crossing", transfer_checks=[body])
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["transfer_probe"], result["transfer_checks"]), ("panel_crossing", [body]))
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)],
-                            [dict(body, body_boxes=1)], [dict(body, body_local_match=0)], [dict(body, _word_boxes=True)],
-                            [dict(body, triple_same=1)], [dict(body, body_low=True)], [dict(body, body_clean=False)]):
+                            [dict(body, body_boxes=1)], [dict(body, _word_boxes=True)],
+                            [dict(body, native_text="private")], [dict(body, native_ok=1)]):
                 row["transfer_checks"] = invalid
                 self.assertNotIn("transfer_checks", harness.dorapo_job(key, inspect_frames=True))
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",

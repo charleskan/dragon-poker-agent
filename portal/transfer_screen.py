@@ -27,9 +27,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
     "body_phrase", "body_boxes", "body_crossing", "body_mixed", "body_outside", "body_inside",
-    "body_inner_match", "body_separate", "body_decor", "body_local_match",
-    "triple_complete", "triple_same", "triple_frame_ok", "triple_conflict", "triple_crossing",
-    "triple_band_ok", "triple_button_ok", "triple_timely", "triple_error",
+    "native_valid", "native_surface", "native_text", "native_complete", "native_ok",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -598,7 +596,10 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
-def crossing_words(mask, body, hole):
+def crossing_words(image, body, hole):
+    mask = np.zeros(image.shape[:2], np.uint8)
+    cv.drawContours(mask, [hole], 0, 1, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 2, 1)
     locations = set()
     mixed = False
     for row in body:
@@ -624,45 +625,14 @@ def crossing_words(mask, body, hole):
                 body_outside=locations == {"outside"}, body_inside=locations == {"inside"})
 
 
-def exact_sentence(rows, phrase):
-    text = "".join(r["text"] for r in rows)
-    return (bool(phrase) and text in (phrase, phrase + "。", phrase + "!", phrase + "！")
-            and all(.5 <= r["confidence"] <= 1 and 0 <= r["x"] < r["x"]+r["w"] <= 540
-                    and 0 <= r["y"] < r["y"]+r["h"] <= 1200 for r in rows))
-
-
-def crossing_checks(image, body, panel, hole, top, phrase, bounds, probe):
-    mask = np.zeros(image.shape[:2], np.uint8)
-    cv.drawContours(mask, [hole], 0, 1, cv.FILLED)
-    cv.drawContours(mask, [hole], 0, 2, 1)
-    checks = probe["checks"]
-    checks.update(crossing_words(mask, body, hole))
-    if probe.get("triple") is True:
-        return
-    inner, crossing = [], []
-    for row in body:
-        x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
-        within = 0 <= x < x+w <= 540 and 0 <= y < y+h <= 1200 and (mask[y:y+h, x:x+w] == 1).all()
-        (inner if within else crossing).append(row)
-    protected = [bounds] if bounds else []
-    protected.extend((r["x"], r["y"], r["x"]+r["w"], r["y"]+r["h"]) for r in inner)
-    checks["body_inner_match"] = exact_sentence(inner, phrase)
-    checks["body_separate"] = all(r["x"]+r["w"] <= l or right <= r["x"] or r["y"]+r["h"] <= t or b <= r["y"]
-                                  for r in crossing for l, t, right, b in protected)
-    checks["body_decor"] = bool(crossing) and all(r["text"] and all(c in PANEL_LAYOUT for c in r["text"])
-                                                  for r in crossing)
-    if phrase:
-        p, q, pw, _ = panel[1]
-        crop = image[q+6:top, p+6:p+pw-6].copy()
-        crop[mask[q+6:top, p+6:p+pw-6] != 1] = 0
-        checks["body_local_match"] = exact_sentence(recognize(crop), phrase)
-
-
-def panel_phrase(image, body, panel, hole, top, phrase, checks=None):
+def panel_phrase(image, rows, panel, hole, top, phrase, checks=None):
     p, q, pw, _ = panel[1]
+    body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
     if any(not inside(hole, r["x"], r["y"], r["w"], r["h"]) for r in body):
         if checks is not None:
             checks.update(body_phrase=bool(phrase), body_boxes=False)
+            with suppress(Exception):
+                checks.update(crossing_words(image, body, hole))
         return None, "panel_crossing"
     found = row_completions(body)
     if len(found) > 1:
@@ -752,9 +722,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                          and checks["frame_covers"] and checks["frame_print"])
             if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
                 return reject(probe, reason)
-            p, q, pw, _ = panel[1]
-            body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
-            found, failure = panel_phrase(image, body, panel, hole, top, phrase, checks)
+            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase, checks)
             if failure:
                 if failure == "panel_missing":
                     checks["panel"] = False
@@ -769,10 +737,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                             result = {}
                             check_button_word(image, face, glyphs, result)
                             checks.update(result)
-                    with suppress(Exception):
-                        crossing_checks(image, body, panel, hole, top, phrase, bounds, probe)
                 return page
-            phrase = found
             if not phrase:
                 probe["missing_phrase"] = True
                 return UNKNOWN
@@ -845,22 +810,14 @@ def targets(edits, bars, labels, keyboard):
     return tuple(fields)
 
 
-def central_words(labels):
-    return [s for s, _, y in labels if 150 <= y <= 960 and not TITLE.fullmatch(s)]
-
-
-def completion_phrases(center):
-    return COMPLETE.findall("".join(s for s in center if s.upper() != "OK"))
-
-
 def classify(labels, edits, buttons, keyboard, *, image=None, bars=(), rows=(), submitted=False, probe=None):
-    center = central_words(labels)
+    center = [s for s, _, y in labels if 150 <= y <= 960 and not TITLE.fullmatch(s)]
     body = "".join(center)
     if UNSAFE.search(body):
         return reject(probe, unsafe_reason(center, body))
     if DENIED.search(body):
         return reject(probe, "denied", Page("rejected"))
-    completion = completion_phrases(center)
+    completion = COMPLETE.findall("".join(s for s in center if s.upper() != "OK"))
     if submitted and (completion or probe is not None):
         if keyboard or edits or bars:
             return reject(probe, "keyboard" if keyboard else "fields")

@@ -1,19 +1,21 @@
+from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
 import time
+from xml.etree import ElementTree
 
 import cv2 as cv
 import numpy as np
 from django.views.decorators.debug import sensitive_variables
 
 from drapo.device import PACKAGE
-from drapo.registration import Unrecognized, recognize
+from drapo.registration import Unrecognized, clean, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import (BLOCKED, OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page,
-                              central_words, classify, completion_phrases, line, rectangles, red_ok, reject, title_button)
+from .transfer_screen import (BLOCKED, COMPLETE, OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field,
+                              Page, classify, line, rectangles, red_ok, reject, title_button)
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
@@ -37,29 +39,39 @@ def keyboard(phone):
     return bool(re.search(rb"\bmInputShown=true\b", details) and b"packageName=" + PACKAGE.encode() in details)
 
 
-def _labels(rows):
-    return [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2) for r in rows if r["confidence"] >= .5]
-
-
-def _triple_checks(im, original):
-    gray = cv.imdecode(cv.imencode(".png", im)[1], cv.IMREAD_GRAYSCALE)
-    rows = recognize(cv.resize(gray, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC), mark_words=True)
-    labels = _labels(rows)
-    trial = {"triple": True}
-    page = classify(labels, (), labels, False, image=im, rows=rows, submitted=True, probe=trial)
-    phrases = completion_phrases(central_words(original))
-    result = dict(triple_complete=page.kind == "complete",
-                  triple_same=len(phrases) == 1 and phrases == completion_phrases(central_words(labels)),
-                  triple_crossing=trial.get("reason") == "panel_crossing", triple_error=False)
-    checks = trial.get("checks", {})
-    for key in ("frame_ok", "frame_conflict", "band_ok", "button_ok"):
-        if type(checks.get(key)) is bool:
-            result["triple_" + ("conflict" if key == "frame_conflict" else key)] = checks[key]
-    return result
+@sensitive_variables()
+def _native_checks(raw):
+    invalid = {"native_valid": False}
+    if type(raw) is not bytes or len(raw) > 131072 or b"<!" in raw or b"\0" in raw:
+        return invalid
+    text, end, tail = raw.strip().partition(b"</hierarchy>")
+    if not end or tail.strip() not in (b"", b"UI hierchary dumped to: /dev/tty", b"UI hierarchy dumped to: /dev/tty"):
+        return invalid
+    try:
+        root = ElementTree.fromstring((text + end).decode("utf-8"))
+    except (UnicodeError, ElementTree.ParseError):
+        return invalid
+    nodes = list(root.iter())[1:]
+    if root.tag != "hierarchy" or not 1 <= len(nodes) <= 500:
+        return invalid
+    visible = []
+    for node in nodes:
+        kind = node.get("class")
+        if (node.tag != "node" or node.get("package") != PACKAGE or not kind
+                or node.get("password") != "false" or node.get("editable", "false") != "false"
+                or re.search("EditText|AutoCompleteTextView|InputMethod|Keyboard", kind, re.I)):
+            return invalid
+        if node.get("visible-to-user", "true") == "true":
+            visible.append(node)
+    labels = [clean(n.get("text", "")) for n in visible]
+    ok = [n for n in visible if n.get("text") == "OK"]
+    return dict(native_valid=True, native_surface=any(n.get("class") == "android.view.SurfaceView" for n in visible),
+                native_text=any(labels),
+                native_complete=sum(bool(COMPLETE.fullmatch(re.sub("[。!]$", "", s))) for s in labels) == 1,
+                native_ok=len(ok) == 1 and all(ok[0].get(k) == "true" for k in ("clickable", "enabled")))
 
 
 def read_page(image, *, form_only=False, submitted=False, probe=None):
-    started = time.perf_counter() if submitted and probe is not None else None
     im = normalize(image).copy()
     bars = rectangles(im)
     if submitted and bars:
@@ -86,16 +98,9 @@ def read_page(image, *, form_only=False, submitted=False, probe=None):
                 target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
             return Page("form", target, fields, "canvas")
     rows = recognize(im, mark_words=True) if submitted and probe is not None else recognize(im)
-    labels = _labels(rows)
-    page = classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
-    if (started is not None and page is BLOCKED and probe.get("reason") == "panel_crossing"
-            and probe.get("checks", {}).get("body_phrase") is True):
-        try:
-            extra = _triple_checks(im, labels)
-        except Exception:
-            extra = {"triple_error": True}
-        probe["checks"].update(extra, triple_timely=0 <= time.perf_counter()-started < 8)
-    return page
+    labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
+              for r in rows if r["confidence"] >= .5]
+    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
 
 
 def editor(phone, frame):
@@ -129,6 +134,41 @@ class Transfer:
         self.delivery = (visit.rental if runner.tenant.pool
                          else Delivery(runner.tenant, runner.job_id, runner.execution))
 
+    @sensitive_variables()
+    def _observe_native(self, until):
+        from scripts.vmos_android import V08
+
+        visit, phone = self.visit, self.phone
+        runner, rental = visit.runner, visit.rental
+        if (type(phone) is not V08 or runner.action != "sync" or not runner.recheck_transfer
+                or not runner.same_slot or runner.vmos_transfer is not False or runner.vmos_download is not True
+                or getattr(runner, "recheck_home", False) is True or rental.just_restored):
+            return {}
+
+        def current(reserve):
+            visit.check()
+            if time.monotonic() + reserve >= min(until, phone.deadline, visit.args.vmos_until):
+                return False
+            rental.update()
+            lease = rental.lease
+            if (visit.phone is not phone or phone.screen_log is not None or not rental.t.device
+                    or lease.get("assigned") != rental.t.device
+                    or lease.get("order") != "dp" + runner.same_slot.replace("-", "")
+                    or lease.get("restored") is not True or lease.get("transfer_sent") is not True
+                    or any(lease.get(k) for k in ("imported", "verified", "transfer_confirmed",
+                                                 "transfer_ack_sent", "download_sent"))):
+                return False
+            phone.check_game()
+            if keyboard(phone):
+                return False
+            visit.check()
+            return time.monotonic() + reserve < min(until, phone.deadline, visit.args.vmos_until)
+
+        if not current(32):
+            return {}
+        raw = phone.cmd("shell", "-tt", "uiautomator", "dump", "/dev/tty")
+        return _native_checks(raw) if current(0) else {}
+
     def stable(self, expected, seconds, *, form_only=False, probe=None):
         until = time.monotonic() + seconds
         last = unknown = missing_panel = None
@@ -158,6 +198,10 @@ class Transfer:
             if not submitted and page.kind != "unknown" and (log := getattr(self.visit.runner, "screen_log", None)):
                 log.known()
             if page.kind in ("rejected", "blocked"):
+                if (submitted and page is BLOCKED and probe is not None and probe.get("reason") == "panel_crossing"
+                        and probe.get("checks", {}).get("body_phrase") is True):
+                    with suppress(Exception):
+                        probe["checks"].update(self._observe_native(until))
                 raise Unrecognized("未能核對遊戲引繼，沒有重送。")
             if probe is not None and page == UNKNOWN and probe.get("missing_phrase") is True:
                 last = None
