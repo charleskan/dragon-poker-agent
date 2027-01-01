@@ -567,12 +567,15 @@ class _HomeReader:
 
 
 class _LoginReader(_HomeReader):
-    __slots__ = ("__act", "__rental")
+    __slots__ = ("__act", "__rental", "checks_on_observe")
 
     def __init__(self, phone, rental):
+        from scripts.vmos_android import V08
+
         super().__init__(phone)
         self.__act = phone.act
         self.__rental = rental
+        self.checks_on_observe = type(phone) is V08
 
     def login_tap(self, kind, *, frame, before_input):
         from .vmos_panels import BUTTONS, LOGIN_PROMPTS

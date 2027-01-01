@@ -366,6 +366,112 @@ class VisitTests(TestCase):
         self.v.phone.act.assert_not_called()
         self.decide.assert_not_called()
 
+    def timed_calendar(self, timings, *, gauge=True):
+        self.calendar_receipt()
+        capture = self.v.capture
+        durations = iter(timings)
+        now = [time.monotonic()]
+        self.enterContext(patch("portal.vmos_visit.time", monotonic=lambda: now[0]))
+
+        def frame():
+            f = capture()
+            f.captured = now[0]
+            if self.v.phone.login_tap.called:
+                f.image[0, 0, 0] = 120
+            return f
+
+        def prompt(image, *, checks, receipt, **kw):
+            if not receipt:
+                return "home"
+            now[0] += next(durations)
+            checks.update(tap_crop=True, gauge_match=gauge, calendar_match=True)
+            return "bonus"
+
+        def submit(kind, *, frame, before_input):
+            before_input()
+            self.inputs.append(frame.seq)
+            return {"seq": frame.seq+1}
+
+        self.v.capture = Mock(side_effect=frame)
+        self.enterContext(patch("portal.vmos_visit.login_prompt", side_effect=prompt))
+        self.v.phone.login_tap.side_effect = submit
+        return now
+
+    def test_calendar_checks_each_frame_and_rechecks_the_last_before_input(self):
+        self.timed_calendar([5, 5])
+        self.v._resume_login()
+        self.assertEqual(self.inputs, [2])
+        self.assertTrue(self.v.runner.current["login_checks"]["tap_pair_over_8s"])
+
+    def test_old_receipt_still_rejects_a_pair_older_than_eight_seconds(self):
+        self.timed_calendar([5, 5], gauge=False)
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.v.phone.login_tap.assert_not_called()
+
+    def test_calendar_discards_expired_frame_before_forming_a_new_pair(self):
+        self.timed_calendar([9, 4, 4])
+        self.v._resume_login()
+        self.assertEqual(self.inputs, [3])
+        self.assertTrue(self.v.runner.current["login_checks"]["tap_frame_expired"])
+
+    def test_calendar_discards_the_first_frame_if_the_next_capture_started_too_late(self):
+        now = self.timed_calendar([4, 4, 4])
+        capture = self.v.capture
+
+        def delayed():
+            if capture.call_count == 1:
+                now[0] += 5
+            return capture()
+
+        self.v.capture = Mock(side_effect=delayed)
+        self.v._resume_login()
+        self.assertEqual(self.inputs, [3])
+        self.assertTrue(self.v.runner.current["login_checks"]["tap_gap_expired"])
+
+    def test_calendar_never_retries_after_a_slow_lease_write(self):
+        now = self.timed_calendar([5, 5])
+
+        def submit(kind, *, frame, before_input):
+            before_input()
+            self.lease["login_prompts"] = [kind]
+            now[0] += 4
+            before_input()
+            self.inputs.append(frame.seq)
+
+        self.v.phone.login_tap.side_effect = submit
+        with self.assertRaises(StaleTap):
+            self.v._resume_login()
+        self.assertEqual(self.lease["login_prompts"], ["bonus"])
+        self.v.phone.login_tap.assert_called_once()
+        self.assertEqual(self.inputs, [])
+
+    def test_login_reader_keeps_the_locked_foreground_check_on_every_native_capture(self):
+        from .vmos_runtime import _LoginReader
+
+        self.configure_home_recheck()
+        phone = V08("offline", "test")
+        phone.size = (720, 1600)
+        self.v.phone = _LoginReader(phone, self.v.rental)
+        self.v.capture = Mock(side_effect=AssertionError("duplicate foreground call"))
+        phone.pin = Mock()
+        phone.foreground = Mock(return_value=PACKAGE)
+        phone.image = Mock(return_value=np.zeros((1600, 720, 3), np.uint8))
+        phone.cmd = Mock(return_value=b"mInputShown=false")
+        self.names = {0: "unknown"}
+        with (patch("portal.vmos_visit.login_prompt", return_value="unknown"),
+              patch("portal.vmos_visit.login_identity_changed", return_value=False),
+              self.assertRaises(Unrecognized)):
+            self.v._resume_login()
+        phone.pin.assert_called_once()
+        phone.foreground.assert_called_once()
+        phone.image.assert_called_once()
+        self.assertEqual(self.v.sequence, 1)
+        phone.foreground.return_value = "other"
+        with self.assertRaises(RuntimeError):
+            self.v._resume_login()
+        phone.image.assert_called_once()
+
     def test_calendar_blink_clears_the_visible_pair(self):
         _, _, taps = self.calendar_receipt()
         taps.side_effect = [True, False, True]
