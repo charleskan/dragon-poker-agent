@@ -1044,6 +1044,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if (verified and inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}
                     and "outcome_source" not in data):
                 row = data["usage"]["1"]
+                pre = {k: v for k, v in row.items() if k.startswith("pre_gap_")}
+                if (not {"neutral_return_reconnect", "operatorReceipt"}.intersection(data)
+                        and type(row.get("clear_gaps")) is int and row["clear_gaps"] == 1
+                        and pre.keys() == {"pre_gap_pair", "pre_gap_ticket"} and all(type(v) is int for v in pre.values())
+                        and 0 <= pre["pre_gap_pair"] <= 4 and 0 <= pre["pre_gap_ticket"] <= 1):
+                    rounds["1"].update(pre)
                 if data.get("neutral_caption") == "gap_before_review" and "neutral_return_reconnect" not in data:
                     flags = fields(row, "gap_had_candidate gap_same_pair gap_fresh_peer")
                     if (len(flags) == 3 and all(type(n) is int for n in flags.values())

@@ -1284,6 +1284,28 @@ class TestRunTransport(TransactionTestCase):
             job.save()
             self.assertNotIn(key, str(self.call("get_job_log", **args)))
 
+    def test_pre_gap_snapshot_uses_the_original_segment_without_requiring_review(self):
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        for pair, ticket in ((0, 0), (3, 1), (4, 0)):
+            flags = dict(pre_gap_pair=pair, pre_gap_ticket=ticket)
+            row = dict(flags, clear_gaps=1, neutral_caption_no_candidate=1)
+            job.detail = dict(detail, usage={"1": row})
+            job.save()
+            log = self.call("get_job_log", **args)
+            self.assertEqual(log["usage"]["1"], dict(flags, clear_gaps=1))
+            self.assertTrue(flags.keys().isdisjoint(log["usage_total"]))
+            self.assertIs(log["outcome_unknown"], True)
+        self.assertNotIn("pre_gap_", str(self.call("get_job_log", job_id=str(job.pk))))
+        for change in (dict(pre_gap_pair=True), dict(pre_gap_ticket=-1), dict(pre_gap_ticket=2), dict(pre_gap_pair=5),
+                       dict(pre_gap_extra=1), dict(clear_gaps=2), dict(neutral_return_reconnect=1)):
+            job.detail = dict(detail, usage={"1": row | change})
+            job.save()
+            self.assertNotIn("pre_gap_", str(self.call("get_job_log", **args)))
+
     def test_gap_observation_has_a_complete_ordered_chain(self):
         flags = dict(gap_had_candidate=1, gap_same_pair=1, gap_fresh_peer=0)
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False)

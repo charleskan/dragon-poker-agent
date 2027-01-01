@@ -37,7 +37,7 @@ from .selection import selections as _selections
 from .screen_log import (CAPTION_CLOSE_KEYS, CAPTION_HAND_KEYS, DEFER_KEYS, GAP_OBSERVATION_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
                          NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
                          NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES,
-                         NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
+                         NEUTRAL_SAFETY, PRE_GAP_KEYS, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
@@ -1396,6 +1396,11 @@ def tools(*, test=False):
                         if match and counter:
                             result["usage"]["1"].update({"tier_return_" + match: 1, "tier_counter_" + counter: 1})
                     if verified_unknown and "neutral_return_reconnect" not in row:
+                        if ("outcome_source" not in job.detail and result["usage"]["1"].get("clear_gaps") == 1
+                                and {k for k in row if k.startswith("pre_gap_")} == set(PRE_GAP_KEYS)):
+                            pre = _counts(row, PRE_GAP_KEYS)
+                            if len(pre) == 2 and pre["pre_gap_pair"] <= 4 and pre["pre_gap_ticket"] <= 1:
+                                result["usage"]["1"].update(pre)
                         if _neutral_mark(row, "neutral_caption_", NEUTRAL_CAPTIONS) == "gap_before_review":
                             flags = _counts(row, GAP_OBSERVATION_KEYS)
                             if (len(flags) == 3 and flags["gap_fresh_peer"] <= flags["gap_same_pair"]

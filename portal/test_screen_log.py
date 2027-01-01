@@ -382,6 +382,67 @@ class ScreenLogTests(TestCase):
         log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
         return log
 
+    def test_pre_gap_pair_observes_only_the_original_hand_without_reading_or_reusing_it(self):
+        band = np.zeros((50, 444), np.uint8)
+        for case, pair, issued in (("empty", 0, 1), ("single", 1, 0), ("stale", 2, 1), ("fresh", 3, 1),
+                                   ("no_ticket", 3, 0), ("epoch", 4, 1), ("seq", 4, 0), ("frame", 4, 0),
+                                   ("invalidated", 4, 0), ("no_selection", 4, 1)):
+            log = self.paired_log(0, selected=case != "no_selection")
+            with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_flush_selections"),
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[] if case == "empty" else [(1, band)]),
+                  patch("portal.vmos_panels.caption_views") as read,
+                  patch("portal.vmos_panels.paired_caption") as paired,
+                  patch("portal.diagnostic_image.image_safety") as safety):
+                log.observe_clear(1.5, self.public, epoch=1, frame_number=11, seq=4, connection=0)
+                if case != "single":
+                    log.observe_clear(2.6 if case == "stale" else 2.5, self.public, epoch=1,
+                                      frame_number=12, seq=4, connection=0)
+                if case == "invalidated":
+                    log.invalidate_pair()
+                ticket = log.gap_ticket(4, 0) if issued else None
+                log.observe_clear(None, epoch=2 if case == "epoch" else 1, frame_number=11 if case == "frame" else 12,
+                                  seq=5 if case == "seq" else 4, connection=0)
+                self.assertIsNone(log._caption)
+                self.assertIsNone(log._pair_peer)
+                log.remember(None)
+                if issued:
+                    log.resume_gap(ticket, 1)
+                    self.assertEqual(log._pair_play, (4, 1, 0, 0.))
+                snapshot = log.caption_at_review(3)
+                self.assertEqual(snapshot, ("no_candidate" if case == "empty" else "gap_before_review", True))
+                self.assertIs(log.seal_caption(snapshot, True, seq=5, connection=1), False)
+                log.note_pair_return(5, 1)
+                self.assertIsNone(log.flush_selections())
+                row = log.snapshot()["1"]
+                self.assertEqual(tuple(row.get(k) for k in screen_log.PRE_GAP_KEYS), (pair, issued))
+                self.assertFalse(row.keys() & set(screen_log.GAP_OBSERVATION_KEYS))
+                self.assertIsNone(log.pair_decision)
+                self.assertIsNone(log.gap_pair)
+                read.assert_not_called()
+                paired.assert_not_called()
+                safety.assert_not_called()
+
+    def test_pre_gap_diagnostics_expire_on_another_hand_or_disconnect(self):
+        for case in ("played", "board", "discarded", "second", "reviewed", "other_connection", "disabled"):
+            connection = int(case == "other_connection")
+            log = self.paired_log(connection, selected=True)
+            with self.subTest(case=case):
+                if case == "reviewed":
+                    log.caption_at_review(1)
+                if case == "disabled":
+                    log.trace_selection = False
+                log.observe_clear(None, epoch=1, frame_number=10, seq=4, connection=connection)
+                if case in ("played", "board", "discarded", "second"):
+                    self.assertEqual(log.snapshot()["1"]["pre_gap_ticket"], 0)
+                    if case == "discarded":
+                        log.discard_gap()
+                    elif case == "second":
+                        log.observe_clear(None, epoch=2, frame_number=1, seq=4, connection=1)
+                    else:
+                        log.observe_clear(2., played=case == "played", epoch=2, frame_number=1, seq=5, connection=1)
+                self.assertFalse(log.snapshot()["1"].keys() & set(screen_log.PRE_GAP_KEYS))
+
     def test_gap_observation_only_counts_the_pair_present_at_the_matching_review(self):
         band = np.zeros((50, 444), np.uint8)
         for case, expected in (

@@ -888,6 +888,22 @@ class TestReplay(TestCase):
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"],
                                  dict(caption_close_assist=1, micro_usd=0))
 
+    def test_pre_gap_counts_keep_zero_and_do_not_require_a_review_candidate(self):
+        key, flags = uuid4(), dict(pre_gap_pair=0, pre_gap_ticket=0)
+        row = dict(flags, clear_gaps=1)
+        data = dict(action="run", active=False, result="success", count=1, done=1, sent=1, verified=1, victories=0,
+                    neutral_caption="no_candidate", outcome_unknown=True, usage={"1": row})
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], dict(flags, micro_usd=0))
+            self.assertNotIn("pre_gap_", str(harness.dorapo_job(key)))
+            for change in (dict(active=True), dict(count=2), dict(verified=0), dict(neutral_return_reconnect=True)):
+                request.return_value = data | change
+                self.assertNotIn("pre_gap_", str(harness.dorapo_job(key, inspect_frames=True)))
+            for bad in (dict(clear_gaps=1, pre_gap_ticket=1), dict(row, pre_gap_pair=-1), dict(row, pre_gap_ticket=True),
+                        dict(row, pre_gap_ticket=2), dict(row, pre_gap_pair=5), dict(row, pre_gap_extra=1)):
+                request.return_value = dict(data, usage={"1": bad})
+                self.assertNotIn("pre_gap_", str(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_gap_counts_preserve_zero_and_omit_incomplete_observations(self):
         flags = dict(gap_had_candidate=1, gap_same_pair=0, gap_fresh_peer=0)
         for row in (flags, dict(gap_had_candidate=1), dict(flags, gap_fresh_peer=1), dict(flags, gap_had_candidate=True)):

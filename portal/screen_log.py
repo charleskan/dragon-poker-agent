@@ -28,6 +28,7 @@ CAPTION_CLOSE_KEYS = ("caption_close_board_same", "caption_close_board_changed",
 CAPTION_HAND_KEYS = ("caption_hand_changed", "caption_hand_locked", "caption_hand_late",
                      "caption_hand_ready", "caption_hand_blocked")
 GAP_OBSERVATION_KEYS = ("gap_had_candidate", "gap_same_pair", "gap_fresh_peer")
+PRE_GAP_KEYS = ("pre_gap_pair", "pre_gap_ticket")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
 NEUTRAL_RESOURCES = ("token", "position", "anchor", "aligned")
 NEUTRAL_RESOURCE_BLOCKS = ("resource_numbers", "resource_symbol", "resource_mixed")
@@ -384,8 +385,31 @@ class ScreenLog:
 
     def discard_gap(self):
         if self._clear_gap is True:
+            self._drop_pre_gap()
             self._gap_ticket = None
             self._reset_pair()
+
+    def _drop_pre_gap(self):
+        row = self.usage.get(self.round, {})
+        for key in PRE_GAP_KEYS:
+            row.pop(key, None)
+
+    def _observe_pre_gap(self, epoch, frame_number, seq, connection):
+        row = self.usage.get("1", {})
+        if (self.round != "1" or self.trace_selection is not True or self.review_outcome is not True
+                or self.failed or self._clear_next is None or row.get("clear_gaps") or not self._caption_open
+                or self._neutral_caption is not None or self._pair_review is not None
+                or type(connection) is not int or connection != 0):
+            return
+        pair = 4
+        if (type(seq) is int and seq > 0 and type(epoch) is int and self._play_epoch == epoch
+                and self._pair_play is not None and self._pair_play[:2] == (seq, connection)
+                and self._pair_last is not None and type(frame_number) is int and frame_number >= self._pair_last[0]):
+            if self._caption is None and self._caption_epoch is None:
+                pair = 0
+            elif self._caption is not None and self._caption_epoch == epoch and self._caption[4] is False:
+                pair = 1 if self._pair_peer is None else 2 + int(self._pair_fresh)
+        row.update(pre_gap_pair=pair, pre_gap_ticket=int(self._gap_ticket is not None))
 
     def _pair_sample(self, prior, bands, image, epoch, frame_number, at):
         last = self._pair_best
@@ -475,6 +499,10 @@ class ScreenLog:
                    and all(type(n) is int and n >= 0 for n in (epoch, frame_number, seq, connection)))
         if at is not None or self._clear_gap:
             self._gap_ticket = None
+        if self._clear_gap and (at is None or image is None or played):
+            self._drop_pre_gap()
+        elif at is None and image is None and not played:
+            self._observe_pre_gap(epoch, frame_number, seq, connection)
         if at is None or image is None or played or self._neutral_caption is not None:
             self._reset_pair()
         elif self._pair_play is not None and (

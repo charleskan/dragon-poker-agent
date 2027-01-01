@@ -1494,8 +1494,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                     sealed_seq = seq
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
-                        if (session.phase == "loss_return" and session.pending and session.pending.source == "loss_return"
-                                and session.pending.action == "tap" and seq == frame.seq + 1):
+                        if (session.pending and session.pending.action == "tap" and seq == frame.seq + 1
+                                and ((session.phase == "loss_return" and session.pending.source == "loss_return")
+                                     or (session.phase == "results" and session.single_battle
+                                         and session.pending.source == RESULTS_GOAL))):
                             return_ack = (session.pending, seq)
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
