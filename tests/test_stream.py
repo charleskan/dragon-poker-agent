@@ -744,7 +744,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
 
         def played(*args, observation=None):
             if observation is not None:
-                observation.update(slot="unknown", others=None, field=False)
+                observation.update(slot="unknown", others=True, field=False)
             return DEFAULT
 
         interrupted = (OTHER, Board(BOARD.field, (4, 7, 10, 13), BOARD.y, .97),
@@ -752,11 +752,14 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                        Board(BOARD.field, BOARD.hand, BOARD.y + 9, .97),
                        "stale_hand", "gap_hand", "foreign_hand", VideoLost)
         same = (BOARD,) * 5
-        for tail, times in ((("seen",), [100]), ((BOARD, "seen"), [200]), ((None, BOARD, "timeout"), [100]),
-                            ((OTHER, "seen"), []), (("stale_hand", "seen"), []), ((VideoLost, "seen"), []),
-                            (("gap_hand", "seen"), [700]),
-                            ((None, *same, None, *same, "seen"), [100, 700, 1300]),
-                            *(((None, change, *same, "seen"), [100]) for change in interrupted)):
+        for tail, times, returned in (
+            (("seen",), [100], None), ((BOARD, "seen"), [200], None), ((None, BOARD, "timeout"), [100], 200),
+            ((OTHER, "seen"), [], None), (("stale_hand", "seen"), [], None), ((VideoLost, "seen"), [], None),
+            (("gap_hand", "seen"), [700], None),
+            ((None, *same, None, *same, "seen"), [100, 700, 1300], 200),
+            ((BOARD, None, BOARD, BOARD, "seen"), [200], 300),
+            *(((None, change, *same, "seen"), [100], None) for change in interrupted),
+        ):
             def setup(args, phone, reopen, skills):
                 args.pool_guard = args.screen_log.trace_selection = True
                 phone.sequence, phone.screen_log = FIRST.seq + 1, args.screen_log
@@ -770,7 +773,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 row, = rows
                 self.assertEqual(row["outcome"], "seen_on_field" if tail[-1] == "seen" else "unverified")
                 self.assertNotIn("marker_after", row)
-                self.assertEqual(row["hand_after"], [[ms, "unknown", None, False] for ms in times])
+                self.assertEqual(row["hand_after"], [[ms, "unknown", True, False] for ms in times])
+                self.assertEqual(row.get("first_return_ms"), returned)
 
     def test_hand_after_bounds_even_failed_reads_without_skipping_confirmation(self):
         from drapo.stream import _PendingPlay

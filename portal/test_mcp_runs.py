@@ -124,6 +124,27 @@ class ConfirmationTrace(SimpleTestCase):
             self.assertNotIn("hand_after", clean)
             self.assertEqual(clean["tick_samples"], 0)
 
+    def test_first_return_needs_the_matching_hand_and_bounded_times(self):
+        trace, detail = PlayTrace(0, 0), {}
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=10, input_ack_ms=80)
+        seen = dict(play="seen_on_field", slot=2, hand=sent["hand"], after_ack_ms=900,
+                    hand_after=[[100, "unknown", True, False]], first_return_ms=200, last_same_ms=800)
+        for event in (seen, dict(seen, slot=3), dict(seen, hand=sent["hand"][::-1])):
+            trace.record(detail, sent)
+            trace.record(detail, event)
+        row, wrong_slot, wrong_hand = safe_plays(detail["plays"])
+        self.assertEqual(row["first_return_ms"], 200)
+        self.assertEqual(safe_plays([dict(row, first_return_ms=800, after_ack_ms=800)])[0]["first_return_ms"], 800)
+        for invalid in (wrong_slot, wrong_hand, dict(row, round=2), dict(row, outcome="unknown"),
+                        dict(row, first_return_ms=True), dict(row, first_return_ms=100), dict(row, first_return_ms=801),
+                        dict(row, last_same_ms=901), dict(row, after_ack_ms=799), dict(row, hand_after=[]),
+                        dict(row, hand_after=[[100, "same", True, False]]), dict(row, hand_after=[[100, "unknown", None, False]]),
+                        dict(row, hand_after=[[100, "unknown", True, True]]), dict(row, hand_after=[[100, "unknown", 1, False]])):
+            self.assertNotIn("first_return_ms", safe_plays([invalid])[0])
+        for key in ("first_return_ms", "hand_after", "last_same_ms", "after_ack_ms", "input_ack_ms"):
+            self.assertNotIn("first_return_ms", safe_plays([{k: v for k, v in row.items() if k != key}])[0])
+
     def test_last_same_and_block_observations_are_bounded_by_the_matching_receipt(self):
         trace, detail = PlayTrace(0, 0), {}
         sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],

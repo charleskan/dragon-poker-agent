@@ -1266,6 +1266,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         pending.same_board_frames += 1
                         if observed_ms is not None:
                             pending.tick_stats["last_same_ms"] = observed_ms
+                            after = pending.tick_stats.get("hand_after")
+                            if (after and pending.next_hand < float("inf") and after[0][0] < observed_ms
+                                    and after[0][1:] == ["unknown", True, False]):
+                                pending.tick_stats.setdefault("first_return_ms", observed_ms)
                         value = skills.ticks(frame.image, board) if skills else None
                         expired = bool(value == 0)
                         if fresh:

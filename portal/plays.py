@@ -152,6 +152,14 @@ def _tick_observations(row, play):
     return result
 
 
+def _record_first_return(row, play):
+    returned, after = row.get("first_return_ms"), play.get("hand_after")
+    if (type(returned) is int and after and after[0][1:] == ["unknown", True, False]
+            and "after_ack_ms" in play and after[0][0] < returned <= play.get("last_same_ms", -1)
+            <= min(play["after_ack_ms"], 10000)):
+        play["first_return_ms"] = returned
+
+
 def safe_plays(rows):
     if type(rows) is not list:
         return []
@@ -167,6 +175,7 @@ def safe_plays(rows):
                 item.update(_tick_observations(row, item))
         if row["outcome"] == "unverified":
             item.update(_confirmation(row, row.get("confirmation_reason")))
+        _record_first_return(row, item)
         if row.get("team") in ("cpu", "mixed", "human"):
             item["team"] = row["team"]
         skills = row.get("skills")
@@ -207,6 +216,7 @@ class PlayTrace:
                     self.pending.update(_tick_observations(data, self.pending))
                     if data["play"] == "unverified":
                         self.pending.update(_confirmation(data, data.get("reason")))
+                    _record_first_return(data, self.pending)
             self.pending = None
             self.slots.clear()
         if not data.get("sent") or "pick" not in data:
