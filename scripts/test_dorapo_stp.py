@@ -377,25 +377,25 @@ class TestNamedTiers(TestCase):
                 (exact, [exact + [dict(text="!")]], "trailing"),
                 ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "symbol_conflict"),
                 ([dict(text="甲乙【鬼級】", y=118)], [], "symbol_conflict"),
-                ([], [[], [dict(text="甲&乙鬼級】")]], "wrap_conflict"),
-                ([], [[], [dict(text="甲&乙【鬼級")]], "wrap_conflict"),
+                ([], [[], [dict(text="甲&乙】鬼級【")]], "wrap_conflict"),
+                ([], [[], [dict(text="甲&乙【【鬼級")]], "wrap_conflict"),
                 ([], [[], [dict(text="鬼級")]], "fragment"), ([], [[], [dict(text="他")]], "unknown")):
             self.read.side_effect = reads
             with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
                 stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "fresh")
             self.assertEqual(diagnostics, dict(header_source="fresh", header_status=reason, header_joined=False))
 
-    def test_named_header_accepts_matching_pairs_only_around_the_exact_final_grade(self):
+    def test_named_header_allows_directional_brackets_only_around_the_exact_final_grade(self):
         stage = dict(self.stage, level="甲＆乙【鬼級】")
         hint = [dict(text=stage["level"], y=112, h=20)]
-        for left, right in ("【】", "「」", "〔〕", "（）", "［］", "〈〉", "《》", "『』"):
+        for left, right in ("【】", "「」", "〔〕", "（）", "［］", "〈〉", "《》", "『』", "【)", ("", "】"), ("【", "")):
             line = dict(text=f"甲&乙{left}鬼級{right}", y=112, h=20)
             self.read.side_effect = [[line]]
             state = {}
             stp._check_named_header(self.frame, [line], stage, [stage], state, {}, "base")
             self.assertEqual(state, dict(header_band="departure"))
-        for text, reason in (("甲&乙「鬼級】", "wrap_conflict"), ("甲&乙(鬼級", "wrap_conflict"),
-                             ("甲&乙鬼級」", "wrap_conflict"), ("甲&乙・鬼級", "separator"),
+        for text, reason in (("甲&乙」鬼級【", "wrap_conflict"), ("甲&乙((鬼級", "wrap_conflict"),
+                             ("甲&乙鬼級」」", "trailing"), ("甲&乙・鬼級", "separator"),
                              ("甲&乙〔鬼級〕!", "trailing"), ("甲乙〔鬼級〕", "symbol_conflict"),
                              ("甲+乙(鬼級)", "symbol_conflict"), ("甲&乙(鬼・級)", "symbol_conflict")):
             self.read.side_effect = [[dict(text=text)]]
@@ -421,6 +421,7 @@ class TestNamedTiers(TestCase):
                 (dict(first, x=0), last, "partial_pair"), (first, dict(last, x=174), "partial_pair"),
                 (first, dict(last, x=200), "partial_pair"), (first, dict(last, y=720), "partial_pair"),
                 (first, dict(last, h=90), "partial_pair"), (first, dict(last, text="【鬼級"), "wrap_conflict"),
+                (first, dict(last, text="【鬼級)"), "wrap_conflict"),
                 (dict(first, text="甲乙"), last, "symbol_conflict")):
             self.read.side_effect = [[left, right]]
             with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
@@ -674,7 +675,7 @@ class TestClosedRefill(TestCase):
             self.assertEqual(recover(), "need_full_stage_name")
             other["level"] = wrong[0]["text"]
             self.assertEqual(recover(rows, refill), "unrecognized_shortage")
-            for bad in ([], wrong, head * 2, head + wrong, [dict(text="甲鬼級】")]):
+            for bad in ([], wrong, head * 2, head + wrong, [dict(text="甲】鬼級【")]):
                 self.assertEqual(recover(rows, rows, bad), "need_full_stage_name")
                 self.assertEqual(recover(rows, rows, head, bad), "need_full_stage_name")
                 self.assertEqual(recover(rows, rows, head, head, rows, bad), "need_full_stage_name")

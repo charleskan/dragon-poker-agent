@@ -399,36 +399,34 @@ def _named_panel(rows, refill):
 
 
 def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
-    joined = False
+    joined = set()
 
     def reject(reason):
         if diagnostics is not None:
-            diagnostics.update(header_source=source, header_status=reason, header_joined=joined)
+            diagnostics.update(header_source=source, header_status=reason, header_joined=bool(joined))
         raise Halt("need_full_stage_name")
 
     bands = {"preview": (150, 190), "departure": (108, 142)}
     level = _literal(stage["level"])
     suffix = re.fullmatch(r"([^【】]+)【([^【】]+)】", level)
     forms = {level}
-    hints = set()
+    single = re.escape(level)
     if suffix:
         main, grade = suffix.groups()
         forms.add(main + grade)
         forms.update(main + left + grade + right for left, right in ("「」", "〔〕", "()", "[]", "〈〉", "《》", "『』"))
-        hints = {main + "【" + grade, main + grade + "】"}
+        single = re.escape(main) + r"[【「〔(\[〈《『]?" + re.escape(grade) + r"[】」〕)\]〉》』]?"
     levels = {norm(_literal(s.get("level") or "")) for s in stages} - {""}
 
-    def select(parts, *, full=False):
+    def select(parts):
         candidates = [(band, text) for band, text in parts if norm(text) in levels]
         if len(candidates) > 1:
             reject("multiple")
         if candidates:
             band, text = candidates[0]
-            if text not in forms and not (full and text in hints):
+            if text not in forms and (band in joined or not re.fullmatch(single, text)):
                 if norm(text) != norm(level):
                     reject("other_level")
-                if suffix and text in {main + grade + right for right in "】」〕)]〉》』"}:
-                    reject("wrap_conflict")
                 if text.startswith(tuple(forms)):
                     reject("trailing")
                 if suffix and text.startswith(main) and grade in text[len(main):]:
@@ -440,8 +438,8 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
                 reject("other_band")
             return band
 
-    hint = select(((band, _literal(r["text"])) for band, (start, end) in bands.items()
-                   for r in rows if start <= r["y"] + r.get("h", 0)/2 < end), full=True)
+    hint = select((band, _literal(r["text"])) for band, (start, end) in bands.items()
+                  for r in rows if start <= r["y"] + r.get("h", 0)/2 < end)
     parts = []
     partial_pair = False
     for band, (start, end) in bands.items():
@@ -450,7 +448,7 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
         header = cv.resize(image[start:end, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
         lines = read(header)
         labels = [_literal(r["text"]) for r in lines]
-        if len(labels) > 1 and any(text in forms for text in labels) and sum(norm(text) in levels for text in labels) == 1:
+        if len(labels) > 1 and sum(norm(text) in levels for text in labels) == 1:
             reject("trailing")
         if len(lines) == 2 and all(labels) and not any(norm(text) in levels for text in labels):
             partial_pair |= any(text in form for text in labels for form in forms)
@@ -462,7 +460,7 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
                     and abs(a["y"]-b["y"])*(end-start)/1200 <= 5
                     and abs(a["y"]+a["h"]-b["y"]-b["h"])*(end-start)/1200 <= 5):
                 labels = [_literal(a["text"]) + _literal(b["text"])]
-                joined = True
+                joined.add(band)
         parts.extend((band, text) for text in labels)
     found = select(parts)
     if not found:
