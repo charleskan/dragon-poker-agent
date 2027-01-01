@@ -1299,7 +1299,7 @@ def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, v
                    video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
 
 
-def _operator_rows(last, previous, receipt, now):
+def _operator_route(last, previous, receipt, now):
     if type(receipt) is not dict or receipt.keys() != {"job", "at"} or type(receipt["at"]) is not int:
         return None
     if (not last or last.action != "sync" or last.active or last.result != "incomplete" or type(last.detail) is not dict
@@ -1310,45 +1310,44 @@ def _operator_rows(last, previous, receipt, now):
     required = "panel red rim wings glyphs glyph_pair frame_single frame_button frame_covers".split()
     veto = "control digit crossing external frame_control frame_danger frame_numeric_or_jp frame_other_text".split()
     if (type(rows) is not list or not 1 <= len(rows) <= 2
-            or not all(type(row) is dict and all(row.get(k) is True for k in required)
+            or not all(type(row) is dict and "pair" not in row and "fresh" not in row
+                       and all(row.get(k) is True for k in required)
                        and all(row.get(k) is False for k in veto) for row in rows)):
-        return None
-    if last.detail.get("transfer_probe") == "panel_crossing" and any("pair" in row or "fresh" in row for row in rows):
-        return None
-    return rows
-
-
-def operator_receipt_probe(t, previous, receipt, current=None):
-    history = t.jobs.select_for_update().exclude(pk=current.pk if current else None)
-    last = history.first()
-    rows = _operator_rows(last, previous, receipt, (current.created if current else timezone.now()).timestamp())
-    if not rows:
         return None
     probe = last.detail.get("transfer_probe")
     if probe == "panel_crossing":
         return probe
     if probe != "button_text":
         return None
-    if "operatorReceipt" in last.detail:
-        prior = history.exclude(pk=last.pk).first()
-        if (not _operator_rows(prior, previous, last.detail["operatorReceipt"], last.created.timestamp())
-                or prior.actor_id != last.actor_id):
-            return None
-        if prior.detail.get("transfer_probe") == "panel_crossing":
-            frame = rows[0]
-            ordered = ("frame_extra", "frame_ordered_ok", "frame_pair", "frame_rim", "frame_other_symbol")
-            if (len(rows) == 1 and "pair" not in frame and "fresh" not in frame
-                    and frame.get("frame_other_letter") is False and all(frame.get(k) is True for k in ordered)):
-                return "panel_crossing"
-            return None
-        if prior.detail.get("transfer_probe") != "button_text":
-            return None
+    affix = dict(frame_single_word=True, frame_affix_p=True, frame_affix_s=False, frame_affix_other=False)
+    if any(row.get("frame_other_symbol") is True or row.keys() & affix.keys() for row in rows):
+        frame = rows[0]
+        ordered = ("frame_extra", "frame_ordered_ok", "frame_pair", "frame_rim", "frame_other_symbol")
+        if (len(rows) == 1 and "operatorReceipt" in last.detail and frame.get("frame_other_letter") is False
+                and all(frame.get(k) is True for k in ordered)
+                and (not frame.keys() & affix.keys() or all(frame.get(k) is v for k, v in affix.items()))):
+            return "panel_crossing"
+        return None
     local = ("band_single band_ok band_inside band_covers band_center "
              "button_single button_ok button_inside button_covers button_center").split()
     if (rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True
-            and rows[-1].get("frame_other_symbol") is not True
             and all(row.get(k) is True for row in rows for k in local)):
         return probe
+    return None
+
+
+def operator_receipt_probe(t, previous, receipt, current=None):
+    start = t.jobs.filter(pk=previous).values("created")[:1]
+    history = t.jobs.select_for_update().filter(created__gt=start).exclude(pk=current.pk if current else None)
+    now = (current.created if current else timezone.now()).timestamp()
+    route = None
+    for last in history.order_by("-created"):
+        found = _operator_route(last, previous, receipt, now)
+        if not found or last.actor_id != t.pool["owner"] or route and found != route:
+            return None
+        if last.detail["transfer_probe"] == "panel_crossing" or "operatorReceipt" not in last.detail:
+            return found
+        route, receipt, now = found, last.detail["operatorReceipt"], last.created.timestamp()
     return None
 
 

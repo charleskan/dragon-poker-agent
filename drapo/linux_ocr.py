@@ -9,6 +9,13 @@ PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
 BUTTON_RIM = PANEL_LAYOUT + "〔〕〖〗│┃═║‐–—、・"
 
 
+def literal_button(text):
+    if not isinstance(text, str) or text.count("OK") != 1:
+        return False
+    return all(c in BUTTON_RIM or c in "‑‒﹘﹣－․‥…" or category(c) in ("Ps", "Pe", "Pi", "Pf")
+               for mark in text.replace("OK", "") for c in mark + normalize("NFKC", mark))
+
+
 def _box(x, y, right, bottom, width, height):
     return round(540*x/width), round(1200*y/height), round(540*(right-x)/width), round(1200*(bottom-y)/height)
 
@@ -45,7 +52,7 @@ def _mark_words(row, source, key, words, width, height):
     row["words_complete"] = True
     if len(raw) == 1:
         text = raw[0][-1]
-        if text.strip(BUTTON_RIM) == "OK":
+        if literal_button(text):
             row["_literal_button"] = True
         if text != "OK" and text.count("OK") == 1:
             kinds = {category(c)[0] for c in text.replace("OK", "")}

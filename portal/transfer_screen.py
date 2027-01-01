@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS
+from drapo.linux_ocr import PANEL_LAYOUT, PANEL_MARKS, literal_button
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -609,18 +609,15 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
     rest = "".join(outside)
     if (completion_risk(outside) or MENU_UNSAFE.search(rest) or SUBMIT.search(rest) or panel_control(rest)
             or any(panel_control(s) for s in outside) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest)):
-        return
+        return None, "background_conflict"
     lines.sort(key=lambda r: r["y"])
-    if (len(lines) < 2 or any(not (.5 <= r["confidence"] <= 1 and r["text"]
-            and p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= top) for r in lines)
-            or any(u["y"]+u["h"] > v["y"] for u, v in zip(lines, lines[1:]))):
-        return
+    if not lines or not SUCCESS_TITLE.fullmatch(lines[0]["text"]) or not .5 <= lines[0]["confidence"] <= 1:
+        return None, "panel_crossing"
     title, *inner = lines
     text = "".join(r["text"] for r in inner)
     match = SUCCESS_BODY.fullmatch(text)
-    if (not SUCCESS_TITLE.fullmatch(title["text"]) or not title["y"] <= q < title["y"]+title["h"]
-            or not match or phrase and phrase != match[1]):
-        return
+    if not match or phrase and phrase != match[1] or any(not r["text"] or not .5 <= r["confidence"] <= 1 for r in inner):
+        return None, "no_completion"
     mask = np.zeros((1200, 540), np.uint8)
     cv.drawContours(mask, [outer], 0, 1, cv.FILLED)
     cv.drawContours(mask, [hole], 0, 2, cv.FILLED)
@@ -629,12 +626,20 @@ def heading_sentence(rows, panel, hole, outer, button, rim, top, phrase):
     def pixels(r):
         return mask[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]]
 
-    if (not pixels(title).all() or not (pixels(title) == 2).any()
-            or not all((pixels(r) == 2).all() for r in inner)):
-        return
+    def placed(r):
+        return p <= r["x"] < r["x"]+r["w"] <= p+pw and b <= r["y"] < r["y"]+r["h"] <= top
+
+    failure = None
+    if (not placed(title) or not title["y"] <= q < title["y"]+title["h"]
+            or not pixels(title).all() or not (pixels(title) == 2).any()):
+        failure = "panel_crossing"
+    elif (not all(placed(r) and (pixels(r) == 2).all() for r in inner)
+            or any(u["y"]+u["h"] > v["y"] for u, v in zip(lines, lines[1:]))):
+        failure = "phrase_position"
     cv.drawContours(mask, [rim], 0, 3, cv.FILLED)
-    if (pixels(button) == 3).all():
-        return title["text"], text, match[1]
+    if not (pixels(button) == 3).all():
+        return None, "button_text"
+    return (title["text"], text, match[1]), failure
 
 
 def panel_phrase(image, rows, panel, hole, top, phrase):
@@ -729,8 +734,8 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             affix = r.get("_button_affix")
             if type(affix) is tuple and len(affix) == 3 and all(type(v) is bool for v in affix):
                 checks["frame_affix_p"], checks["frame_affix_s"], checks["frame_affix_other"] = affix
-            marks = BUTTON_RIM if checks.get("frame_rim") is True else PANEL_LAYOUT
-            literal = r.get("_literal_button") is True and r["text"].strip(marks) == "OK"
+            literal = r.get("_literal_button") is True and (
+                literal_button(r["text"]) if checks.get("frame_rim") is True else r["text"] == "OK")
         same_ok = frame_button(band, bounds, glyphs, checks, literal_rim=literal and checks.get("frame_rim") is True)
         issue = panel_text(panel, boxes[0], band, glyphs, same_ok, checks)
         reason = shape or issue
@@ -739,15 +744,18 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         if panel:
             ambiguous = (reason == "button_text" and checks.get("frame_rim") and checks["frame_button"]
                          and checks["frame_covers"] and checks["frame_print"])
-            if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
+            if reason in ("panel_crossing", "panel_control") or not heading and not phrase and reason and not ambiguous:
                 return reject(probe, reason)
             route = ()
             if heading:
-                if reason or not same_ok or not literal:
+                if shape or not checks.get("frame_button") or not checks.get("frame_covers"):
                     return reject(probe, reason or "button_text")
-                confirmed = heading_sentence(rows, panel, hole, outer, band[0], face[4], min(top, bounds[1]), phrase)
-                if not confirmed:
-                    return reject(probe, "panel_crossing")
+                confirmed, failure = heading_sentence(rows, panel, hole, outer, band[0], face[4], min(top, bounds[1]), phrase)
+                if not confirmed or failure and not phrase:
+                    return reject(probe, failure)
+                reason = failure or reason
+                if not same_ok or not literal:
+                    reason = reason or "button_text"
                 title, text, phrase = confirmed
                 route = ("heading", title, text)
             else:
@@ -761,7 +769,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                 return UNKNOWN
             location = check_button_row(image, panel, boxes[0], bounds, glyphs, checks)
             word = check_button_word(image, face, glyphs, checks) if not shape else ()
-            if ambiguous:
+            if ambiguous and not heading:
                 assisted = probe.get("operator") is OPERATOR_RECHECK and checks["frame_layout"]
                 checks["crop_conflict"] = not (location and word and (
                     assisted or reads_inside(band[0], face, location, word)))

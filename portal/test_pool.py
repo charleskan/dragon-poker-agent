@@ -1273,10 +1273,10 @@ class PoolTest(TestCase):
         self.t.jobs.update(created=F("created")-lag, updated=F("updated")-lag)
         PoolSlot.objects.filter(pk=slot.pk).update(updated=F("updated")-lag)
         Audit.objects.filter(tenant=self.t).update(at=F("at")-lag)
+        for job in self.t.jobs.filter(detail__has_key="operatorReceipt"):
+            job.detail["operatorReceipt"]["at"] -= seconds
+            Job.objects.filter(pk=job.pk).update(detail=job.detail)
         checked.refresh_from_db()
-        if "operatorReceipt" in checked.detail:
-            checked.detail["operatorReceipt"]["at"] -= seconds
-            Job.objects.filter(pk=checked.pk).update(detail=checked.detail)
         slot.refresh_from_db()
 
     def launch_checked_transfer(self, grant, original, checked):
@@ -1362,8 +1362,7 @@ class PoolTest(TestCase):
         rental.update(transfer_confirmed=True)
         self.assertTrue(rental.lease["transfer_confirmed"])
 
-    def checked_heading_retry(self):
-        grant, original, slot, prior = self.checked_transfer(heading=True, events=True)
+    def append_heading_retry(self, grant, original, slot, prior, *, affix):
         self.launch_checked_transfer(grant, original, prior)
         last, rental = self.claim()
         rental.runner.same_slot = last.options["sameSlot"]
@@ -1373,14 +1372,22 @@ class PoolTest(TestCase):
         self.assertEqual(rental.operator_probe, "panel_crossing")
         frame = dict(prior.detail["transfer_checks"][0], frame_extra=True, frame_ordered_ok=True,
                      frame_other_letter=False, frame_other_symbol=True, frame_print=False)
+        if affix:
+            frame.update(frame_single_word=True, frame_affix_p=True, frame_affix_s=False, frame_affix_other=False)
         detail = dict(result="incomplete", phase="off", done=0, transfer_probe="button_text", transfer_checks=[frame])
         jobs.persist(last, rental.runner, "end", detail, {"state": "leased"}, self.t.profile)
         self.age_transfer(slot, last, 98)
         prior.refresh_from_db()
+        return last
+
+    def checked_heading_retry(self):
+        grant, original, slot, prior = self.checked_transfer(heading=True, events=True)
+        last = self.append_heading_retry(grant, original, slot, prior, affix=False)
         return grant, original, slot, prior, last
 
-    def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_both_receipts(self):
-        grant, original, slot, prior, last = self.checked_heading_retry()
+    def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_each_receipt(self):
+        grant, original, slot, prior, middle = self.checked_heading_retry()
+        last = self.append_heading_retry(grant, original, slot, middle, affix=True)
         task = self.launch_checked_transfer(grant, original, last)
         self.assertEqual(task.options["operatorProbe"], "panel_crossing")
         self.assertEqual(task.options["operatorReceipt"]["job"], str(last.pk))
@@ -1390,21 +1397,52 @@ class PoolTest(TestCase):
         rental.runner.operator_receipt = job.options["operatorReceipt"]
         rental.prepare()
         self.assertEqual((rental.operator_probe, rental.t.device), ("panel_crossing", slot.device))
-        for source in (prior, last):
+        for source in (prior, middle, last):
             with self.subTest(source=source.pk), transaction.atomic():
                 Job.objects.filter(pk=source.pk).update(detail=dict(source.detail, transfer_probe="danger"))
                 with self.assertRaises(InventoryError):
                     rental.update(transfer_ack_sent=True)
                 transaction.set_rollback(True)
+        with transaction.atomic():
+            Job.objects.filter(pk=middle.pk).update(actor=None)
+            with self.assertRaises(InventoryError):
+                rental.update(transfer_ack_sent=True)
+            transaction.set_rollback(True)
         self.assertFalse(rental.lease.get("transfer_ack_sent"))
         rental.update(transfer_ack_sent=True)
         self.assertTrue(rental.lease["transfer_ack_sent"])
+
+    def test_heading_chain_cannot_skip_a_receipt_or_use_incomplete_evidence(self):
+        grant, original, slot, prior, middle = self.checked_heading_retry()
+        last = self.append_heading_retry(grant, original, slot, middle, affix=True)
+        receipt = middle.detail["operatorReceipt"]
+        frame, = middle.detail["transfer_checks"]
+        word, = last.detail["transfer_checks"]
+        for source, change in (
+                (last, dict(operatorReceipt=dict(last.detail["operatorReceipt"], job=str(prior.pk)))),
+                (middle, dict(operatorReceipt=dict(receipt, job=str(original)))),
+                (middle, dict(operatorReceipt=dict(receipt, at=receipt["at"]-91))),
+                (middle, dict(transfer_checks=[{k: v for k, v in frame.items() if k != "frame_rim"}])),
+                (middle, dict(transfer_checks=[dict(frame, pair=False)])),
+                (middle, dict(transfer_checks=[dict(frame, frame_control=True)])),
+                (last, dict(transfer_checks=[{k: v for k, v in word.items() if k != "frame_affix_s"}])),
+                (last, dict(transfer_checks=[dict(word, frame_single_word=1)])),
+                (last, dict(transfer_checks=[dict(word, frame_affix_other=True)])),
+                (prior, dict(transfer_probe="button_text"))):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=source.pk).update(detail={**source.detail, **change})
+                with self.assertRaises(Problem):
+                    self.launch_checked_transfer(grant, original, last)
+                transaction.set_rollback(True)
 
     def test_checked_heading_retry_requires_the_direct_safe_crossing_and_only_one_ordered_frame(self):
         grant, original, _, prior, last = self.checked_heading_retry()
         receipt = last.detail["operatorReceipt"]
         frame, = last.detail["transfer_checks"]
         before, = prior.detail["transfer_checks"]
+        legacy = dict(frame, frame_print=True, frame_other_symbol=False)
+        legacy.update(dict.fromkeys(("band_single band_ok band_inside band_covers band_center "
+                                     "button_single button_ok button_inside button_covers button_center").split(), True))
         for source, change in (
                 (prior, dict(transfer_probe="button_text")),
                 (prior, dict(transfer_checks=[dict(before, crossing=True)])),
@@ -1412,6 +1450,7 @@ class PoolTest(TestCase):
                 (last, dict(operatorReceipt=None)),
                 (last, dict(operatorReceipt=dict(receipt, job=str(original)))),
                 (last, dict(operatorReceipt=dict(receipt, at=receipt["at"]-91))),
+                (last, dict(transfer_checks=[legacy])),
                 (last, dict(transfer_checks=[frame, frame])),
                 (last, dict(transfer_checks=[dict(frame, frame_other_letter=True)])),
                 (last, dict(transfer_checks=[dict(frame, digit=True)])),

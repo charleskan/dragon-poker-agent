@@ -543,7 +543,8 @@ class TransferCompletion(TestCase):
         return image, rows, line
 
     def test_only_the_heading_receipt_can_use_two_verified_heading_and_body_frames(self):
-        image, rows, line = self.heading_panel()
+        image, rows, line = self.heading_panel(rim=True)
+        rows[2].update(text="OK", _literal_button=True)
         for receipt in (None, RECEIPT):
             self.refused(image, "panel_crossing", receipt=receipt)
         self.assertEqual([c.kwargs for c in self.reader.call_args_list], [{}, {}])
@@ -552,7 +553,7 @@ class TransferCompletion(TestCase):
             transfer.resume_complete()
         transfer.visit.capture.assert_not_called()
         self.band.assert_not_called()
-        for word in ("OK", "|OK|", "【OK】"):
+        for word in ("OK", "|OK|", "【OK】", "“OK”", "OK…"):
             rows[2]["text"] = word
             self.reader.reset_mock()
             self.band.reset_mock()
@@ -584,7 +585,18 @@ class TransferCompletion(TestCase):
         title, = self.refused(image, "panel_crossing", **route)
         self.assertFalse(title["frame_conflict"])
         self.assertTrue(title["frame_single_word"] and title["frame_affix_s"])
+        self.assertTrue(title["band_ok"] and title["button_ok"])
         rows[0]["y"] = 457
+        rows[1]["y"] = 470
+        body, = self.refused(image, "phrase_position", **route)
+        self.assertTrue(body["band_ok"] and body["button_ok"])
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 2)
+        rows[1]["y"] = 540
+        rows[1]["text"] = "ユーザー情報の変更が完了。"
+        self.refused(image, "no_completion", **route)
+        self.assertEqual(self.band.call_count, 4)
+        rows[1]["text"] = PHRASE + "。"
+        self.band.reset_mock()
         transfer = self.resume(**route)
         transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
         transfer.resume_complete()
@@ -594,6 +606,7 @@ class TransferCompletion(TestCase):
         label(("OK│", 222, 614, 79, 17, 96))
         short, = self.refused(image, "button_text", **route)
         self.assertFalse(short["frame_rim"])
+        self.assertTrue(short["band_ok"] and short["button_ok"])
         label(("OK", 222, 614, 79, 17, 96), ("│", 301, 614, width-79, 17, 96))
         split, = self.refused(image, "button_text", **route)
         self.assertTrue(split["frame_rim"])
@@ -604,7 +617,7 @@ class TransferCompletion(TestCase):
             label((text, 222, 614, width, 17, 96))
             check, = self.refused(image, "button_text", **route)
             self.assertEqual(tuple(check["frame_affix_" + k] for k in ("p", "s", "other")), flags)
-        self.band.assert_not_called()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 6)
 
     def test_heading_rejects_normalized_ok_without_literal_evidence(self):
         image, rows, _ = self.heading_panel()
@@ -613,23 +626,31 @@ class TransferCompletion(TestCase):
             rows[2]["text"] = raw
             with self.subTest(raw=raw), patch("portal.vmos_transfer.recognize", recognize):
                 with patch("drapo.registration.text_lines", return_value=rows):
-                    self.refused(image, "button_text", receipt=RECEIPT, route="panel_crossing")
-        self.band.assert_not_called()
+                    check, = self.refused(image, "button_text", receipt=RECEIPT, route="panel_crossing")
+                    self.assertTrue(check["band_ok"] and check["button_ok"])
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"] * 4)
 
     def test_heading_rejects_unrelated_text_controls_and_non_contiguous_button_letters(self):
         image, rows, line = self.heading_panel()
-        for word in ("[AK]", "O.K", "O K", "0K", "OK?", "OK$", "OK+", "OK→", "NO", "Ok", "OKOK", "[]", "×"):
+        for word in ("[AK]", "O.K", "O K", "0K", "OK?", "OK$", "OK+", "OK→", "NO", "Ok", "OKOK", "[]", "×",
+                     "|OK|", "【OK】", "“OK”", "OK…"):
+            self.band.reset_mock()
             with self.subTest(word=word), patch("portal.vmos_transfer.recognize",
                                                return_value=[*rows[:2], dict(rows[2], text=word)]):
                 self.assertEqual(read_page(image, submitted=True, probe={"operator": OPERATOR_HEADING}).kind, "blocked")
+                if word in ("0K", "OK?", "NO", "×"):
+                    self.band.assert_not_called()
         for index, change in ((0, dict(text="機種変更完了")), (0, dict(confidence=.49)), (0, dict(y=447)),
                               (0, dict(x=65)), (0, dict(y=493)), (1, dict(text="ユーザー情報の変更が完了。")),
                               (1, dict(y=470)), (1, dict(confidence=.49)), (1, dict(x=65)),
                               (2, dict(w=16)), (2, dict(x=195, w=96))):
             other = rows.copy()
             other[index] = dict(rows[index], **change)
+            self.band.reset_mock()
             with self.subTest(change=change), patch("portal.vmos_transfer.recognize", return_value=other):
                 self.assertEqual(read_page(image, submitted=True, probe={"operator": OPERATOR_HEADING}).kind, "blocked")
+                if index == 2:
+                    self.band.assert_not_called()
         for text, y in (("失敗", 90), ("購入", 1075), ("取消", 574), ("別", 574), ("OK", 580), ("@", 1100)):
             extra = dict(rows[1], text=text, y=y, confidence=.1)
             with self.subTest(text=text), patch("portal.vmos_transfer.recognize", return_value=rows + [extra]):

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, lines
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, lines, literal_button
 from drapo.registration import clean, recognize
 
 
@@ -48,6 +48,18 @@ class WordEvidenceTests(TestCase):
                 self.assertNotIn("_literal_button", marked(word(1, f"│OK{mark}│"))[0])
         self.assertNotIn("_literal_button", marked(word(1, "│O"), word(2, "K│", 60))[0])
 
+    def test_literal_button_checks_each_original_mark_and_its_expansion(self):
+        for text in ("（OK）", "“OK”", "«OK»", "〘OK〙", "‑‒﹘OK﹣－", "․‥OK…"):
+            with self.subTest(text=text):
+                self.assertTrue(literal_button(text))
+                self.assertTrue(literal_button(clean(text)))
+                self.assertIs(marked(word(1, text))[0]["_literal_button"], True)
+        for text in ("：OK", "OK※", "OK⁇", "⁉OK", "【OK！】", "OK／", "⁄OK", "OK∕", "OK￥",
+                     "OK→", "OK…確認", "OK取消", "BUYOK", "ＯＫ", "OK", "O…K", "OK…OK"):
+            with self.subTest(text=text):
+                self.assertFalse(literal_button(text))
+                self.assertNotIn("_literal_button", marked(word(1, text))[0])
+
     def test_raw_affix_categories_do_not_authorize_the_button(self):
         for text, flags in (("OK?", (True, False, False)), ("¥OK", (False, True, False)),
                             ("OK0", (False, False, True)), (" OK ", (False, False, True)),
@@ -68,7 +80,7 @@ class WordEvidenceTests(TestCase):
             with self.subTest(text=text):
                 run.return_value.stdout = ("header\n"+word(1, text)).encode()
                 row, = recognize(screen, mark_words=True)
-                if text == "[OK]":
+                if text in ("[OK]", "（OK）"):
                     self.assertIs(row["_literal_button"], True)
                 else:
                     self.assertNotIn("_literal_button", row)
