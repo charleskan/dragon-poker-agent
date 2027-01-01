@@ -1680,7 +1680,7 @@ class VisitTests(TestCase):
         self.configure_home_recheck()
         self.screens(*("home" if kind == "home" else "unknown" for _, _, kind in readings))
         capture = self.v.capture
-        start = time.monotonic()
+        start = float(int(time.monotonic()))
         now = [start]
         self.enterContext(patch("portal.vmos_visit.time", monotonic=lambda: now[0]))
 
