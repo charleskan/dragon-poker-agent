@@ -364,6 +364,7 @@ class TestVideoProbe(IsolatedAsyncioTestCase):
 
     def test_blocked_repeat_and_extended_waits_are_counted_in_job_and_round(self):
         counts = dict(same_hand_blocked=1, entry_extended=6, entry_extended_hands=3,
+                      deal_reset=3, deal_sent=2, deal_verified=1,
                       entry_extended_resumed=2, entry_extended_expiries=1)
         row = dict(action="run", usage_total=counts, usage={"1": counts})
         with patch.object(harness, "request", return_value=row):

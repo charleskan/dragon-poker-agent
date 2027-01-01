@@ -529,6 +529,7 @@ class TestRunTransport(TransactionTestCase):
                                              nav_next_changed=1, nav_next_identity=2, nav_next_hud=3,
                                              entry_extended=6, entry_extended_hands=3,
                                              entry_extended_resumed=2, entry_extended_expiries=1,
+                                             deal_reset=3, deal_sent=2, deal_verified=1,
                                              transition_deferred=1, transition_settled=1, transition_expired=0)}
         jobs[0].save()
         totals = self.call("get_job_log", **args)["usage_total"]

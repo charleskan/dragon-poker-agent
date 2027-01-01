@@ -363,7 +363,7 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 sample = BOARD
             board = sample if isinstance(sample, Board) else None
             reader.read.return_value = board
-            reader.detail = {"marker": .92 if board else .1}
+            reader.detail = {"marker": .92 if board or sample == "marker" else .1}
             reader.played.return_value = sample == "seen"
             return source.number, object(), captured
 
@@ -472,6 +472,78 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         row["caption_hand_changed"] = 1024
         sample(3.4, connection=1, seq=2)
         self.assertEqual((row["caption_hand_changed"], row["caption_hand_locked"]), (1024, 1))
+
+    async def test_verified_deal_restarts_only_the_first_changed_hand_after_a_natural_unlock(self):
+        from drapo.tactics import Situation
+        from portal.menu_session import MenuSession
+
+        changed = Board(BOARD.field, (1, 7, 10, 13), BOARD.y, .97)
+        partial = Board(changed.field, changed.hand, changed.y, .97, (1, 2, 3))
+        old = (BOARD, BOARD, BOARD, "seen")
+        marker = ("marker",) * 29
+        fresh = (changed, changed, changed, "seen")
+        for case, transition, hand, resets in (
+            ("ok", (None,), fresh, 1),
+            ("locked", (), fresh, 0),
+            ("same", (None,), (OTHER, *fresh), 0),
+            ("partial", (None,), (partial, *fresh), 0),
+            ("stale", (None,), ("stale_hand", "marker", *fresh), 0),
+            ("foreign", (None,), fresh, 0),
+            ("reopen", (None,), (VideoLost, "marker", *fresh), 0),
+            ("lost_second", (None,), (changed, "stale_hand", *fresh), 1),
+            ("changed_again", (None,), (changed, BOARD, *fresh), 1),
+            ("unsent", (None,), (changed, changed, BOARD, *fresh), 1),
+            ("low_first", (None,), fresh, 0),
+            ("low_second", (None,), fresh, 1),
+            ("low_commit", (None,), fresh, 1),
+            ("shifted_timer", (None,), fresh, 1),
+            ("unverified", (None,), fresh, 0),
+        ):
+            counts, callbacks = {}, []
+
+            def setup(args, phone, reopen, skills):
+                args.pool_guard = True
+                args.screen_log = phone.screen_log = Mock(trace_selection=True, review_outcome=True, round="1", counts=counts)
+                route = args.visual_route
+                route.agent_navigation, route.menu_session, route.loss_return = True, MenuSession(), False
+                skills.stable.return_value = skills.read.return_value = Situation()
+                skills.marker_ticks.side_effect = (None, None, 0) if case == "shifted_timer" else None
+                skills.marker_ticks.return_value = None
+
+                def act(action, frame, before_input=None):
+                    if before_input:
+                        before_input()
+                        callbacks.append(frame.seq)
+                    phone.sequence = frame.seq + 1 + int(case == "foreign")
+                    return {"seq": frame.seq + 1}
+
+                phone.act.side_effect = act
+
+            first = old if case != "unverified" else (*old[:3], None)
+            samples = (*first, *transition, *marker, *hand)
+            ticks = [None] * len(samples)
+            if case.startswith("low_"):
+                ticks[{"low_first": -4, "low_second": -3, "low_commit": -2}[case]] = 1
+            with self.subTest(case=case), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                plays, _ = await self.play_sequence(*samples, ticks=ticks, setup=setup)
+                sent = int(case == "ok")
+                self.assertEqual(len(plays), 1 + sent)
+                self.assertEqual(callbacks, [82] if sent else [])
+                self.assertEqual(tuple(counts.get(k, 0) for k in ("deal_reset", "deal_sent", "deal_verified")),
+                                 (resets, sent, sent))
+
+    def test_verified_deal_never_renews_marker_or_rearms_after_unsent(self):
+        from drapo.runtime import Gate
+
+        gate = Gate()
+        gate.update(None, .92, 1.)
+        self.assertFalse(gate.update(BOARD, .92, 4., verified_deal=True))
+        self.assertTrue(gate.update(BOARD, .92, 4.2, verified_deal=True))
+        self.assertEqual((gate.since, gate.deal_at), (1., 4.))
+        gate.unsent(BOARD)
+        self.assertFalse(gate.update(BOARD, .92, 4.3, verified_deal=True))
+        self.assertFalse(gate.update(BOARD, .92, 4.4, verified_deal=True))
+        self.assertEqual((gate.since, gate.deal_at, gate.board_rejection), (1., None, "late"))
 
     async def test_gap_ticket_only_for_the_same_verified_hand_on_the_first_reopen(self):
         from portal.menu_session import MenuSession

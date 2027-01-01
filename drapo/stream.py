@@ -525,6 +525,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     central_proof = None
     first_board = None
     caption_stats = None
+    next_deal = None
     battle_seq = verified_seq = verified_hand = None
     resumed_gap = False
     victory=False
@@ -694,13 +695,41 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         from .agent_turn import TurnFallback
         assist=TurnFallback(router.agent,stop,clock=time.monotonic)
 
-    def record_play(board, slot, hand):
-        nonlocal pending, locked_hand, same_hand_blocked
+    def record_play(board, slot, hand, *, native=False, renewed=False):
+        nonlocal pending, locked_hand, same_hand_blocked, next_deal
+        next_deal = None
         locked_hand = board.hand
         same_hand_blocked = False
         pending = _PendingPlay(board, slot, hand, last_progress, restarts) if len(board.enabled) == 4 else None
         if pending:
             pending.hand_seq = seq
+            pending.native = native
+            pending.renewed = renewed
+
+    def low_timer(image, board, ticks):
+        if ticks is None and skills:
+            ticks = skills.marker_ticks(image, board)
+        return _valid_ticks(ticks) and ticks < 2
+
+    def verified_deal(prior, board, ticks):
+        if (not board or prior is None and gate.deal_at is None or len(window.items) < 2
+                or not navigating or getattr(args, "pool_guard", False) is not True or screen_log is None
+                or getattr(phone, "screen_log", None) is not screen_log or type(phone.sequence) is not int or phone.sequence != seq
+                or not runs.in_battle or runs.returning or victory or learning.loss_return or entry_session is not None
+                or pending or watching or locked_hand is not None or menu_step or learning.menu_session.pending
+                or discarded_result or discarded_request and not discarded_request.done()
+                or assist and (assist.task or assist.response or assist.watching) or router.counts.get("agentInputs")
+                or board.enabled != (1, 2, 3, 4) or low_timer(frame.image, board, ticks)):
+            return False
+        previous, current = window.items[-2], window.items[-1]
+        if (previous.sequence != seq or current.sequence != seq or previous.at >= current.at
+                or current.cue != "hand" or current.number != number):
+            return False
+        if gate.deal_at is not None:
+            return previous.cue == "hand" and previous.at == gate.deal_at
+        return (prior[:2] == (seq, restarts) and previous.cue == "unknown"
+                and _hand_changed(prior[2], board.hand)
+                and all(type(n) is int and 1 <= n <= 13 for n in (*prior[2], *board.hand)))
 
     def unverified(reason, at, no_board=False):
         nonlocal pending
@@ -716,12 +745,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             assist.result(False)
 
     def read(video,at,n):
-        nonlocal cue, first_board, verified_seq, verified_hand, resumed_gap
+        nonlocal cue, first_board, verified_seq, verified_hand, resumed_gap, next_deal
         cue = None
         frame = _game_frame(video, initial, seq, screen_log)
         try:
             board=reader.read(frame.image)
             if board:
+                next_deal = None
                 verified_seq = None
                 if verified_hand is not None and _hand_changed(verified_hand, board.hand):
                     with suppress(Exception):
@@ -799,6 +829,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     fault = "video_lost" if isinstance(error, VideoLost) else "timeout"
             if rotate or fault:
                 first_board = None
+                next_deal = None
                 return_ack = None
                 ticket = None
                 if clear_probe:
@@ -885,6 +916,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 gate.previous=None
             last_frame=at
             tick=time.monotonic()
+            prior_deal = next_deal
             frame,board,marker,page=read(video,at,number)
             observed+=1
             if track_load and not restarts and window.items and window.items[-1].number == number:
@@ -1189,6 +1221,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     unverified('timer_elapsed' if expired else 'no_confirmation', at, usable and not board)
                 elif usable and at>=sent_at and not board and pending.played(reader,frame.image,at if fresh else None):
                     confirmed+=1
+                    if (fresh and pending.native and pending.hand_seq == seq and navigating
+                            and type(getattr(phone, "sequence", None)) is int and phone.sequence == seq):
+                        if pending.renewed:
+                            nav_count("deal_verified")
+                        next_deal = seq, restarts, prior.hand
                     if confirmed == 1:
                         stamp("first_verified_ms")
                     stamp("last_verified_ms")
@@ -1219,7 +1256,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if board and at<sp_lock_until:
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
-            ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6,
+                              verified_deal=verified_deal(prior_deal, board, ticks))
+            deal_at = gate.deal_at
+            deal_epoch = window.epoch
+            if deal_at == at:
+                nav_count("deal_reset")
             gate_ready = ready
             if ready and board and locked_hand is not None and not _hand_changed(locked_hand, board.hand):
                 gate.unsent(board)
@@ -1681,12 +1723,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             info=(analyze(board,args.team,frame.width,frame.height,situation) if board else
                   dict(page=page[0],action=page[1]))
             remaining=skills.ticks(frame.image,board) if skills and board else None
+            if deal_at is not None and low_timer(frame.image, board, remaining):
+                gate.unsent(board)
+                skipped += 1
+                event(device=phone.name, discarded="late_or_stopped")
+                continue
             if situation:
                 info['time_bars']=remaining
+            turn_at = gate.since if deal_at is None else deal_at
             def too_late(now):
                 return (now-last_frame>.35 or now-at>budget or now>=deadline or stop.is_set() or
                         router and not window.stable(now) or
-                        board and not within_turn(now-at,now-gate.since,remaining))
+                        deal_at is not None and (window.epoch != deal_epoch or phone.sequence != seq or getattr(latest, "error", None)) or
+                        board and not within_turn(now-at,now-turn_at,remaining))
             now=time.monotonic()
             late = too_late(now)
             if board and pending and not late:
@@ -1747,6 +1796,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     now = time.monotonic()
                     late = too_late(now) if sp_end is None else (
                         now >= sp_end or now - last_frame > .35 or stop.is_set())
+                    if deal_at is not None and late:
+                        raise _LiveHandExpired
                     if (late and live_hand and now < deadline and not stop.is_set()
                             and not (finish and finish.is_set()) and not getattr(latest, "error", None)):
                         ended = getattr(phone.live_guard, "ended", None)
@@ -1758,13 +1809,14 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 input_start = time.monotonic() if board and len(board.enabled) == 4 and sp_end is None else None
                 try:
                     seq=await guarded_input(phone,info['action'],replace(frame, captured=last_frame) if live_hand else frame,
-                                            before_input=verify_action if guarded else None)
+                                            before_input=verify_action if guarded or deal_at is not None else None)
                 except _LiveHandExpired:
                     gate.unsent(board)
                     if first_board:
                         first_board.checked(True)
                     skipped+=1
-                    nav_count("live_hand_expired")
+                    if guarded:
+                        nav_count("live_hand_expired")
                     event(device=phone.name,discarded='late_or_stopped')
                     continue
                 if first_board:
@@ -1779,7 +1831,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if args.execute and board:
                 if assist:
                     assist.result(False)
-                record_play(board, info['pick']['slot'], info.get('hand'))
+                native = input_start is not None and frame.seq + 1 == seq
+                renewed = native and deal_at is not None
+                record_play(board, info['pick']['slot'], info.get('hand'), native=native, renewed=renewed)
+                if renewed:
+                    nav_count("deal_sent")
                 if input_start is not None:
                     pending.measure_input(info, at, input_start, ticks, remaining)
                     if probe_cue is not None:

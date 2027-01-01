@@ -29,8 +29,9 @@ class Gate:
         self.retry_at = None
         self.since = None
         self.dealt = False
+        self.deal_at = None
 
-    def update(self, board, marker, now, page=None, *, full_timer=False):
+    def update(self, board, marker, now, page=None, *, full_timer=False, verified_deal=False):
         self.board_rejection = None
         if marker < .58:
             self.blank += 1
@@ -43,9 +44,6 @@ class Gate:
             if self.since is None:
                 self.since = now
         if board:
-            if not self.dealt and full_timer and not self.locked:
-                self.since=now
-            self.dealt=True
             key = ('cards', board.field, board.hand, board.enabled)
         elif page and marker < .58:
             key = ('page', page[0], page[1]['x'], page[1]['y'])
@@ -54,12 +52,22 @@ class Gate:
         stable = key is not None and key == self.previous
         if board:
             stable = stable and self.last_y is not None and abs(board.y - self.last_y) <= 8
+        if not stable or not verified_deal:
+            self.deal_at = None
+        if board:
+            if not self.dealt and not self.locked:
+                if full_timer:
+                    self.since = now
+                elif verified_deal and now - self.since > 2.6:
+                    self.deal_at = now
+            self.dealt = True
         self.last_y = board.y if board else None
         self.previous = key
         if not stable:
             return False
         if board:
-            if self.locked or now - self.since > 2.6:
+            since = self.since if self.deal_at is None else self.deal_at
+            if self.locked or now - since > 2.6:
                 self.board_rejection = "locked" if self.locked else "late"
                 return False
             self.locked = True
@@ -76,6 +84,7 @@ class Gate:
         return True
 
     def unsent(self, board):
+        self.deal_at = None
         if board:
             self.locked=False
         else:
