@@ -124,8 +124,18 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
         return {"seq": self.phone.sequence}
 
     async def test_only_masked_prompt_reaches_model_once_and_unchanged_stops_without_learning(self):
+        acknowledgements = []
+
+        def record(**entry):
+            if entry.get("outcome") == "acknowledged":
+                with self.assertRaises(RuntimeError):
+                    asyncio.get_running_loop()
+                acknowledgements.append(entry["action"])
+
+        self.log.decision.side_effect = record
         with self.assertRaisesRegex(NavigationIncomplete, "沒有重按"):
             await self.run_stream(act=self.ack)
+        self.assertEqual(acknowledgements, ["tap"])
         self.model.assert_called_once()
         picture = self.model.call_args.args[0][-1].image
         self.assertFalse(picture[:440].any() or picture[760:].any() or picture[:, :65].any())

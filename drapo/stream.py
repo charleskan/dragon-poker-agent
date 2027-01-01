@@ -1734,7 +1734,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                       and seq == menu_step.seq + 1 and type(phone.sequence) is int and phone.sequence == seq):
                                     late_tap = menu_step.late_caption
                     if refill_from is not None:
-                        session._local("tap", "acknowledged")
+                        await asyncio.to_thread(session._local, "tap", "acknowledged")
                         session.progress()
                     else:
                         await asyncio.to_thread(session.acknowledge, decision)
