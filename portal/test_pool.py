@@ -1276,83 +1276,18 @@ class PoolTest(TestCase):
         grant.save()
         return task
 
-    def heading_transfer_detail(self, checked):
-        frame, = checked.detail["transfer_checks"]
-        row = dict(frame, heading_title=True, heading_body=True, heading_local=True, heading_button=True,
-                   heading_ready=True, text=True, frame_ok=True, frame_bracket=False,
-                   frame_opposed=False, crop_conflict=False)
-        other = dict(row, frame_ok=False, frame_bracket=True, frame_print=False, frame_rim=False)
-        return dict(checked.detail, transfer_probe="panel_crossing", transfer_checks=[row, other])
-
-    def test_heading_receipt_requires_every_check_on_each_frame(self):
-        grant, original, slot, checked = self.checked_transfer()
-        detail = self.heading_transfer_detail(checked)
-        first, second = detail["transfer_checks"]
-        changes = [dict(transfer_probe="button_text", transfer_checks=[first]),
-                   dict(transfer_checks=checked.detail["transfer_checks"]), dict(transfer_checks=[]),
-                   dict(transfer_checks=[first, first, second]), dict(transfer_checks=[dict(first, control=True)])]
-        for k in ("heading_title", "heading_body", "heading_local", "heading_button", "heading_ready"):
-            changes.extend((dict(transfer_checks=[dict(first, **{k: False}), second]),
-                            dict(transfer_checks=[first, dict(second, **{k: 1})]),
-                            dict(transfer_checks=[{a: b for a, b in first.items() if a != k}])))
-        for change in changes:
-            with self.subTest(change=change), transaction.atomic():
-                Job.objects.filter(pk=checked.pk).update(detail={**detail, **change})
-                with self.assertRaises(Problem):
-                    self.launch_checked_transfer(grant, original, checked)
-                transaction.set_rollback(True)
-
-    def test_heading_receipt_binds_original_worker_route_until_intent(self):
-        grant, original, slot, checked = self.checked_transfer()
-        prior = Job.objects.filter(pk=checked.pk)
-        prior.update(detail=self.heading_transfer_detail(checked))
-        task = self.launch_checked_transfer(grant, original, checked)
-        self.assertEqual(task.options["operatorProbe"], "panel_crossing")
-        self.assertNotIn("operatorProbe", task.detail)
-        job, rental = self.claim()
-        rental.runner.same_slot = job.options["sameSlot"]
-        rental.runner.recheck_transfer = job.options["recheckTransfer"]
-        rental.runner.operator_receipt = job.options["operatorReceipt"]
-        with transaction.atomic():
-            prior.update(detail=checked.detail)
-            with self.assertRaises(InventoryError):
-                rental.update()
-            transaction.set_rollback(True)
-        rental.prepare()
-        self.assertEqual((rental.operator_probe, rental.t.device), ("panel_crossing", slot.device))
-        with transaction.atomic():
-            prior.update(detail=checked.detail)
-            with self.assertRaises(InventoryError):
-                rental.update(transfer_ack_sent=True)
-            transaction.set_rollback(True)
-        self.assertFalse(rental.lease.get("transfer_ack_sent"))
-        rental.update(transfer_ack_sent=True, event="準備確認一次已核對的遊戲引繼完成提示")
-        with self.assertRaises(InventoryError):
-            rental.update(transfer_ack_sent=True)
-        rental.update(transfer_confirmed=True, event="遊戲確認引繼完成")
-        rental.update(verified=True)
-        self.complete(job, rental)
-        self.assertEqual(job.result, "success")
-
     def test_checked_transfer_binds_receipt_and_nonce_through_close(self):
         grant, original, slot, checked = self.checked_transfer()
         task = self.launch_checked_transfer(grant, original, checked)
         receipt = task.detail["operatorReceipt"]
         self.assertEqual(receipt, {"job": str(checked.pk), "at": task.options["operatorReceipt"]["at"]})
         self.assertEqual(task.options["operatorReceipt"], receipt)
-        self.assertEqual(task.options["operatorProbe"], "button_text")
         self.assertEqual(task.options["sameSlot"], str(slot.pk))
         job, rental = self.claim()
         rental.runner.same_slot = job.options["sameSlot"]
         rental.runner.recheck_transfer = job.options["recheckTransfer"]
         rental.runner.operator_receipt = job.options["operatorReceipt"]
         rental.prepare()
-        self.assertEqual(rental.operator_probe, "button_text")
-        with transaction.atomic():
-            Job.objects.filter(pk=checked.pk).update(detail=self.heading_transfer_detail(checked))
-            with self.assertRaises(InventoryError):
-                rental.update(transfer_ack_sent=True)
-            transaction.set_rollback(True)
         for kind in ("progress", "end"):
             detail = dict(result="incomplete", phase="off", done=0, operatorReceipt={"job": "wrong", "at": 0})
             jobs.persist(job, rental.runner, kind, detail, {"state": "leased"}, self.t.profile)

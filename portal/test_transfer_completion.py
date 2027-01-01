@@ -1,4 +1,3 @@
-from itertools import cycle
 import subprocess
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -9,8 +8,7 @@ import numpy as np
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
-from .transfer_screen import (OPERATOR_HEADING, TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify,
-                              read_heading_lines)
+from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify
 from .vmos_transfer import Transfer, read_page
 
 
@@ -107,10 +105,9 @@ class TransferCompletion(TestCase):
             self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
             reader.assert_not_called()
 
-    def resume(self, receipt=None, *, route="button_text"):
+    def resume(self, receipt=None):
         visit = Mock()
         visit.runner.operator_receipt = receipt
-        visit.rental.operator_probe = route if type(receipt) is dict else None
         visit.runner.tenant.pool = {"saved": True}
         visit.runner.current = {}
         visit.phone.screen_log = None
@@ -120,8 +117,8 @@ class TransferCompletion(TestCase):
         transfer.enter = Mock()
         return transfer
 
-    def refused(self, image, reason, captures=1, *, following=None, receipt=None, route="button_text"):
-        transfer = self.resume(receipt, route=route)
+    def refused(self, image, reason, captures=1, *, following=None, receipt=None):
+        transfer = self.resume(receipt)
         visit = transfer.visit
         images = [image, following] if following is not None else [image] * captures
         visit.capture.side_effect = [Mock(image=im) for im in images]
@@ -534,166 +531,6 @@ class TransferCompletion(TestCase):
         self.assertFalse(check["band_inside"])
         self.assertTrue(check["band_covers"] and check["crop_conflict"])
         line.assert_not_called()
-
-    def heading_panel(self):
-        image, rows, line = self.panel()
-        rows[0].update(text="ユーザー情報の変更完了", y=457)
-        rows[1].update(text=PHRASE + "。")
-        rows[-1] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97, _literal_button=True)
-        self.heading = self.enterContext(patch("portal.transfer_screen.single_line",
-                                               side_effect=cycle((r["text"], r["confidence"]) for r in rows[:2])))
-        return image, rows, line
-
-    def test_heading_line_reads_preserve_the_original_rows_without_sharing_margin_pixels(self):
-        image = np.zeros((50, 90, 3), np.uint8)
-        image[6:21, 12:78] = (40, 65, 90)
-        image[21:35, 12:78] = (80, 110, 170)
-        rows = [dict(text=text, x=15, y=y, w=60, h=12) for text, y in (("一", 8), ("二", 22))]
-        with patch("portal.transfer_screen.single_line", side_effect=[("一", .5), ("二", .95)]) as reader:
-            self.assertTrue(read_heading_lines(image, rows, 6, 6, 84, 35))
-        self.assertEqual(reader.call_count, 2)
-        for call, (start, end) in zip(reader.call_args_list, ((6, 21), (21, 35))):
-            self.assertEqual(call.kwargs, {"strict": True})
-            gray = cv.cvtColor(image[start:end, 12:78], cv.COLOR_BGR2GRAY)
-            np.testing.assert_array_equal(call.args[0], cv.resize(gray, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC))
-
-    def test_heading_is_diagnostic_until_the_correct_receipt_and_two_independent_frames(self):
-        image, rows, line = self.heading_panel()
-        transfer = self.resume(RECEIPT, route=None)
-        with self.assertRaises(Unrecognized):
-            transfer.resume_complete()
-        transfer.visit.capture.assert_not_called()
-        for receipt in (None, RECEIPT):
-            check, = self.refused(image, "panel_crossing", receipt=receipt)
-            self.assertTrue(all(check["heading_" + k] for k in ("title", "body", "button", "local", "ready")))
-        for word in ("OK", "(OK)", "【OK】"):
-            rows[-1]["text"] = word
-            self.band.reset_mock()
-            self.heading.reset_mock()
-            transfer = self.resume(RECEIPT, route="panel_crossing")
-            first, frame = Mock(image=image.copy()), Mock(image=image)
-            transfer.visit.capture.side_effect = [first, frame]
-            transfer.resume_complete()
-            self.assertEqual(self.heading.call_count, 4)
-            self.body.assert_not_called()
-            self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
-            self.assertEqual([c.args for c in transfer.visit.check_frame.call_args_list], [(first,), (frame,)])
-            transfer.visit.tap.assert_called_once_with(frame, (267, 620))
-            transfer.visit.rental.receive.assert_not_called()
-        line.assert_not_called()
-
-    def test_expired_first_heading_frame_cannot_start_a_pair_or_an_ack(self):
-        image, _, _ = self.heading_panel()
-        transfer = self.resume(RECEIPT, route="panel_crossing")
-        visit = transfer.visit
-        first = Mock(image=image)
-        visit.capture.side_effect = [first]
-        visit.check_frame.side_effect = Unrecognized("stale")
-        with self.assertRaisesRegex(Unrecognized, "stale"):
-            transfer.resume_complete()
-        visit.capture.assert_called_once()
-        visit.check_frame.assert_called_once_with(first)
-        visit.tap.assert_not_called()
-        self.assertNotIn("transfer_ack_sent", visit.rental.lease)
-        check, = visit.runner.current["transfer_checks"]
-        self.assertTrue(check["heading_ready"])
-        self.assertIs(check["fresh"], False)
-        self.assertNotIn("pair", check)
-
-    def test_heading_requires_the_same_verified_title_and_sentence_on_both_frames(self):
-        image, rows, _ = self.heading_panel()
-        other = [dict(rows[0], text="ユーザー情報変更完了"), dict(rows[1], text="ユーザー情報変更は完了しました"),
-                 dict(rows[2], text="[OK]")]
-        self.heading.side_effect = [(r["text"], r["confidence"]) for r in rows[:2] + other[:2]]
-        with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
-            first, second = self.refused(image, "panel_mismatch", captures=2, receipt=RECEIPT, route="panel_crossing")
-        self.assertTrue(first["heading_ready"] and second["heading_ready"])
-        self.assertFalse(second["pair"])
-
-    def test_heading_cannot_reuse_an_ordinary_completion_or_a_conflicting_control(self):
-        image, rows, line = self.heading_panel()
-        for other, reason in ((rows[1:], "panel_missing"), ([*rows[:2], dict(rows[-1], text="A$")], "panel_crossing"),
-                              ([*rows[:2], dict(rows[-1], text="..")], "panel_crossing"),
-                              ([*rows[:2], dict(rows[-1], _literal_button=False)], "panel_crossing"),
-                              (rows + [dict(rows[1], text="別", y=575)], "panel_crossing"),
-                              (rows + [dict(rows[1], text="取消", y=571, confidence=.1)], "panel_control")):
-            with patch("portal.vmos_transfer.recognize", side_effect=[rows, other]):
-                _, check = self.refused(image, reason, captures=2, receipt=RECEIPT, route="panel_crossing")
-                self.assertFalse(check.get("heading_ready"))
-                if len(other) == 3:
-                    self.assertTrue(check["heading_title"] and check["heading_body"] and check["heading_local"])
-                    self.assertFalse(check["heading_button"])
-        bare = image.copy()
-        bare[450:465] = 0
-        self.refused(bare, "panel_missing", receipt=RECEIPT, route="panel_crossing")
-        line.assert_not_called()
-
-    def test_heading_local_button_diagnostics_do_not_override_an_extra_symbol(self):
-        image, rows, _ = self.heading_panel()
-        rows[-1].update(text="OK+", _literal_button=False)
-        check, = self.refused(image, "panel_crossing", receipt=RECEIPT, route="panel_crossing")
-        self.assertTrue(check["heading_local"] and check["frame_other_symbol"] and check["frame_conflict"])
-        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"])
-        self.assertTrue(check["band_ok"] and check["button_ok"])
-        self.assertFalse(check["heading_button"] or check["heading_ready"])
-        self.band.side_effect = [subprocess.TimeoutExpired("ocr", 1.8), tsv(CORE)]
-        check, = self.refused(image, "panel_crossing")
-        self.assertNotIn("band_ok", check)
-        self.assertTrue(check["button_ok"])
-        self.assertFalse(check["heading_button"] or check["heading_ready"])
-        self.band.reset_mock()
-        rows[-1]["w"] = 16
-        self.refused(image, "panel_crossing")
-        rows[-1].update(text="NO", w=46)
-        self.refused(image, "button_text")
-        self.band.assert_not_called()
-
-    def test_heading_needs_a_unique_top_crossing_and_high_confidence_interior_sentence(self):
-        image, rows, _ = self.heading_panel()
-        for index, change in ((0, dict(text="機種変更完了")), (0, dict(confidence=.49)), (0, dict(y=447)),
-                              (0, dict(x=64)), (0, dict(y=510, x=64)), (1, dict(confidence=.49)),
-                              (1, dict(text="ユーザー情報の変更が完了。")), (1, dict(y=470)), (1, dict(x=65))):
-            altered = rows.copy()
-            altered[index] = dict(rows[index], **change)
-            with self.subTest(index=index, change=change), patch("portal.vmos_transfer.recognize", return_value=altered):
-                probe = {"operator": OPERATOR_HEADING}
-                self.assertEqual(read_page(image, submitted=True, probe=probe).kind, "blocked")
-                self.assertFalse(probe.get("checks", {}).get("heading_ready"))
-        for text, reason in (("購入", "danger"), ("失敗", "negative"), ("?", "isolated_question"), ("@", "danger")):
-            with patch("portal.vmos_transfer.recognize", return_value=rows + [dict(rows[1], text=text, confidence=.1)]):
-                self.refused(image, reason, receipt=RECEIPT, route="panel_crossing")
-        self.heading.assert_not_called()
-        self.body.assert_not_called()
-        self.band.assert_not_called()
-
-    def test_heading_rejects_local_disagreement_extra_text_and_independent_button_read_failure(self):
-        image, rows, _ = self.heading_panel()
-        title, body = [(r["text"], r["confidence"]) for r in rows[:2]]
-        for altered in ([None], [body], [("ユーザー情報変更完了", .95)], [title, (body[0], .49)],
-                        [title, (PHRASE, .95)], [title, (body[0] + "NO", .96)], [title, None],
-                        [title, subprocess.TimeoutExpired("ocr", 1.8)]):
-            self.heading.side_effect = [title, body, *altered]
-            first, second = self.refused(image, "panel_crossing", captures=2, receipt=RECEIPT, route="panel_crossing")
-            self.assertTrue(first["heading_ready"] and second["heading_button"])
-            self.assertFalse(second["heading_local"] or second["heading_ready"])
-        self.body.assert_not_called()
-        self.heading.side_effect = cycle((title, body))
-        for band, core in (("0K", "OK"), ("OK", "Ok")):
-            self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv((band, *TOKEN[1:])), tsv((core, *CORE[1:]))]
-            _, check = self.refused(image, "panel_crossing", captures=2, receipt=RECEIPT, route="panel_crossing")
-            self.assertTrue(check["heading_local"])
-            self.assertFalse(check["heading_button"] or check["heading_ready"])
-
-    def test_heading_body_cannot_borrow_characters_from_the_next_line(self):
-        image, rows, _ = self.heading_panel()
-        rows[1:2] = [dict(rows[1], text="ユーザー情報の", y=510), dict(rows[1], text="変更が完了致しました。")]
-        correct = [(r["text"], r["confidence"]) for r in rows[:-1]]
-        self.heading.side_effect = [*correct, correct[0], ("ユーザー情報", .95), ("の変更が完了致しました。", .95)]
-        first, second = self.refused(image, "panel_crossing", captures=2, receipt=RECEIPT, route="panel_crossing")
-        self.assertTrue(first["heading_ready"] and second["heading_body"])
-        self.assertFalse(second["heading_local"] or second["heading_ready"])
-        self.assertEqual(self.heading.call_count, 5)
-        self.body.assert_not_called()
 
     def test_operator_receipt_cannot_replace_the_second_frame_or_any_safety_check(self):
         image, rows, line = self.framed_label("[AK]")
