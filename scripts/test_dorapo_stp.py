@@ -464,6 +464,20 @@ class TestNamedTiers(TestCase):
             with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
                 stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
 
+    def test_refill_inspection_distinguishes_ticket_counts_from_other_units(self):
+        rows = self.refill_rows("全回復チケット残り３枚", "全回復チケット１枚でスタミナを全回復させて")
+        checks = stp._inspect_refill(rows)
+        self.assertTrue(all(checks[key] for key in ("ticket_unit", "ticket_body", "panel_title", "panel_buttons",
+                                                    "start_pair", "named_panel")))
+        self.assertNotIn("other_price", checks)
+        self.assertNotIn("extra_rows", checks)
+        mixed = stp._inspect_refill(rows + [dict(text="竜石1個 商品", y=560)])
+        self.assertTrue(all(mixed[key] for key in ("product", "stone_unit", "ticket_body", "extra_rows", "other_price")))
+        self.assertNotIn("named_panel", mixed)
+        self.assertNotIn("single_stone", mixed)
+        self.assertTrue(all(value is True for value in mixed.values()))
+        self.assertEqual(stp._inspect_refill([]), {})
+
     def test_known_refills_do_not_collect_unknown_refill_flags(self):
         for method, body in (("free", ("1日全回復無料残り1回", "スタミナを全回復させて")),
                              ("ticket", ("全回復チケット残り3枚", "全回復チケット1枚でスタミナを全回復させて"))):
@@ -682,6 +696,29 @@ class TestClosedRefill(TestCase):
             phone.touch.assert_not_called()
             self.assertEqual(recover(rows, rows, head, head, rows, head, refill, head, refill, wrong), "need_full_stage_name")
             self.assertEqual(json.loads(self.path.read_text())["sent"], ["shortage"])
+            receipt = self.path.read_bytes()
+            with (patch.object(stp, "save") as save, patch.object(stp, "settle") as settle,
+                  patch.object(stp, "handoff") as handoff, patch.object(stp, "attach") as attach):
+                for marker in ("attaching", "task", "uncertain"):
+                    self.path.write_text(json.dumps(dict(json.loads(receipt), **{marker: True})))
+                    read.reset_mock()
+                    self.assertEqual(self.recover()["status"], "inspect_only")
+                    read.assert_not_called()
+                self.path.write_bytes(receipt)
+                read.side_effect = [refill, head]
+                inspected = self.recover()
+                self.assertEqual(inspected["status"], "inspect_only")
+                self.assertEqual(inspected["view"], "free")
+                self.assertTrue(inspected["refill_checks"]["free_body"])
+                read.side_effect = [refill[:2] + [dict(text="竜石1個でスタミナを全回復", y=560)] + refill[4:]]
+                inspected = self.recover()
+                self.assertEqual(inspected["status"], "unrecognized_refill")
+                self.assertTrue(inspected["refill_checks"]["single_stone"])
+                self.assertEqual(inspected["sent"], ["shortage"])
+                self.assertEqual(self.path.read_bytes(), receipt)
+                self.assertEqual(phone.touch.call_count, 1)
+                for operation in (save, settle, handoff, attach):
+                    operation.assert_not_called()
             self.assertEqual(recover(refill, head, refill, head), "verify_departure")
             self.assertEqual(recover(), "verify_departure")
             self.assertEqual(json.loads(self.path.read_text())["sent"], ["shortage", "free"])

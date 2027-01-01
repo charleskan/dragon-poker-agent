@@ -382,6 +382,26 @@ def _literal(text):
     return re.sub(r"\s+", "", normalize("NFKC", text))
 
 
+def _inspect_refill(rows):
+    checks = _refill_checks(rows)
+    panel = [_literal(r["text"]).rstrip("。、?") for r in rows if 490 < r["y"] < 711]
+    text = "\n".join(panel)
+    units = sum(bool(re.search(pattern, text)) for pattern in ("無料", "チケット", "[竜龍]石", "コイン", "メダル"))
+    flags = dict(
+        panel_title=panel.count("スタミナ不足") == 1,
+        panel_buttons=panel.count("YES") == panel.count("NO") == 1,
+        start_pair=panel.count("ダンジョンを開始します") == panel.count("よろしいですか") == 1,
+        extra_rows=len(panel) > 7,
+        free_unit="無料" in text, ticket_unit="チケット" in text,
+        free_body="1日全回復無料残り1回" in panel and "スタミナを全回復させて" in panel,
+        ticket_body="全回復チケット1枚でスタミナを全回復させて" in panel,
+        other_price=units > 1 or "payment" in checks,
+        named_panel=_named_panel(rows, True),
+    )
+    checks.update({key: True for key, present in flags.items() if present})
+    return checks
+
+
 def _named_panel(rows, refill):
     panel = sorted((r for r in rows if 490 < r["y"] < 711), key=lambda r: (r["y"], r.get("x", 0)))
     text = [_literal(r["text"]).rstrip("。、?") for r in panel]
@@ -472,7 +492,7 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
     state["header_band"] = found
 
 
-def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False):
+def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False, inspect_refill=False):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
     ranked = bool(re.fullmatch(r"(?:[金銀]★[1-9][0-9]*)+", stars))
@@ -500,6 +520,8 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
 
     if named:
         require(sent in ([], ["shortage"]), "unexpected_transition")
+        if inspect_refill and diagnostics is not None:
+            diagnostics["refill_checks"] = _inspect_refill(rows)
         if not sent and not recheck:
             original = read(base)
             require(ordinary(original) and _named_panel(original, False)
@@ -547,7 +569,7 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
             if len(tickets) == 1 and find("全回復チケット1枚でスタミナを全回復させて", 575, 600):
                 state["tickets_before"] = tickets[0]
                 return "ticket", yes
-            if diagnostics is not None and (checks := _refill_checks(rows)):
+            if not inspect_refill and diagnostics is not None and (checks := _refill_checks(rows)):
                 diagnostics["refill_checks"] = checks
             raise Halt("unrecognized_refill")
         require(ordinary(rows), "unrecognized_shortage")
@@ -987,7 +1009,10 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
             result["current"] = current
             require(0 <= current["stp"] < stage["stp"] <= current["maximum"], "check_recovery")
             phase = "choose"
-            step, row = choose(frame, phone.base, stage, stages, candidate, result)
+            if not use_stone and state.get("named_shortage") and state["sent"] == ["shortage"]:
+                step, row = choose(frame, phone.base, stage, stages, candidate, result, inspect_refill=True)
+            else:
+                step, row = choose(frame, phone.base, stage, stages, candidate, result)
         except (subprocess.TimeoutExpired, Halt) as exc:
             if (attempt or state.get("attaching") or previous in ("free", "ticket", "stone")
                     or isinstance(exc, Halt) and str(exc) != "unrecognized_intro"):
@@ -1050,6 +1075,9 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
         require(state["nonce"] == nonce, "use_original_nonce")
         require(not require_seek or not state["sent"] or state.get("seek_shortage") is True, "job_changed")
         result.update({k: state[k] for k in ("before", "after", "sent", "job_id", "tickets_before") if k in state})
+        inspect_refill = not use_stone and state.get("named_shortage") and state["sent"] == ["shortage"]
+        if inspect_refill:
+            require(not any(state.get(k) for k in ("attaching", "task", "uncertain", "job_id")), "inspect_only")
         if "job_id" in result:
             return outcome(call, result, state, path)
         if state.get("attaching"):
@@ -1104,6 +1132,9 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
         phone = Phone(directory, job, base, scope)
         require(state.setdefault("device", phone.device) == phone.device, "device_changed")
         result["sent"] = state["sent"]
+        if inspect_refill:
+            advance(phone, stage, scope["stages"], result, state.copy(), path, False, None)
+            raise Halt("inspect_only")
         for _ in range(7):
             previous = settle(phone, state, path)
             if previous in ("shortage", "free", "ticket", "stone"):
