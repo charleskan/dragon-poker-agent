@@ -385,8 +385,8 @@ class ScreenLogTests(TestCase):
     def test_pre_gap_pair_observes_only_the_original_hand_without_reading_or_reusing_it(self):
         band = np.zeros((50, 444), np.uint8)
         for case, pair, issued in (("empty", 0, 1), ("single", 1, 0), ("stale", 2, 1), ("fresh", 3, 1),
-                                   ("no_ticket", 3, 0), ("epoch", 4, 1), ("seq", 4, 0), ("frame", 4, 0),
-                                   ("invalidated", 4, 0), ("no_selection", 4, 1)):
+                                   ("no_ticket", 3, 0), ("pending", 3, 0), ("epoch", 4, 1), ("seq", 4, 0),
+                                   ("frame", 4, 0), ("invalidated", 4, 0), ("no_selection", 4, 1)):
             log = self.paired_log(0, selected=case != "no_selection")
             with (self.subTest(case=case), self.assertNumQueries(0), patch.object(log, "_flush_selections"),
                   patch("portal.vmos_panels.seen", return_value=False),
@@ -400,11 +400,16 @@ class ScreenLogTests(TestCase):
                                       frame_number=12, seq=4, connection=0)
                 if case == "invalidated":
                     log.invalidate_pair()
+                if case == "pending":
+                    self.assertIs(log.caption_at_review(1)[0], log._caption)
+                    self.assertIsNotNone(log._pair_review)
+                    self.assertIsNone(log.gap_ticket(4, 0))
                 ticket = log.gap_ticket(4, 0) if issued else None
                 log.observe_clear(None, epoch=2 if case == "epoch" else 1, frame_number=11 if case == "frame" else 12,
                                   seq=5 if case == "seq" else 4, connection=0)
                 self.assertIsNone(log._caption)
                 self.assertIsNone(log._pair_peer)
+                self.assertIsNone(log._pair_review)
                 log.remember(None)
                 if issued:
                     log.resume_gap(ticket, 1)
@@ -424,12 +429,13 @@ class ScreenLogTests(TestCase):
                 safety.assert_not_called()
 
     def test_pre_gap_diagnostics_expire_on_another_hand_or_disconnect(self):
-        for case in ("played", "board", "discarded", "second", "reviewed", "other_connection", "disabled"):
+        for case in ("played", "board", "discarded", "second", "sealed", "other_connection", "disabled"):
             connection = int(case == "other_connection")
             log = self.paired_log(connection, selected=True)
             with self.subTest(case=case):
-                if case == "reviewed":
-                    log.caption_at_review(1)
+                if case == "sealed":
+                    log.seal_caption(log.caption_at_review(1), False, seq=5, connection=0)
+                    self.assertIsNotNone(log._neutral_caption)
                 if case == "disabled":
                     log.trace_selection = False
                 log.observe_clear(None, epoch=1, frame_number=10, seq=4, connection=connection)

@@ -399,8 +399,7 @@ class ScreenLog:
         row = self.usage.get("1", {})
         if (self.round != "1" or self.trace_selection is not True or self.review_outcome is not True
                 or self.failed or self._clear_next is None or row.get("clear_gaps") or not self._caption_open
-                or self._neutral_caption is not None or self._pair_review is not None
-                or type(connection) is not int or connection != 0):
+                or self._neutral_caption is not None or type(connection) is not int or connection != 0):
             return
         pair = 4
         if (type(seq) is int and seq > 0 and type(epoch) is int and self._play_epoch == epoch
