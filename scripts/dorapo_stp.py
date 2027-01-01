@@ -398,6 +398,45 @@ def _named_panel(rows, refill):
                 and body[1] == "全回復チケット1枚でスタミナを全回復させて"))
 
 
+def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
+    def reject(reason):
+        if diagnostics is not None:
+            diagnostics.update(header_source=source, header_status=reason)
+        raise Halt("need_full_stage_name")
+
+    bands = {"preview": (150, 190), "departure": (108, 142)}
+    level = _literal(stage["level"])
+    plain = re.sub(r"^([^【】]+)【([^【】]+)】$", r"\1\2", level)
+    levels = {norm(_literal(s.get("level") or "")) for s in stages} - {""}
+
+    def select(parts):
+        candidates = [(band, text) for band, text in parts if norm(text) in levels]
+        if len(candidates) > 1:
+            reject("multiple")
+        if candidates:
+            band, text = candidates[0]
+            if text not in (level, plain):
+                reject("partial" if norm(text) == norm(level) else "other_level")
+            if state.get("header_band", band) != band:
+                reject("other_band")
+            return band
+
+    hint = select((band, _literal(r["text"])) for band, (start, end) in bands.items()
+                  for r in rows if start <= r["y"] + r.get("h", 0)/2 < end)
+    parts = []
+    for band, (start, end) in bands.items():
+        if hint and hint != band:
+            continue
+        header = cv.resize(image[start:end, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
+        parts.extend((band, _literal(r["text"])) for r in read(header))
+    found = select(parts)
+    if not found:
+        if not parts:
+            reject("empty")
+        reject("partial" if any(text and text in level for _, text in parts) else "unknown")
+    state["header_band"] = found
+
+
 def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
@@ -421,9 +460,6 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
     def named_header(image):
         header = cv.resize(image[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
         lines = read(header)
-        if named:
-            levels = {norm(_literal(s.get("level") or "")) for s in stages}
-            return [_literal(r["text"]) for r in lines if norm(_literal(r["text"])) in levels] == [_literal(stage["level"])]
         hits = sum(norm(r["text"]) == norm(stage["level"]) for r in lines)
         return hits == 1 if state.get("seek_shortage") else hits > 0
 
@@ -433,7 +469,7 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
             original = read(base)
             require(ordinary(original) and _named_panel(original, False)
                     and matches(frame[125:1070], base[125:1070], .96), "unrecognized_shortage")
-            require(named_header(base), "need_full_stage_name")
+            _check_named_header(base, original, stage, stages, state, diagnostics, "base")
         require(_named_panel(rows, bool(sent)), "unrecognized_refill" if sent else "unrecognized_shortage")
         rows = [dict(r, text=_literal(r["text"])) for r in rows]
         require(find("スタミナ不足", 490, 550), "unrecognized_shortage")
@@ -454,8 +490,10 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
         if ranked:
             header = [norm(r["text"]) for r in read(frame[150:225, 88:445])]
             require(norm(stage["title"]) in header, "stage_changed")
+        elif named:
+            _check_named_header(frame, rows, stage, stages, state, diagnostics, "fresh" if recheck else "live")
         else:
-            require(named_header(frame), "need_full_stage_name" if named else "stage_changed")
+            require(named_header(frame), "stage_changed")
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
                 "unrecognized_shortage")
@@ -953,7 +991,7 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     require(matches(frame[125:1070], fresh[125:1070], .98) and balance(fresh) == current, "screen_changed")
     if state.get("named_shortage"):
         confirmed = state.copy()
-        again, target = choose(fresh, phone.base, stage, stages, confirmed, recheck=True)
+        again, target = choose(fresh, phone.base, stage, stages, confirmed, result, recheck=True)
         require(again == step and confirmed.get("tickets_before") == state.get("tickets_before")
                 and all(target[k] == row[k] for k in ("x", "y", "w", "h")), "screen_changed")
     if step == "tier" and "price_check" in row:
@@ -1016,6 +1054,7 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
                             for row in visible_tiers(base, scope["stages"]))):
             require(not seek and job.get("job_id") == job_id and (not state["sent"] or (
                     state.get("named_shortage") == job_id and state.get("level") == stage["level"]
+                    and state.get("header_band") in ("preview", "departure")
                     and state.get("before") and state.get("device") and state.get("stage") == stage["id"]
                     and state.get("cost") == stage["stp"])), "job_changed")
             require("device_proof" in scope, "invalid_device_proof")

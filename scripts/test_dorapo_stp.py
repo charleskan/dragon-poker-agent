@@ -355,20 +355,48 @@ class TestNamedTiers(TestCase):
                 save.assert_not_called()
                 phone.touch.assert_not_called()
 
+    def test_named_header_checks_both_bands_without_hint_and_keeps_branch_punctuation(self):
+        stage = dict(self.stage, level="甲＆乙【鬼級】")
+        stages = [stage, self.stages[0]]
+        exact = [dict(text=stage["level"], y=112, h=20)]
+        plain = [dict(text="甲&乙鬼級", y=160, h=20)]
+        other = [dict(text=self.stages[0]["level"], y=160, h=20)]
+        state, diagnostics = {}, {}
+        self.read.side_effect = [[], plain]
+        stp._check_named_header(self.frame, [], stage, stages, state, diagnostics, "base")
+        self.assertEqual(state["header_band"], "departure")
+        self.assertEqual(self.read.call_count, 2)
+        self.read.reset_mock()
+        self.read.side_effect = [exact]
+        stp._check_named_header(self.frame, exact, stage, stages, state, diagnostics, "live")
+        self.read.assert_called_once()
+        self.assertEqual(self.read.call_args.args[0].shape[:2], (68, 714))
+        for hint, reads, reason in (
+                (plain, [], "other_band"), (exact + other, [], "multiple"),
+                ([], [other, exact], "multiple"), ([], [[], []], "empty"),
+                ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "partial"),
+                ([], [[], [dict(text="甲&乙鬼級】")]], "partial"),
+                ([], [[], [dict(text="甲&乙【鬼級")]], "partial"),
+                ([], [[], [dict(text="鬼級")]], "partial"), ([], [[], [dict(text="他")]], "unknown")):
+            self.read.side_effect = reads
+            with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+                stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "fresh")
+            self.assertEqual(diagnostics, dict(header_source="fresh", header_status=reason))
+
     def test_named_shortage_only_accepts_a_single_literal_refill(self):
         stage = dict(self.stage, title="別の祭")
-        state = dict(named_shortage="job", sent=["shortage"])
+        state = dict(named_shortage="job", sent=["shortage"], header_band="preview")
         header = [dict(text=stage["level"])]
         ticket = ("全回復チケット残り3枚", "全回復チケット1枚でスタミナを全回復させて")
         for method, body in (("free", ("1日全回復無料残り1回", "スタミナを全回復させて")), ("ticket", ticket)):
             rows = self.refill_rows(*body)
-            self.read.side_effect = [rows, header]
+            self.read.side_effect = [rows, header, []]
             self.assertEqual(stp.choose(self.frame, self.frame, stage, self.stages, state.copy()), (method, rows[-1]))
         for method, body in (("free", ("１日全回復無料残り１回", "スタミナを全回復させて")),
                              ("ticket", ("全回復チケット残り３枚", "全回復チケット１枚でスタミナを全回復させて"))):
             rows = self.refill_rows(*body)
             rows[-1]["text"] = "ＹＥＳ"
-            self.read.side_effect = [rows, header]
+            self.read.side_effect = [rows, header, []]
             candidate = state.copy()
             step, target = stp.choose(self.frame, self.frame, stage, self.stages, candidate)
             self.assertEqual((step, target["text"]), (method, "YES"))
@@ -579,6 +607,8 @@ class TestClosedRefill(TestCase):
         rows = [title, dict(text="スタミナがありません", y=580), dict(text="スタミナを回復させますか？", y=615), *buttons]
         refill = [title, dict(text="1日全回復無料残り1回", y=550), dict(text="スタミナを全回復させて", y=585),
                   dict(text="ダンジョンを開始します", y=610), dict(text="よろしいですか？", y=630), *buttons]
+        for panel in (rows, refill):
+            panel.insert(0, dict(text="甲鬼級", y=116, h=20))
         with (patch.object(stp, "visible_tiers", return_value=[]), patch.object(stp, "read") as read,
               patch.object(stp, "Reader") as reader, patch.object(stp, "SkillReader") as skills):
             reader.return_value.read.return_value = None
@@ -594,7 +624,7 @@ class TestClosedRefill(TestCase):
             self.assertEqual(recover(), "need_full_stage_name")
             other["level"] = wrong[0]["text"]
             self.assertEqual(recover(rows, refill), "unrecognized_shortage")
-            for bad in ([], wrong, head * 2, head + wrong, [dict(text="甲鬼級")]):
+            for bad in ([], wrong, head * 2, head + wrong, [dict(text="甲鬼級】")]):
                 self.assertEqual(recover(rows, rows, bad), "need_full_stage_name")
                 self.assertEqual(recover(rows, rows, head, bad), "need_full_stage_name")
                 self.assertEqual(recover(rows, rows, head, head, rows, bad), "need_full_stage_name")
