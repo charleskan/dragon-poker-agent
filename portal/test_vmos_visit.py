@@ -338,6 +338,48 @@ class VisitTests(TestCase):
         self.v.phone.act.assert_not_called()
         self.decide.assert_not_called()
 
+    def test_calendar_blink_clears_the_visible_pair(self):
+        _, _, taps = self.calendar_receipt()
+        taps.side_effect = [True, False, True]
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.v.phone.login_tap.assert_not_called()
+        self.assertEqual(self.v.runner.current["login_probe"], "calendar_mismatch")
+        self.assertTrue(self.v.runner.current["login_checks"]["tap_seen"])
+        self.assertFalse(self.v.runner.current["login_checks"]["tap_pair"])
+
+    def test_calendar_dark_wait_times_out_without_reading_or_sending(self):
+        _, _, taps = self.calendar_receipt()
+        taps.return_value = False
+        def clock():
+            return time.monotonic() + (121 if self.v.pause.call_count >= 3 else 0)
+
+        with (patch("portal.vmos_visit.time", monotonic=clock), patch("portal.vmos_panels.login_rows") as read,
+              self.assertRaises(Unrecognized)):
+            self.v._resume_login()
+        self.assertEqual(self.v.runner.current["login_probe"], "timeout")
+        self.assertFalse(self.v.runner.current["login_checks"]["tap_seen"])
+        read.assert_not_called()
+        self.v.phone.login_tap.assert_not_called()
+
+    def test_calendar_bright_frame_still_rejects_contact_and_incomplete_word(self):
+        rows, _, taps = self.calendar_receipt()
+        rows[0].update(text="a@b", words_complete=False)
+        taps.side_effect = [False, True]
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.assertEqual(self.v.runner.current["login_probe"], "at_mark")
+        self.assertTrue(self.v.runner.current["login_checks"]["tap_seen"])
+        self.v.phone.login_tap.assert_not_called()
+
+    def test_calendar_tap_ocr_error_is_not_a_dark_frame(self):
+        _, _, taps = self.calendar_receipt()
+        taps.side_effect = Unrecognized("ocr")
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.assertEqual(self.v.runner.current["login_probe"], "ocr_error")
+        self.v.phone.login_tap.assert_not_called()
+
     def test_calendar_receipt_stops_at_another_prompt_or_a_changed_second_frame(self):
         self.calendar_receipt()
         first, second = self.v.capture(), self.v.capture()

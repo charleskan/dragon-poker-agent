@@ -430,7 +430,10 @@ class VmosVisit(CloudVisit):
                 last = previous = None
                 self.pause(1.3)
             else:
-                last, previous = (kind if calendar is not None else cue), frame
+                if calendar is not None and kind == "tap_wait":
+                    last = previous = None
+                else:
+                    last, previous = cue, frame
                 state["login_probe"] = kind
                 self.pause(.35)
         else:

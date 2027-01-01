@@ -338,11 +338,12 @@ def _calendar_rows(image, receipt, identity, checks):
     checks["role_match"] = bool(identity and identity.owns(image))
     if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
         return None, None
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    checks["tap_crop"] = _login_tap_visible(image)
+    if not checks["tap_crop"]:
+        return [], None
+    with ThreadPoolExecutor(max_workers=1) as pool:
         local = pool.submit(_login_calendar, image, checks)
-        tap = pool.submit(_login_tap_visible, image)
         rows = login_rows(image, mark_words=True)
-        checks["tap_crop"] = tap.result()
         return rows, local.result()
 
 
@@ -377,6 +378,8 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None)
             return "identity"
         if rows is None:
             return "calendar_mismatch"
+        if not checks["tap_crop"]:
+            return "tap_wait"
         if not rows:
             return "unknown"
     else:
