@@ -2310,10 +2310,21 @@ class TestRunTransport(TransactionTestCase):
                     self.assertEqual(report["login_probe"], "home")
                     self.call("retry_test_transfer", error=True, **args)
                     self.call("sync_test_role", error=True, nonce=args["nonce"])
+                    checks = dict(at_single=True, at_body=False, tap_crop=False)
+                    check.detail.update(login_probe="at_mark", login_checks=checks)
+                    check.save()
+                    report = self.call("get_job_log", **log)
+                    self.assertEqual(report["login_probe"], "at_mark")
+                    self.assertEqual(report["login_checks"], checks)
+                    for invalid in ({}, [], dict(at_single=1), dict(header="private"), dict(checks, private=True)):
+                        check.detail["login_checks"] = invalid
+                        check.save()
+                        self.assertNotIn("login_checks", self.call("get_job_log", **log))
+                    check.detail["login_checks"] = checks
                     for bad in ("private", ["home"]):
                         check.detail["login_probe"] = bad
                         check.save()
-                        self.assertNotIn("login_probe", self.call("get_job_log", **log))
+                        self.assertTrue({"login_probe", "login_checks"}.isdisjoint(self.call("get_job_log", **log)))
                 self.grant.refresh_from_db()
                 self.grant.scan_events = False
                 self.grant.save()
@@ -2494,8 +2505,9 @@ class TestRunTransport(TransactionTestCase):
     def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
         from scripts import dorapo_harness
         from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES
-        from .vmos_panels import LOGIN_PROBES
+        from .vmos_panels import LOGIN_CHECKS, LOGIN_PROBES
 
+        self.assertEqual(dorapo_harness.LOGIN_CHECKS, LOGIN_CHECKS)
         self.assertEqual(dorapo_harness.LOGIN_PROBES, LOGIN_PROBES)
         self.assertEqual(dorapo_harness.TRANSFER_CHECKS, TRANSFER_CHECKS | {"pair", "fresh"})
         self.assertEqual(dorapo_harness.TRANSFER_PROBES, TRANSFER_PROBES)

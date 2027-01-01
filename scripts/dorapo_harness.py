@@ -19,7 +19,10 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
-                          "home bonus reward ticket notice").split())
+                          "home bonus reward ticket notice keyboard transfer_title fields other_screen credentials "
+                          "session spend account at_mark choice currency draw ocr_error").split())
+LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
+                          "at_hud at_body").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -152,6 +155,10 @@ def job(data):
             probe = data.get("login_probe")
             if type(probe) is str and probe in LOGIN_PROBES:
                 summary["login_probe"] = probe
+                checks = data.get("login_checks")
+                if (type(checks) is dict and checks and checks.keys() <= LOGIN_CHECKS
+                        and all(type(value) is bool for value in checks.values())):
+                    summary["login_checks"] = checks
     if data.get("evidence_incomplete") is True:
         summary["evidence_incomplete"] = True
         _partial_cost(summary)

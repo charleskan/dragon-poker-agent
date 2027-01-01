@@ -2,6 +2,7 @@ import asyncio
 from base64 import b64encode
 from datetime import datetime, timezone
 import secrets
+import subprocess
 import time
 
 from django.db import connections, transaction
@@ -268,15 +269,24 @@ class VmosVisit(CloudVisit):
             first = self.capture()
         if native_only:
             self.check_frame(first)
+        login = native_only and getattr(self.runner, "resume_login", False) is True
+        if login:
+            self.runner.current.pop("login_checks", None)
+            self.runner.current.pop("login_probe", None)
         self.pause(.35)
         second = self.capture()
         if native_only:
             from .vmos_unknown import keyboard_hidden
-            if (second.seq != first.seq + 1 or second.captured < first.captured
-                    or not keyboard_hidden(self.phone)):
+            if second.seq != first.seq + 1 or second.captured < first.captured:
+                if login:
+                    self.runner.current["login_probe"] = "stale"
                 raise Unrecognized("未能核對原機連續首頁畫面，沒有操作。")
-            if getattr(self.runner, "resume_login", False) is True:
-                kind = self.runner.current["login_probe"] = login_prompt(second.image, home=seen(second.image, "home"))
+            if not keyboard_hidden(self.phone):
+                if login:
+                    self.runner.current["login_probe"] = "keyboard"
+                raise Unrecognized("未能核對原機連續首頁畫面，沒有操作。")
+            if login:
+                kind = self._login_prompt(second.image, seen(second.image, "home"))
                 if kind != "home":
                     raise Unrecognized("原機仍有登入提示，未完成核對。")
             self.check_frame(second)
@@ -341,23 +351,41 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
 
+    def _login_prompt(self, image, home):
+        state = self.runner.current
+        checks = {}
+        try:
+            kind = login_prompt(image, home=home, checks=checks)
+        except (Unrecognized, OSError, subprocess.SubprocessError, UnicodeError):
+            state["login_probe"] = "ocr_error"
+            raise
+        finally:
+            if checks:
+                state["login_checks"] = checks
+        state["login_probe"] = kind
+        return kind
+
     def _resume_login(self):
         from .vmos_unknown import keyboard_hidden
         state = self.runner.current
         last = previous = None
         until = min(self.navigation_deadline, time.monotonic()+120)
         while time.monotonic() < until:
-            state["login_probe"] = "stale"
+            state.pop("login_probe", None)
+            state.pop("login_checks", None)
             frame = self.capture()
             self.check_frame(frame)
-            state["login_probe"] = "protected"
-            if not keyboard_hidden(self.phone) or transfer_title(frame.image):
+            if not keyboard_hidden(self.phone):
+                state["login_probe"] = "keyboard"
+                break
+            if transfer_title(frame.image):
+                state["login_probe"] = "transfer_title"
                 break
             if login_identity_changed(frame.image, self.identity):
                 state["login_probe"] = "identity"
                 break
             home = seen(frame.image, "home") and not _blocked(frame.image)
-            kind = state["login_probe"] = login_prompt(frame.image, home=home)
+            kind = self._login_prompt(frame.image, home)
             if home and kind == "home":
                 return frame
             if kind not in (*LOGIN_PROMPTS, "tap_wait"):

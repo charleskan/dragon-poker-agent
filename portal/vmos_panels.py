@@ -9,7 +9,7 @@ import numpy as np
 
 from drapo.registration import clean, recognize as login_rows
 from drapo.stamina import recognize
-from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
+from .menus import CHARGE, SESSION_CONFLICT, UNSAFE, normalize, protected_game
 from .transfer_screen import line, rectangles
 from .vmos_hud import left_stp, left_stp_rows, parse_balance
 
@@ -40,7 +40,11 @@ BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward":
            "ticket": (265, 749), "notice": (494, 373), "reminder": (273, 681), "milestone": (272, 682)}
 LOGIN_PROMPTS = ("bonus", "reward", "ticket", "notice")
 LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
-                          "repeat", "stale", "ack", "timeout", "home"))
+                          "repeat", "stale", "ack", "timeout", "home", "keyboard", "transfer_title", "fields",
+                          "other_screen", "credentials", "session", "spend", "account", "at_mark", "choice",
+                          "currency", "draw", "ocr_error"))
+LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gift", "tap_exact", "tap_crop",
+                          "at_single", "at_isolated", "at_hud", "at_body"))
 
 
 def crop(im, box):
@@ -254,43 +258,88 @@ def _login_tap_visible(image):
     return bool(re.fullmatch(r"TAP!?SCREEN!?", line(ink, "eng"), re.I))
 
 
-def login_prompt(image, *, home=False):
-    if rectangles(image) or any(seen(image, k) for k in ("title", "download", "depart", "depart_414")):
-        return "protected"
+def _login_risk(rows, text, panel):
+    risks = set()
+    if protected_game(rows):
+        risks.add("credentials")
+    if SESSION_CONFLICT.search(text):
+        risks.add("session")
+    for m in UNSAFE.finditer(text):
+        word = m.group()
+        if word == "@":
+            risks.add("at_mark")
+        elif CHARGE.fullmatch(word) or word == "チャージ":
+            risks.add("spend")
+        elif word == "ガチャを":
+            risks.add("draw")
+        else:
+            risks.add("account")
+    if re.search(r"消費|有償", text) or "購入" in panel:
+        risks.add("spend")
+    if re.search(r"[¥$]", text):
+        risks.add("currency")
+    if re.search(r"選択|選ぶ|交換|同意|承認|規約|入力|ダウンロード|よろしい|キャンセル|いいえ", text):
+        risks.add("choice")
+    if re.search(r"ガチャ|抽選|引く", panel):
+        risks.add("draw")
+    if re.search(r"使用する|決定|はい", panel):
+        risks.add("choice")
+    return risks.pop() if len(risks) == 1 else "protected" if risks else None
+
+
+def login_prompt(image, *, home=False, checks=None):
+    if checks is None:
+        checks = {}
+    if rectangles(image):
+        return "fields"
+    if any(seen(image, k) for k in ("title", "download", "depart", "depart_414")):
+        return "other_screen"
     rows = login_rows(image)
     text = "".join(clean(r["text"]) for r in rows)
     panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
-    if (protected_game(rows) or UNSAFE.search(text) or SESSION_CONFLICT.search(text)
-            or re.search(r"消費|有償|選択|選ぶ|交換|同意|承認|規約|入力|ダウンロード|よろしい|キャンセル|いいえ|[¥$]", text)):
-        return "protected"
     hits = [k for k in LOGIN_PROMPTS if seen(image, k)]
     clear = [r for r in rows if 100 <= r["y"] < 680 and r["confidence"] >= .5]
     days = [r for r in clear if re.search(r"[0-9]+日目", clean(r["text"]))]
     split = any("ログイン" in clean(day["text"]) and day["y"]+day["h"] <= gift["y"]
                 and re.search(r"ボーナス.{0,9}プレゼント", clean(gift["text"])) for day in days for gift in clear)
     header = split or any("ログインボーナス" in clean(r["text"]) for r in clear)
-    calendar = bool(days) or same(feature(crop(image, BOXES["bonus"][2])), patterns()["bonus"][2])
+    anchor = same(feature(crop(image, BOXES["bonus"][2])), patterns()["bonus"][2])
+    calendar = bool(days) or anchor
+    taps = [r for r in rows if re.fullmatch(r"TAP!?SCREEN!?", clean(r["text"]), re.I)]
+    misplaced = any(not (288 <= r["x"]+r["w"]/2 < 522 and 680 <= r["y"]+r["h"]/2 < 759) for r in taps)
+    gift = bool(re.search(r"プレゼント|獲得|報酬|無料|配布|受け取", panel))
+    checks.update(header=header, bonus_template="bonus" in hits, day=bool(days), day_template=bool(anchor),
+                  gift=gift, tap_exact=len(taps) == 1 and not misplaced and taps[0]["confidence"] >= .5,
+                  at_single=text.count("@") == 1)
+    if checks["at_single"]:
+        mark = next(r for r in rows if "@" in clean(r["text"]))
+        checks.update(at_isolated=clean(mark["text"]) == "@", at_hud=mark["y"]+mark["h"] <= 100,
+                      at_body=100 <= mark["y"] < mark["y"]+mark["h"] <= 1050)
     if header and calendar and "bonus" not in hits:
         hits.append("bonus")
+    if risk := _login_risk(rows, text, panel if len(hits) == 1 else ""):
+        return risk
     if len(hits) > 1:
         return "ambiguous"
-    taps = [r for r in rows if re.fullmatch(r"TAP!?SCREEN!?", clean(r["text"]), re.I)]
     if not hits:
-        if header or calendar or taps or home and _login_tap_visible(image):
+        if header or calendar or taps:
             return "calendar"
+        if home:
+            checks["tap_crop"] = _login_tap_visible(image)
+            if checks["tap_crop"]:
+                return "calendar"
         return "home" if home else "unknown"
-    if re.search(r"ガチャ|抽選|引く|購入|使用する|決定|はい", panel):
-        return "protected"
     kind = hits[0]
     if kind != "bonus":
-        if re.search(r"プレゼント|獲得|報酬|無料|配布|受け取|ボーナス", panel) or kind == "notice" and "お知らせ" in panel:
+        if gift or "ボーナス" in panel or kind == "notice" and "お知らせ" in panel:
             return kind
         return "unknown"
-    if len(taps) > 1 or any(not (288 <= r["x"]+r["w"]/2 < 522 and 680 <= r["y"]+r["h"]/2 < 759) for r in taps):
+    if len(taps) > 1 or misplaced:
         return "ambiguous"
-    if taps and taps[0]["confidence"] >= .5:
+    if checks["tap_exact"]:
         return "bonus"
-    return "bonus" if _login_tap_visible(image) else "tap_wait"
+    checks["tap_crop"] = _login_tap_visible(image)
+    return "bonus" if checks["tap_crop"] else "tap_wait"
 
 
 def header_image(image):

@@ -23,7 +23,7 @@ from .tests import synthetic_identity
 from .transfer_screen import Page, UNKNOWN
 from .visual_memory import Memory
 from .vmos_fallback import Proposal, decide
-from .vmos_panels import login_prompt
+from .vmos_panels import LOGIN_CHECKS, login_prompt
 from .vmos_route import V08Identity
 from .vmos_transfer import Transfer
 from .vmos_visit import StaleTap, VmosVisit
@@ -185,7 +185,7 @@ class VisitTests(TestCase):
         frame = self.v.capture()
         frame.image[43:63, 18:126] = 255-synthetic_identity().label[:, :, None]
         self.v.capture = Mock(return_value=frame)
-        for keyboard, reason in ((b"mInputShown=false", "identity"), (b"mInputShown=true", "protected")):
+        for keyboard, reason in ((b"mInputShown=false", "identity"), (b"mInputShown=true", "keyboard")):
             self.v.phone.cmd.return_value = keyboard
             with self.assertRaises(Unrecognized):
                 self.v.bind()
@@ -219,9 +219,22 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(image), "calendar")
             rows[:] = [header, tap]
             self.assertEqual(login_prompt(image), "calendar")
-            for text in ("支払", "ガチャ", "選択", "利用規約", "機種変更", "消費", "ダウンロード"):
+            for text, reason in (("支払", "spend"), ("ガチャ", "draw"), ("選択", "choice"), ("利用規約", "choice"),
+                                 ("機種変更", "credentials"), ("消費", "spend"), ("ダウンロード", "choice"),
+                                 ("別の端末", "session"), ("アカウント", "account"), ("$", "currency"),
+                                 ("選択$","protected")):
                 rows[:] = [header, day, tap, dict(day, text=text)]
-                self.assertEqual(login_prompt(image), "protected")
+                self.assertEqual(login_prompt(image), reason)
+            for y in (45, 410):
+                rows[:] = [header, day, tap, dict(day, text="＠", y=y)]
+                checks = {}
+                self.assertEqual(login_prompt(image, checks=checks), "at_mark")
+                self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+                self.assertTrue(checks["at_isolated"] and checks["at_single"] and checks["tap_exact"])
+                self.assertTrue(checks["header"] and checks["day"])
+                self.assertNotIn("tap_crop", checks)
+                self.assertEqual(checks["at_body"], y == 410)
+                self.assertEqual(checks["at_hud"], y == 45)
             seen.side_effect = lambda _, k: k == "notice"
             rows[:] = [header, day, tap]
             self.assertEqual(login_prompt(image), "ambiguous")
@@ -229,6 +242,19 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(image), "notice")
             rows[:] = [dict(day, text="表示しない")]
             self.assertEqual(login_prompt(image), "unknown")
+
+    def test_login_recovery_reports_only_the_latest_observed_checks_and_preserves_errors(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        state = self.v.runner.current
+        for exc, expected in ((Unrecognized("failed"), "ocr_error"), (RuntimeError("broken"), None)):
+            state.update(login_checks={"tap_exact": True}, login_probe="protected")
+            self.screens("unknown")
+            with patch("portal.vmos_panels.login_rows", side_effect=exc), self.assertRaises(type(exc)):
+                self.v.bind()
+            self.assertNotIn("login_checks", state)
+            self.assertEqual(state.get("login_probe"), expected)
+        self.v.phone.login_tap.assert_not_called()
 
     def test_home_recheck_stops_on_unknown_overlay_stale_frame_or_either_wrong_tag(self):
         self.configure_home_recheck()

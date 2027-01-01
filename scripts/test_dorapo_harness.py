@@ -333,11 +333,18 @@ class TestTransfer(TestCase):
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual(result["login_probe"], "notice")
             self.assertTrue({"transfer_check_reason", "transfer_ack", "home_only"}.isdisjoint(result))
+            checks = dict(at_single=True, at_hud=False, tap_exact=False)
+            reply.update(login_probe="at_mark", login_checks=checks)
+            self.assertEqual(harness.dorapo_job(key)["login_checks"], checks)
+            for invalid in ({}, [], dict(at_hud=0), dict(checks, private=True), dict(tap_exact="private")):
+                reply["login_checks"] = invalid
+                self.assertNotIn("login_checks", harness.dorapo_job(key))
+            reply["login_checks"] = checks
             for invalid in ("private", ["home"]):
                 reply["login_probe"] = invalid
-                self.assertNotIn("login_probe", harness.dorapo_job(key))
+                self.assertTrue({"login_probe", "login_checks"}.isdisjoint(harness.dorapo_job(key)))
             reply.update(home_only=True, login_probe="bonus")
-            self.assertTrue({"resume_login", "home_only", "login_probe"}.isdisjoint(harness.dorapo_job(key)))
+            self.assertTrue({"resume_login", "home_only", "login_probe", "login_checks"}.isdisjoint(harness.dorapo_job(key)))
 
     def test_home_only_sync_does_not_report_transfer_diagnostics(self):
         row = dict(action="sync", active=False, result="incomplete", home_only=True, transfer_check_reason="blocked",

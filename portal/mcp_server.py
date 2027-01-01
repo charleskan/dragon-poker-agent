@@ -1151,11 +1151,15 @@ def tools(*, test=False):
                        and _transfer_source(_grant_jobs(grant), origin, "recheckHome" in job.detail))
             if recheck and "recheckHome" in job.detail:
                 if matches_home_request(job, True, origin, resume_login=True):
-                    from .vmos_panels import LOGIN_PROBES
+                    from .vmos_panels import LOGIN_CHECKS, LOGIN_PROBES
                     result["resume_login"] = True
                     probe = job.detail.get("login_probe")
                     if type(probe) is str and probe in LOGIN_PROBES:
                         result["login_probe"] = probe
+                        checks = job.detail.get("login_checks")
+                        if (type(checks) is dict and checks and checks.keys() <= LOGIN_CHECKS
+                                and all(type(value) is bool for value in checks.values())):
+                            result["login_checks"] = checks
                 elif matches_home_request(job, True, origin):
                     result["home_only"] = True
             if recheck and inspect_frames and not job.active and matches_home_request(job, False, None):
