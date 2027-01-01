@@ -430,7 +430,48 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
             with self.subTest(board=board, traced=traced, runs=runs), patch.dict("sys.modules", {"portal.settlement": Mock()}):
                 plays, _ = await self.play_sequence(BOARD, BOARD, BOARD, "seen", board, setup=setup)
                 self.assertEqual([p["outcome"] for p in plays], ["seen_on_field"])
-                self.assertEqual(row, {"caption_close_" + reason: 1, "caption_board_checked": 1} if reason else {})
+                expected = {"caption_close_" + reason: 1, "caption_board_checked": 1} if reason else {}
+                if reason == "board_changed":
+                    expected["caption_hand_changed"] = 1
+                self.assertEqual(row, expected)
+
+    def test_caption_counts_only_adjacent_gate_results_for_changed_hands(self):
+        from drapo.runtime import Gate
+        from drapo.stream import _CaptionStats
+        from drapo.window import FrameWindow
+
+        row, gate, window = {}, Gate(), FrameWindow()
+        stats = _CaptionStats(row, (1, 7, 10, 13))
+
+        def sample(at, board=BOARD, *, connection=0, seq=1, blocked=False):
+            self.assertTrue(window.push(BLACK, at=at, received=at, number=window.last_number + 1,
+                                        sequence=seq, cue="hand"))
+            accepted = gate.update(board, .92, at)
+            stats.observe_gate(board, window, connection, gate.board_rejection, accepted, accepted and not blocked)
+
+        sample(1, Board((), (3, 0, 10, 13), BOARD.y, .97))
+        sample(1.1, OTHER)
+        sample(1.2)
+        sample(1.3)
+        sample(1.4)
+        self.assertEqual(row, dict(caption_hand_changed=4, caption_hand_ready=1, caption_hand_locked=1))
+        sample(1.5, seq=2)
+        sample(2.2, seq=2)
+        sample(2.3, connection=1, seq=2)
+        self.assertEqual(row, dict(caption_hand_changed=6, caption_hand_ready=1, caption_hand_locked=1))
+        stats = _CaptionStats(row, (2, 7, 10, 13), 1)
+        gate = Gate()
+        gate.since = 0.
+        sample(3, connection=1, seq=2)
+        sample(3.1, connection=1, seq=2)
+        gate = Gate()
+        sample(3.2, connection=1, seq=2)
+        sample(3.3, connection=1, seq=2, blocked=True)
+        self.assertEqual(row, dict(caption_hand_changed=10, caption_hand_ready=1, caption_hand_locked=1,
+                                   caption_hand_late=1, caption_hand_blocked=1))
+        row["caption_hand_changed"] = 1024
+        sample(3.4, connection=1, seq=2)
+        self.assertEqual((row["caption_hand_changed"], row["caption_hand_locked"]), (1024, 1))
 
     async def test_gap_ticket_only_for_the_same_verified_hand_on_the_first_reopen(self):
         from portal.menu_session import MenuSession

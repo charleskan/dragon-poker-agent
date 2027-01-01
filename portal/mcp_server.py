@@ -34,7 +34,7 @@ from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import (CAPTION_CLOSE_KEYS, DEFER_KEYS, GAP_OBSERVATION_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
+from .screen_log import (CAPTION_CLOSE_KEYS, CAPTION_HAND_KEYS, DEFER_KEYS, GAP_OBSERVATION_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
                          NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
                          NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES,
                          NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
@@ -1356,6 +1356,12 @@ def tools(*, test=False):
                     if _counts(usage.get("1"), ("neutral_return_reconnect",)).get("neutral_return_reconnect") == 1:
                         result["neutral_return_reconnect"] = True
                     row = usage.get("1")
+                    if type(row) is dict and usage.keys() <= {"0", "1"}:
+                        hand = {k: v for k, v in row.items() if k.startswith("caption_hand_")}
+                        if ("caption_hand_changed" in hand and hand.keys() <= set(CAPTION_HAND_KEYS)
+                                and all(type(v) is int and 1 <= v <= 1024 for v in hand.values())
+                                and sum(v for k, v in hand.items() if k != "caption_hand_changed") <= hand["caption_hand_changed"]):
+                            result["usage"]["1"].update(hand)
                     routes = job.detail.get("routes", {})
                     verified_unknown = (type(row) is dict and usage.keys() <= {"0", "1"} and result["result"] == "success"
                                         and result.get("done") == 1 and result.get("sent", 0) == result.get("verified", 0) > 0

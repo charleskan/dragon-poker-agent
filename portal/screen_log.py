@@ -25,6 +25,8 @@ JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 CAPTION_CLOSE_KEYS = ("caption_close_board_same", "caption_close_board_changed", "caption_close_board_unknown",
                       "caption_close_pending", "caption_close_assist", "caption_board_checked", "caption_board_ready")
+CAPTION_HAND_KEYS = ("caption_hand_changed", "caption_hand_locked", "caption_hand_late",
+                     "caption_hand_ready", "caption_hand_blocked")
 GAP_OBSERVATION_KEYS = ("gap_had_candidate", "gap_same_pair", "gap_fresh_peer")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
 NEUTRAL_RESOURCES = ("token", "position", "anchor", "aligned")

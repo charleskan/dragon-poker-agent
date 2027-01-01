@@ -854,6 +854,20 @@ class TestReplay(TestCase):
                         dict(caption_close_board_unknown=1, caption_board_ready=1), dict(caption_close_private=1)):
             self.assertEqual(harness._caption_counts(invalid), {})
 
+    def test_caption_hand_counts_are_independent_of_close_cause(self):
+        hand = dict(caption_hand_changed=8, caption_hand_ready=2, caption_hand_locked=1,
+                    caption_hand_late=1, caption_hand_blocked=3)
+        data = dict(action="run", count=1, active=False, result="incomplete", usage={"1": hand})
+        with patch.object(harness, "request", return_value=data):
+            key = uuid4()
+            self.assertTrue(hand.keys().isdisjoint(harness.dorapo_job(key)["rounds"]["1"]))
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], dict(hand, micro_usd=0))
+            for row in (dict(caption_hand_ready=1), dict(hand, caption_hand_locked=True), dict(hand, caption_hand_late=0),
+                        dict(hand, caption_hand_changed=1025), dict(hand, caption_hand_ready=4), dict(hand, caption_hand_x=1)):
+                data["usage"]["1"] = dict(row, caption_close_assist=1)
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"],
+                                 dict(caption_close_assist=1, micro_usd=0))
+
     def test_gap_counts_preserve_zero_and_omit_incomplete_observations(self):
         flags = dict(gap_had_candidate=1, gap_same_pair=0, gap_fresh_peer=0)
         for row in (flags, dict(gap_had_candidate=1), dict(flags, gap_fresh_peer=1), dict(flags, gap_had_candidate=True)):

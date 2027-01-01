@@ -915,6 +915,16 @@ def _caption_counts(row):
     return {k: 1 for k in sorted(keys)}
 
 
+def _caption_hand_counts(row):
+    hand = {k: v for k, v in row.items() if k.startswith("caption_hand_")}
+    if ("caption_hand_changed" not in hand or not hand.keys() <= {
+            "caption_hand_changed", "caption_hand_locked", "caption_hand_late", "caption_hand_ready", "caption_hand_blocked"}
+            or any(type(v) is not int or not 1 <= v <= 1024 for v in hand.values())
+            or sum(v for k, v in hand.items() if k != "caption_hand_changed") > hand["caption_hand_changed"]):
+        return {}
+    return hand
+
+
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")
 def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
@@ -1022,6 +1032,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             verified = unknown and complete
             if inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}:
                 rounds["1"].update(_caption_counts(data["usage"]["1"]))
+                rounds["1"].update(_caption_hand_counts(data["usage"]["1"]))
             revisit, steps = data.get("tier_revisit"), data.get("tier_revisit_steps")
             if inspect_frames is True and revisit is not None and revisit != "advanced":
                 project_path()

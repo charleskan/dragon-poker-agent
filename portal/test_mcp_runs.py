@@ -1170,6 +1170,28 @@ class TestRunTransport(TransactionTestCase):
         job.save()
         self.assertTrue({"outcome_source", "neutral_pair"}.isdisjoint(self.call("get_job_log", **args)))
 
+    def test_caption_hand_counts_only_on_inspected_closed_single_runs(self):
+        hand = dict(caption_hand_changed=1024, caption_hand_locked=1, caption_hand_late=2,
+                    caption_hand_ready=1020, caption_hand_blocked=1)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete",
+                                 detail=dict(count=1, usage={"1": hand}))
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True)
+        log = self.call("get_job_log", **args)
+        self.assertEqual(log["usage"]["1"], hand)
+        self.assertTrue(hand.keys().isdisjoint(log["usage_total"]))
+        self.assertEqual(self.call("get_job_log", job_id=str(job.pk))["usage"]["1"], {})
+        for invalid in (dict(caption_hand_locked=1), dict(hand, caption_hand_changed=1025),
+                        dict(hand, caption_hand_private=1), dict(hand, caption_hand_ready=True),
+                        dict(hand, caption_hand_ready=0), dict(hand, caption_hand_ready=1021)):
+            job.detail["usage"]["1"] = dict(invalid, caption_close_pending=1)
+            job.save()
+            self.assertEqual(self.call("get_job_log", **args)["usage"]["1"], dict(caption_close_pending=1))
+        job.detail.update(count=2, usage={"1": hand})
+        job.save()
+        self.assertEqual(self.call("get_job_log", **args)["usage"]["1"], {})
+
     def test_tier_checks_only_expose_one_complete_pair_on_verified_unknown_runs(self):
         self.t.provider = "vmos"
         self.t.save()

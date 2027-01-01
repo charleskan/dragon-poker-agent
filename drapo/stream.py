@@ -294,9 +294,12 @@ def _hand_changed(previous, current):
 
 
 class _CaptionStats:
-    def __init__(self, row, hand):
+    def __init__(self, row, hand, connection=0):
         self.row = row
         self.hand = tuple(hand)
+        self.reference = self.hand
+        self.connection = connection
+        self.previous = None
 
     def close(self, board=None, pending=False):
         if self.hand is None:
@@ -323,6 +326,28 @@ class _CaptionStats:
             self.row["caption_board_checked"] = 1
             if ready:
                 self.row["caption_board_ready"] = 1
+
+    def observe_gate(self, board, window, connection, rejection, accepted, ready):
+        previous, self.previous = self.previous, None
+        count = self.row.get("caption_hand_changed", 0)
+        if (connection != self.connection or count >= 1024 or not window.items
+                or not _hand_changed(self.reference, board.hand)
+                or not all(type(n) is int and 1 <= n <= 13 for n in (*self.reference, *board.hand))):
+            return
+        current = window.items[-1]
+        self.row["caption_hand_changed"] = count + 1
+        self.previous = current.number
+        if (len(window.items) < 2 or window.items[-2].number != previous
+                or window.items[-2].sequence != current.sequence or window.items[-2].at >= current.at):
+            return
+        if accepted:
+            result = "ready" if ready else "blocked"
+        elif rejection in ("locked", "late"):
+            result = rejection
+        else:
+            return
+        key = "caption_hand_" + result
+        self.row[key] = self.row.get(key, 0) + 1
 
 
 class _FirstBoard:
@@ -1177,7 +1202,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         with suppress(Exception):
                             caption_row = screen_log.start_caption_stats()
                             if type(caption_row) is dict and pending.connection == restarts:
-                                caption_stats = _CaptionStats(caption_row, prior.hand)
+                                caption_stats = _CaptionStats(caption_row, prior.hand, restarts)
                     stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)), **stats)
@@ -1195,6 +1220,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 continue
             ticks=skills.ticks(frame.image,board) if skills and board else None
             ready=gate.update(board,marker,at,page,full_timer=(ticks or 0)>=6)
+            gate_ready = ready
             if ready and board and locked_hand is not None and not _hand_changed(locked_hand, board.hand):
                 gate.unsent(board)
                 ready = False
@@ -1207,6 +1233,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             pending.tick_stats["blocked_ticks"] = ticks
             if caption_stats and board and runs.in_battle and not win_return:
                 caption_stats.checked(ready)
+                caption_stats.observe_gate(board, window, restarts, gate.board_rejection, gate_ready, ready)
             if first_board:
                 first_board.checked(ready)
             if navigating and not menu_blocked:

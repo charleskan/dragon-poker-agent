@@ -31,6 +31,7 @@ class Gate:
         self.dealt = False
 
     def update(self, board, marker, now, page=None, *, full_timer=False):
+        self.board_rejection = None
         if marker < .58:
             self.blank += 1
             if self.blank >= 2:
@@ -59,6 +60,7 @@ class Gate:
             return False
         if board:
             if self.locked or now - self.since > 2.6:
+                self.board_rejection = "locked" if self.locked else "late"
                 return False
             self.locked = True
             self.last_page = None
