@@ -792,6 +792,47 @@ def _refill_center(frame, rows):
     return dict(center=center, buttons=",".join(sorted(buttons)) or "none", panel=panel)
 
 
+def _completion_control(frame, rows):
+    from portal.transfer_screen import completion_panels, inside, red_boxes
+
+    def box(r):
+        return r["x"] + r["w"]//2, r["y"] + r["h"]//2, r["w"], r["h"]
+
+    seeds = [r for r in rows if 490 < r["y"] < 711
+             and re.fullmatch(r"スタミナ(?:が|を)(?:全)?回復しました[!。]*", _literal(r["text"]))]
+    if len(seeds) != 1:
+        return dict(done_frame="multiple" if seeds else "phrase")
+    seed, = seeds
+    panels = completion_panels(frame, box(seed))
+    if len(panels) != 1:
+        return dict(done_frame="multiple" if panels else "missing")
+    _, hole, _ = panels[0]
+    bottom = seed["y"] + seed["h"]
+    red = [(x, y, w, h) for x, y, w, h in red_boxes(frame) if 60 <= w <= 158 and 30 <= h <= 85
+           and y-h//2 > bottom and inside(hole, x-w//2, y-h//2, w, h)]
+    result = dict(done_frame="unique", done_red=bool(red))
+    controls = {"OK": "ok", "閉じる": "close"}
+    others = [r for r in rows if r is not seed and inside(hole, r["x"], r["y"], r["w"], r["h"])]
+    if len(red) > 1 or len(others) > 1:
+        return dict(result, done_control="multiple")
+    if others and (others[0]["y"] <= bottom or _literal(others[0]["text"]) not in controls):
+        return dict(result, done_control="conflict")
+    if not red:
+        return dict(result, done_control=controls[_literal(others[0]["text"])] if others else "none")
+    x, y, w, h = red[0]
+    if others and (abs(box(others[0])[0]-x) > w//2 or abs(box(others[0])[1]-y) > h//2):
+        return dict(result, done_control="conflict")
+    button = frame[y-h//2:y-h//2+h, x-w//2:x-w//2+w]
+    try:
+        detected = read(cv.resize(button, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC))
+    except subprocess.TimeoutExpired:
+        detected = []
+    label = _literal(detected[0]["text"]) if len(detected) == 1 else ""
+    if others and label and label != _literal(others[0]["text"]):
+        return dict(result, done_control="conflict")
+    return dict(result, done_control=controls.get(label, "unclear"))
+
+
 def _refill_view(frame, stage, stages, state):
     from portal.menus import SESSION_CONFLICT, UNSAFE, protected_game
 
@@ -807,6 +848,8 @@ def _refill_view(frame, stage, stages, state):
         _check_named_header(frame, rows, stage, stages, state.copy(), None, "live")
     except Halt:
         header = False
+    if header and details["center"] == "refill_done":
+        details.update(_completion_control(frame, rows))
     band = state["header_band"]
     if band == "departure":
         label, box = "出発する", (41, 1093, 282, 1135)

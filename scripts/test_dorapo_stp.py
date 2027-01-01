@@ -972,6 +972,33 @@ class TestClosedRefill(TestCase):
             save.assert_not_called()
             phone.touch.assert_not_called()
 
+    def test_refill_done_uses_the_phrase_frame_and_a_unique_control_below_it(self):
+        phrase = dict(text="スタミナが全回復しました！", x=135, y=564, w=270, h=22)
+        close = dict(text="閉じる", x=248, y=640, w=44, h=20)
+        hole = np.array([(90, 500), (450, 500), (450, 735), (90, 735)], dtype=np.int32)
+        with (patch("portal.transfer_screen.completion_panels", return_value=[(None, hole, None)]) as panels,
+              patch("portal.transfer_screen.red_boxes", return_value=[]) as red,
+              patch.object(stp, "read") as read):
+            def observe(*rows):
+                return stp._completion_control(self.frame, [phrase, *rows])
+
+            self.assertEqual(observe(), dict(done_frame="unique", done_red=False, done_control="none"))
+            panels.assert_called_once_with(self.frame, (270, 575, 270, 22))
+            self.assertEqual(observe(close)["done_control"], "close")
+            self.assertEqual(observe(phrase), dict(done_frame="multiple"))
+            red.return_value = [(270, 650, 106, 50), (270, 704, 106, 40)]
+            self.assertEqual(observe()["done_control"], "multiple")
+            red.return_value = red.return_value[:1]
+            self.assertEqual(observe(dict(close, text="YES"))["done_control"], "conflict")
+            read.assert_not_called()
+            read.return_value = [dict(text="ＯＫ")]
+            self.assertEqual(observe(), dict(done_frame="unique", done_red=True, done_control="ok"))
+            self.assertEqual(observe(close)["done_control"], "conflict")
+            read.return_value = []
+            self.assertEqual(observe()["done_control"], "unclear")
+            panels.return_value = []
+            self.assertEqual(observe(), dict(done_frame="missing"))
+
     def test_live_overflow_and_frame_spacing(self):
         self.state["before"]["maximum"] = 832
         self.path.write_text(json.dumps(self.state))
