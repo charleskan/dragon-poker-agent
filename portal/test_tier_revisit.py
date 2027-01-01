@@ -171,14 +171,17 @@ class TierRevisitTests(SimpleTestCase):
             self.assertFalse(_safe(self.before))
 
     def test_ambiguous_or_unreadable_initial_state_never_moves(self):
-        for obj, field, value, status in (
-                (self.readable, "return_value", False, "unreadable"),
-                (self.visible, "return_value", False, "skipped"),
-                (self.args.identity.owns, "return_value", False, "skipped"),
-                (self.auth, "side_effect", ValueError, "skipped"),
-                (self.target, "side_effect", [(1, 250), (1, 250), (2, 250)], "skipped")):
-            with self.subTest(field=field), patch.object(obj, field, value):
+        for override, stage in (
+                (patch("portal.tier_revisit.tier_readable", return_value=False), "read"),
+                (patch("portal.tier_revisit.game_visible", return_value=False), "auth"),
+                (patch.object(self.args.identity, "owns", return_value=False), "return"),
+                (patch.object(self.runner, "tier_revisit_allowed", side_effect=ValueError), "auth"),
+                (patch("portal.tier_revisit.prefix_target", side_effect=[(1, 250), (1, 250), (2, 250)]), "match")):
+            with self.subTest(stage=stage), override as probe:
                 self.revisit()
+                probe.assert_called()
+                self.assertEqual(self.runner.tier_revisit_stage, stage)
+                status = "unreadable" if stage == "read" else "skipped"
                 self.assertEqual(self.runner.tier_revisit, dict(status=status, steps=0))
                 del self.runner.tier_revisit
         self.assertFalse(self.taps())
