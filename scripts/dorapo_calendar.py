@@ -32,13 +32,17 @@ def _operator_io():
                 os.environ["PATH"] = previous
 
 
+def _keyboard_hidden(phone):
+    shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
+    return bool(shown) and all(v == b"false" for v in shown)
+
+
 def _observe(phone, nonce, read):
     prior = None
     for attempt in range(18):
         if attempt and prior is None:
             time.sleep(.42)
-        shown = re.findall(rb"\bmInputShown=(\S+)", phone.cmd("shell", "dumpsys", "input_method"))
-        if not shown or any(v != b"false" for v in shown):
+        if not _keyboard_hidden(phone):
             return None
         stamp = int(time.time())
         image = phone.observe().image
@@ -59,12 +63,21 @@ def _observe(phone, nonce, read):
     return None
 
 
-def _confirm(job, nonce, call, tools, directory):
+def _read_original(job, call, tools, directory, observe, *, after_bonus=False):
     def scope():
-        details = call("get_test_scope", calendar_job_id=job)
-        return {"device_proof": details["calendar_device_proof"]}
+        if not after_bonus:
+            details = call("get_test_scope", calendar_job_id=job)
+            return {"device_proof": details["calendar_device_proof"]}, ()
+        from portal.vmos_panels import LOGIN_PROMPTS
 
-    initial = scope()
+        details = call("get_test_scope", login_job_id=job)
+        sent = details["login_prompts"]
+        if (type(sent) is not list or "bonus" not in sent or len(sent) != len(set(sent))
+                or any(k not in LOGIN_PROMPTS for k in sent)):
+            raise ValueError
+        return {"device_proof": details["login_device_proof"]}, tuple(sent)
+
+    initial, prompts = scope()
     inventory = tools.Inventory(*tools.load_keys(directory / "vmos.env"))
 
     def post(method, **params):
@@ -86,9 +99,43 @@ def _confirm(job, nonce, call, tools, directory):
 
     trial = SimpleNamespace(pad=pad, ready=ready, post=post, stop=threading.Event(), adb_closed=False)
     with _operator_io(), connect(trial, lambda _: None, preserve_geometry=True, production=True) as phone:
-        pair = _observe(phone, nonce, tools.read)
-    if trial.adb_closed is not True or select(scope()) != (pad, device):
+        result = observe(phone)
+    latest, recorded = scope()
+    if trial.adb_closed is not True or prompts != recorded or select(latest) != (pad, device):
         raise ValueError
+    return result, prompts
+
+
+def login_status(job_id: UUID, *, call, tools, directory):
+    from scripts.login_frame import LOGIN_FLAGS, inspect_login
+
+    if not isinstance(job_id, UUID):
+        return {"error": "invalid_job"}
+
+    def observe(phone):
+        samples = []
+        for _ in range(2):
+            if not _keyboard_hidden(phone):
+                raise ValueError
+            at = int(time.time())
+            flags = inspect_login(phone.observe().image, tools.read)
+            if (not isinstance(flags, dict) or not flags or not flags.keys() <= LOGIN_FLAGS
+                    or any(type(value) is not bool for value in flags.values())):
+                raise ValueError
+            samples.append((at, {key for key, value in flags.items() if value}))
+        return samples
+
+    try:
+        pair, prompts = _read_original(str(job_id), call, tools, directory, observe, after_bonus=True)
+        (start, first), (end, second) = pair
+        return dict(observed_at=[start, end], recorded_steps=list(prompts), read_only=True, adb_closed=True,
+                    both=sorted(first & second), first_only=sorted(first-second), second_only=sorted(second-first))
+    except Exception:
+        return {"error": "login_observation_unavailable"}
+
+
+def _confirm(job, nonce, call, tools, directory):
+    pair, _ = _read_original(job, call, tools, directory, lambda phone: _observe(phone, nonce, tools.read))
     if pair is None:
         return None
     proof, observed = pair

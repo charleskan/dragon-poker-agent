@@ -1972,6 +1972,8 @@ class TestRunTransport(TransactionTestCase):
         self.assertFalse(ordinary["original_device_available"])
         self.assertNotIn("device_proof", ordinary)
         self.assertNotIn("calendar_device_proof", ordinary)
+        self.assertNotIn("login_device_proof", ordinary)
+        self.assertNotIn("login_prompts", ordinary)
         proofs = []
         for _ in range(2):
             scope = self.call("get_test_scope", calendar_job_id=origin)
@@ -1986,6 +1988,55 @@ class TestRunTransport(TransactionTestCase):
         slot.refresh_from_db()
         self.assertEqual(slot.state, "quarantined")
         self.assertNotIn("login_prompts", slot.receipt)
+        self.wake.assert_not_called()
+
+    def test_login_scope_reads_only_the_original_after_bonus_without_resuming(self):
+        from .vmos import device_digest
+
+        slot, origin = self.paused_calendar()
+        self.call("get_test_scope", error=True, login_job_id=origin)
+        self.call("get_test_scope", error=True, calendar_job_id=origin, login_job_id=origin)
+        receipt = dict(slot.receipt, login_prompts=["bonus", "ticket"])
+        PoolSlot.objects.filter(pk=slot.pk).update(receipt=receipt)
+        self.call("get_test_scope", error=True, calendar_job_id=origin)
+        self.call("get_test_scope", error=True, calendar_job_id=origin, login_job_id=origin)
+        salts = set()
+        for _ in range(2):
+            scope = self.call("get_test_scope", login_job_id=origin)
+            salt = scope["login_device_proof"]["salt"]
+            self.assertRegex(salt, r"^[0-9a-f]{32}$")
+            self.assertEqual(scope, dict(login_device_proof=dict(salt=salt, digest=device_digest(salt, slot.device)),
+                                         login_prompts=["bonus", "ticket"]))
+            salts.add(salt)
+        self.assertEqual(len(salts), 2)
+        ordinary = self.call("get_test_scope")
+        self.assertFalse(ordinary["automatic_pool"])
+        self.assertTrue({"login_prompts", "calendar_device_proof", "login_device_proof", "device_proof"}.isdisjoint(ordinary))
+        slot.refresh_from_db()
+        self.t.refresh_from_db()
+        self.assertEqual(slot.receipt, receipt)
+        self.assertEqual(slot.state, "quarantined")
+        self.assertTrue(self.t.pool["paused"])
+        self.assertEqual(self.t.jobs.count(), 2)
+        self.wake.assert_not_called()
+
+    def test_login_scope_rejects_invalid_prompts_and_changed_authority(self):
+        slot, origin = self.paused_calendar()
+        rows = PoolSlot.objects.filter(pk=slot.pk)
+        for prompts in ([], ["notice"], ["bonus", "bonus"], ["bonus", "unknown"], ["bonus", {}], "bonus"):
+            rows.update(receipt=dict(slot.receipt, login_prompts=prompts))
+            self.call("get_test_scope", error=True, login_job_id=origin)
+        rows.update(receipt=dict(slot.receipt, login_prompts=["bonus"]))
+        self.assertEqual(self.call("get_test_scope", login_job_id=origin)["login_prompts"], ["bonus"])
+        for value in (str(uuid4()), self.grant.job_ids[-1]):
+            self.call("get_test_scope", error=True, login_job_id=value)
+        for value in (None, True, "not-a-uuid"):
+            self.assertTrue(self.rpc(name="get_test_scope", login_job_id=value).json()["result"]["isError"])
+        MCPTestGrant.objects.filter(pk=self.grant.pk).update(sync_role=False)
+        self.call("get_test_scope", error=True, login_job_id=origin)
+        MCPTestGrant.objects.filter(pk=self.grant.pk).update(sync_role=True)
+        Job.objects.create(tenant=self.t, actor=self.owner, action="sync")
+        self.call("get_test_scope", error=True, login_job_id=origin)
         self.wake.assert_not_called()
 
     def test_calendar_scope_denies_other_jobs_changed_consent_busy_or_spent_device(self):

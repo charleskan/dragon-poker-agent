@@ -663,13 +663,13 @@ def _transfer_source(history, previous, home_only):
 
 
 @transaction.atomic
-def _calendar_scope(request, job_id):
+def _login_scope(request, job_id, *, after_bonus):
     from .models import Tenant
     from .pool import RecoveryRequired, transfer_retry_slot
     from .vmos import device_digest
     from .vmos_panels import LOGIN_PROMPTS
 
-    denied = HTTPException(404, "No eligible calendar device")
+    denied = HTTPException(404, "No eligible login device")
     grant = _grant(request, lock=True)
     tenant = Tenant.objects.select_for_update().filter(pk=grant.tenant_id, enabled=True, provider="vmos").first()
     if (not tenant or not grant.sync_role or not grant.pool_grant or grant.pool_grant != tenant.pool.get("grant")
@@ -680,12 +680,15 @@ def _calendar_scope(request, job_id):
     except RecoveryRequired:
         raise denied from None
     prompts = slot.receipt.get("login_prompts", [])
-    if (type(prompts) is not list or any(p not in LOGIN_PROMPTS for p in prompts)
-            or "bonus" in prompts or len(prompts) != len(set(prompts))
+    if (type(prompts) is not list or any(type(p) is not str or p not in LOGIN_PROMPTS for p in prompts)
+            or ("bonus" in prompts) is not after_bonus or len(prompts) != len(set(prompts))
             or not re.fullmatch(r"vmos-[0-9a-f]{64}", slot.device or "")):
         raise denied
     salt = secrets.token_hex(16)
-    return dict(calendar_device_proof=dict(salt=salt, digest=device_digest(salt, slot.device)))
+    proof = dict(salt=salt, digest=device_digest(salt, slot.device))
+    if after_bonus:
+        return dict(login_device_proof=proof, login_prompts=prompts)
+    return dict(calendar_device_proof=proof)
 
 
 def _jobs(request, job_id):
@@ -861,12 +864,16 @@ def tools(*, test=False):
     service.state.test = test
     if test:
         @service.get("/scope", operation_id="get_test_scope")
-        def scope(request: Request, calendar_job_id: UUID | None = None):
+        def scope(request: Request, calendar_job_id: UUID | None = None, login_job_id: UUID | None = None):
             """Read allowed stages and current assignment availability without reserving a device."""
             close_old_connections()
             try:
+                if calendar_job_id is not None and login_job_id is not None:
+                    raise HTTPException(400, "Select one login scope")
                 if calendar_job_id is not None:
-                    return _calendar_scope(request, calendar_job_id)
+                    return _login_scope(request, calendar_job_id, after_bonus=False)
+                if login_job_id is not None:
+                    return _login_scope(request, login_job_id, after_bonus=True)
                 grant = _grant(request)
                 t = grant.tenant
                 quests = catalogue_for(t)
@@ -1435,7 +1442,8 @@ class _DrapoMCP(FastApiMCP):
         if tool_name not in self.allowed:
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
-        expected.difference_update({"rounds", "calendar_job_id", "inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers",
+        expected.difference_update({"rounds", "calendar_job_id", "login_job_id", "inspect_frames", "metadata_only",
+                                    "inspect_outcome", "inspect_tiers",
                                     "inspect_template", "video_probe", "seek_shortage", "live_video", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":

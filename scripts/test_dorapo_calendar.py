@@ -160,6 +160,49 @@ class CalendarOperatorTests(TestCase):
             self.rejected()
         self.assertEqual(self.classify.call_count, 8)
 
+    def observe_login(self, scope, *, after=None):
+        def read(name, **params):
+            self.calls.append((name, params))
+            self.assertEqual((name, params), ("get_test_scope", {"login_job_id": str(self.job)}))
+            return after if after is not None and len(self.calls) > 1 else scope
+
+        self.calls.clear()
+        return calendar.login_status(self.job, call=read, tools=self.tools, directory=self.directory)
+
+    def test_login_readback_without_input_only_returns_two_whitelisted_observations(self):
+        scope = dict(login_device_proof=self.proof(self.row), login_prompts=["bonus"])
+        flags = [dict(gift=True, notice=True, close=False), dict(gift=True, close=True, notice=False)]
+        with patch("scripts.login_frame.inspect_login", side_effect=flags):
+            observed = self.observe_login(scope)
+        self.assertEqual(observed, dict(observed_at=[1000, 1000], recorded_steps=["bonus"], read_only=True,
+                                        adb_closed=True, both=["gift"], first_only=["notice"], second_only=["close"]))
+        self.assertEqual([k for k, _ in self.calls], ["get_test_scope"]*2)
+        self.phone.act.assert_not_called()
+        self.classify.assert_not_called()
+        self.assertFalse(list(self.directory.iterdir()))
+
+    def test_login_readback_never_uses_a_calendar_or_general_proof_or_a_changed_lease(self):
+        scope = dict(login_device_proof=self.proof(self.row), login_prompts=["bonus"])
+        for invalid in (dict(self.scope, login_prompts=["bonus"]), dict(scope, login_prompts=[]),
+                        dict(scope, login_prompts=["bonus", "private"]), dict(scope, login_prompts=["bonus"]*2)):
+            self.assertIn("error", self.observe_login(invalid))
+        self.connect.assert_not_called()
+        with patch("scripts.login_frame.inspect_login", return_value=dict(gift=True)) as inspect:
+            for changed in (dict(scope, login_prompts=["bonus", "reward"]),
+                            dict(scope, login_device_proof=self.proof(self.rows[1]))):
+                self.assertIn("error", self.observe_login(scope, after=changed))
+            for malformed in (dict(private=False), dict(ok="private"), dict(ok=1), {}):
+                inspect.return_value = malformed
+                self.assertIn("error", self.observe_login(scope))
+            inspect.return_value = dict(gift=True)
+            self.closed = False
+            self.assertIn("error", self.observe_login(scope))
+            self.closed = True
+            self.phone.cmd.return_value = b"mInputShown=true"
+            self.assertIn("error", self.observe_login(scope))
+        self.phone.act.assert_not_called()
+        self.assertFalse(list(self.directory.iterdir()))
+
     def test_sdk_added_only_for_operator_connection(self):
         with patch.object(calendar.shutil, "which", return_value=None), patch.object(calendar.os, "access", return_value=True):
             previous = os.environ.get("PATH")

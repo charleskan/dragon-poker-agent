@@ -461,6 +461,18 @@ class TestTransfer(TestCase):
             reply.update(home_only=True, login_probe="bonus")
             self.assertTrue({"resume_login", "home_only", "login_probe", "login_checks"}.isdisjoint(harness.dorapo_job(key)))
 
+    def test_login_status_is_exclusive_and_never_posts_a_login_action(self):
+        source = uuid4()
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "stp_tools") as reader, \
+                patch("scripts.dorapo_calendar.login_status", return_value={"read_only": True}) as observe, \
+                patch.object(harness, "_request") as send:
+            self.assertEqual(harness.dorapo_login_status(source), {"read_only": True})
+            observe.assert_called_once_with(source, call=send, tools=reader.return_value, directory=harness.token_path.parent)
+            lock.side_effect = BlockingIOError
+            self.assertEqual(harness.dorapo_login_status(source), {"error": "operator_busy"})
+            send.assert_not_called()
+            self.assertEqual(observe.call_count, 1)
+
     def test_calendar_confirmation_uses_the_exclusive_operator_and_scoped_request(self):
         source, nonce = uuid4(), uuid4()
         reply = dict(job_id=str(uuid4()), action="sync", active=True, resume_login=True)

@@ -780,6 +780,19 @@ def dorapo_confirm_calendar(job_id: UUID, nonce: UUID) -> dict:
         return {"error": "unavailable"}
 
 
+@server.tool(description="Read two live frames of the paused original phone after the login calendar. Use the interrupted run or scan ID. Returns only recognized signals and recorded step names, which are intents and do not prove successful taps. Never sends input.")
+def dorapo_login_status(job_id: UUID) -> dict:
+    try:
+        with exclusive():
+            reader = stp_tools()
+            from scripts.dorapo_calendar import login_status
+            return bounded(login_status(job_id, call=_request, tools=reader, directory=token_path.parent))
+    except BlockingIOError:
+        return {"error": "operator_busy"}
+    except (ImportError, OSError):
+        return {"error": "unavailable"}
+
+
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_sync(nonce: UUID) -> dict:
     return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))
