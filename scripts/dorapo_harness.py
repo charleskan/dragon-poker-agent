@@ -1327,6 +1327,7 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
 
 
 TIER_ISSUES = frozenset(("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
+                         "price_bounds", "price_duplicate", "count_bounds", "count_duplicate", "count_digits",
                          *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
                            for reason in ("correlation", "strokes"))))
 

@@ -7,8 +7,8 @@ from django.test import SimpleTestCase
 
 from .cloud_vision import event_key, event_quests
 from .test_tier_counts import paint
-from .tier_rule import (TIER_ISSUES, inspect_tier_identity, read_selected_counter, tier_readable,
-                        tier_readback, tier_retrospective, tier_review)
+from .tier_rule import (TIER_ISSUES, _assign_tier_values, inspect_tier_counts, inspect_tier_identity,
+                        read_selected_counter, tier_readable, tier_readback, tier_retrospective, tier_review)
 
 
 class TierReadbackTests(SimpleTestCase):
@@ -111,6 +111,58 @@ class TierReadbackTests(SimpleTestCase):
         self.assertEqual(tier_review(before, self.point, first, second), (True, "advanced"))
         self.assertEqual(self.ocr.call_count, 3)
         self.assertEqual(self.digits.call_count, 3)
+
+    def test_centered_boxes_can_cross_field_edges_without_extra_ocr(self):
+        price = self.line(334, "STP15消費")
+        zero = self.line(342, "クリア回数0回")
+        one = dict(zero, text="クリア回数1回")
+        before, first, second = self.frames()
+        self.ocr.side_effect = [[price, zero], [price, one], [price, one]]
+        self.assertEqual(tier_review(before, self.point, first, second), (True, "advanced"))
+        self.assertEqual((self.ocr.call_count, self.digits.call_count), (3, 3))
+        self.ocr.side_effect = [[price, zero]]
+        self.digits.side_effect = [dict.fromkeys(self.anchors, 0)]
+        self.assertEqual(inspect_tier_counts(before, self.point)[0], dict(row=1, stp=15, clears=0, selected=True))
+
+    def test_open_centers_bounded_heights_and_adjacent_rows(self):
+        for kind, low, high in (("price", 5, 36), ("count", 36, 72)):
+            issues = set()
+            valid = [(308+low, 308+high, 0)]
+            values = _assign_tier_values(self.anchors, valid, low, high, kind, issues)
+            self.assertEqual((values[308], issues), ([0], set()))
+            for top, bottom in ((low-5, low+5), (high-5, high+5), (low-1, high), (high+1, high+5)):
+                with self.subTest(kind=kind, top=top, bottom=bottom):
+                    issues = set()
+                    boxes = [(308+top, 308+bottom, 0)]
+                    values = _assign_tier_values(self.anchors, boxes, low, high, kind, issues)
+                    self.assertFalse(any(values.values()))
+                    self.assertEqual(issues, {kind + "_bounds"})
+        issues = set()
+        self.assertFalse(any(_assign_tier_values(self.anchors, [(367, 389, 0)], 36, 72, "count", issues).values()))
+        self.assertEqual(issues, {"count_bounds"})
+
+    def test_complete_clipped_unbound_duplicate_and_contradictory_lines_are_vetoes(self):
+        price, count = self.line(334, "STP15消費"), self.line(342, "クリア回数1回")
+        for lines, reason in (
+                ([dict(price, x=0)], "price_bounds"), ([dict(price, w=490)], "price_bounds"),
+                ([dict(count, y=0)], "count_bounds"), ([dict(count, y=1183)], "count_bounds"),
+                ([self.line(394, "STP15消費")], "price_bounds"), ([self.line(394, "クリア回数1回")], "count_bounds"),
+                ([price, price], "price_duplicate"), ([count, count], "count_duplicate"),
+                ([dict(count, text="クリア回数2回")], "count_digits")):
+            with self.subTest(reason=reason, lines=lines):
+                before, after, _ = self.frames()
+                self.ocr.side_effect = [[], lines]
+                details = {}
+                self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+                self.assertEqual(set(details["issues"]), {reason, reason.split("_")[0] + "_ocr"})
+
+    def test_centered_price_and_count_hints_still_veto_different_values(self):
+        for text, top, issue in (("STP36消費", 334, "price_value"), ("クリア回数2回", 457, "other_value")):
+            before, after, _ = self.frames(b=(1, None, 0))
+            self.ocr.side_effect = [[self.line(334, "STP15消費")], [self.line(top, text)]]
+            details = {}
+            self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+            self.assertEqual(details["issues"], [issue])
 
     def test_retrospective_checks_both_points_and_does_not_replace_two_live_reads(self):
         before, after, _ = self.frames()

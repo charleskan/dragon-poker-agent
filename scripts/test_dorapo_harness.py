@@ -799,7 +799,8 @@ class TestReplay(TestCase):
                 request.return_value = reply
                 self.assertEqual(harness.dorapo_replay(key, **args), reply)
                 request.assert_called_with("replay_test_frame", job_id=str(key), **args)
-            profile = dict(reply, issues=["count_ocr"], unaligned="conflict", unaligned_issues=sorted(harness.TIER_ISSUES))
+            issues = ["count_bounds", "count_digits", "count_duplicate", "count_ocr", "price_bounds", "price_duplicate"]
+            profile = dict(reply, issues=issues, unaligned="conflict", unaligned_issues=sorted(harness.TIER_ISSUES))
             request.return_value = profile
             self.assertEqual(harness.dorapo_replay(key, **args), profile)
             for invalid in (None, dict(reply, jpeg="private"), dict(reply, retrospective_only=1),

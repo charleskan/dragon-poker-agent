@@ -21,6 +21,7 @@ from .vmos_observer import same_menu
 SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
 TIER_IDENTITIES = ("matched", "mismatch", "ambiguous", "unreadable")
 TIER_ISSUES = ("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
+               "price_bounds", "price_duplicate", "count_bounds", "count_duplicate", "count_digits",
                *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
                  for reason in ("correlation", "strokes")))
 
@@ -136,6 +137,22 @@ def inspect_tier_identity(tenant, quest, image, point):
         return "unreadable"
 
 
+def _assign_tier_values(anchors, items, low, high, kind, issues):
+    values = {y: [] for y in anchors}
+    for top, bottom, number in items:
+        center = (top + bottom) / 2
+        matches = [y for y in anchors if y+low < center < y+high]
+        if (not 0 < bottom-top <= high-low or len(matches) != 1
+                or any(y != matches[0] and top < y+72 and bottom > y-35 for y in anchors)):
+            issues.add(kind + "_bounds")
+            continue
+        hits = values[matches[0]]
+        if hits:
+            issues.add(kind + "_duplicate")
+        hits.append(number)
+    return values
+
+
 def _inspect_tier_counts(image, point, glyphs, *, layout=None):
     from drapo.linux_ocr import read
     from drapo.registration import valid_level
@@ -162,22 +179,28 @@ def _inspect_tier_counts(image, point, glyphs, *, layout=None):
     if not isinstance(lines, list):
         return []
     labels, costs, counts = [], [], []
+    issues = set()
     numeric = str.maketrans("０１２３４５６７８９ＳＴＰ（）", "0123456789STP()")
     for line in lines:
         if not _ocr_line(line):
             return []
         x, y, w, h = (line[k] for k in ("x", "y", "w", "h"))
-        if not (0 < x < x+w < 540 and 0 < y < y+h < 1200):
+        inside = 0 < x < x+w < 540 and 0 < y < y+h < 1200
+        text = line["text"].strip().translate(numeric)
+        if match := re.fullmatch(r"STP(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
+            kind, items = "price", costs
+        elif match := re.fullmatch(r"クリアー?回数\s*(0|[1-9][0-9]{0,5})\s*回", text):
+            kind, items = "count", counts
+        else:
+            if inside and not anchors and (valid_level(text) or re.fullmatch(r"[^【】]+【[^【】]+】", text)):
+                labels.append(round(185 + y * len(crop) / 1200) + 30)
+            continue
+        if not inside:
+            issues.add(kind + "_bounds")
             continue
         top = 185 + y * len(crop) / 1200
         bottom = 185 + (y+h) * len(crop) / 1200
-        text = line["text"].strip().translate(numeric)
-        if match := re.fullmatch(r"STP(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
-            costs.append((top, bottom, int(match[1])))
-        elif match := re.fullmatch(r"クリアー?回数\s*(0|[1-9][0-9]{0,5})\s*回", text):
-            counts.append((top, bottom, int(match[1])))
-        elif not anchors and (valid_level(text) or re.fullmatch(r"[^【】]+【[^【】]+】", text)):
-            labels.append(round(top) + 30)
+        items.append((top, bottom, int(match[1])))
     anchors = anchors or sorted(labels)
     bands = {}
     for y, digits in strips:
@@ -194,36 +217,34 @@ def _inspect_tier_counts(image, point, glyphs, *, layout=None):
     if any(top < anchors[0]-35 for top, _, _ in costs + counts):
         return []
 
+    prices = _assign_tier_values(anchors, costs, 5, 36, "price", issues)
+    numbers = _assign_tier_values(anchors, counts, 36, 72, "count", issues)
     counters = _read_counters(bands)
-
-    def value(items, y, low, high):
-        hits = [n for top, bottom, n in items if y+low < top < y+high and bottom < y+high]
-        if items is counts and y in bands:
-            number = counters.get(y)
-            return number if not hits or hits == [number] else None
-        return hits[0] if len(hits) == 1 else None
-
     selected = []
     if (type(point) is tuple and len(point) == 2 and all(type(v) is int for v in point)
             and 273 <= point[0] < 531):
         selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098]
     if glyphs is not None:
         glyphs.extend(bands.get(y) for y in anchors)
-    rows = [dict(row=i, stp=value(costs, y, 5, 36), clears=value(counts, y, 36, 72),
-                 selected=y == selected[0] if len(selected) == 1 else None)
-            for i, y in enumerate(anchors, 1)]
+    rows = []
+    for i, y in enumerate(anchors, 1):
+        price = prices[y][0] if len(prices[y]) == 1 else None
+        hits = numbers[y]
+        clears = hits[0] if len(hits) == 1 else None
+        if y in bands:
+            number = counters.get(y)
+            if number is not None and any(n != number for n in hits):
+                issues.add("count_digits")
+            clears = number if not hits or hits == [number] else None
+        row = dict(row=i, stp=price, clears=clears, selected=y == selected[0] if len(selected) == 1 else None)
+        if layout is not None and clears is None and len(hits) == 1:
+            row["hint"] = hits[0]
+        rows.append(row)
     if layout is not None:
         ranks = dict(badges)
-        layout.update(anchors=anchors, badges=[ranks.get(y) for y in anchors],
-                      price_conflict=len(costs) != sum(r["stp"] is not None for r in rows),
-                      count_conflict=any(sum(y+36 < top < bottom < y+72 for y in anchors) != 1
-                                         for top, bottom, _ in counts))
-        for y, row in zip(anchors, rows):
-            numbers = [n for top, bottom, n in counts if y+36 < top < bottom < y+72]
-            if len(numbers) > 1 or numbers and y in counters and counters[y] != numbers[0]:
-                layout["count_conflict"] = True
-            if row["clears"] is None and len(numbers) == 1:
-                row["hint"] = numbers[0]
+        layout.update(anchors=anchors, badges=[ranks.get(y) for y in anchors], ocr_issues=issues,
+                      price_conflict=any(k.startswith("price_") for k in issues),
+                      count_conflict=any(k.startswith("count_") for k in issues))
     return rows
 
 
@@ -334,6 +355,9 @@ def _page_issues(pages, aligned):
         yield True, "conflict", "count_ocr"
     if any(p["state"] != "readable" for p in pages):
         yield True, "unreadable", "count_ocr"
+    for page in pages:
+        for issue in page["ocr_issues"]:
+            yield issue.startswith("count_"), "conflict", issue
     target = pages[0]["target"]
     if any(p["target"] != target or abs(p["anchors"][target]-pages[0]["anchors"][target]) > 3 for p in pages):
         return
