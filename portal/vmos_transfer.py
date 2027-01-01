@@ -63,7 +63,7 @@ def read_page(image, *, form_only=False, submitted=False, probe=None):
             if all(f.filled for f in fields):
                 target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
             return Page("form", target, fields, "canvas")
-    rows = recognize(im)
+    rows = recognize(im, mark_words=True) if submitted and probe is not None else recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
     return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)

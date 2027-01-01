@@ -661,6 +661,51 @@ class TransferCompletion(TestCase):
         self.body.assert_not_called()
         line.assert_not_called()
 
+    def test_body_crossing_only_reports_word_ownership_and_local_checks_after_refusal(self):
+        image, rows, _ = self.panel()
+        outside = (30, 486, 35, 14)
+        inside = (120, 486, 30, 14)
+        crossing = (30, 486, 470, 14)
+        extra = dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2)
+        for boxes, flag in (((outside, inside), "body_mixed"), ((crossing,), "body_crossing"),
+                            ((inside,), "body_inside"), ((outside, (470, 486, 30, 14)), "body_outside"),
+                            ((), None), ((inside, (470, 486, 31, 14)), None), (((30, 486, True, 14),), None)):
+            with (self.subTest(boxes=boxes), patch("portal.vmos_transfer.recognize",
+                  return_value=rows + [dict(extra, _word_boxes=boxes)]) as reader):
+                self.band.reset_mock()
+                check, = self.refused(image, "panel_crossing")
+                reader.assert_called_once()
+                self.assertEqual(reader.call_args.kwargs, {"mark_words": True})
+                self.assertEqual([call.args[0][-2] for call in self.band.call_args_list], ["7", "8"])
+                self.assertTrue(check["band_ok"] and check["button_ok"])
+                expected = dict(body_phrase=True, body_boxes=flag is not None)
+                if flag:
+                    for key in ("body_inside", "body_outside", "body_crossing", "body_mixed"):
+                        expected[key] = key == flag
+                self.assertEqual({k: v for k, v in check.items() if k.startswith("body_")}, expected)
+        self.body.assert_not_called()
+        with patch("portal.vmos_transfer.recognize", return_value=rows) as reader:
+            self.assertEqual(read_page(image, submitted=True).kind, "blocked")
+            self.assertEqual(reader.call_args.kwargs, {})
+
+    def test_body_crossing_without_a_phrase_keeps_each_failed_local_read_unknown(self):
+        image, rows, _ = self.panel()
+        rows.pop(1)
+        rows.append(dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2))
+        for reads, unknown, known in (([subprocess.TimeoutExpired("ocr", 1.8), tsv(CORE)], "band_", "button_ok"),
+                                      ([tsv(TOKEN), OSError()], "button_", "band_ok")):
+            with self.subTest(unknown=unknown):
+                self.band.side_effect = reads
+                check, = self.refused(image, "panel_crossing")
+                self.assertFalse(check["body_phrase"] or check["body_boxes"])
+                self.assertTrue(check[known])
+                self.assertFalse(any(k.startswith(unknown) for k in check))
+        self.body.assert_not_called()
+        self.band.reset_mock()
+        rows[-1]["text"] = "購入"
+        self.assertEqual(self.refused(image, "danger"), [])
+        self.band.assert_not_called()
+
     def test_panel_requires_one_native_ok_and_a_closed_unchanged_outline(self):
         image, _, line = self.panel()
         for x, y, w, h, color, reason in ((130, 614, 24, 17, 255, "panel_wing"),

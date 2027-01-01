@@ -16,21 +16,27 @@ def _mark_words(row, source, key, words, width, height):
     if len(raw) != len(words) or any(key[:i] in source for i in range(len(key))):
         return
     right = scaled_right = 0
+    disjoint = True
+    boxes = []
     for index, (fields, word) in enumerate(zip(raw, words), 1):
         if (not all(v.isascii() and v.isdecimal() for v in fields[1:10]) or fields[5] != str(index)
                 or not 0 <= word[4] <= 100 or not fields[-1].isprintable() or len(fields[-1].split()) != 1):
             return
         x, y, w, h = _box(*word[:4], width, height)
-        if not (right <= word[0] and scaled_right <= x
-                and row["x"] <= x < x+w <= row["x"] + row["w"] <= 540
+        if not (row["x"] <= x < x+w <= row["x"] + row["w"] <= 540
                 and row["y"] <= y < y+h <= row["y"] + row["h"] <= 1200):
             return
+        disjoint = disjoint and right <= word[0] and scaled_right <= x
         right, scaled_right = word[2], x+w
-        if index == 1:
-            first_box = (x, y, w, h)
-    row["words_complete"] = True
-    if words[0][5] in ("@", "＠") and normalize("NFKC", row["text"]).count("@") == 1:
-        row["coin_mark_box"] = first_box
+        boxes.append((x, y, w, h))
+    text = normalize("NFKC", row["text"])
+    if (text == "".join(normalize("NFKC", word[5]) for word in words)
+            and not any(c.isspace() for c in text)
+            and all(a[0] < b[0] for a, b in zip(boxes, boxes[1:]))):
+        row["_word_boxes"] = tuple(boxes)
+    row["words_complete"] = disjoint
+    if disjoint and words[0][5] in ("@", "＠") and text.count("@") == 1:
+        row["coin_mark_box"] = boxes[0]
 
 
 def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=False):

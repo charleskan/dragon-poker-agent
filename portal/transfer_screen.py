@@ -1,4 +1,5 @@
 from base64 import b64decode
+from contextlib import suppress
 from dataclasses import dataclass
 import re
 import subprocess
@@ -25,6 +26,7 @@ TRANSFER_CHECKS = frozenset((
     "crop_marks", "crop_letters", "crop_numeric_or_jp", "crop_danger",
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
+    "body_phrase", "body_boxes", "body_crossing", "body_mixed", "body_outside", "body_inside",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -593,10 +595,43 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
-def panel_phrase(image, rows, panel, hole, top, phrase):
+def crossing_words(image, body, hole):
+    mask = np.zeros(image.shape[:2], np.uint8)
+    cv.drawContours(mask, [hole], 0, 1, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 2, 1)
+    locations = set()
+    mixed = False
+    for row in body:
+        x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+        if inside(hole, x, y, w, h):
+            continue
+        boxes = row.get("_word_boxes")
+        if type(boxes) is not tuple or not boxes:
+            return {}
+        line = set()
+        for box in boxes:
+            if type(box) is not tuple or len(box) != 4 or not all(type(n) is int for n in box):
+                return {}
+            a, b, width, height = box
+            if not (0 <= x <= a < a+width <= x+w <= mask.shape[1]
+                    and 0 <= y <= b < b+height <= y+h <= mask.shape[0]):
+                return {}
+            pixels = mask[b:b+height, a:a+width]
+            line.add("outside" if not pixels.any() else "inside" if (pixels == 1).all() else "crossing")
+        mixed |= {"inside", "outside"} <= line
+        locations.update(line)
+    return dict(body_boxes=True, body_crossing="crossing" in locations, body_mixed=mixed,
+                body_outside=locations == {"outside"}, body_inside=locations == {"inside"})
+
+
+def panel_phrase(image, rows, panel, hole, top, phrase, checks=None):
     p, q, pw, _ = panel[1]
     body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
     if any(not inside(hole, r["x"], r["y"], r["w"], r["h"]) for r in body):
+        if checks is not None:
+            checks.update(body_phrase=bool(phrase), body_boxes=False)
+            with suppress(Exception):
+                checks.update(crossing_words(image, body, hole))
         return None, "panel_crossing"
     found = row_completions(body)
     if len(found) > 1:
@@ -686,11 +721,22 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                          and checks["frame_covers"] and checks["frame_print"])
             if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
                 return reject(probe, reason)
-            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase)
+            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase, checks)
             if failure:
                 if failure == "panel_missing":
                     checks["panel"] = False
-                return reject(probe, failure)
+                page = reject(probe, failure)
+                if failure == "panel_crossing" and "body_phrase" in checks:
+                    with suppress(Exception):
+                        result = {}
+                        check_button_row(image, panel, boxes[0], bounds, glyphs, result)
+                        checks.update(result)
+                    if not shape:
+                        with suppress(Exception):
+                            result = {}
+                            check_button_word(image, face, glyphs, result)
+                            checks.update(result)
+                return page
             if not phrase:
                 probe["missing_phrase"] = True
                 return UNKNOWN
