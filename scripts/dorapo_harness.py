@@ -1160,6 +1160,8 @@ def dorapo_compare_trials(first: UUID, second: UUID, third: UUID) -> dict:
     provenance = []
     for row in rows:
         item = {}
+        if row.get("worker_control") == "vmos_session_v1":
+            item["worker_control"] = "vmos_session_v1"
         if type(n := row.get("recovery_inputs")) is int and 0 <= n < 2**31:
             item["recovery_inputs"] = n
         if row.get("retry_unverified") is True:

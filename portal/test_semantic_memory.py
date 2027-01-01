@@ -276,7 +276,7 @@ class SemanticMemory(TestCase):
             observe("MENU", 4)
             self.assertEqual(model.call_count, 2)
 
-    def test_catalogue_replays_distinct_visits_and_verified_return(self):
+    def test_catalogue_replays_distinct_visits_and_reviews_only_the_exit(self):
         from .menu_session import MenuSession
 
         session = MenuSession(clock=lambda: 20.)
@@ -298,6 +298,8 @@ class SemanticMemory(TestCase):
                 if seq > 1:
                     self.assertTrue(session.observed("difficulty" if label == "A" else "event_list"))
                 action = session.review()
+                if known:
+                    self.assertEqual(session.review_source, "model" if label == "NEXT" else "local")
                 self.assertEqual(session.ground(action, image, seq=seq+1, at=seq+1), expected.gesture())
                 session.acknowledge(action)
             session.read(menu("HOME"), seq=5, at=5, memory=memory, phase="events",
@@ -310,10 +312,10 @@ class SemanticMemory(TestCase):
         memory.flush()
         memory = Memory(self.b, {})
         session.reset()
-        with patch("drapo.vision_agent.recover") as model, self.assertNumQueries(0):
+        with patch("drapo.vision_agent.recover", return_value=actions[-1]) as model, self.assertNumQueries(0):
             run(True)
-            model.assert_not_called()
-            self.assertEqual(memory.counts["replay_success"], 4)
+            model.assert_called_once()
+            self.assertEqual(memory.counts["replay_success"], 3)
 
     def test_exploration_never_replays_legacy_gestures_without_content_identity(self):
         from .targets import describe

@@ -747,7 +747,34 @@ def interrupted(job, message=LOST):
     job.save(update_fields=["result", "active", "options", "detail", "updated"])
 
 
-def finish(job, t, runner, detail, device):
+def _worker_control(job, runner, slot, initial):
+    from .worker_version import worker_version
+
+    if (not initial or not job.execution or not slot.device or runner.pool_closed is not True
+            or slot.receipt.get("verified") is not True or slot.receipt.get("assigned") != slot.device
+            or getattr(runner, "_worker_session", None) != (job.pk, job.execution, "dp" + slot.pk.hex, slot.device)):
+        return False
+    before, data = initial.detail, job.detail
+    routes = data.get("routes", {})
+    return (initial.pk == runner.job_id == job.pk and initial.execution == runner.execution == job.execution
+            and initial.options.get("slot") == job.options.get("slot") == str(slot.pk)
+            and initial.options.get("testRun") is True and job.options.get("testRun") is True
+            and initial.action == runner.action == job.action == data.get("requestedAction") == "run"
+            and before.get("id") == data.get("id") and before.get("count") == data.get("count") == 1
+            and before.get("events") == [] and all(before.get(k) == 0 for k in ("done", "sent", "verified"))
+            and not any(k in before for k in ("victories", "plays", "routes", "usage", "reuse_trace",
+                                              "worker_version", "workerControl"))
+            and data.get("worker_version") == worker_version() and data.get("phase") == "off"
+            and not job.command and not job.stop and not getattr(runner, "pool_conflict", False)
+            and not any(flag.is_set() for flag in (runner.ready, runner.store_requested, runner.play_resume,
+                                                  runner.stop, runner.finish))
+            and getattr(runner, "operator_receipt", None) is None and "operatorReceipt" not in data
+            and "operatorReceipt" not in job.options and runner.allow_codex is False and runner.router.agent is None
+            and type(routes) is dict and not any(counts.get(k) for counts in (routes, runner.router.counts)
+                                                for k in ("codex", "agentInputs")))
+
+
+def finish(job, t, runner, detail, device, *, initial=None):
     lease = t.handover.get("vmos", {})
     slot = PoolSlot.objects.select_for_update().get(job=job, tenant=t, state="busy")
     linked = job.action == "link"
@@ -850,6 +877,8 @@ def finish(job, t, runner, detail, device):
     else:
         slot.state = "idle"
         t.phone_state = device
+        if detail["result"] in ("success", "incomplete") and _worker_control(job, runner, slot, initial):
+            detail["workerControl"] = "vmos_session_v1"
     slot.save()
     t.revision += 1
     t.save()

@@ -2818,6 +2818,30 @@ class TestRunTransport(TransactionTestCase):
             self.grant.save()
             self.assertNotIn("memory_start", self.call("get_job_log", **opts))
 
+    def test_worker_control_requires_an_explicit_closed_versioned_single_test_run(self):
+        legacy = dict(id="grass", count=1, worker_version="b"*64)
+        detail = dict(legacy, workerControl="vmos_session_v1")
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.scan_events = self.grant.all_stages = True
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True, metadata_only=True)
+        log = self.call("get_job_log", **args)
+        self.assertEqual(log["worker_control"], "vmos_session_v1")
+        self.assertNotIn("assisted", log)
+        for flag in ("inspect_frames", "metadata_only"):
+            self.assertNotIn("worker_control", self.call("get_job_log", **(args | {flag: False})))
+        read = send(self.admin, "/api/mcp/token", {"action": "issue"}).json()["token"]
+        plain = self.rpc("/mcp", read, "get_job_log", **args).json()["result"]
+        self.assertNotIn("worker_control", plain["content"][0]["text"])
+        original = dict(action="run", active=False, result="success", detail=detail)
+        for change in (dict(active=True), dict(action="events"), dict(result="running"), dict(detail=legacy),
+                       dict(detail=dict(detail, count=2)), dict(detail=dict(detail, worker_version="mixed")),
+                       *(dict(detail=dict(legacy, workerControl=v)) for v in (True, None, "vmos_session_v2"))):
+            Job.objects.filter(pk=job.pk).update(**(original | change))
+            self.assertNotIn("worker_control", self.call("get_job_log", **args), change)
+
     def test_metadata_counts_recovery_inputs_only_from_explicit_single_run_routes(self):
         detail = dict(id="grass", count=1, worker_version="b"*64)
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,

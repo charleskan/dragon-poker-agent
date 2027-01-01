@@ -819,6 +819,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     before = job.detail
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
+    data.pop("workerControl", None)
     data.pop("operatorReceipt", None)
     data.pop("calendarReceipt", None)
     data.pop("recheckHome", None)
@@ -902,7 +903,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
             if runner.activities is not None and data["result"] == "success":
                 t.activities = runner.activities
             t.preferences = checked_preferences(runner, t.profile, runner.activities)
-            again = pool.finish(current, t, runner, data, device)
+            again = pool.finish(current, t, runner, data, device, initial=job)
             if (data.get("outcome_source") in ("paired_caption", "paired_hud")
                     and (again or current.stop or current.command or current.options.get("testRun") is not True
                          or data.get("result") != "success" or data["done"] != 1 or data["count"] != 1)):

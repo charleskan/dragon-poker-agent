@@ -26,6 +26,18 @@ class TestTrial(TestCase):
                 self.assertEqual(harness.dorapo_compare_trials(*ids)["error"], "job_unavailable_or_active")
                 read.assert_called_once()
 
+    def test_worker_control_is_only_explicit_per_run_provenance(self):
+        ids = [uuid4() for _ in range(3)]
+        rows = [dict(job_id=str(key), active=False) for key in ids]
+        rows[0]["worker_control"] = "vmos_session_v2"
+        rows[1].update(worker_control="vmos_session_v1", recovery_inputs=0)
+        diagnostic = dict(scope="diagnostic_only", assisted=[None]*3)
+        with patch.object(harness, "request", side_effect=rows), \
+                patch("scripts.dorapo_reuse.compare_trials", return_value=diagnostic):
+            report = harness.dorapo_compare_trials(*ids)
+        self.assertEqual(report, dict(scope="diagnostic_only", assisted=[None]*3,
+                                      provenance=[{}, dict(worker_control="vmos_session_v1", recovery_inputs=0), {}]))
+
     def test_comparison_distinguishes_recovery_inputs_from_verified_retry_parent(self):
         ids = [uuid4() for _ in range(3)]
         rows = [dict(job_id=str(key), active=False) for key in ids]

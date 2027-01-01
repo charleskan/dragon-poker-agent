@@ -1264,6 +1264,8 @@ def tools(*, test=False):
             closed_run = test and inspect_frames and job.action == "run" and not job.active
             if (closed_run and metadata_only and result.get("count") == 1 and "worker_version" in result
                     and job.result in ("success", "incomplete", "stopped", "error")):
+                if job.detail.get("workerControl") == "vmos_session_v1":
+                    result["worker_control"] = "vmos_session_v1"
                 routes = job.detail.get("routes")
                 if (type(routes) is dict and type(inputs := routes.get("agentInputs", 0)) is int
                         and 0 <= inputs < 2**31):

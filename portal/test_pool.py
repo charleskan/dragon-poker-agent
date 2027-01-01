@@ -647,6 +647,69 @@ class PoolTest(TestCase):
         self.assertEqual(self.cloud.submissions, orders)
         self.assertEqual(start().pk, job.pk)
 
+    def test_worker_control_requires_one_verified_native_session_and_a_clean_dispatch(self):
+        from scripts.vmos_android import V08
+
+        self.link(self.t)
+        grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=self.t.pool["grant"],
+                                stage_ids=["grass"], rounds=1, job_ids=[])
+        task = jobs.start_test_run(self.u, self.t.pk, "grass", 1, uuid4(), grant)
+        self.claim()
+        for case in ("ok", "incomplete", "retry", "absent", "wrapped", "reentry", "stale", "slot", "mixed",
+                     "prior", "redispatch", "operator", "ready", "store_requested", "play_resume", "command",
+                     "stop", "agent", "inputs", "conflict", "unclosed"):
+            with self.subTest(case=case), transaction.atomic():
+                job = Job.objects.select_related("tenant").get(pk=task.pk)
+                runner = jobs.Runner(job.tenant, "run")
+                runner.job_id, runner.execution = job.pk, job.execution
+                runner.trace_selection, runner.leg_count, runner.round_offset = True, 1, 0
+                runner.update, runner.set_device = Mock(), Mock()
+                rental = Rental(job.tenant, runner, self.cloud)
+                args = SimpleNamespace(router=runner.router, runs=1, vmos_until=time.monotonic()+1200,
+                                       quest_entry=SimpleNamespace(event=False))
+                phone = SimpleNamespace() if case == "wrapped" else V08("synthetic", "synthetic")
+                phone.foreground = Mock(return_value=PACKAGE)
+                with patch("portal.vmos_update.check_prompt"), patch("portal.vmos_runtime.run_live", return_value=1):
+                    if case != "absent":
+                        VMOS(job.tenant, runner).session(phone, rental, args, None, runner.stop)
+                    if case == "reentry":
+                        VMOS(job.tenant, runner).session(phone, rental, args, None, runner.stop)
+                runner.pool_closed = case != "unclosed"
+                runner.pool_conflict = case == "conflict"
+                if case == "retry":
+                    job.detail["retryOf"] = str(uuid4())
+                if case == "prior":
+                    job.detail["sent"] = 1
+                if case == "redispatch":
+                    job.detail["routes"] = {}
+                if case == "mixed":
+                    job.detail["worker_version"] = "other"
+                if case == "slot":
+                    job.options["slot"] = str(uuid4())
+                if case == "stale":
+                    runner.execution = "changed"
+                if case == "agent":
+                    runner.router.agent = object()
+                if case == "operator":
+                    runner.operator_receipt = {}
+                if case in ("ready", "store_requested", "play_resume", "stop"):
+                    getattr(runner, case).set()
+                if case == "command":
+                    Job.objects.filter(pk=job.pk).update(command="home")
+                data = dict(id="grass", phase="off", done=int(case != "incomplete"), workerControl="vmos_session_v1",
+                            routes=dict(agentInputs=int(case == "inputs")),
+                            result="incomplete" if case == "incomplete" else "success")
+                for kind in ("progress", "end"):
+                    jobs.persist(job, runner, kind, data, {"state": "leased"}, job.tenant.profile)
+                    stored = Job.objects.get(pk=job.pk).detail
+                    if kind == "end" and case in ("ok", "retry", "incomplete"):
+                        self.assertEqual(stored.get("workerControl"), "vmos_session_v1")
+                    else:
+                        self.assertNotIn("workerControl", stored)
+                    if case == "retry":
+                        self.assertEqual(stored["retryOf"], job.detail["retryOf"])
+                transaction.set_rollback(True)
+
     def test_execute_tier_preflight_accepts_a_reused_automatic_pool_slot(self):
         self.link(self.t)
         grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=self.t.pool["grant"],

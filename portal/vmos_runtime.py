@@ -11,6 +11,7 @@ from threading import Event
 import time
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.db import transaction
 
 from drapo.device import PACKAGE
@@ -834,8 +835,19 @@ class VMOS:
             raise SetupError(FAILED) from None
 
     def session(self, phone, rental, args, inspect, stop):
+        from scripts.vmos_android import V08
+
         runner = self.runner
+        first = not hasattr(runner, "_worker_session")
+        runner._worker_session = None
         rental.update()
+        if (first and settings.CLOUD and type(phone) is V08 and type(rental) is Rental
+                and rental.runner is runner and rental.t is self.t and self.t.pool and not inspect
+                and runner.action == "run" and getattr(runner, "trace_selection", False) is True
+                and runner.round_offset == 0 and runner.leg_count == args.runs == 1
+                and runner.allow_codex is False and args.router is runner.router and runner.router.agent is None
+                and getattr(runner, "operator_receipt", None) is None):
+            runner._worker_session = runner.job_id, runner.execution, rental.lease.get("order"), self.t.device
         resume = getattr(runner, "recheck_transfer", None) is not None
         home = getattr(runner, "recheck_home", False) is True
         live = getattr(runner, "live_video", False) is True
