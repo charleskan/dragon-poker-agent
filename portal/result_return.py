@@ -10,7 +10,7 @@ from drapo.vision import Reader
 from drapo.vision_agent import SPLIT_RESULTS_GOAL
 from .jev_menu import menu_image, read_menu
 from .menu_session import MENU_MAX_AGE, NavigationIncomplete, Observation, device_action
-from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
+from .menus import normalize, result_content_risk
 from .settlement import RETURN_MENU, split_next, split_tap_point
 from .transfer_screen import rectangles
 from .visual_memory import menu_vector, similar
@@ -28,6 +28,12 @@ _RETRY = re.compile(r"再挑戦|再戦|リトライ|もう一度|もう一回|re
 _MENUS = ("home", "everyone", "areas", "stage")
 
 
+def _result_view(image):
+    view = image.copy()
+    view[:96] = view[1176:] = 0
+    return view
+
+
 def _screen_rejection(image, point):
     if image.shape != (1200, 540, 3):
         return "frame"
@@ -41,17 +47,16 @@ def _screen_rejection(image, point):
         return "battle"
     if reader.detail.get("marker", 1) >= .58:
         return "marker"
-    view = image.copy()
-    view[:96] = view[1176:] = 0
     try:
-        rows = recognize(view)
+        rows = recognize(_result_view(image))
     except Exception:
         return "ocr"
     text = "".join(row["text"] for row in rows)
     if not any(c.isalnum() for c in text):
         return "ocr"
-    if protected_game(rows) or SESSION_CONFLICT.search(text) or UNSAFE.search(text):
-        return "sensitive"
+    reason = result_content_risk(rows)
+    if reason is not None:
+        return reason
     if _PROMPT.search(text) or any(row["text"].upper() in ("OK", "YES", "NO") for row in rows):
         return "prompt"
     if not point:
@@ -94,7 +99,7 @@ def _usable_menu(memory, pair, log, before=None):
     if any(k[2:] == ("finish", "menu") and k not in memory.borrowed for k in known[0] & known[1]):
         return True
     options = {key: (label, None) for key, (label, _) in _RETURN.items()}
-    answer = read_menu(pair[-1].image, goal="Classify a usable navigation menu only. Stop for battle, "
+    answer = read_menu(_result_view(pair[-1].image), goal="Classify a usable navigation menu only. Stop for battle, "
                        "results, dialogs, retry, payment, departure or private information. Never act.",
                        options=options, screen_log=log)
     return answer.choice in options
@@ -175,11 +180,10 @@ def return_results(phone, rental, args, stop):
         if anchor:
             first, last = frames
             require(same_menu(first.image[120:1176], last.image[120:1176]), "motion")
-            screen = menu_image(last.image)
-            before = menu_vector(screen)
+            before = menu_vector(menu_image(last.image))
             check(20, last)
             mark("model")
-            observation = Observation(screen, last.seq, last.captured, last.captured)
+            observation = Observation(_result_view(last.image), last.seq, last.captured, last.captured)
             decision = recover((observation,), goal=SPLIT_RESULTS_GOAL, phase="results", last_action=None,
                                hint="", screen_log=log, timeout=MENU_MAX_AGE)
             require(decision.choice == "tap", "model")

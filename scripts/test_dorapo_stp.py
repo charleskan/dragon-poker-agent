@@ -1196,6 +1196,7 @@ class TestClosedRefill(TestCase):
               patch("portal.vmos_panels.same", side_effect=lambda value, ref: ref),
               patch.object(stp, "marker_evidence", return_value=marker),
               patch.object(stp, "read", return_value=rows) as read,
+              patch.object(stp, "text_lines", return_value=rows),
               patch.object(stp, "observed_balance", return_value=self.after)):
             live = stp.live_view(self.request, self.root, self.scope, self.run)
             self.assertEqual((live["view"], live["result_pair"], live["result_anchor"], live["result_page"]),
@@ -1210,6 +1211,44 @@ class TestClosedRefill(TestCase):
             self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="unknown"))
             phone.frame.side_effect = stp.Halt("role_changed")
             self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="changed"))
+            phone.touch.assert_not_called()
+
+    def test_result_guard_uses_only_matching_masked_results(self):
+        rows = [dict(text=" Ａ ")]
+        phone = self.phone.return_value
+        before = self.frame.copy()
+        with (patch.object(stp, "_result_markers", return_value={}) as markers,
+              patch.object(stp, "marker_evidence", return_value={}),
+              patch.object(stp, "read", return_value=rows),
+              patch.object(stp, "text_lines", return_value=rows) as read,
+              patch("portal.menus.result_content_risk") as risk):
+            for label in ("credentials", "conflict", "charge", "account", "symbol", "symbol_joined", "unsafe_text",
+                          None, "unexpected"):
+                risk.return_value = label
+                expected = "unavailable" if label == "unexpected" else label or "none"
+                self.assertEqual(stp._result_pair(phone, self.frame, rows, {}),
+                                 dict(result_pair="stable", result_guard=expected))
+            self.assertIs(risk.call_args.args[0], rows)
+            for args in read.call_args_list[-2:]:
+                self.assertEqual(args.kwargs, dict(reader=stp.READER, timeout=1.5))
+                image = stp.cv.imdecode(np.frombuffer(args.args[0], np.uint8), stp.cv.IMREAD_COLOR)
+                self.assertFalse(image[:96].any() or image[1176:].any())
+                np.testing.assert_array_equal(image[96:1176], before[96:1176])
+            np.testing.assert_array_equal(self.frame, before)
+            risk.side_effect = ["symbol", "account", ValueError(), None]
+            for _ in range(2):
+                self.assertEqual(stp._result_pair(phone, self.frame, rows, {}),
+                                 dict(result_pair="stable", result_guard="unavailable"))
+            risk.reset_mock()
+            read.return_value = [dict(text="@")]
+            self.assertEqual(stp._result_guard(self.frame), "unavailable")
+            markers.side_effect = [{}, dict(result_next="left")]
+            self.assertEqual(stp._result_pair(phone, self.frame, rows, {}), dict(result_pair="changed"))
+            risk.assert_not_called()
+            read.reset_mock()
+            read.side_effect = subprocess.TimeoutExpired("reader", 1.5)
+            self.assertEqual(stp._result_guard(self.frame), "unavailable")
+            read.assert_called_once()
             phone.touch.assert_not_called()
 
     def test_results_distinguish_a_merged_row_from_two_controls(self):

@@ -1117,6 +1117,25 @@ def _result_markers(frame, rows, markers):
                 result_battle=bool(markers["hand_detected"] or battle_hud(markers)))
 
 
+def _result_guard(frame):
+    try:
+        from portal.menus import result_content_risk
+
+        view = frame.copy()
+        view[:96] = view[1176:] = 0
+        rows = text_lines(cv.imencode(".png", view)[1].tobytes(), reader=READER, timeout=1.5)
+        if any(c.isalnum() for row in rows for c in _literal(row["text"])):
+            risk = result_content_risk(rows)
+            if risk is None:
+                return "none"
+            if type(risk) is str and risk in (
+                    "credentials", "conflict", "charge", "account", "symbol", "symbol_joined", "unsafe_text"):
+                return risk
+    except Exception:
+        pass
+    return "unavailable"
+
+
 def _result_pair(phone, frame, lines, markers):
     try:
         first = _result_markers(frame, lines, markers)
@@ -1124,7 +1143,9 @@ def _result_pair(phone, frame, lines, markers):
         second = phone.frame(inspect=True)
         last = _result_markers(second, read(second), marker_evidence(second))
         if first == last:
-            return dict(result_pair="stable", **first)
+            guard = _result_guard(frame)
+            return dict(result_pair="stable", result_guard=guard if guard == _result_guard(second) else "unavailable",
+                        **first)
         return dict(result_pair="changed")
     except Halt as exc:
         return dict(result_pair="changed" if str(exc) == "role_changed" else "unknown")

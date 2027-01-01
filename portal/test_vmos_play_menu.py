@@ -1451,6 +1451,10 @@ class PlayMenus(OfflineStream, SimpleTestCase):
                     lookup.assert_not_called()
                 else:
                     self.assertEqual(self.neutral_model.call_args_list[1].kwargs["goal"], SPLIT_RESULTS_GOAL)
+                    observations = self.neutral_model.call_args_list[1].args[0]
+                    self.assertEqual(len(observations), 1)
+                    self.assertFalse(observations[0].image[:96].any())
+                    self.assertFalse(observations[0].image[1176:].any())
                 teach.assert_not_called()
 
     async def test_alternate_next_cannot_arm_a_second_tap(self):

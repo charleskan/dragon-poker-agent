@@ -25,6 +25,24 @@ def protected_game(rows):
         r"機種変更|引き?継ぎ|ログインID|ユーザー?ID|loginid|[\w.+-]+@[\w.-]+\.\w+", text, re.I))
 
 
+def result_content_risk(rows):
+    labels = [clean(r["text"]) for r in rows]
+    full = "".join(labels)
+    if protected_game(rows):
+        return "credentials"
+    if SESSION_CONFLICT.search(full):
+        return "conflict"
+    if CHARGE.search(full):
+        return "charge"
+    if not UNSAFE.search(full):
+        return
+    if any(hit[0] != "@" for hit in UNSAFE.finditer(full)):
+        return "account" if any(UNSAFE.search(t.replace("@", "")) for t in labels) else "unsafe_text"
+    from .diagnostic_image import _isolated_symbol
+
+    return "symbol" if _isolated_symbol(labels, full) else "symbol_joined"
+
+
 HOME = (0, 902, 540, 78)
 NAV = (0, 1081, 300, 65)
 MENU = (10, 739, 188, 71)

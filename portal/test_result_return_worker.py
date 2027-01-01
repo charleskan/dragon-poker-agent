@@ -15,6 +15,13 @@ from . import result_return as worker
 from .screen_log import ScreenLog
 
 
+def _assert_masked(case, view, original):
+    case.assertFalse(np.shares_memory(view, original))
+    case.assertFalse(view[:96].any())
+    case.assertFalse(view[1176:].any())
+    case.assertTrue(np.array_equal(view[96:1176], original[96:1176]))
+
+
 class ResultReturnTests(SimpleTestCase):
     def setUp(self):
         self.log = log = ScreenLog(uuid4(), "execution")
@@ -39,7 +46,7 @@ class ResultReturnTests(SimpleTestCase):
         self.mock("split_next", side_effect=lambda m, image: anchor if image is self.result else None)
         self.point = self.mock("split_tap_point", return_value=anchor[1])
         self.screen = self.mock("_screen_rejection", return_value=None)
-        self.mock("menu_vector", side_effect=lambda image: int(image[500, 300, 0]))
+        self.vector = self.mock("menu_vector", side_effect=lambda image: int(image[500, 300, 0]))
         self.mock("similar", side_effect=lambda a, b, whole: a == b)
         self.seen = self.mock("seen", side_effect=lambda image, key: image is self.menu and key == "home")
         self.classify = self.mock("read_menu", return_value=SimpleNamespace(choice="unknown"))
@@ -105,8 +112,11 @@ class ResultReturnTests(SimpleTestCase):
         self.assertIsNone(self.log._latest)
         self.model.assert_called_once()
         observation, = self.model.call_args.args[0]
-        self.assertFalse(observation.image[:71, :137].any())
-        self.assertFalse(observation.image[-24:].any())
+        _assert_masked(self, observation.image, self.result)
+        self.assertIs(self.args.identity.owns.call_args_list[0].args[0], self.result)
+        self.assertIs(self.point.call_args.args[3], self.result)
+        self.assertEqual([c.args[0][95, 0, 0] for c in self.vector.call_args_list], [60, 90, 90])
+        self.assertTrue((self.result == 60).all())
         self.assertEqual(self.model.call_args.kwargs["goal"], SPLIT_RESULTS_GOAL)
         self.assertEqual(self.log.usage["0"]["outcome_micro_usd"], 12)
         self.assertEqual(self.log.usage["0"]["calls"], 1)
@@ -118,6 +128,18 @@ class ResultReturnTests(SimpleTestCase):
         self.refused("pre_model")
         self.assertEqual(self.log.usage["0"]["outcome_micro_usd"], 12)
         self.runner.claim_return.assert_not_called()
+
+    def test_content_rejections_never_send(self):
+        for reason in ("credentials", "conflict", "charge", "account", "symbol", "symbol_joined", "unsafe_text"):
+            self.frames = [self.result]
+            self.screen.return_value = reason
+            self.refused("pre_" + reason)
+            self.assertIn("locked_" + reason, RETURN_LOCKED_STATES)
+            self.assertIn("post_" + reason, RETURN_POST_STATES)
+        self.assertIn("pre_sensitive", RETURN_STATES)
+        self.runner.claim_return.assert_not_called()
+        self.model.assert_not_called()
+        self.classify.assert_not_called()
 
     def test_no_model_or_claim_if_preflight_or_pair_fails(self):
         self.rental.lease["verified"] = False
@@ -183,6 +205,8 @@ class ResultReturnTests(SimpleTestCase):
         self.seen.return_value = False
         self.seen.side_effect = None
         self.refused("pre_menu")
+        _assert_masked(self, self.classify.call_args.args[0], self.menu)
+        self.assertTrue((self.menu == 90).all())
         self.assertTrue(all(control is None for _, control in self.classify.call_args.kwargs["options"].values()))
         self.model.assert_not_called()
 
@@ -200,6 +224,8 @@ class SplitSafetyTests(SimpleTestCase):
         rows = self.enterContext(patch.object(worker, "recognize"))
         rows.return_value = [dict(text="再戦", x=340, w=100), dict(text="次へ", x=100, w=100)]
         self.assertTrue(worker.safe_split_result(image, (250, 925)))
+        _assert_masked(self, rows.call_args.args[0], image)
+        self.assertTrue(image.all())
         self.assertFalse(worker.safe_split_result(image, (750, 925)))
         self.assertEqual(worker._screen_rejection(image, None), "no_split_match")
         self.assertEqual(worker._split_rejection(image, (750, 925)), "retry_side")
@@ -207,6 +233,10 @@ class SplitSafetyTests(SimpleTestCase):
         self.assertEqual(worker._split_rejection(image, (250, 925)), "next_side")
         rows.return_value = [dict(text="次へ再戦", x=100, w=340)]
         self.assertEqual(worker._split_rejection(image, (250, 925)), "side_cross")
+        rows.return_value = [dict(text=t) for t in ("1!", "@", "!")]
+        self.assertEqual(worker._split_rejection(image, (250, 925)), "symbol")
+        rows.return_value = [dict(text="1@")]
+        self.assertEqual(worker._split_rejection(image, (250, 925)), "symbol_joined")
         for text in ("パスワード", "購入", "復活", "キャンセル", "OK", "再戦"):
             rows.return_value = [dict(text=text, x=100, w=100)]
             self.assertFalse(worker.safe_split_result(image, (250, 925)))

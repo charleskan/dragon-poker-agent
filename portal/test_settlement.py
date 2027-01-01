@@ -15,6 +15,30 @@ from .vmos_route import V08Route
 
 
 class SettlementReplay(TestCase):
+    def test_result_risk_preserves_denials_and_separates_noise(self):
+        from .menus import SESSION_CONFLICT, UNSAFE, protected_game, result_content_risk
+
+        for parts, expected in (
+            (("次へ", "もう一回"), None),
+            (("引き", "継ぎコード"), "credentials"),
+            (("別の端末",), "conflict"),
+            (("竜石", "を使う"), "charge"),
+            (("アカウント",), "account"),
+            (("アカ", "ウント"), "unsafe_text"),
+            (("!", "@", "!"), "symbol"),
+            (("a", "@", "b"), "symbol_joined"),
+            (("!@!",), "symbol_joined"),
+            (("a@b.test",), "credentials"),
+            (("@", "購入"), "charge"),
+        ):
+            with self.subTest(expected=expected, parts=parts):
+                rows = [{"text": t} for t in parts]
+                risk = result_content_risk(rows)
+                full = "".join(parts)
+                self.assertEqual(risk, expected)
+                self.assertEqual(bool(risk), bool(protected_game(rows) or SESSION_CONFLICT.search(full)
+                                                  or UNSAFE.search(full)))
+
     def setUp(self):
         self.tenant = Tenant.objects.create(name="T", provider="vmos", handover={"vmos": {"installed_code": 42}})
         self.reward, self.menu, self.unknown = np.random.default_rng(3).integers(

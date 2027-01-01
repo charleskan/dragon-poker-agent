@@ -718,6 +718,10 @@ class MenuSession:
         if miss:
             self._nav_miss(miss)
         frames = frames[-2:] if self.misses >= 2 and not self.split_results else frames[-1:]
+        if self.split_results:
+            from .result_return import _result_view
+
+            frames = [replace(f, image=_result_view(f.image)) for f in frames]
         goal = self.goal
         if self.phase == "event_run" and miss == "ambiguous" and self.shared_key:
             self.teach_row = self.memory.row_candidates(self.key, self.shared_key, self.vector, frames[-1].image)
