@@ -8,6 +8,31 @@ from uuid import uuid4, uuid5
 from scripts import dorapo_harness as harness
 
 
+class TestRefillSummary(TestCase):
+    def test_pre_departure_does_not_make_a_missing_debit_compatible(self):
+        source, child = str(uuid4()), str(uuid4())
+        stage = dict(id="level", level="甲", stp=138)
+        scope = dict(sync_role=True, stages=[stage])
+        run = dict(action="run", count=1, id="level", active=False)
+        recent = [dict(run, job_id=child, result="success", done=1), dict(run, job_id=source, result="incomplete")]
+        full = dict(stp=865, maximum=832, stones=220)
+        state = dict(job_id=child, named_shortage=source, refill_done_from=source, nonce="retry", attaching=True,
+                     header_band="departure", stage="level", level="甲", cost=138, device="original",
+                     sent=["shortage", "free"], before=dict(full, stp=33), pre_departure=full, after=full,
+                     entry="returned", charge="no_debit_observed")
+        with TemporaryDirectory() as root, patch.object(harness, "token_path", Path(root) / "token"):
+            path = Path(root) / f"stp-{source}.json"
+            for changes, expected in (({}, "no_debit_observed"), (dict(charge="compatible"), "unknown"),
+                                      (dict(after=dict(full, stp=729), charge="compatible"), "compatible"),
+                                      (dict(entry="unknown"), "unknown")):
+                path.write_text(json.dumps(dict(state, **changes)))
+                item, = harness.recent_refills(scope, recent)
+                self.assertTrue(item["refill_observed"])
+                self.assertEqual((item["stp_pre_departure"], item["charge"]), (865, expected))
+            path.write_text(json.dumps(dict(state, refill_done_from=child)))
+            self.assertEqual(harness.recent_refills(scope, recent), [])
+
+
 class TestTrial(TestCase):
     def test_comparison_reads_the_requested_closed_jobs_in_order_and_reviews_outcomes(self):
         ids = [uuid4() for _ in range(3)]

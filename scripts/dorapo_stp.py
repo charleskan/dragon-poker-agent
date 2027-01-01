@@ -1100,6 +1100,21 @@ def _full_refill(state):
     return dict(before, stp=before["stp"] + before["maximum"])
 
 
+def valid_pre_departure(state, source):
+    before = state.get("before")
+    full = state.get("pre_departure")
+    return (state.get("refill_done_from") == state.get("named_shortage") == source
+            and state.get("sent") == ["shortage", "free"] and state.get("attaching") is True
+            and state.get("header_band") in ("preview", "departure")
+            and all(type(state.get(k)) is str and state[k] for k in ("nonce", "device", "stage", "level"))
+            and not any(state.get(k) for k in ("task", "uncertain", "seek_shortage"))
+            and type(before) is dict and type(full) is dict and type(state.get("cost")) is int
+            and all(set(row) == {"stp", "maximum", "stones"} and all(type(n) is int for n in row.values())
+                    for row in (before, full))
+            and 0 <= before["stp"] < state["cost"] <= before["maximum"] and before["stones"] >= 0
+            and 10 <= before["maximum"] <= 9999 and full == _full_refill(state))
+
+
 def attach(call, result, state, path):
     options = {"seek_shortage": True} if state.get("seek_shortage") else {}
     if state.get("refill_done_from"):
@@ -1253,8 +1268,60 @@ def _live_after(call, directory, state, original, run, before, menu):
     return after, observed.isoformat()
 
 
+def _return_time(original, run):
+    try:
+        last = run["incidents"][0]
+        plays = run["plays"]
+        if not (all(type(job[k]) is int for job in (original, run) for k in ("count", "sent", "done", "verified", "victories"))
+                and all(type(job["usage_total"]["battle_ms"]) is int and not job.get("evidence_incomplete")
+                        for job in (original, run))
+                and original["action"] == run["action"] == "run" and original["result"] == "incomplete"
+                and original["phase"] == run["phase"] == "off" and run["result"] == "success"
+                and not original.get("outcome_unknown") and run["active"] is False
+                and all(original[k] == 0 for k in ("sent", "done", "verified", "victories"))
+                and original["usage_total"]["battle_ms"] == 0 and run["usage_total"]["battle_ms"] > 0
+                and run["done"] == 1 and last["has_image"] is True and type(plays) is list
+                and run["plays_truncated"] is False and len(plays) == run["sent"]
+                and all(p["round"] == 1 and p["seq"] == i for i, p in enumerate(plays, 1))
+                and sum(p["outcome"] == "seen_on_field" for p in plays) == run["verified"] > 0
+                and (last["phase"] == "results" and run["victories"] == 1 or is_return_menu(run))):
+            return
+        prior, start, frame, end = [datetime.fromisoformat(t.replace("Z", "+00:00")) for t in
+                                    (original["updated"], run["created"], last["created"], run["updated"])]
+        if prior <= start < frame <= end <= datetime.now(timezone.utc):
+            return start, frame, end
+    except (IndexError, KeyError, TypeError, AttributeError, ValueError):
+        return
+
+
+def _charge(state, times):
+    if not times:
+        return "unknown"
+    start, frame, end = times
+    try:
+        at = datetime.fromisoformat(state["observed_at"].replace("Z", "+00:00"))
+        source = state["after_source"]
+        if not (source == "retained_menu" and at == frame or
+                source == "live_original" and end <= at <= datetime.now(timezone.utc)):
+            return "unknown"
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return "unknown"
+    allowance = ceil((at-start).total_seconds()/60)
+    if allowance >= state["cost"]:
+        return "unknown"
+    debit = state["pre_departure"]["stp"] - state["after"]["stp"]
+    if debit == 0:
+        return "no_debit_observed"
+    return "compatible" if state["cost"]-allowance <= debit <= state["cost"] else "unknown"
+
+
 def outcome(call, result, state, path):
-    run = call("get_job_log", job_id=state["job_id"])
+    tracked = "pre_departure" in state or "refill_done_from" in state
+    if tracked:
+        require(valid_pre_departure(state, result["source_job"]), "resume_unconfirmed")
+        result.update(refill_observed=True, pre_departure=state["pre_departure"], entry="unknown", charge="unknown")
+    options = dict(inspect_frames=True, metadata_only=True) if tracked else {}
+    run = call("get_job_log", job_id=state["job_id"], **options)
     require(run.get("job_id") == state["job_id"], "resume_unconfirmed")
     result.update({k: run[k] for k in ("active", "result", "victories", "outcome_unknown", "id") if k in run})
     if run["active"]:
@@ -1265,11 +1332,12 @@ def outcome(call, result, state, path):
         state.update(cost=costs[0], stage=run["id"])
         save(path, state)
     after = state.get("after")
-    if after is None:
+    if after is None or tracked:
         original = call("get_job_log", job_id=result["source_job"])
         require(original["job_id"] == result["source_job"] != run["job_id"] and original["active"] is False
                 and original["id"] == run["id"] == state["stage"] and original["count"] == run["count"] == 1,
                 "stage_changed")
+    if after is None:
         before, menu = menu_frame(call, original), menu_frame(call, run, resumed=True)
         require(matches(before[43:80, 15:126], menu[43:80, 15:126], .96), "role_changed")
         try:
@@ -1280,6 +1348,10 @@ def outcome(call, result, state, path):
                 raise
             after, observed = _live_after(call, path.parent, state, original, run, before, menu)
             source = "live_original"
+    if tracked:
+        times = _return_time(original, run)
+        if times:
+            result["entry"] = "returned"
     before = state["before"]
     result["stone_delta"] = after["stones"] - before["stones"]
     expected = {"free": 0, "ticket": 0, "stone": -1}.get(state["sent"][-1])
@@ -1287,11 +1359,18 @@ def outcome(call, result, state, path):
             and 0 <= before["stp"] < state["cost"] <= after["maximum"]
             and 10 <= after["maximum"] <= 9999 and 0 <= after["stp"] <= 9999, "check_balance")
     result["refill_observed"] = True
-    if state.get("after") is None:
+    save_receipt = state.get("after") is None
+    if save_receipt:
         state.update(after=after, after_source=source, observed_at=observed)
+    if tracked:
+        result["charge"] = _charge(state, times)
+        if (state.get("entry"), state.get("charge")) != (result["entry"], result["charge"]):
+            state.update(entry=result["entry"], charge=result["charge"])
+            save_receipt = True
+    if save_receipt:
         save(path, state)
     result.update({k: state[k] for k in ("after", "after_source", "observed_at") if k in state})
-    return dict(result, status="recovered")
+    return dict(result, status="refill_observed" if tracked and result["charge"] != "compatible" else "recovered")
 
 
 def settle(phone, state, path):

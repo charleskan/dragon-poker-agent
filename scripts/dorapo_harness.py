@@ -244,6 +244,21 @@ def recent_refills(scope, recent):
                             stone_delta=after["stones"] - before["stones"])
                 if item["stone_delta"] != -int(item["method"] == "stone"):
                     continue
+                if not operator and ("pre_departure" in state or "refill_done_from" in state):
+                    if not stp_tools().valid_pre_departure(state, source):
+                        continue
+                    resumed = runs[state["job_id"]]
+                    returned = (state["job_id"] != source and run.get("count") == resumed.get("count") == 1
+                                and run.get("result") == "incomplete" and resumed.get("result") == "success"
+                                and resumed.get("done") == 1 and state.get("entry") == "returned")
+                    debit = state["pre_departure"]["stp"] - after["stp"]
+                    charge = state.get("charge") if returned else "unknown"
+                    if not (charge == "compatible" and 0 < debit <= state["cost"]
+                            or charge == "no_debit_observed" and debit == 0):
+                        charge = "unknown"
+                    item.update(refill_observed=True, stp_pre_departure=state["pre_departure"]["stp"],
+                                entry="returned" if returned else "unknown",
+                                charge=charge)
                 if not operator and state.get("after_source") in ("retained_menu", "live_original"):
                     observed = datetime.fromisoformat(state["observed_at"])
                     if observed.tzinfo:

@@ -884,6 +884,56 @@ class TestClosedRefill(TestCase):
         self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
         phone.touch.assert_not_called()
 
+    def test_pre_departure_refill_does_not_prove_entry_or_charge(self):
+        self.original.update(done=0, sent=0, verified=0, victories=0, usage_total=dict(battle_ms=0))
+        self.run.update(sent=2, verified=1, usage_total=dict(battle_ms=9000), plays_truncated=False,
+                        plays=[dict(round=1, seq=1, outcome="seen_on_field"), dict(round=1, seq=2, outcome="unverified")])
+        start = dict(stp=33, maximum=832, stones=220)
+        full = dict(start, stp=865)
+        state = dict(self.state, refill_done_from=self.source, named_shortage=self.source,
+                     before=start, cost=138, pre_departure=full, attaching=True, level="甲", header_band="preview")
+        self.balance.side_effect = None
+        for value, charge in ((865, "no_debit_observed"), (727, "compatible"), (730, "compatible"), (780, "unknown")):
+            self.path.write_text(json.dumps(state))
+            self.balance.return_value = dict(full, stp=value)
+            receipt = self.recover()
+            self.assertTrue(receipt["refill_observed"])
+            self.assertEqual(receipt["pre_departure"], full)
+            self.assertEqual((receipt["entry"], receipt["charge"]), ("returned", charge))
+            self.assertEqual(receipt["status"], "recovered" if charge == "compatible" else "refill_observed")
+            with patch.object(stp, "menu_frame", side_effect=AssertionError):
+                self.assertEqual(self.recover()["charge"], charge)
+        self.balance.return_value = dict(full, stp=727)
+        for changes in (dict(verified=0), dict(usage_total=dict(battle_ms=0)), dict(done=0), dict(plays=[]),
+                        dict(incidents=[dict(self.run["incidents"][0], phase="menu")])):
+            self.path.write_text(json.dumps(state))
+            with patch.dict(self.run, changes):
+                receipt = self.recover()
+            self.assertEqual((receipt["status"], receipt["entry"], receipt["charge"]),
+                             ("refill_observed", "unknown", "unknown"))
+        self.path.write_text(json.dumps(dict(state, after=dict(full, stp=727), after_source="retained_menu",
+                                             observed_at=self.original["created"])))
+        self.assertEqual(self.recover()["charge"], "unknown")
+        self.path.write_text(json.dumps(dict(state, after=dict(full, stp=727), after_source="retained_menu",
+                                             observed_at=self.run["incidents"][0]["created"])))
+        now = datetime.now(timezone.utc)
+        with patch.dict(self.original, updated=(now-timedelta(minutes=145)).isoformat()), \
+                patch.dict(self.run, created=(now-timedelta(minutes=141)).isoformat()):
+            self.assertEqual(self.recover()["charge"], "unknown")
+        self.path.write_text(json.dumps(state))
+        with patch.object(stp, "matches", return_value=False):
+            receipt = self.recover()
+            self.assertEqual((receipt["status"], receipt["entry"], receipt["charge"]),
+                             ("role_changed", "unknown", "unknown"))
+            self.assertNotIn("after", json.loads(self.path.read_text()))
+        self.balance.return_value = dict(full, stones=219)
+        receipt = self.recover()
+        self.assertEqual((receipt["status"], receipt["charge"]), ("check_balance", "unknown"))
+        self.assertTrue(receipt["refill_observed"])
+        self.path.write_text(json.dumps(dict(state, pre_departure=dict(full, stones=219))))
+        self.assertNotIn("refill_observed", self.recover())
+        self.phone.assert_not_called()
+
     def test_unknown_return_is_not_a_loss_or_a_refill_trigger(self):
         self.loss_menu()
         self.run["outcome_unknown"] = True
