@@ -241,6 +241,7 @@ class Rental:
         self.just_restored = False
         self.operator_probe = None
         self.operator_panel = None
+        self.operator_reference = None
 
     @property
     def lease(self):
@@ -292,9 +293,9 @@ class Rental:
                                 for data in (job.options, job.detail)))
                 panel = (str(job.request_key), receipt["proof"]) if "proof" in receipt else None
                 if self.operator_probe is None:
-                    require(not changes.get("transfer_ack_sent")
-                            and operator_receipt_probe(t, previous, receipt, current=job) == route)
-                    self.operator_probe = route
+                    checked = operator_receipt_probe(t, previous, receipt, current=job)
+                    require(not changes.get("transfer_ack_sent") and checked and checked[0] == route)
+                    self.operator_probe, self.operator_reference = checked
                     self.operator_panel = panel
                 else:
                     require(self.operator_panel == panel)
@@ -330,7 +331,8 @@ class Rental:
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
                 if receipt is not None and changes.get("transfer_ack_sent"):
-                    require(operator_receipt_probe(t, previous, receipt, current=job) == self.operator_probe
+                    checked = operator_receipt_probe(t, previous, receipt, current=job)
+                    require(checked == (self.operator_probe, self.operator_reference)
                             and 0 <= time.time() - receipt["at"] <= 180)
                 if changes.get("transfer_confirmed"):
                     require(lease.get("transfer_sent") and not lease.get("transfer_confirmed"))

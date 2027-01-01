@@ -107,11 +107,12 @@ class TransferCompletion(TestCase):
             self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
             reader.assert_not_called()
 
-    def resume(self, receipt=None, *, route="button_text", panel=None):
+    def resume(self, receipt=None, *, route="button_text", panel=None, reference=None):
         visit = Mock()
         visit.runner.operator_receipt = receipt
         visit.rental.operator_probe = route if type(receipt) is dict else None
         visit.rental.operator_panel = panel
+        visit.rental.operator_reference = reference
         visit.runner.tenant.pool = {"saved": True}
         visit.runner.current = {}
         visit.phone.screen_log = None
@@ -121,8 +122,8 @@ class TransferCompletion(TestCase):
         transfer.enter = Mock()
         return transfer
 
-    def refused(self, image, reason, captures=1, *, following=None, receipt=None, route="button_text", panel=None):
-        transfer = self.resume(receipt, route=route, panel=panel)
+    def refused(self, image, reason, captures=1, *, following=None, **options):
+        transfer = self.resume(**options)
         visit = transfer.visit
         images = [image, following] if following is not None else [image] * captures
         visit.capture.side_effect = [Mock(image=im) for im in images]
@@ -702,6 +703,41 @@ class TransferCompletion(TestCase):
                                    (TOKEN, ("Ok", *CORE[1:]), "button_read")):
             self.band.side_effect = [tsv(band), tsv(core)]
             self.refused(image, reason, **route)
+
+    def test_unlocated_digit_across_bottom_needs_a_matching_prior_panel_on_every_frame(self):
+        image, rows, (x, y, w, h), route = self.bound_heading()
+        nonce = "00000000-0000-4000-8000-000000000003"
+        digest = sha256(b"dorapo-panel-v1\0" + nonce.encode() + b"\0" + image[y:y+h, x:x+w].tobytes()).hexdigest()
+        tail, = lines(tsv(("─0", 250, 662, 32, 18, 98)).stdout.decode(), 1620, 3600, mark_words=True)
+        rows.append(tail)
+        self.refused(image, "panel_text", **route)
+        transfer = self.resume(reference=route["panel"], **route)
+        with self.assertRaises(Unrecognized):
+            transfer.resume_complete()
+        transfer.visit.capture.assert_not_called()
+        failed, = self.refused(image, "panel_mismatch", reference=(nonce, "a"*64), **route)
+        self.assertTrue(failed["panel_match"])
+        self.assertFalse(failed["reference_match"])
+        route["reference"] = (nonce, digest)
+        changed = image.copy()
+        changed[665, 260, 1] ^= 1
+        first, second = self.refused(image, "panel_mismatch", following=changed, **route)
+        self.assertTrue(first["reference_match"] and first["tail_clear"])
+        self.assertFalse(first["tail_digit_outside"])
+        self.assertFalse(second["reference_match"])
+        self.body.return_value = [tail]
+        self.refused(image, "panel_text", **route)
+        self.body.return_value = []
+        for change in (dict(text="$0"), dict(text="←0"), dict(text="完了0"), dict(y=647, h=24)):
+            rows[-1] = dict(tail, **change)
+            self.refused(image, "panel_text", **route)
+        rows[-1] = tail
+        self.band.reset_mock()
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
+        transfer.resume_complete()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+        transfer.visit.tap.assert_called_once()
 
     def test_heading_tail_requires_receipt_bound_to_every_pixel_and_both_frames(self):
         image, rows, (x, y, w, h), route = self.bound_heading()

@@ -216,6 +216,12 @@ class Transfer:
                         or panel[1] != receipt["proof"]):
                     raise Unrecognized("未能核對原機引繼回執，沒有操作。")
                 probe["operator_panel"] = panel
+                reference = getattr(self.visit.rental, "operator_reference", None)
+                if reference is not None:
+                    if (type(reference) is not tuple or len(reference) != 2 or reference[0] == panel[0]
+                            or reference[1] == panel[1]):
+                        raise Unrecognized("未能核對原機引繼回執，沒有操作。")
+                    probe["operator_reference"] = reference
         try:
             pair = self.stable({"complete"}, 65, probe=probe)
             self.acknowledge_complete(*pair, probe=probe)

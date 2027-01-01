@@ -1311,6 +1311,22 @@ def valid_operator_receipt(receipt):
             or receipt.keys() == {"job", "at", "proof"} and valid_panel_proof(receipt["proof"])))
 
 
+_HEADING_BODY = ("heading_body_exact", "heading_body_position", "heading_body_confident")
+_BUTTON_READS = ("band_single", "band_ok", "band_inside", "band_covers", "band_center",
+                 "button_single", "button_ok", "button_inside", "button_covers", "button_center")
+
+
+def _matched_panel(row):
+    if row.get("panel_match") is not True or row.get("crop_danger", False) is not False:
+        return False
+    risks = ("tail_control", "tail_submit", "tail_symbol")
+    if row.get("tail_digit", False) is False:
+        return all(row.get(k, False) is False for k in risks)
+    required = ("tail_single", "tail_below", "tail_clear", "heading_extra_inside", *_HEADING_BODY, *_BUTTON_READS)
+    return (row["tail_digit"] is True and all(row.get(k) is False for k in risks)
+            and all(row.get(k) is True for k in required))
+
+
 def _operator_route(last, previous, receipt, now):
     if not valid_operator_receipt(receipt):
         return None
@@ -1331,11 +1347,9 @@ def _operator_route(last, previous, receipt, now):
     if any("panel_match" in row for row in rows) or type(prior) is dict and "proof" in prior:
         unreadable = ("panel_text", "button_text", "no_completion", "band_conflict", "button_read",
                       "ocr_timeout", "ocr_error")
-        risks = ("tail_control", "tail_submit", "tail_digit", "tail_symbol", "crop_danger")
         if (probe in unreadable and "proof" in receipt
                 and valid_operator_receipt(prior) and "proof" in prior and prior["proof"] != receipt["proof"]
-                and all(row.get("panel_match") is True and all(row.get(k, False) is False for k in risks)
-                        for row in rows)):
+                and all(_matched_panel(row) for row in rows)):
             return "panel_crossing"
         return None
     if "proof" in receipt and probe != "panel_text":
@@ -1361,10 +1375,8 @@ def _operator_route(last, previous, receipt, now):
                 and (legacy or all(frame.get(k) is v for k, v in affix.items()))):
             return "panel_crossing"
         return None
-    local = ("band_single band_ok band_inside band_covers band_center "
-             "button_single button_ok button_inside button_covers button_center").split()
     if (rows[-1].get("frame_rim") is True and rows[-1].get("frame_print") is True
-            and all(row.get(k) is True for row in rows for k in local)):
+            and all(row.get(k) is True for row in rows for k in _BUTTON_READS)):
         return probe
     return None
 
@@ -1373,14 +1385,18 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     start = t.jobs.filter(pk=previous).values("created")[:1]
     history = t.jobs.select_for_update().filter(created__gt=start).exclude(pk=current.pk if current else None)
     now = (current.created if current else timezone.now()).timestamp()
-    route = None
+    route = reference = None
     for last in history.order_by("-created"):
         found = _operator_route(last, previous, receipt, now)
         if not found or last.actor_id != t.pool["owner"] or route and found != route:
             return None
         if last.detail["transfer_probe"] == "panel_crossing" or "operatorReceipt" not in last.detail:
-            return found
+            return found, reference
         route, receipt, now = found, last.detail["operatorReceipt"], last.created.timestamp()
+        if reference is None and all(row.get("panel_match") is True and row.get("heading_extra_inside") is False
+                                     and all(row.get(k) is True for k in _HEADING_BODY)
+                                     for row in last.detail["transfer_checks"]):
+            reference = str(last.request_key), receipt["proof"]
     return None
 
 
@@ -1548,9 +1564,10 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                     raise Problem("未授權核對引繼原機。", 403)
                 recovery = transfer_retry_slot(t, request.user, transfer, home_only=home_only)
             if operator_receipt is not None:
-                operator_probe = transfer and operator_receipt_probe(t, transfer, operator_receipt)
-                if not operator_probe or grant.job_ids[-1] != operator_receipt["job"]:
+                checked = transfer and operator_receipt_probe(t, transfer, operator_receipt)
+                if not checked or grant.job_ids[-1] != operator_receipt["job"]:
                     raise Problem("未能核對最近一次原機回執或回執已過期。", 409)
+                operator_probe, _ = checked
             if retry_run:
                 from .pool import navigation_retry_slot, update
                 if not automatic_pool or action != "run" or data["count"] != 1:

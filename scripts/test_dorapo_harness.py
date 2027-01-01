@@ -277,7 +277,7 @@ class TestTransfer(TestCase):
                            heading_body_position=True, heading_extra_inside=False,
                            tail_single=True, tail_rim=False, tail_below=True, tail_blank=False),
                       dict(panel_match=True, tail_control=False, tail_submit=False, tail_digit=True,
-                           tail_symbol=False, tail_digit_outside=True, tail_clear=True, frame_center_conflict=False)]
+                           tail_symbol=False, tail_digit_outside=True, tail_clear=True, frame_center_conflict=False, reference_match=True)]
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)],

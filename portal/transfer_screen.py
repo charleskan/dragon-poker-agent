@@ -33,7 +33,7 @@ TRANSFER_CHECKS = frozenset((
     "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
     "tail_single", "tail_below", "tail_rim", "tail_blank", "panel_match", "tail_control", "tail_submit",
     "tail_digit", "tail_symbol", "tail_digit_outside", "tail_clear",
-    "frame_center_conflict",
+    "frame_center_conflict", "reference_match",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -690,7 +690,7 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
                 digit = tail.get("_digit_top")
                 checks["tail_digit_outside"] = (type(digit) is int and q+ph <= digit < tail["y"]+tail["h"])
             if (checks["tail_clear"] and not background_conflict([extra])
-                    and (not checks["tail_digit"] or checks["tail_digit_outside"])):
+                    and (not checks["tail_digit"] or checks["tail_digit_outside"] or checks.get("reference_match") is True)):
                 if background_conflict([r["text"] for r in rows if r is tail or not pixels(r).any()]):
                     return None, "background_conflict"
                 retained = [r for r in retained if r is not tail]
@@ -810,7 +810,9 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         checks = probe["checks"] = {"panel": bool(panel)}
         if heading and "operator_panel" in probe:
             checks["panel_match"] = matches_panel(image, panel[1], *probe["operator_panel"])
-            if not checks["panel_match"]:
+            if "operator_reference" in probe:
+                checks["reference_match"] = matches_panel(image, panel[1], *probe["operator_reference"])
+            if not checks["panel_match"] or not checks.get("reference_match", True):
                 return reject(probe, "panel_mismatch")
         if not panel and not phrase:
             if not any(panel_control(word) for word in words) and sum(word.upper() == "OK" for word in words) <= 1:
