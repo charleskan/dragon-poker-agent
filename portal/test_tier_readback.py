@@ -1,10 +1,14 @@
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import cv2 as cv
 import numpy as np
 from django.test import SimpleTestCase
 
+from .cloud_vision import event_key, event_quests
 from .test_tier_counts import paint
-from .tier_rule import TIER_ISSUES, read_selected_counter, tier_readable, tier_readback, tier_retrospective, tier_review
+from .tier_rule import (TIER_ISSUES, inspect_tier_identity, read_selected_counter, tier_readable,
+                        tier_readback, tier_retrospective, tier_review)
 
 
 class TierReadbackTests(SimpleTestCase):
@@ -39,6 +43,67 @@ class TierReadbackTests(SimpleTestCase):
     def frames(self, a=(0, 0, 0), b=(1, 0, 0), c=(1, 0, 0)):
         self.digits.side_effect = [dict(zip(self.anchors, row)) for row in (a, b, c)]
         return self.panel(a), self.panel(b), self.panel(c)
+
+    def identity_scope(self):
+        events = {}
+        for i, (level, cost) in enumerate((("甲【初級】", 15), ("乙【初級】", 15), ("甲【中級】", 36))):
+            data = dict(jp="祭", level=level, row=i, cost=cost, until=None)
+            events[event_key(data, vmos=True)] = data
+        activity = dict(build="4", complete=True, keys=list(events), events=events)
+        tenant = SimpleNamespace(activities=activity, provider="vmos", signature=b"role",
+                                 handover=dict(vmos=dict(installed_code=4)))
+        self.owner = self.enterContext(patch("portal.vmos_route.V08Identity")).return_value
+        self.owner.owns.return_value = True
+        return tenant, next(event_quests(activity, vmos=True))
+
+    def test_tier_identity_requires_the_whole_unique_label_and_vetoes_price_conflicts(self):
+        tenant, quest = self.identity_scope()
+        image = self.panel((0, 0, 0))
+        name = dict(text=quest.difficulty, x=40, y=90, w=220, h=260)
+        price = dict(text="ＳＴＰ１５消費", x=42, y=836, w=180, h=210)
+        wrong = dict(price, text="STP最大36消費")
+        for lines, expected in (
+                ([name], "matched"), ([name, price], "matched"), ([name, wrong], "mismatch"),
+                ([name, price, wrong], "mismatch"), ([dict(name, text="乙【初級】"), price], "mismatch"),
+                ([dict(name, text="甲"), price], "unreadable"), ([dict(name, text="【初級】"), price], "unreadable"),
+                ([price], "unreadable"), ([name, name], "ambiguous"), ([dict(name, y=800)], "unreadable"),
+                ([dict(name, x=0)], "unreadable"), ([dict(name, h=True)], "unreadable")):
+            with self.subTest(lines=lines):
+                self.ocr.reset_mock()
+                self.ocr.return_value = lines
+                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), expected)
+                self.ocr.assert_called_once()
+        self.digits.assert_not_called()
+
+    def test_tier_identity_only_ocr_reads_the_selected_row_and_rejects_duplicate_catalogue_names(self):
+        tenant, quest = self.identity_scope()
+        image = self.panel((0, 0, 0))
+        self.ocr.return_value = [dict(text=quest.difficulty, x=40, y=90, w=220, h=260)]
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, (335, 416)), "matched")
+        self.ocr.assert_called_once()
+        crop = cv.imdecode(np.frombuffer(self.ocr.call_args.args[0], np.uint8), cv.IMREAD_COLOR)
+        expected = cv.resize(image[388:459, 252:], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
+        np.testing.assert_array_equal(crop, expected)
+        data = dict(jp="別", level="甲 【初級】", row=0, cost=36, until=None)
+        key = event_key(data, vmos=True)
+        tenant.activities["events"][key] = data
+        tenant.activities["keys"].append(key)
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "ambiguous")
+
+    def test_tier_identity_requires_owner_valid_point_and_complete_local_current_catalogue(self):
+        tenant, quest = self.identity_scope()
+        image = self.panel((0, 0, 0))
+        for point in (None, (360, True), (272, 287), (335, 345)):
+            self.assertEqual(inspect_tier_identity(tenant, quest, image, point), "unreadable")
+        self.owner.owns.return_value = False
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
+        self.owner.owns.return_value = True
+        for change in (dict(complete=False), dict(build="5"), dict(keys=[quest.key]), dict(events={})):
+            with patch.dict(tenant.activities, change):
+                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
+        self.ocr.assert_not_called()
+        self.ocr.side_effect = OSError
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "unreadable")
 
     def test_two_matching_reads_and_a_missing_price_with_the_same_ink(self):
         before, first, second = self.frames()

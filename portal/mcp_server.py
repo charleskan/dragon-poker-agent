@@ -1013,9 +1013,11 @@ def tools(*, test=False):
         @service.get("/runs/{job_id}/replay/{incident_id}", operation_id="replay_test_frame")
         def replay(request: Request, job_id: UUID, incident_id: int = Path(ge=1, le=2**63 - 1),
                    compare_stage_id: str | None = None, reference_incident_id: int | None = None,
-                   inspect_outcome: bool = False, inspect_tiers: bool = False, inspect_template: bool = False):
+                   inspect_outcome: bool = False, inspect_tiers: bool = False, inspect_template: bool = False,
+                   inspect_tier_identity: bool = False):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns.
-            Use inspect_tiers for historical counts. Add reference_incident_id for a retrospective same-target comparison."""
+            Use inspect_tiers for historical counts. Add reference_incident_id for a retrospective same-target comparison
+            or inspect_tier_identity for the selected row's identity against the current catalogue only."""
             close_old_connections()
             try:
                 grant = _grant(request)
@@ -1024,6 +1026,22 @@ def tools(*, test=False):
                 job = scoped.select_related("tenant").first()
                 if not job:
                     raise HTTPException(404, "Unknown test job")
+                if inspect_tier_identity:
+                    from .tier_rule import TIER_IDENTITIES, inspect_tier_identity as identify
+                    if (not inspect_tiers or inspect_template or inspect_outcome or compare_stage_id is not None
+                            or reference_incident_id is not None):
+                        raise HTTPException(400, "Conflicting replay options")
+                    image, point = _tier_selection(history, job, incident_id)
+                    stage = job.detail.get("id")
+                    if type(stage) is not str or not stage or not (grant.all_stages or stage in grant.stage_ids):
+                        raise HTTPException(403, "Stage outside grant")
+                    quest = catalogue_for(job.tenant).get(stage)
+                    if not quest or quest.key != stage:
+                        raise HTTPException(404, "Stage no longer available")
+                    state = identify(job.tenant, quest, image, point)
+                    if type(state) is not str or state not in TIER_IDENTITIES:
+                        raise HTTPException(404, "Invalid tier identity")
+                    return dict(retrospective_only=True, tier_identity=state)
                 if inspect_template:
                     if inspect_outcome or inspect_tiers or compare_stage_id is not None or reference_incident_id is None:
                         raise HTTPException(400, "Conflicting replay options")
@@ -1496,7 +1514,7 @@ class _DrapoMCP(FastApiMCP):
             raise ValueError("Invalid tool")
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "calendar_job_id", "login_job_id", "inspect_frames", "metadata_only",
-                                    "inspect_outcome", "inspect_tiers",
+                                    "inspect_outcome", "inspect_tiers", "inspect_tier_identity",
                                     "inspect_template", "video_probe", "seek_shortage", "live_video", "tier_revisit", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
@@ -1518,7 +1536,7 @@ class _DrapoMCP(FastApiMCP):
             elif key == "rounds":
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
-            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template",
+            elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template", "inspect_tier_identity",
                          "video_probe", "seek_shortage", "live_video", "tier_revisit"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")

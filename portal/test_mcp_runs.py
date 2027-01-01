@@ -804,6 +804,36 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(job.detail, dict(id="retired", count=1))
         self.assertEqual(job.screen_incidents.get().decisions, frame.decisions)
 
+    def test_tier_identity_uses_only_the_granted_jobs_current_catalogue_target_and_ack(self):
+        from drapo.quests import CATALOGUE
+
+        job, frame, args = self.tier_inspection()
+        args["inspect_tier_identity"] = True
+        with (patch("portal.tier_rule.inspect_tier_identity", return_value="matched") as identify,
+              patch("portal.tier_rule.inspect_tier_counts") as counts,
+              patch("portal.mcp_server.catalogue_for", return_value={}) as catalogue):
+            self.call("replay_test_frame", error=True, **args)
+            catalogue.assert_not_called()
+            job.detail["id"] = "grass"
+            job.save()
+            self.call("replay_test_frame", error=True, **args)
+            catalogue.assert_called_once_with(self.t)
+            catalogue.return_value = CATALOGUE
+            for change in (dict(inspect_tiers=False), dict(inspect_template=True), dict(inspect_outcome=True),
+                           dict(compare_stage_id="scan-" + "a"*24), dict(reference_incident_id=frame.pk)):
+                self.call("replay_test_frame", error=True, **(args | change))
+            self.assertTrue(self.rpc(name="replay_test_frame", **dict(args, inspect_tier_identity=1)).json()["result"]["isError"])
+            ScreenIncident.objects.filter(pk=frame.pk).update(decisions=frame.decisions*2)
+            self.call("replay_test_frame", error=True, **args)
+            ScreenIncident.objects.filter(pk=frame.pk).update(decisions=frame.decisions)
+            identify.assert_not_called()
+            self.assertEqual(self.call("replay_test_frame", **args), dict(retrospective_only=True, tier_identity="matched"))
+            tenant, quest, image, point = identify.call_args.args
+            self.assertEqual((tenant, quest, image.shape, point), (self.t, CATALOGUE["grass"], (1200, 540, 3), (400, 540)))
+            identify.return_value = "private"
+            self.call("replay_test_frame", error=True, **args)
+            counts.assert_not_called()
+
     def test_tier_reference_requires_two_granted_ordered_selections_for_the_same_target(self):
         from scripts import dorapo_harness
         from .tier_rule import TIER_ISSUES

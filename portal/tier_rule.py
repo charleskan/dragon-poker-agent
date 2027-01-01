@@ -19,6 +19,7 @@ from .vmos_observer import same_menu
 
 
 SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
+TIER_IDENTITIES = ("matched", "mismatch", "ambiguous", "unreadable")
 TIER_ISSUES = ("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
                *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
                  for reason in ("correlation", "strokes")))
@@ -76,6 +77,63 @@ def _read_counters(bands):
 
 def inspect_tier_counts(image, point):
     return _inspect_tier_counts(image, point, None)
+
+
+def inspect_tier_identity(tenant, quest, image, point):
+    from drapo.linux_ocr import read
+    from drapo.registration import clean
+    from .cloud_vision import event_quests
+    from .vmos_route import V08Identity
+
+    try:
+        data = tenant.activities
+        if (tenant.provider != "vmos" or not tenant.signature or not isinstance(data, dict)
+                or data.get("complete") is not True or not data.get("build") or data["build"] != game_version(tenant)
+                or not isinstance(data.get("keys"), list) or not isinstance(data.get("events"), dict)
+                or not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8
+                or type(point) is not tuple or len(point) != 2 or not all(type(v) is int for v in point)
+                or not 273 <= point[0] < 531 or V08Identity(tenant.signature).owns(image) is not True):
+            return "unreadable"
+        tiers = list(event_quests(data, vmos=True))
+        if (len(tiers) != len(data["keys"]) or len(tiers) != len(data["events"]) or quest not in tiers
+                or quest.until and quest.until <= timezone.now()):
+            return "unreadable"
+        anchors = [y for y, _ in (badge_rows(image) or count_bands(image))]
+        if not 1 <= len(anchors) <= 10 or any(b-a <= 72 or round((b-a)/115) != 1 for a, b in zip(anchors, anchors[1:])):
+            return "unreadable"
+        selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098 and y+36 <= 1098]
+        if len(selected) != 1:
+            return "unreadable"
+        y, = selected
+        crop = cv.resize(image[y-35:y+36, 252:], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
+        lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
+        if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
+            return "unreadable"
+        labels, prices = [], []
+        for line in lines:
+            x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
+            if not (0 <= x < x+w <= 540 and 0 <= top < top+h <= 1200):
+                return "unreadable"
+            text = clean(line["text"])
+            prices.extend(int(n) for n in re.findall(r"STP(?:最大)?([0-9]+)", text))
+            if top * 71 / 1200 < 35:
+                if not (0 < x and x+w < 540 and 0 < top and (top+h) * 71 / 1200 - 35 <= 11):
+                    return "unreadable"
+                labels.append(text)
+        if quest.stp is not None and any(n != quest.stp for n in prices):
+            return "mismatch"
+        if len(labels) > 1 or len(prices) > 1:
+            return "ambiguous"
+        if not labels:
+            return "unreadable"
+        matches = [q for q in tiers if clean(q.difficulty) == labels[0]]
+        if not matches:
+            return "unreadable"
+        if len(matches) != 1:
+            return "ambiguous"
+        return "matched" if matches[0] == quest else "mismatch"
+    except (OSError, ValueError, TypeError, AttributeError, CalledProcessError, TimeoutExpired, cv.error):
+        return "unreadable"
 
 
 def _inspect_tier_counts(image, point, glyphs, *, layout=None):

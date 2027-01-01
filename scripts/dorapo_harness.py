@@ -1394,13 +1394,27 @@ def _replay_template(data):
     return data
 
 
-@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Use inspect_tiers for retained rows or add reference_incident_id to compare two closed selections of the same target. Historical changes never adjudicate a game. For inspect_template, compare an event_run or selection frame with an earlier selection via reference_incident_id alone.")
+@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Use inspect_tiers for retained rows. Add inspect_tier_identity to check the selection against the current catalogue or reference_incident_id to compare two closed selections of the same target. Historical changes never adjudicate a game. For inspect_template, compare an event_run or selection frame with an earlier selection via reference_incident_id alone.")
 def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | None = None,
                   reference_incident_id: StrictInt | None = None, inspect_outcome: StrictBool = False,
-                  inspect_tiers: StrictBool = False, inspect_template: StrictBool = False) -> dict:
+                  inspect_tiers: StrictBool = False, inspect_template: StrictBool = False,
+                  inspect_tier_identity: StrictBool = False) -> dict:
     options = {} if compare_stage_id is None else dict(compare_stage_id=compare_stage_id)
-    if type(inspect_tiers) is not bool or type(inspect_template) is not bool:
+    if type(inspect_tiers) is not bool or type(inspect_template) is not bool or type(inspect_tier_identity) is not bool:
         return {"error": "invalid_replay_options"}
+    if inspect_tier_identity:
+        if (not inspect_tiers or inspect_template or inspect_outcome is not False or compare_stage_id is not None
+                or reference_incident_id is not None):
+            return {"error": "conflicting_replay_options"}
+        if type(incident_id) is not int or not 0 < incident_id < 2**63:
+            return {"error": "invalid_tier_reference"}
+        data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id,
+                       inspect_tiers=True, inspect_tier_identity=True)
+        if (type(data) is dict and data.keys() == {"retrospective_only", "tier_identity"}
+                and data["retrospective_only"] is True and type(data["tier_identity"]) is str
+                and data["tier_identity"] in ("matched", "mismatch", "ambiguous", "unreadable")):
+            return data
+        return {"error": "tiers_unavailable"}
     if inspect_template:
         if compare_stage_id is not None or inspect_tiers or inspect_outcome is not False:
             return {"error": "conflicting_replay_options"}
