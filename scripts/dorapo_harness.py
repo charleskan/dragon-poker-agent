@@ -18,6 +18,8 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
+LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
+                          "home bonus reward ticket notice").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -67,7 +69,7 @@ def exclusive():
 
 def request(name, **params):
     if name in ("start_test_run", "retry_test_run", "scan_test_events", "retry_test_scan", "sync_test_role",
-                "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home"):
+                "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home", "resume_test_login"):
         try:
             with exclusive():
                 return _request(name, **params)
@@ -142,8 +144,14 @@ def job(data):
         if (data.get("active") is False and type(data.get("count")) is int
                 and data["count"] == 1 and data.get("seek_shortage") is True):
             summary["seek_shortage"] = True
-    elif data.get("action") == "sync" and data.get("home_only") is True:
-        summary["home_only"] = True
+    elif data.get("action") == "sync":
+        if data.get("home_only") is True and "resume_login" not in data:
+            summary["home_only"] = True
+        if data.get("resume_login") is True and "home_only" not in data:
+            summary["resume_login"] = True
+            probe = data.get("login_probe")
+            if type(probe) is str and probe in LOGIN_PROBES:
+                summary["login_probe"] = probe
     if data.get("evidence_incomplete") is True:
         summary["evidence_incomplete"] = True
         _partial_cost(summary)
@@ -593,6 +601,11 @@ def dorapo_verify_home(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("verify_test_home", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 
 
+@server.tool(description="After a confirmed transfer and download request, dismiss recognized login bonus, reward, ticket or notice panels on the original phone and verify the role at home. Use the original run or scan ID and reuse this nonce on retries.")
+def dorapo_resume_login(job_id: UUID, nonce: UUID) -> dict:
+    return dict(job(request("resume_test_login", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
+
+
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
 def dorapo_sync(nonce: UUID) -> dict:
     return dict(job(request("sync_test_role", nonce=str(nonce))), nonce=str(nonce))
@@ -707,7 +720,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:
-        if (data.get("action") == "sync" and not result.get("home_only") and data.get("active") is False
+        if (data.get("action") == "sync" and not {"home_only", "resume_login"}.intersection(data) and data.get("active") is False
                 and data.get("transfer_check_reason") in (
                 "ocr_unavailable", "blocked", "keyboard", "stale", "no_ack", "timeout",
                 "prompt_unverified", "precondition", "device", "unknown")):

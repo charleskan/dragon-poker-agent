@@ -23,6 +23,7 @@ from .tests import synthetic_identity
 from .transfer_screen import Page, UNKNOWN
 from .visual_memory import Memory
 from .vmos_fallback import Proposal, decide
+from .vmos_panels import login_prompt
 from .vmos_route import V08Identity
 from .vmos_transfer import Transfer
 from .vmos_visit import StaleTap, VmosVisit
@@ -120,6 +121,114 @@ class VisitTests(TestCase):
         self.v.phone.act.assert_not_called()
         self.decide.assert_not_called()
         self.v.runner.screen_log.remember.assert_not_called()
+
+    def test_login_recovery_requires_a_fresh_visible_control_then_two_native_home_frames(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        self.screens("unknown", "changed", "unknown", "notice", "notice", "home", "home")
+
+        def submit(kind, *, frame, before_input):
+            before_input()
+            self.lease.setdefault("login_prompts", []).append(kind)
+            return {"seq": frame.seq+1}
+
+        self.v.phone.login_tap.side_effect = submit
+        prompts = ["bonus", "tap_wait", "bonus", "notice", "notice", "home", "home"]
+        with patch("portal.vmos_visit.login_prompt", side_effect=prompts):
+            self.v.bind()
+        self.assertEqual(self.lease["login_prompts"], ["bonus", "notice"])
+        self.assertEqual([c.kwargs["frame"].seq for c in self.v.phone.login_tap.call_args_list], [3, 6])
+        self.assertTrue(self.lease["verified"])
+        self.v.phone.act.assert_not_called()
+        self.decide.assert_not_called()
+
+    def test_login_recovery_rejects_a_calendar_over_the_home_footer_on_either_frame(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        lobby = [dict(text="ガチャ", x=154, y=960, w=55, h=24, confidence=.98)]
+        calendar = [dict(lobby[0], text="ログイン3日目", y=145), dict(lobby[0], text="ボーナスプレゼント", y=220)]
+        with (patch("portal.vmos_panels.login_rows") as read, patch("portal.vmos_panels.line", return_value="TAP"),
+              patch("portal.vmos_panels.seen", return_value=False), patch("portal.vmos_panels.same", return_value=False)):
+            for frames in ([calendar, lobby, calendar], [lobby, calendar]):
+                self.screens(*(["home"]*len(frames)))
+                read.side_effect = frames
+                with self.assertRaises(Unrecognized):
+                    self.v.bind()
+                self.assertEqual(self.v.capture.call_count, len(frames))
+                self.assertEqual(self.v.runner.current["login_probe"], "tap_wait")
+                self.assertNotIn("verified", self.lease)
+                self.v.phone.login_tap.assert_not_called()
+            self.screens("home", "home")
+            read.side_effect = [lobby, lobby]
+            self.v.bind()
+            self.assertTrue(self.lease["verified"])
+
+    def test_login_recovery_does_not_replay_or_advance_after_unknown_or_failed_ack(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        self.lease["login_prompts"] = ["bonus"]
+        for cues, reason in ((["bonus"], "repeat"), (["reward", "notice", "unknown"], "unknown"),
+                             (["protected"], "protected"), (["ticket", "ticket"], "ack")):
+            self.screens(*(["unknown"] * len(cues)))
+            with patch("portal.vmos_visit.login_prompt", side_effect=cues), self.assertRaises(Unrecognized):
+                self.v.bind()
+            self.assertEqual(self.v.runner.current["login_probe"], reason)
+        self.v.phone.login_tap.assert_called_once()
+        self.assertNotIn("verified", self.lease)
+        self.v.phone.act.assert_not_called()
+        self.decide.assert_not_called()
+
+    def test_login_recovery_stops_on_a_visible_different_name_or_open_keyboard(self):
+        self.configure_home_recheck()
+        self.v.runner.resume_login = True
+        self.screens("unknown")
+        frame = self.v.capture()
+        frame.image[43:63, 18:126] = 255-synthetic_identity().label[:, :, None]
+        self.v.capture = Mock(return_value=frame)
+        for keyboard, reason in ((b"mInputShown=false", "identity"), (b"mInputShown=true", "protected")):
+            self.v.phone.cmd.return_value = keyboard
+            with self.assertRaises(Unrecognized):
+                self.v.bind()
+            self.assertEqual(self.v.runner.current["login_probe"], reason)
+        self.v.phone.login_tap.assert_not_called()
+
+    def test_login_bonus_needs_day_and_header_and_exact_control_in_place(self):
+        image = np.zeros((1200, 540, 3), np.uint8)
+        header = dict(text="ログインボーナス", x=100, y=154, w=220, h=36, confidence=.98)
+        day = dict(header, text="3日目", y=226)
+        tap = dict(header, text="TAP SCREEN", x=315, y=720, w=170, h=20)
+        rows = [header, day]
+        with (patch("portal.vmos_panels.login_rows", return_value=rows),
+              patch("portal.vmos_panels.seen", return_value=False) as seen,
+              patch("portal.vmos_panels.same", return_value=False),
+              patch("portal.vmos_panels.line", return_value="TAPS") as line):
+            self.assertEqual(login_prompt(image), "tap_wait")
+            line.return_value = "TAPSCREEN!"
+            self.assertEqual(login_prompt(image), "bonus")
+            line.return_value = ""
+            rows.append(tap)
+            self.assertEqual(login_prompt(image), "bonus")
+            rows[:] = [dict(header, text="ログイン3日目"), dict(day, text="ボーナスをプレゼント"), tap]
+            self.assertEqual(login_prompt(image), "bonus")
+            rows[1] = dict(rows[1], y=140)
+            self.assertEqual(login_prompt(image), "calendar")
+            rows[:] = [header, day, tap]
+            rows.append(dict(tap, y=555))
+            self.assertEqual(login_prompt(image), "ambiguous")
+            rows[:] = [day, tap]
+            self.assertEqual(login_prompt(image), "calendar")
+            rows[:] = [header, tap]
+            self.assertEqual(login_prompt(image), "calendar")
+            for text in ("支払", "ガチャ", "選択", "利用規約", "機種変更", "消費", "ダウンロード"):
+                rows[:] = [header, day, tap, dict(day, text=text)]
+                self.assertEqual(login_prompt(image), "protected")
+            seen.side_effect = lambda _, k: k == "notice"
+            rows[:] = [header, day, tap]
+            self.assertEqual(login_prompt(image), "ambiguous")
+            rows[:] = [dict(day, text="お知らせ")]
+            self.assertEqual(login_prompt(image), "notice")
+            rows[:] = [dict(day, text="表示しない")]
+            self.assertEqual(login_prompt(image), "unknown")
 
     def test_home_recheck_stops_on_unknown_overlay_stale_frame_or_either_wrong_tag(self):
         self.configure_home_recheck()

@@ -39,7 +39,8 @@ from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IM
 
 
 TEST_TOOLS = ("retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log", "get_job_screenshot",
-              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run", "retry_test_transfer", "verify_test_home")
+              "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run", "retry_test_transfer",
+              "verify_test_home", "resume_test_login")
 READ_TOOLS = ("list_characters", "list_stages", "get_progress", "get_job_log", "get_job_screenshot")
 JOB_PHASES = {
     *PHASES, "check", "queued", "waiting", "paused", "stopped", "migrating", "preview", "login",
@@ -672,7 +673,7 @@ def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=F
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
-           panel_proof=None, home_only=False, video_probe=False, seek_shortage=False, live_video=False):
+           panel_proof=None, home_only=False, resume_login=False, video_probe=False, seek_shortage=False, live_video=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
@@ -688,7 +689,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
     history = _grant_jobs(grant)
-    if type(home_only) is not bool or home_only and action != "sync":
+    if (type(home_only) is not bool or home_only and action != "sync"
+            or type(resume_login) is not bool or resume_login and not home_only):
         raise HTTPException(409, "Invalid home verification request")
     if action == "sync" and (home_only or previous is not None) and (
             not isinstance(previous, UUID) or not _transfer_source(history, previous, home_only)):
@@ -704,7 +706,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
     prior = history.filter(request_key=nonce).first()
     if prior:
         origin = str(previous) if previous else None
-        if (prior.action != action or not matches_home_request(prior, home_only, origin)
+        if (prior.action != action or not matches_home_request(prior, home_only, origin, resume_login=resume_login)
                 or action == "sync" and (prior.detail.get("recheckTransfer") != origin
                                          or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
@@ -729,8 +731,9 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         if not _matches_run_modes(job, *modes):
             raise HTTPException(409, "Test run options mismatch")
     elif home_only:
-        job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True)
-        if not matches_home_request(job, True, str(previous)):
+        options = {"resume_login": True} if resume_login else {}
+        job = jobs.start_test_operation(grant, action, nonce, previous, home_only=True, **options)
+        if not matches_home_request(job, True, str(previous), resume_login=resume_login):
             raise HTTPException(409, "Home verification job mismatch")
     elif checked_job is not None:
         job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at, **proof)
@@ -1046,6 +1049,14 @@ def tools(*, test=False):
         def verify_home(request: Request, job_id: UUID, nonce: UUID):
             return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True), home_only=True)
 
+        @service.post("/sync/{job_id}/resume-login/{nonce}", operation_id="resume_test_login",
+                      description="After confirmed transfer and download request on the original phone, dismiss recognized login bonus, "
+                                  "reward, ticket or notice panels and verify the role at home. Use the original run or event scan UUID. "
+                                  "Successful verification resumes automatic management. Reuse the nonce on retries.")
+        def resume_login(request: Request, job_id: UUID, nonce: UUID):
+            return dict(_mutate(request, _start, None, nonce, "sync", job_id, home_only=True, resume_login=True),
+                        resume_login=True)
+
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None,
                   video_probe: bool = False, seek_shortage: bool = False, live_video: bool = False):
@@ -1138,8 +1149,15 @@ def tools(*, test=False):
                        and isinstance(origin := job.detail.get("recheckTransfer"), str)
                        and origin in (grant := _grant(request)).job_ids
                        and _transfer_source(_grant_jobs(grant), origin, "recheckHome" in job.detail))
-            if recheck and "recheckHome" in job.detail and matches_home_request(job, True, origin):
-                result["home_only"] = True
+            if recheck and "recheckHome" in job.detail:
+                if matches_home_request(job, True, origin, resume_login=True):
+                    from .vmos_panels import LOGIN_PROBES
+                    result["resume_login"] = True
+                    probe = job.detail.get("login_probe")
+                    if type(probe) is str and probe in LOGIN_PROBES:
+                        result["login_probe"] = probe
+                elif matches_home_request(job, True, origin):
+                    result["home_only"] = True
             if recheck and inspect_frames and not job.active and matches_home_request(job, False, None):
                 from .pool import transfer_not_attempted
                 receipt = job.detail.get("operatorReceipt")

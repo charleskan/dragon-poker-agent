@@ -1768,10 +1768,10 @@ class PoolTest(TestCase):
                     self.launch_checked_transfer(grant, original, last)
                 transaction.set_rollback(True)
 
-    def downloaded_transfer(self):
+    def downloaded_transfer(self, *, events=False):
         from . import pool
 
-        grant, original, slot, checked = self.checked_transfer()
+        grant, original, slot, checked = self.checked_transfer(events=events)
         self.launch_checked_transfer(grant, original, checked)
         job, rental = self.claim()
         rental.runner.same_slot = job.options["sameSlot"]
@@ -1787,6 +1787,77 @@ class PoolTest(TestCase):
         slot.refresh_from_db()
         self.assertFalse(pool.transfer_not_attempted(job))
         return grant, original, slot, job
+
+    def test_resume_login_requires_explicit_consent_and_keeps_intent_after_an_unknown_reply(self):
+        from .provision import SetupError
+        from .vmos_panels import BUTTONS
+        from .vmos_runtime import handset
+
+        grant, original, slot, downloaded = self.downloaded_transfer(events=True)
+        orders = list(self.cloud.submissions)
+        options = dict(home_only=True, resume_login=True)
+        for invalid in (dict(resume_login=True), dict(home_only=True, resume_login=1),
+                        dict(options, checked_job=downloaded.pk, observed_at=int(timezone.now().timestamp()))):
+            with self.subTest(invalid=invalid), self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", uuid4(), original, **invalid)
+        taps = []
+
+        def act(action, *, frame, before_input):
+            before_input()
+            lease = Tenant.objects.get(pk=self.t.pk).handover["vmos"]
+            self.assertEqual(lease["login_prompts"], ["bonus"])
+            taps.append(action)
+
+        for retry in (False, True):
+            nonce = uuid4()
+            task = jobs.start_test_operation(grant, "sync", nonce, original, **options)
+            grant.job_ids.append(str(task.pk))
+            grant.save()
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, home_only=True)
+            job, rental = self.claim()
+            self.assertEqual((job.pk, job.options["sameSlot"], rental.t.device), (task.pk, str(slot.pk), slot.device))
+            self.assertTrue(jobs.matches_home_request(job, True, str(original), resume_login=True))
+            rental.runner.same_slot = job.options["sameSlot"]
+            rental.runner.recheck_transfer = job.options["recheckTransfer"]
+            rental.runner.recheck_home = job.options["recheckHome"]
+            rental.runner.vmos_download = rental.runner.vmos_transfer = False
+            with self.assertRaises(InventoryError):
+                rental.update()
+            rental.runner.resume_login = job.options["resumeLogin"]
+            rental.prepare()
+            with self.assertRaises(InventoryError):
+                rental.update(login_prompts=[])
+            with patch("scripts.vmos_android.connect") as connect:
+                phone = connect.return_value.__enter__.return_value
+                phone.act.side_effect = act
+                with handset(rental, deadline=time.monotonic()+120) as reader:
+                    self.assertIsNone(phone.screen_log)
+                    self.assertFalse(hasattr(reader, "act"))
+                    with self.assertRaises(Unrecognized):
+                        reader.login_tap("download", frame=Mock(), before_input=Mock())
+                    if not retry:
+                        with transaction.atomic():
+                            type(grant).objects.filter(pk=grant.pk).update(scan_events=False)
+                            with self.assertRaises(SetupError):
+                                reader.login_tap("bonus", frame=Mock(), before_input=Mock())
+                            transaction.set_rollback(True)
+                        self.assertFalse(taps)
+                        self.assertIsNone(reader.login_tap("bonus", frame=Mock(), before_input=Mock()))
+                    with self.assertRaises(InventoryError):
+                        reader.login_tap("bonus", frame=Mock(), before_input=Mock())
+            if retry:
+                rental.update(verified=True)
+            self.complete(job, rental)
+            slot.refresh_from_db()
+            self.assertEqual(slot.receipt["login_prompts"], ["bonus"])
+            self.assertEqual((job.result, slot.state), ("success", "idle") if retry else ("incomplete", "quarantined"))
+            self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original, **options).pk, task.pk)
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, home_only=True)
+        x, y = BUTTONS["bonus"]
+        self.assertEqual(taps, [dict(op="tap", x=2*x, y=2*y)])
+        self.assertEqual(self.cloud.submissions, orders)
 
     def test_confirmed_transfer_rechecks_only_home_until_identity_verified(self):
         from . import pool
@@ -1812,6 +1883,8 @@ class PoolTest(TestCase):
             grant.save()
             self.assertEqual(jobs.start_test_operation(grant, "sync", nonce, original, home_only=True).pk, task.pk)
             with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", nonce, original, home_only=True, resume_login=True)
+            with self.assertRaises(Problem):
                 jobs.start_test_operation(grant, "sync", nonce, original)
             job, rental = self.claim()
             self.assertEqual((job.pk, job.options["sameSlot"], rental.t.device), (task.pk, str(slot.pk), slot.device))
@@ -1826,6 +1899,8 @@ class PoolTest(TestCase):
             rental.runner.recheck_home = True
             rental.runner.vmos_download = rental.runner.vmos_transfer = False
             rental.prepare()
+            with self.assertRaises(InventoryError):
+                rental.update(login_prompt="bonus")
             for key in ("submitted", "clone_sent", "transfer_sent", "transfer_ack_sent", "transfer_confirmed", "download_sent"):
                 with self.subTest(key=key), self.assertRaises(InventoryError):
                     rental.update(**{key: True})

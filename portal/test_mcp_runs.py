@@ -279,12 +279,13 @@ class TestRunTransport(TransactionTestCase):
         names = {t["name"] for t in self.rpc().json()["result"]["tools"]}
         self.assertEqual(names, {"retry_test_run", "retry_test_scan", "compare_test_home", "scan_test_events", "sync_test_role", "get_test_scope", "start_test_run", "stop_test_run", "get_job_log",
                                  "get_job_screenshot", "replay_test_frame", "get_test_diagnostics", "resolve_interrupted_test_run",
-                                 "retry_test_transfer", "verify_test_home"})
+                                 "retry_test_transfer", "verify_test_home", "resume_test_login"})
         read_tools = self.rpc("/mcp", read).text
         self.assertNotIn("start_test_run", read_tools)
         self.assertNotIn("retry_test_run", read_tools)
         self.assertNotIn("retry_test_transfer", read_tools)
         self.assertNotIn("verify_test_home", read_tools)
+        self.assertNotIn("resume_test_login", read_tools)
         self.assertNotIn("replay_test_frame", read_tools)
         self.assertNotIn("resolve_interrupted_test_run", read_tools)
         self.grant.delete()
@@ -2264,8 +2265,9 @@ class TestRunTransport(TransactionTestCase):
         self.grant.job_ids = [str(failed.pk), origin]
         self.grant.sync_role = self.grant.scan_events = True
         self.grant.save()
-        for tool, field in (("retry_test_transfer", "transfer_ack"), ("verify_test_home", "home_only")):
-            home = tool == "verify_test_home"
+        for tool, field in (("retry_test_transfer", "transfer_ack"), ("verify_test_home", "home_only"),
+                            ("resume_test_login", "resume_login")):
+            home = tool != "retry_test_transfer"
             nonce = uuid4()
             args = dict(job_id=origin, nonce=str(nonce))
             with self.subTest(tool=tool), patch.object(jobs, "start_test_operation") as start:
@@ -2279,17 +2281,39 @@ class TestRunTransport(TransactionTestCase):
                 self.grant.save()
                 start.assert_not_called()
                 marker = dict(recheckTransfer=origin)
+                options = {}
                 if home:
                     marker["recheckHome"] = True
+                    options["home_only"] = True
+                if tool == "resume_test_login":
+                    marker.update(resumeLogin=True, login_probe="home")
+                    options["resume_login"] = True
                 check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
                                            active=False, result="success" if home else "incomplete", detail=marker)
                 start.return_value = check
                 result = self.call(tool, **args)
                 self.assertEqual(result["job_id"], str(check.pk))
                 self.assertEqual(self.call(tool, **args), result)
-                start.assert_called_once_with(self.grant, "sync", nonce, scan.pk, **({"home_only": True} if home else {}))
+                start.assert_called_once_with(self.grant, "sync", nonce, scan.pk, **options)
                 log = dict(job_id=str(check.pk), inspect_frames=True)
-                self.assertIn(field, self.call("get_job_log", **log))
+                report = self.call("get_job_log", **log)
+                self.assertIn(field, report)
+                if home:
+                    other = "verify_test_home" if tool == "resume_test_login" else "resume_test_login"
+                    self.call(other, error=True, **args)
+                    self.assertIs(result[field], True)
+                    self.assertNotIn("transfer_ack", report)
+                    alternate = "home_only" if field == "resume_login" else "resume_login"
+                    self.assertNotIn(alternate, report)
+                    self.assertNotIn(alternate, result)
+                if tool == "resume_test_login":
+                    self.assertEqual(report["login_probe"], "home")
+                    self.call("retry_test_transfer", error=True, **args)
+                    self.call("sync_test_role", error=True, nonce=args["nonce"])
+                    for bad in ("private", ["home"]):
+                        check.detail["login_probe"] = bad
+                        check.save()
+                        self.assertNotIn("login_probe", self.call("get_job_log", **log))
                 self.grant.refresh_from_db()
                 self.grant.scan_events = False
                 self.grant.save()
@@ -2364,12 +2388,15 @@ class TestRunTransport(TransactionTestCase):
                 self.assertNotIn("transfer_check_reason", log)
                 self.assertNotIn(origin, str(log))
             probe.assert_not_called()
-        for change in (dict(recheckHome=False), dict(recheckHome=1), dict(operatorReceipt=None)):
+        for change in (dict(recheckHome=False), dict(recheckHome=1), dict(operatorReceipt=None),
+                       dict(resumeLogin=False), dict(resumeLogin=1)):
             home.detail = dict(recheckTransfer=origin, recheckHome=True) | change
             home.save()
             self.call("verify_test_home", error=True, **args)
+            self.call("resume_test_login", error=True, **args)
             self.call("retry_test_transfer", error=True, **args)
             self.assertNotIn("home_only", self.call("get_job_log", job_id=str(home.pk)))
+            self.assertNotIn("resume_login", self.call("get_job_log", job_id=str(home.pk)))
 
     def test_transfer_panel_proof_is_private_and_bound_to_the_check_and_nonce(self):
         tool, proof, nonce = "retry_test_transfer", "ab"*32, uuid4()
@@ -2467,7 +2494,9 @@ class TestRunTransport(TransactionTestCase):
     def test_transfer_check_only_reports_fixed_reasons_for_inspected_closed_rechecks(self):
         from scripts import dorapo_harness
         from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES
+        from .vmos_panels import LOGIN_PROBES
 
+        self.assertEqual(dorapo_harness.LOGIN_PROBES, LOGIN_PROBES)
         self.assertEqual(dorapo_harness.TRANSFER_CHECKS, TRANSFER_CHECKS | {"pair", "fresh"})
         self.assertEqual(dorapo_harness.TRANSFER_PROBES, TRANSFER_PROBES)
         checks = [dict(panel=True, red=False, tail_rim=False, tail_blank=False),

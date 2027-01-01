@@ -247,9 +247,10 @@ class Rental:
     def lease(self):
         return self.t.handover["vmos"]
 
-    def update(self, *, record=False, device=None, event=None, **changes):
+    def update(self, *, record=False, device=None, event=None, login_prompt=None, **changes):
         from .imports import occupied
 
+        require("login_prompts" not in changes)
         with transaction.atomic():
             if any(changes.get(k) for k in ("submitted", "clone_sent", "transfer_sent")):
                 from . import dispatch
@@ -274,6 +275,10 @@ class Rental:
             previous = getattr(self.runner, "recheck_transfer", None)
             receipt = getattr(self.runner, "operator_receipt", None)
             home = getattr(self.runner, "recheck_home", False) is True
+            login = getattr(self.runner, "resume_login", False) is True
+            if login or "resumeLogin" in job.options or "resumeLogin" in job.detail:
+                require(login and home and job.options.get("resumeLogin") is True
+                        and job.detail.get("resumeLogin") is True and not self.just_restored)
             if home or "recheckHome" in job.options or "recheckHome" in job.detail:
                 require(home and previous and job.options.get("recheckHome") is True
                         and job.detail.get("recheckHome") is True and receipt is None
@@ -312,6 +317,15 @@ class Rental:
                     require(lease.get("transfer_ack_sent") is True)
                 if changes.get("download_sent") or changes.get("verified"):
                     require(lease.get("transfer_confirmed") is True)
+            if login_prompt is not None:
+                from .vmos_panels import LOGIN_PROMPTS
+                sent = lease.get("login_prompts", [])
+                require(login and not changes and not event and lease.get("verified", False) is False
+                        and type(login_prompt) is str and login_prompt in LOGIN_PROMPTS
+                        and type(sent) is list and all(type(k) is str and k in LOGIN_PROMPTS for k in sent)
+                        and len(set(sent)) == len(sent) and login_prompt not in sent)
+                changes["login_prompts"] = [*sent, login_prompt]
+                event = f"準備操作一次免費登入提示 · {login_prompt}"
             if not changes and not device:
                 return
             if "transfer_ack_sent" in changes:
@@ -330,6 +344,9 @@ class Rental:
                 require(lease["order"] == "dp" + slot.pk.hex and lease["template"] == slot.template
                         and lease["days"] == slot.days and lease["sku"] == slot.sku
                         and lease["price"] == slot.price and not lease.get("imported"))
+                if login_prompt is not None:
+                    require(slot.expires and slot.expires.timestamp() > time.time()
+                            and lease.get("expires") == slot.expires.isoformat() and lease.get("assigned") == slot.device)
                 if receipt is not None and changes.get("transfer_ack_sent"):
                     checked = operator_receipt_probe(t, previous, receipt, current=job)
                     require(checked == (self.operator_probe, self.operator_reference)
@@ -534,6 +551,29 @@ class _HomeReader:
         raise Unrecognized("原機核身只可讀取遊戲狀態。")
 
 
+class _LoginReader(_HomeReader):
+    __slots__ = ("__act", "__rental")
+
+    def __init__(self, phone, rental):
+        super().__init__(phone)
+        self.__act = phone.act
+        self.__rental = rental
+
+    def login_tap(self, kind, *, frame, before_input):
+        from .vmos_panels import BUTTONS, LOGIN_PROMPTS
+
+        if type(kind) is not str or kind not in LOGIN_PROMPTS:
+            raise Unrecognized("未能核對免費登入提示，沒有操作。")
+        x, y = BUTTONS[kind]
+
+        def commit():
+            before_input()
+            self.__rental.update(login_prompt=kind)
+            before_input()
+
+        return self.__act(dict(op="tap", x=2*x, y=2*y), frame=frame, before_input=commit)
+
+
 @contextmanager
 def handset(rental, *, deadline=None):
     from scripts.vmos_android import connect
@@ -563,7 +603,7 @@ def handset(rental, *, deadline=None):
                 raise SetupError(f"原機{stage}失敗，未進入遊戲。") from exc
         if home:
             phone.deadline = deadline
-            phone = _HomeReader(phone)
+            phone = _LoginReader(phone, rental) if getattr(runner, "resume_login", False) is True else _HomeReader(phone)
         yield phone
 
 
@@ -708,6 +748,8 @@ class VMOS:
                     or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
                 raise SetupError("未能核對角色或關卡，已停止。")
             home = getattr(runner, "recheck_home", False) is True
+            if getattr(runner, "resume_login", False) is True:
+                require(home)
             if home or getattr(runner, "recheck_transfer", None) is not None:
                 from .vmos_visit import VmosVisit
                 lease = self.t.handover["vmos"]
@@ -793,8 +835,10 @@ class VMOS:
                            for k, n in (("count", 1), ("done", 0), ("sent", 0), ("verified", 0)))
                     or "liveVideoStats" in data or hasattr(args, "live_source")):
                 raise Unrecognized("串流只限本人原機首次單局。")
-        if home:
-            require(isinstance(phone, _HomeReader) and resume and runner.action == "sync" and self.t.pool and inspect
+        login = getattr(runner, "resume_login", False) is True
+        if home or login:
+            require(home and type(phone) is (_LoginReader if login else _HomeReader)
+                    and resume and runner.action == "sync" and self.t.pool and inspect
                     and rental.lease.get("verified", False) is False)
         else:
             if log := getattr(args, "screen_log", None):

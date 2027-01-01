@@ -319,6 +319,26 @@ class TestTransfer(TestCase):
             send.assert_called_once_with("verify_test_home", job_id=str(source), nonce=str(nonce))
             self.assertEqual(result, dict(reply, nonce=str(nonce)))
 
+    def test_resume_login_is_exclusive_and_exposes_only_recognized_status(self):
+        source, nonce = uuid4(), uuid4()
+        reply = dict(action="sync", job_id=str(uuid4()), active=True, resume_login=True)
+        with patch.object(harness, "exclusive") as lock, patch.object(harness, "_request", return_value=reply) as send:
+            result = harness.dorapo_resume_login(source, nonce)
+            lock.assert_called_once_with()
+            send.assert_called_once_with("resume_test_login", job_id=str(source), nonce=str(nonce))
+            self.assertEqual(result, dict(reply, nonce=str(nonce)))
+        reply.update(active=False, login_probe="notice", transfer_check_reason="blocked", transfer_ack="unknown")
+        with patch.object(harness, "request", return_value=reply):
+            key = uuid4()
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual(result["login_probe"], "notice")
+            self.assertTrue({"transfer_check_reason", "transfer_ack", "home_only"}.isdisjoint(result))
+            for invalid in ("private", ["home"]):
+                reply["login_probe"] = invalid
+                self.assertNotIn("login_probe", harness.dorapo_job(key))
+            reply.update(home_only=True, login_probe="bonus")
+            self.assertTrue({"resume_login", "home_only", "login_probe"}.isdisjoint(harness.dorapo_job(key)))
+
     def test_home_only_sync_does_not_report_transfer_diagnostics(self):
         row = dict(action="sync", active=False, result="incomplete", home_only=True, transfer_check_reason="blocked",
                    transfer_ack="not_attempted", transfer_probe="danger", operator_checked=True, transfer_checks=[dict(red=True)])

@@ -18,7 +18,7 @@ from .menu_session import MenuSession, WAIT, device_action
 from .menus import UnsafeMenu
 from .models import Job, Tenant
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_panels import BUTTONS, name_strip, seen
+from .vmos_panels import BUTTONS, LOGIN_PROMPTS, login_identity_changed, login_prompt, name_strip, seen
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
@@ -275,6 +275,10 @@ class VmosVisit(CloudVisit):
             if (second.seq != first.seq + 1 or second.captured < first.captured
                     or not keyboard_hidden(self.phone)):
                 raise Unrecognized("未能核對原機連續首頁畫面，沒有操作。")
+            if getattr(self.runner, "resume_login", False) is True:
+                kind = self.runner.current["login_probe"] = login_prompt(second.image, home=seen(second.image, "home"))
+                if kind != "home":
+                    raise Unrecognized("原機仍有登入提示，未完成核對。")
             self.check_frame(second)
         for f in (first, second):
             if _blocked(f.image) or native_only and (rectangles(f.image) or transfer_title(f.image)):
@@ -337,9 +341,67 @@ class VmosVisit(CloudVisit):
                 self.runner.vmos_download = False
                 self.manual("已停止自動操作。請直接進入已引繼角色的首頁。")
 
+    def _resume_login(self):
+        from .vmos_unknown import keyboard_hidden
+        state = self.runner.current
+        last = previous = None
+        until = min(self.navigation_deadline, time.monotonic()+120)
+        while time.monotonic() < until:
+            state["login_probe"] = "stale"
+            frame = self.capture()
+            self.check_frame(frame)
+            state["login_probe"] = "protected"
+            if not keyboard_hidden(self.phone) or transfer_title(frame.image):
+                break
+            if login_identity_changed(frame.image, self.identity):
+                state["login_probe"] = "identity"
+                break
+            home = seen(frame.image, "home") and not _blocked(frame.image)
+            kind = state["login_probe"] = login_prompt(frame.image, home=home)
+            if home and kind == "home":
+                return frame
+            if kind not in (*LOGIN_PROMPTS, "tap_wait"):
+                break
+            cue = "bonus" if kind == "tap_wait" else kind
+            if cue in self.rental.lease.get("login_prompts", []):
+                state["login_probe"] = "repeat"
+                break
+            state["login_probe"] = "stale"
+            self.check_frame(frame)
+            if previous is not None and (frame.seq != previous.seq+1 or frame.captured < previous.captured):
+                break
+            if last == cue and kind != "tap_wait":
+                def fresh():
+                    self.check_frame(frame)
+                    now = time.monotonic()
+                    if now >= until or now-previous.captured > 8:
+                        state["login_probe"] = "stale"
+                        raise Unrecognized("登入提示已過期，沒有確認。")
+
+                fresh()
+                state["login_probe"] = "ack"
+                reply = self.phone.login_tap(kind, frame=frame, before_input=fresh)
+                seq = reply.get("seq") if isinstance(reply, dict) else None
+                if type(seq) is not int or seq != frame.seq+1:
+                    break
+                self.sequence = seq
+                last = previous = None
+                self.pause(1.3)
+            else:
+                last, previous = cue, frame
+                state["login_probe"] = kind
+                self.pause(.35)
+        else:
+            state["login_probe"] = "timeout"
+        raise Unrecognized("未能確認原機的登入提示，已停止操作。")
+
     def bind(self):
         self.pause(2)
         home_only = getattr(self.runner, "recheck_home", False) is True
+        resume_login = getattr(self.runner, "resume_login", False) is True
+        first = None
+        if resume_login and not home_only:
+            raise Unrecognized("未能核對原機登入授權，沒有操作。")
         if home_only:
             from .vmos_runtime import _confirmed_transfer
             previous = getattr(self.runner, "recheck_transfer", None)
@@ -351,10 +413,12 @@ class VmosVisit(CloudVisit):
                     and isinstance(self.identity, V08Identity) and self.identity.raw == bytes(self.rental.t.signature or b"")):
                 raise Unrecognized("未能核對原機的引繼、下載或角色紀錄，沒有操作。")
             self.rental.update()
+            if resume_login:
+                first = self._resume_login()
         else:
             self._prepare_login()
         enrolled = self.identity is not None
-        tag, first, fresh = self.home_pair(native_only=home_only)
+        tag, first, fresh = self.home_pair(first, native_only=home_only)
         if not enrolled:
             tenant = self.rental.t
             if tenant.character:

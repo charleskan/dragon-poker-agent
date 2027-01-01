@@ -7,8 +7,10 @@ import subprocess
 import cv2 as cv
 import numpy as np
 
+from drapo.registration import clean, recognize as login_rows
 from drapo.stamina import recognize
-from .menus import normalize
+from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
+from .transfer_screen import line, rectangles
 from .vmos_hud import left_stp, left_stp_rows, parse_balance
 
 BOXES = {
@@ -36,6 +38,9 @@ _DOWNLOAD_CONTROLS = ((208, 438, 133, 23), (127, 624, 111, 48), (299, 622, 103, 
 _DOWNLOAD_LINES = ((134, 484, 270, 25), (134, 509, 270, 23), (134, 532, 270, 29))
 BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward": (266, 800),
            "ticket": (265, 749), "notice": (494, 373), "reminder": (273, 681), "milestone": (272, 682)}
+LOGIN_PROMPTS = ("bonus", "reward", "ticket", "notice")
+LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
+                          "repeat", "stale", "ack", "timeout", "home"))
 
 
 def crop(im, box):
@@ -234,6 +239,58 @@ def seen(im, name):
 
 def name_strip(image):
     return normalize(image)[43:63, 18:126]
+
+
+def login_identity_changed(image, identity):
+    tag = cv.cvtColor(name_strip(image), cv.COLOR_BGR2GRAY)
+    return (tag > 160).sum() >= 45 and tag.std() >= 22 and not identity.matches(tag)
+
+
+def _login_tap_visible(image):
+    region = crop(image, (288, 680, 234, 79))
+    if re.fullmatch(r"TAP!?SCREEN!?", line(cv.cvtColor(region, cv.COLOR_BGR2GRAY), "eng"), re.I):
+        return True
+    ink = 255-cv.inRange(region, (145,)*3, (255,)*3)
+    return bool(re.fullmatch(r"TAP!?SCREEN!?", line(ink, "eng"), re.I))
+
+
+def login_prompt(image, *, home=False):
+    if rectangles(image) or any(seen(image, k) for k in ("title", "download", "depart", "depart_414")):
+        return "protected"
+    rows = login_rows(image)
+    text = "".join(clean(r["text"]) for r in rows)
+    panel = "".join(clean(r["text"]) for r in rows if 100 <= r["y"] < 1050)
+    if (protected_game(rows) or UNSAFE.search(text) or SESSION_CONFLICT.search(text)
+            or re.search(r"消費|有償|選択|選ぶ|交換|同意|承認|規約|入力|ダウンロード|よろしい|キャンセル|いいえ|[¥$]", text)):
+        return "protected"
+    hits = [k for k in LOGIN_PROMPTS if seen(image, k)]
+    clear = [r for r in rows if 100 <= r["y"] < 680 and r["confidence"] >= .5]
+    days = [r for r in clear if re.search(r"[0-9]+日目", clean(r["text"]))]
+    split = any("ログイン" in clean(day["text"]) and day["y"]+day["h"] <= gift["y"]
+                and re.search(r"ボーナス.{0,9}プレゼント", clean(gift["text"])) for day in days for gift in clear)
+    header = split or any("ログインボーナス" in clean(r["text"]) for r in clear)
+    calendar = bool(days) or same(feature(crop(image, BOXES["bonus"][2])), patterns()["bonus"][2])
+    if header and calendar and "bonus" not in hits:
+        hits.append("bonus")
+    if len(hits) > 1:
+        return "ambiguous"
+    taps = [r for r in rows if re.fullmatch(r"TAP!?SCREEN!?", clean(r["text"]), re.I)]
+    if not hits:
+        if header or calendar or taps or home and _login_tap_visible(image):
+            return "calendar"
+        return "home" if home else "unknown"
+    if re.search(r"ガチャ|抽選|引く|購入|使用する|決定|はい", panel):
+        return "protected"
+    kind = hits[0]
+    if kind != "bonus":
+        if re.search(r"プレゼント|獲得|報酬|無料|配布|受け取|ボーナス", panel) or kind == "notice" and "お知らせ" in panel:
+            return kind
+        return "unknown"
+    if len(taps) > 1 or any(not (288 <= r["x"]+r["w"]/2 < 522 and 680 <= r["y"]+r["h"]/2 < 759) for r in taps):
+        return "ambiguous"
+    if taps and taps[0]["confidence"] >= .5:
+        return "bonus"
+    return "bonus" if _login_tap_visible(image) else "tap_wait"
 
 
 def header_image(image):

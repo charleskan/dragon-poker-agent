@@ -83,11 +83,9 @@ def granted(t, job, *, closing=False):
             and job.tenant_id == t.pk and operator(t, job.actor)
             and (closing or not t.pool.get("removing"))):
         return False
-    if "recheckHome" in job.options or "recheckHome" in job.detail:
-        if (not job.options.get("recheckTransfer")
-                or any(data.get("recheckHome") is not True or "operatorReceipt" in data
-                       for data in (job.options, job.detail))
-                or any(job.options.get(k) is not False for k in ("vmosDownload", "vmosTransfer", "rentVmos"))):
+    if any(k in job.options or k in job.detail for k in ("recheckHome", "resumeLogin")):
+        from .jobs import matches_home_request
+        if not matches_home_request(job, True, job.options.get("recheckTransfer"), job.options.get("resumeLogin", False)):
             return False
     if "recheckTransfer" in job.options or "recheckTransfer" in job.detail:
         return bool(job.action == "sync" and job.options.get("testRun") is True
@@ -575,7 +573,8 @@ def transfer_retry_slot(t, user, previous, current=None, *, inspect=None, home_o
     expected = [(name, source) for name in (trail[0][0], *events)]
     confirmed = False
     for job in chain[1:]:
-        if job.detail.get("recheckHome", False) is not confirmed or confirmed and "operatorReceipt" in job.detail:
+        if (job.detail.get("recheckHome", False) is not confirmed or confirmed and "operatorReceipt" in job.detail
+                or "resumeLogin" in job.detail and (not confirmed or job.detail["resumeLogin"] is not True)):
             raise denied
         expected.append((pinned, job))
         if home_only and not confirmed and len(trail) > len(expected) and trail[len(expected)][0] == receipt[0]:
@@ -605,7 +604,7 @@ def allocate(job, offer=None):
     pinned = job.options.get("sameSlot")
     transfer = job.options.get("recheckTransfer")
     home_only = job.options.get("recheckHome", False)
-    if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome")):
+    if any(k in job.options or k in job.detail for k in ("recheckTransfer", "recheckHome", "resumeLogin")):
         if not granted(t, job) or job.options.get("revision") != t.revision:
             raise RecoveryRequired()
     elif not _can_transfer(t):

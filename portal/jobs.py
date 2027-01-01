@@ -821,6 +821,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("operatorReceipt", None)
     data.pop("recheckHome", None)
+    data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
     for key in SINGLE_RUN_MODES:
         data.pop(key, None)
@@ -833,7 +834,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
         if (getattr(runner, "live_video", None) is not True or not _live_runner(job, runner)
                 or not valid_live_video_stats(data["liveVideoStats"])):
             data.pop("liveVideoStats")
-    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", *SINGLE_RUN_MODES):
+    for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "resumeLogin", *SINGLE_RUN_MODES):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -1431,7 +1432,7 @@ def operator_receipt_probe(t, previous, receipt, current=None):
 
 
 def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, proof=None,
-                         home_only=False):
+                         home_only=False, resume_login=False):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
     receipt = None
@@ -1444,14 +1445,17 @@ def start_test_operation(grant, action, nonce, previous=None, *, checked_job=Non
             receipt["proof"] = proof
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
-                   operator_receipt=receipt, home_only=home_only)
+                   operator_receipt=receipt, home_only=home_only, resume_login=resume_login)
 
 
-def matches_home_request(job, home_only, origin):
-    if type(home_only) is not bool or type(job.detail) is not dict or type(job.options) is not dict:
+def matches_home_request(job, home_only, origin, resume_login=False):
+    if (type(home_only) is not bool or type(resume_login) is not bool
+            or type(job.detail) is not dict or type(job.options) is not dict):
+        return False
+    if not resume_login and ("resumeLogin" in job.detail or "resumeLogin" in job.options):
         return False
     if not home_only:
-        return "recheckHome" not in job.detail and "recheckHome" not in job.options
+        return not resume_login and "recheckHome" not in job.detail and "recheckHome" not in job.options
     if job.action != "sync" or not origin:
         return False
     fields = [job.detail]
@@ -1460,11 +1464,12 @@ def matches_home_request(job, home_only, origin):
             return False
         fields.append(job.options)
     return all(data.get("recheckHome") is True and data.get("recheckTransfer") == origin
+               and (not resume_login or data.get("resumeLogin") is True)
                and "operatorReceipt" not in data for data in fields)
 
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
-            video_probe=False, seek_shortage=False, live_video=False):
+            resume_login=False, video_probe=False, seek_shortage=False, live_video=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
@@ -1478,6 +1483,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
             or grant.tenant_id != tid or action != "run" or type(data.get("count")) is not int or data["count"] != 1
             or retry_run is not None or recheck is not None or operator_receipt is not None or "recover" in data):
         raise Problem("只可為已授權的原機單局測試指定一種模式。", 403)
+    if type(resume_login) is not bool or resume_login and home_only is not True:
+        raise Problem("只可在已核對的原機接續登入。", 403)
     if type(home_only) is not bool or home_only and (
             not settings.CLOUD or not grant or not grant.pool_grant or grant.user_id != request.user.pk
             or grant.tenant_id != tid or action != "sync" or action not in grant.actions
@@ -1569,7 +1576,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 raise Problem("未授權使用這部原機。", 403)
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
-                if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer) or
+                if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer, resume_login) or
                         not matches_video_request(previous, video_probe) or
                         not matches_shortage_request(previous, seek_shortage) or
                         not matches_live_request(previous, live_video) or
@@ -1723,6 +1730,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 first["recheckTransfer"] = transfer
                 if home_only:
                     first["recheckHome"] = True
+                    if resume_login:
+                        first["resumeLogin"] = mode_options["resumeLogin"] = True
                 if operator_receipt is not None:
                     first["operatorReceipt"] = operator_receipt
             if pooled:
