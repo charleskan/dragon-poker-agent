@@ -759,27 +759,54 @@ def checked_reading(frame):
     return values
 
 
+def _refill_center(frame, rows):
+    from portal.transfer_screen import completion_panels
+
+    names = {"OK": "ok", "YES": "yes", "NO": "no", "はい": "yes", "いいえ": "no", "キャンセル": "cancel"}
+    buttons, body, panel = set(), [], False
+    for r in sorted((r for r in rows if 490 < r["y"] < 711), key=lambda r: (r["y"], r["x"])):
+        label = _literal(r["text"])
+        if label in names:
+            buttons.add(names[label])
+            box = r["x"] + r["w"]//2, r["y"] + r["h"]//2, r["w"], r["h"]
+            panel |= len(completion_panels(frame, box)) == 1
+        else:
+            body.append(label)
+    text = "".join(body)
+    if re.search(r"復活|蘇生|コンティニュー|再挑戦", text):
+        center = "revival"
+    elif re.search(r"購入|有償|決済|課金|支払|[竜龍]石|商品|交換|[¥$円]", text):
+        center = "payment"
+    elif "無料" in text:
+        center = "free"
+    elif "スタミナ不足" in text or "スタミナがありません" in text:
+        center = "shortage"
+    elif re.search(r"スタミナ(?:が|を)(?:全)?回復しました", text):
+        center = "refill_done"
+    elif match := re.fullmatch(r"(?:確認)?(?:ダンジョンを)?(開始|出発)(?:する|します)(?:か|[。、]?よろしいですか)?[?。]?", text):
+        center = "start" if match[1] == "開始" else "departure"
+    elif buttons or re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
+        center = "prompt"
+    else:
+        center = "other" if text else "none"
+    return dict(center=center, buttons=",".join(sorted(buttons)) or "none", panel=panel)
+
+
 def _refill_view(frame, stage, stages, state):
     from portal.menus import SESSION_CONFLICT, UNSAFE, protected_game
 
     rows = read(frame)
+    details = _refill_center(frame, rows)
     labels = [_literal(r["text"]) for r in rows]
     text = "".join(labels)
     if (protected_game(rows) or SESSION_CONFLICT.search(text) or UNSAFE.search(text)
             or re.search(r"復活|再挑戦|蘇生|有償|[竜龍]石|商品|交換|[¥$円]", text)):
-        return "risk", False, "none"
+        return "risk", False, "none", details
     header = True
     try:
         _check_named_header(frame, rows, stage, stages, state.copy(), None, "live")
     except Halt:
         header = False
-    if any(t in labels for t in ("YES", "NO", "はい", "いいえ", "スタミナ不足")):
-        return "dialog", header, "prompt"
-    if "OK" in labels:
-        done = labels.count("OK") == 1 and re.search(r"スタミナ(?:が|を)(?:全)?回復しました", text)
-        return "refill_ok" if done else "dialog", header, "ok"
-    if re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
-        return "dialog", header, "prompt"
     band = state["header_band"]
     if band == "departure":
         label, box = "出発する", (41, 1093, 282, 1135)
@@ -789,7 +816,15 @@ def _refill_view(frame, stage, stages, state):
     controls = [t for t, r in zip(labels, rows) if left <= r["x"] + r["w"]/2 < right
                 and top <= r["y"] + r["h"]/2 < bottom]
     control = band if controls == [label] and (band == "preview" or "メンバー募集中" in text) else "none"
-    return ("header_unavailable" if not header else "other" if control == "none" else band), header, control
+    details["stage_control"] = control if header else "none"
+    if any(t in labels for t in ("YES", "NO", "はい", "いいえ", "スタミナ不足")):
+        return "dialog", header, "prompt", details
+    if "OK" in labels:
+        done = labels.count("OK") == 1 and re.search(r"スタミナ(?:が|を)(?:全)?回復しました", text)
+        return "refill_ok" if done else "dialog", header, "ok", details
+    if re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
+        return "dialog", header, "prompt", details
+    return ("header_unavailable" if not header else "other" if control == "none" else band), header, control, details
 
 
 def _live_overflow(call, directory, scope, job, phone, frame, current):
@@ -818,9 +853,10 @@ def _live_overflow(call, directory, scope, job, phone, frame, current):
         first, last = [_refill_view(im, stage, scope["stages"], state) for im in (frame, second)]
     except subprocess.TimeoutExpired:
         return dict(observed="other")
-    if first != last:
+    if first[:3] != last[:3]:
         return dict(observed="changed")
-    return dict(observed=first[0], header_match=first[1], control=first[2])
+    stable = {key: value for key, value in first[3].items() if last[3].get(key) == value}
+    return dict(observed=first[0], header_match=first[1], control=first[2], **stable)
 
 
 def live_view(call, directory, scope, latest):

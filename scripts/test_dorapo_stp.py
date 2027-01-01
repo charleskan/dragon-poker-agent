@@ -941,6 +941,24 @@ class TestClosedRefill(TestCase):
             read.side_effect = [rows, [head], rows, [head]]
             live = inspect(state)
             self.assertEqual((live["observed"], live["header_match"], live["stp"]), ("departure", True, 105))
+            outside = dict(lobby, text="確認")
+            read.side_effect = [[*rows, outside], [head]] * 2
+            live = inspect(state)
+            self.assertEqual((live["observed"], live["center"], live["stage_control"]), ("dialog", "none", "departure"))
+            yes, no = (dict(lobby, text=t, y=670) for t in ("YES", "NO"))
+            start = dict(lobby, text="ダンジョンを開始します。よろしいですか？", y=570)
+            with patch("portal.transfer_screen.completion_panels", return_value=[object()]):
+                read.side_effect = [[*rows, start, yes, no], [head]] * 2
+                live = inspect(state)
+                self.assertEqual((live["center"], live["buttons"], live["panel"]), ("start", "no,yes", True))
+                read.side_effect = [[*rows, start, yes, no], [head], [*rows, start, yes], [head]]
+                live = inspect(state)
+                self.assertNotIn("buttons", live)
+                self.assertEqual((live["center"], live["stp"], live["observed"]), ("start", 105, "dialog"))
+            for text, expected in (("復活", "revival"), ("購入", "payment"), ("無料", "free"),
+                                   ("スタミナ不足", "shortage"), ("スタミナが全回復しました", "refill_done"),
+                                   ("出発しますか？", "departure"), ("確認", "prompt"), ("外", "other")):
+                self.assertEqual(stp._refill_center(self.frame, [dict(start, text=text)])["center"], expected)
             read.side_effect = [[depart, lobby], [], []] * 2
             live = inspect(state)
             self.assertEqual((live["observed"], live["header_match"], live["control"]),
