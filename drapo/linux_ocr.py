@@ -50,6 +50,13 @@ def _mark_words(row, source, key, words, width, height):
             for left, top, r, bottom, *_ in words)):
         return
     row["words_complete"] = True
+    others = []
+    for left, top, right, bottom, _, text in words:
+        if any(c.isalpha() and c not in "OK" for c in normalize("NFKC", text)):
+            x, y = 540*left//width, 1200*top//height
+            others.append((x, y, (540*right+width-1)//width-x, (1200*bottom+height-1)//height-y))
+    if others:
+        row["_other_letter_boxes"] = tuple(others)
     digit_top = min((1200 * word[1] // height for word in words
                      if any(c.isdecimal() for c in normalize("NFKC", word[5]))), default=0)
     if digit_top > row["y"]:

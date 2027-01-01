@@ -1327,6 +1327,17 @@ def _operator_route(last, previous, receipt, now):
                        and all(row.get(k) is False for k in veto) for row in rows)):
         return None
     probe = last.detail.get("transfer_probe")
+    prior = last.detail.get("operatorReceipt")
+    if any("panel_match" in row for row in rows) or type(prior) is dict and "proof" in prior:
+        unreadable = ("panel_text", "button_text", "no_completion", "band_conflict", "button_read",
+                      "ocr_timeout", "ocr_error")
+        risks = ("tail_control", "tail_submit", "tail_digit", "tail_symbol", "crop_danger")
+        if (probe in unreadable and "proof" in receipt
+                and valid_operator_receipt(prior) and "proof" in prior and prior["proof"] != receipt["proof"]
+                and all(row.get("panel_match") is True and all(row.get(k, False) is False for k in risks)
+                        for row in rows)):
+            return "panel_crossing"
+        return None
     if "proof" in receipt and probe != "panel_text":
         return None
     if probe == "panel_crossing":

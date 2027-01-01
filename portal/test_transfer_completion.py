@@ -655,20 +655,62 @@ class TransferCompletion(TestCase):
         self.refused(image, "background_conflict", **route)
         self.band.assert_not_called()
 
-    def test_heading_tail_requires_receipt_bound_to_every_pixel_and_both_frames(self):
+    def bound_heading(self):
         image, rows, _ = self.heading_panel(rim=True)
         rows[2]["_literal_button"] = True
-        tail, = lines(tsv(("─", 250, 662, 32, 18, 98)).stdout.decode(), 1620, 3600, mark_words=True)
-        rows.append(tail)
-        unbound, = self.refused(image, "panel_text", receipt=RECEIPT, route="panel_crossing")
-        self.assertTrue(unbound["tail_below"])
-        self.assertNotIn("panel_match", unbound)
         (panel, _, _), = completion_panels(image, (267, 620, 97, 35))
         x, y, w, h = panel[1]
         nonce = "00000000-0000-4000-8000-000000000002"
         digest = sha256(b"dorapo-panel-v1\0" + nonce.encode() + b"\0" + image[y:y+h, x:x+w].tobytes()).hexdigest()
         receipt = dict(RECEIPT, proof=digest)
         route = dict(receipt=receipt, route="panel_crossing", panel=(nonce, digest))
+        return image, rows, panel[1], route
+
+    def test_bound_heading_requires_both_local_reads_and_no_conflicting_letter_on_either_glyph(self):
+        image, rows, _, route = self.bound_heading()
+        moving = image.copy()
+        moving[:30] = 255
+        right = rows[2]["x"] + rows[2]["w"]
+
+        def label(*words):
+            parts = [(text, x, 614, width, 17, 96) for text, x, width in words]
+            row, = lines(tsv(*parts).stdout.decode(), 1620, 3600, mark_words=True)
+            return row
+
+        mixed = label(("[A", 222, 18), ("K]", 272, right-272))
+        self.assertEqual(mixed["_other_letter_boxes"], ((222, 614, 18, 17),))
+        self.reader.side_effect = [rows, rows[:2]+[mixed]]
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image), Mock(image=moving)]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+        self.body.assert_not_called()
+        self.reader.side_effect = None
+        for wrong in (label(("[A", 222, 29), ("K]", 272, right-272)),
+                      label(("[O", 222, 47), ("A]", 288, right-288)),
+                      label(("[AK]", 222, right-222))):
+            rows[2] = wrong
+            failed, = self.refused(image, "button_text", **route)
+            self.assertTrue(failed["frame_center_conflict"])
+        for wrong in (dict(mixed, words_complete=False), dict(mixed, _other_letter_boxes=()),
+                      label(("[KO]", 222, right-222))):
+            rows[2] = wrong
+            self.refused(image, "button_text", **route)
+        rows[2] = mixed
+        for band, core, reason in ((("0K", *TOKEN[1:]), CORE, "band_conflict"),
+                                   (TOKEN, ("Ok", *CORE[1:]), "button_read")):
+            self.band.side_effect = [tsv(band), tsv(core)]
+            self.refused(image, reason, **route)
+
+    def test_heading_tail_requires_receipt_bound_to_every_pixel_and_both_frames(self):
+        image, rows, (x, y, w, h), route = self.bound_heading()
+        nonce, digest = route["panel"]
+        tail, = lines(tsv(("─", 250, 662, 32, 18, 98)).stdout.decode(), 1620, 3600, mark_words=True)
+        rows.append(tail)
+        unbound, = self.refused(image, "panel_text", receipt=RECEIPT, route="panel_crossing")
+        self.assertTrue(unbound["tail_below"])
+        self.assertNotIn("panel_match", unbound)
         for options in (dict(route, panel=None), dict(route, panel=(nonce, "a"*64)), dict(route, route="button_text")):
             transfer = self.resume(**options)
             with self.assertRaises(Unrecognized):

@@ -33,6 +33,7 @@ TRANSFER_CHECKS = frozenset((
     "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
     "tail_single", "tail_below", "tail_rim", "tail_blank", "panel_match", "tail_control", "tail_submit",
     "tail_digit", "tail_symbol", "tail_digit_outside", "tail_clear",
+    "frame_center_conflict",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -694,8 +695,6 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
                     return None, "background_conflict"
                 retained = [r for r in retained if r is not tail]
                 failure = None
-    elif "panel_match" in checks:
-        return None, "panel_text"
     if len(retained) != len(rows):
         clean_words = [r["text"] for r in retained]
         if completion_risk(clean_words) or MENU_UNSAFE.search("".join(clean_words)) or len(row_completions(retained)) > 1:
@@ -716,6 +715,22 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
     if not (pixels(button) == 3).all():
         return None, "button_text"
     return (title["text"], text, match[1]), failure
+
+
+def rim_read(row, glyphs, checks):
+    text = row["text"]
+    letters = "".join(c for c in text if c.isalpha())
+    if (not checks.get("frame_rim") or not checks["frame_button"] or not checks["frame_covers"]
+            or row.get("words_complete") is not True or panel_control(text)
+            or not all(c in BUTTON_RIM or c.isascii() and c.isalpha() for c in text)
+            or not any(c in BUTTON_RIM for c in text) or len(letters) > 2):
+        return False
+    other = row.get("_other_letter_boxes", ())
+    if not other and letters not in ("", "O", "K", "OK"):
+        return False
+    checks["frame_center_conflict"] = any(
+        x < r and x+w > l and y < b and y+h > t for x, y, w, h in other for l, t, r, b in glyphs)
+    return not checks["frame_center_conflict"]
 
 
 def panel_phrase(image, rows, panel, hole, top, phrase):
@@ -833,9 +848,12 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                 confirmed, failure = heading_sentence(image, rows, panel, hole, outer, band[0], face[4], top, phrase, checks)
                 if not confirmed or failure in ("panel_crossing", "phrase_position") and not phrase:
                     return reject(probe, failure)
-                reason = failure or reason
-                if not same_ok or not literal:
+                if (checks.get("panel_match") and not failure and reason in (None, "button_text")
+                        and rim_read(band[0], glyphs, checks)):
+                    reason = None
+                elif not same_ok or not literal:
                     reason = reason or "button_text"
+                reason = failure or reason
                 title, text, phrase = confirmed
                 route = ("heading", title, text)
             else:

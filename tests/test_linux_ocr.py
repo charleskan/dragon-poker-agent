@@ -16,6 +16,12 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
+    def test_non_ok_words_have_outward_rounded_boxes_only_with_complete_evidence(self):
+        row, = marked(word(1, "ＯＫ"), word(2, "Ｘ", 61, y=2091))
+        self.assertEqual(row["_other_letter_boxes"], ((30, 1045, 17, 17),))
+        self.assertNotIn("_other_letter_boxes", marked(word(1, "OK"), word(3, "X", 60))[0])
+        self.assertNotIn("_other_letter_boxes", marked(word(1, "[OK]"))[0])
+
     def test_digit_top_requires_complete_words_and_rounds_down(self):
         rim = word(1, "─")
         digit = word(2, "３", 60, y=2101)
@@ -184,7 +190,7 @@ class WordEvidenceTests(TestCase):
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
                                    b'"_literal_button":true,"_button_affix":[true,false,false],'
-                                   b'"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
+                                   b'"_other_letter_boxes":[[1,2,3,4]],"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
-        self.assertTrue({"_literal_button", "_button_affix", "_digit_top"}.isdisjoint(recognize(screen)[0]))
+        self.assertTrue({"_literal_button", "_button_affix", "_digit_top", "_other_letter_boxes"}.isdisjoint(recognize(screen)[0]))

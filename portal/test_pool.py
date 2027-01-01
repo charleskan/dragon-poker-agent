@@ -1363,8 +1363,8 @@ class PoolTest(TestCase):
         rental.update(transfer_confirmed=True)
         self.assertTrue(rental.lease["transfer_confirmed"])
 
-    def append_heading_retry(self, grant, original, slot, prior, *, affix, probe="button_text"):
-        self.launch_checked_transfer(grant, original, prior)
+    def append_heading_retry(self, grant, original, slot, prior, *, affix, probe="button_text", proof=None):
+        self.launch_checked_transfer(grant, original, prior, proof=proof)
         last, rental = self.claim()
         rental.runner.same_slot = last.options["sameSlot"]
         rental.runner.recheck_transfer = last.options["recheckTransfer"]
@@ -1428,7 +1428,7 @@ class PoolTest(TestCase):
                                                    "heading_body_exact", "heading_body_position",
                                                    "heading_body_confident", "heading_extra_inside"))
 
-    def test_panel_proof_requires_a_checked_single_lower_edge_and_the_original_nonce(self):
+    def panel_proof_source(self):
         grant, original, slot, _, first = self.checked_heading_retry()
         prior = self.append_heading_retry(grant, original, slot, first, affix=True, probe="panel_text")
         proof = "a9" * 32
@@ -1439,6 +1439,11 @@ class PoolTest(TestCase):
                      tail_rim=False, tail_blank=False)
         last.detail["transfer_checks"] = [frame]
         Job.objects.filter(pk=last.pk).update(detail=last.detail)
+        return grant, original, slot, last, proof
+
+    def test_panel_proof_requires_a_checked_single_lower_edge_and_the_original_nonce(self):
+        grant, original, slot, last, proof = self.panel_proof_source()
+        frame, = last.detail["transfer_checks"]
         for invalid in ("", proof[:-1], proof.upper(), proof+"0", "g"*64, True):
             with self.subTest(invalid=invalid), self.assertRaises(Problem):
                 self.launch_checked_transfer(grant, original, last, proof=invalid)
@@ -1484,6 +1489,56 @@ class PoolTest(TestCase):
         self.assertFalse(rental.lease.get("transfer_ack_sent"))
         rental.update(transfer_ack_sent=True)
         self.assertTrue(rental.lease["transfer_ack_sent"])
+
+    def test_matched_panel_recheck_needs_a_new_proof_and_an_unbroken_safe_chain(self):
+        grant, original, slot, source, proof = self.panel_proof_source()
+        last = self.append_heading_retry(grant, original, slot, source, affix=False, probe="panel_text", proof=proof)
+        frame = {k: v for k, v in last.detail["transfer_checks"][0].items()
+                 if not k.startswith(("frame_affix_", "tail_"))}
+        frame.update(panel_match=True, text=False, frame_conflict=True, frame_other_letter=True,
+                     frame_extra=False, frame_ordered_ok=False, frame_other_symbol=False,
+                     frame_single_word=False, frame_opposed=True, heading_extra_inside=False)
+        last.detail["transfer_checks"] = [frame]
+        Job.objects.filter(pk=last.pk).update(detail=last.detail)
+        new = "be" * 32
+        for missing in (None, proof):
+            with self.assertRaises(Problem):
+                self.launch_checked_transfer(grant, original, last, proof=missing)
+        receipt = last.detail["operatorReceipt"]
+        for change in (dict(operatorReceipt={k: v for k, v in receipt.items() if k != "proof"}),
+                       dict(operatorReceipt=dict(receipt, job=str(original))),
+                       dict(transfer_probe="background_conflict"), dict(transfer_probe="unknown"),
+                       dict(transfer_checks=[{k: v for k, v in frame.items() if k != "panel_match"}]),
+                       dict(transfer_checks=[dict(frame, panel_match=1)]),
+                       dict(transfer_checks=[frame, dict(frame, panel_match=False)]),
+                       *(dict(transfer_checks=[dict(frame, **{k: True})]) for k in
+                         ("tail_control", "tail_submit", "tail_symbol", "tail_digit", "frame_danger", "pair"))):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=last.pk).update(detail={**last.detail, **change})
+                with self.assertRaises(Problem):
+                    self.launch_checked_transfer(grant, original, last, proof=new)
+                transaction.set_rollback(True)
+        for probe in ("band_conflict", "button_read", "ocr_timeout", "button_text"):
+            with self.subTest(probe=probe), transaction.atomic():
+                Job.objects.filter(pk=last.pk).update(detail=dict(last.detail, transfer_probe=probe))
+                task = jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=last.pk,
+                                                 observed_at=int(timezone.now().timestamp()), proof=new)
+                self.assertEqual(task.options["operatorProbe"], "panel_crossing")
+                transaction.set_rollback(True)
+        task = self.launch_checked_transfer(grant, original, last, proof=new)
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        self.assertEqual(rental.operator_panel, (str(task.request_key), new))
+        self.assertEqual(rental.t.device, slot.device)
+        with transaction.atomic():
+            Job.objects.filter(pk=source.pk).update(detail=dict(source.detail, transfer_probe="danger"))
+            with self.assertRaises(InventoryError):
+                rental.update(transfer_ack_sent=True)
+            transaction.set_rollback(True)
+        self.assertFalse(rental.lease.get("transfer_ack_sent"))
 
     def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_each_receipt(self):
         grant, original, slot, prior, middle = self.checked_heading_retry()
