@@ -23,6 +23,8 @@ MAX_REUSE = 128
 JEV_KEYS = ("jev_calls", "jev_unpriced", "jev_nano_usd")
 JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
+CAPTION_CLOSE_KEYS = ("caption_close_board_same", "caption_close_board_changed", "caption_close_board_unknown",
+                      "caption_close_pending", "caption_close_assist", "caption_board_checked", "caption_board_ready")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
 NEUTRAL_RESOURCES = ("token", "position", "anchor", "aligned")
 NEUTRAL_RESOURCE_BLOCKS = ("resource_numbers", "resource_symbol", "resource_mixed")
@@ -335,6 +337,14 @@ class ScreenLog:
 
     def _observing(self):
         return self.round == "1" and (self.trace_selection is True or self.review_outcome is True)
+
+    def start_caption_stats(self):
+        if self.round == "1" and self.trace_selection is True:
+            row = self.usage.get("1", {})
+            for key in CAPTION_CLOSE_KEYS:
+                row.pop(key, None)
+            if self._caption_open and self._neutral_caption is None:
+                return row
 
     def invalidate_pair(self):
         self.independent_clear = False

@@ -265,6 +265,26 @@ class TestReattach(TestCase):
 
 
 class TestVideoProbe(IsolatedAsyncioTestCase):
+    async def test_revisit_is_explicit_single_round_and_nonce_exclusive(self):
+        nonce, plain = uuid4(), uuid4()
+        options = dict(rounds=1, tier_revisit=True)
+        with (TemporaryDirectory() as folder, patch.object(harness, "token_path", Path(folder) / "test.token"),
+              patch.object(harness, "_request", return_value={"action": "run"}) as send):
+            for change in (dict(rounds=None), dict(rounds=2), dict(rounds=True), dict(auto_recover=True),
+                           dict(auto_recover=0), dict(video_probe=True), dict(seek_shortage=True),
+                           dict(live_video=True), dict(tier_revisit=1), dict(tier_revisit="true")):
+                self.assertIn("error", await harness.dorapo_start("grass", nonce, **(options | change)))
+            send.assert_not_called()
+            for _ in range(2):
+                await harness.dorapo_start("grass", nonce, **options)
+                send.assert_called_with("start_test_run", stage_id="grass", nonce=str(nonce), **options)
+            await harness.dorapo_start("grass", plain, rounds=1)
+            self.assertNotIn("tier_revisit", send.call_args.kwargs)
+            for key, args in ((plain, options), (nonce, dict(rounds=1))):
+                result = await harness.dorapo_start("grass", key, **args)
+                self.assertEqual(result["error"], "nonce_options_changed")
+            self.assertEqual(send.call_count, 3)
+
     async def test_live_video_is_explicit_single_round_and_nonce_exclusive(self):
         live = uuid4()
         options = dict(rounds=1, live_video=True)
@@ -737,7 +757,8 @@ class TestReplay(TestCase):
         key = uuid4()
         rows = [dict(row=1, stp=0, clears=None, selected=False), dict(row=2, stp=9999, clears=999999, selected=True)]
         with patch.object(harness, "request") as request:
-            for options in (dict(inspect_outcome=True), dict(compare_stage_id="stage"), dict(reference_incident_id=3)):
+            for options in (dict(inspect_outcome=True), dict(compare_stage_id="stage"), dict(reference_incident_id=5),
+                            dict(reference_incident_id=True), dict(reference_incident_id=0)):
                 self.assertIn("error", harness.dorapo_replay(key, 5, inspect_tiers=True, **options))
             self.assertIn("error", harness.dorapo_replay(key, 5, inspect_tiers=1))
             request.assert_not_called()
@@ -749,6 +770,20 @@ class TestReplay(TestCase):
                 request.return_value = dict(expected, jpeg="private")
                 self.assertEqual(harness.dorapo_replay(key, 5, inspect_tiers=True), expected)
                 request.assert_called_with("replay_test_frame", job_id=str(key), incident_id=5, inspect_tiers=True)
+
+    def test_tier_reference_returns_only_retrospective_change(self):
+        key = uuid4()
+        args = dict(incident_id=5, inspect_tiers=True, reference_incident_id=3)
+        with patch.object(harness, "request") as request:
+            for state in ("advanced", "unchanged", "conflict", "unreadable"):
+                reply = dict(retrospective_only=True, tier_change=state)
+                request.return_value = reply
+                self.assertEqual(harness.dorapo_replay(key, **args), reply)
+                request.assert_called_with("replay_test_frame", job_id=str(key), **args)
+            for invalid in (None, dict(reply, jpeg="private"), dict(reply, retrospective_only=1),
+                            dict(reply, tier_change="private"), dict(reply, tier_change=[])):
+                request.return_value = invalid
+                self.assertEqual(harness.dorapo_replay(key, **args), {"error": "tiers_unavailable"})
 
     def test_tier_replay_rejects_the_entire_invalid_table(self):
         row = dict(row=1, stp=40, clears=1, selected=True)
@@ -785,6 +820,33 @@ class TestReplay(TestCase):
                            *(dict(usage={"1": row}) for row in invalid)):
                 request.return_value = data | change
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"], {"micro_usd": 0})
+
+    def test_inspected_single_run_keeps_counter_and_caption_diagnostics_separate_from_result(self):
+        key = uuid4()
+        row = dict(tier_return_matched=1, tier_counter_readable=1,
+                   caption_close_board_same=1, caption_board_checked=1)
+        data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,
+                    victories=0, outcome_unknown=True, usage={"1": row}, tier_revisit="advanced", tier_revisit_steps=2)
+        with patch.object(harness, "request", return_value=data) as request:
+            self.assertNotIn("tier_revisit", harness.dorapo_job(key))
+            reply = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual((reply["tier_revisit"], reply["tier_revisit_steps"]), ("advanced", 2))
+            self.assertEqual(reply["rounds"]["1"], row | {"micro_usd": 0})
+            self.assertNotIn("outcome_source", reply)
+            for change in (dict(active=True), dict(count=2), dict(tier_revisit_steps=True), dict(tier_revisit_steps=3),
+                           dict(tier_revisit="private"), dict(verified=0), dict(outcome_unknown=False),
+                           dict(usage={"1": dict(row, tier_counter_conflict=1)})):
+                request.return_value = data | change
+                self.assertNotIn("tier_revisit", harness.dorapo_job(key, inspect_frames=True))
+            request.return_value = data | dict(result="incomplete", tier_revisit="uncertain", tier_revisit_steps=1)
+            self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["tier_revisit_steps"], 1)
+            for stage in ("match", "private", None):
+                request.return_value["tier_revisit_stage"] = stage
+                self.assertEqual(harness.dorapo_job(key, inspect_frames=True).get("tier_revisit_stage"),
+                                 "match" if stage == "match" else None)
+        for invalid in (dict(caption_close_assist=True), dict(caption_close_assist=1, caption_close_pending=1),
+                        dict(caption_close_board_unknown=1, caption_board_ready=1), dict(caption_close_private=1)):
+            self.assertEqual(harness._caption_counts(invalid), {})
 
     def test_independent_clear_only_reaches_the_inspected_unknown_round(self):
         key, job = "neutral_independent_clear", uuid4()

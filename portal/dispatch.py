@@ -357,6 +357,10 @@ def _claim(execution, capacity, exclude=(), *, offer=None):
     return claimed
 
 
+def _timed_run(options):
+    return any(options.get(mode) is True for mode in ("videoProbe", "liveVideo", "tierRevisitCheck"))
+
+
 def _launch(job, *, worker_until=None):
     from .jobs import Runner, execute, validate_choice
     from .cloud_vision import prepare
@@ -371,7 +375,7 @@ def _launch(job, *, worker_until=None):
         runner = Runner(job.tenant, job.action, opts["resources"], opts["restart"])
         runner.job_id = job.pk
         runner.execution = job.execution
-        if opts.get("videoProbe") is True or opts.get("liveVideo") is True:
+        if _timed_run(opts):
             runner.worker_until = worker_until
         runner.same_slot = opts.get("sameSlot")
         runner.recheck_transfer = opts.get("recheckTransfer")
@@ -519,8 +523,7 @@ def serve(execution, shutdown, *, pause=1):
             for job in pending:
                 if shutdown.is_set():
                     break
-                timed = job.options.get("videoProbe") is True or job.options.get("liveVideo") is True
-                entry = _launch(job, worker_until=until) if timed else _launch(job)
+                entry = _launch(job, worker_until=until) if _timed_run(job.options) else _launch(job)
                 if entry:
                     active[job.pk] = entry
             if active:

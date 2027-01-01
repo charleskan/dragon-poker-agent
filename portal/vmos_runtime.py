@@ -818,9 +818,11 @@ class VMOS:
                     result = self.session(phone, rental, args, inspect, stop)
                 except Unrecognized as exc:
                     result = exc
-            runner.set_device("leased")
+            report = getattr(runner, "tier_revisit", None)
+            uncertain = type(report) is dict and report.get("status") == "uncertain"
+            runner.set_device("unknown" if uncertain else "leased")
             runner.pool_closed = True
-            runner.update("已關閉 VMOS ADB，不會續租。", phase="off")
+            runner.update("回查後未確認裝置畫面，已關閉 VMOS ADB。" if uncertain else "已關閉 VMOS ADB，不會續租。", phase="off")
             if isinstance(result, UpdateRequired) and rental.lease.get("verified"):
                 raise SetupError(str(result))
             if isinstance(result, Unrecognized):
@@ -936,7 +938,16 @@ class VMOS:
         args.launch = False
         if live:
             return self._run_video(phone, args)
+        guard = None
+        if (runner._worker_session and getattr(runner, "tier_revisit_enabled", False) is True
+                and getattr(runner, "tier_preflight", False) is True
+                and not (resume or home or login or getattr(runner, "video_probe", False)
+                         or getattr(runner, "seek_shortage", False))):
+            guard = SessionGuard(stop, args.seconds)
         completed = asyncio.run(run_live(phone, args, stop))
         if getattr(runner, "video_probe", False) is True and type(completed) is int and completed == 1:
             self._video_probe(phone, rental, args)
+        elif guard is not None and type(completed) is int and completed == 1 and runner.neutral_returned is True:
+            from .tier_revisit import revisit_tier
+            revisit_tier(phone, rental, args, guard)
         return completed

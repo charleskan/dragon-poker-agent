@@ -75,13 +75,14 @@ def inspect_tier_counts(image, point):
     return _inspect_tier_counts(image, point, None)
 
 
-def _inspect_tier_counts(image, point, glyphs):
+def _inspect_tier_counts(image, point, glyphs, *, layout=None):
     from drapo.linux_ocr import read
     from drapo.registration import valid_level
 
     if not isinstance(image, np.ndarray) or image.shape != (1200, 540, 3) or image.dtype != np.uint8:
         return []
-    anchors = [y for y, _ in badge_rows(image)]
+    badges = badge_rows(image)
+    anchors = [y for y, _ in badges]
     strips = count_bands(image)
     crop = image[185:1098, 252:540]
     if anchors:
@@ -147,14 +148,36 @@ def _inspect_tier_counts(image, point, glyphs):
         selected = [y for y in anchors if 185 <= y-35 <= point[1] <= y+11 < 1098]
     if glyphs is not None:
         glyphs.extend(bands.get(y) for y in anchors)
-    return [dict(row=i, stp=value(costs, y, 5, 36), clears=value(counts, y, 36, 72),
+    rows = [dict(row=i, stp=value(costs, y, 5, 36), clears=value(counts, y, 36, 72),
                  selected=y == selected[0] if len(selected) == 1 else None)
             for i, y in enumerate(anchors, 1)]
+    if layout is not None:
+        ranks = dict(badges)
+        layout.update(anchors=anchors, badges=[ranks.get(y) for y in anchors],
+                      price_conflict=len(costs) != sum(r["stp"] is not None for r in rows),
+                      count_conflict=any(sum(y+36 < top < bottom < y+72 for y in anchors) != 1
+                                         for top, bottom, _ in counts))
+        for y, row in zip(anchors, rows):
+            numbers = [n for top, bottom, n in counts if y+36 < top < bottom < y+72]
+            if len(numbers) > 1 or numbers and y in counters and counters[y] != numbers[0]:
+                layout["count_conflict"] = True
+            if row["clears"] is None and len(numbers) == 1:
+                row["hint"] = numbers[0]
+    return rows
 
 
 def read_selected_counter(image, point):
     glyphs = []
     rows = _inspect_tier_counts(image, point, glyphs)
+    return _selected_counter(rows, glyphs)
+
+
+def _same_digits(a, b):
+    return a.shape == b.shape and (np.array_equal(a > 0, b > 0) or np.ptp(a) and np.ptp(b)
+                                    and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94)
+
+
+def _selected_counter(rows, glyphs):
     selected = [i for i, row in enumerate(rows) if row["selected"] is True]
     if len(selected) != 1:
         return "no_selection"
@@ -167,27 +190,115 @@ def read_selected_counter(image, point):
     items = [(i, row["clears"], glyphs[i]) for i, row in enumerate(rows)
              if glyphs[i] is not None and row["clears"] is not None]
     for (i, n, a), (j, m, b) in combinations(items, 2):
-        if n == m or a.shape != b.shape:
-            continue
-        if (np.array_equal(a > 0, b > 0) or np.ptp(a) and np.ptp(b)
-                and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94):
+        if n != m and _same_digits(a, b):
             if target in (i, j):
                 return "conflict"
             result = "other_conflict"
     return result
 
 
-def _tier_regions(before, after, old_y, new_y, x, dy):
+def _readback_page(image, point):
+    page, glyphs = {}, []
+    rows = _inspect_tier_counts(image, point, glyphs, layout=page)
+    state = _selected_counter(rows, glyphs)
+    if state == "no_selection":
+        return
+    anchors = page["anchors"]
+    if anchors[0] < 220 or anchors[-1]+72 > 1098:
+        return
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+    header = gray[185:min(245, anchors[0]-35), 252:531]
+    if not header.size or not np.ptp(header):
+        return
+    target = next(i for i, r in enumerate(rows) if r["selected"])
+    for y in anchors:
+        if not np.ptp(gray[y-35:y-12, 273:531]) or not np.ptp(gray[y+12:y+36, 273:419]):
+            return
+    page.update(rows=rows, glyphs=glyphs, target=target, gray=gray, state=state)
+    return page
+
+
+def tier_readable(before, point):
+    page = _readback_page(before, point)
+    return bool(page and page["state"] == "readable" and not page["price_conflict"] and not page["count_conflict"])
+
+
+def _same_field(a, b):
     from .targets import _detail, _same_strokes
 
+    return (a.shape == b.shape and np.ptp(a) and np.ptp(b)
+            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
+            and _same_strokes(b, _detail(a), "$difficulty"))
+
+
+def _same_table(a, b):
+    if (a["target"] != b["target"] or a["badges"] != b["badges"]
+            or any(abs(x-y) > 3 for x, y in zip(a["anchors"], b["anchors"]))):
+        return False
+    first, second = a["gray"], b["gray"]
+    bottom = min(245, a["anchors"][0]-35, b["anchors"][0]-35)
+    if not _same_field(first[185:bottom, 252:531], second[185:bottom, 252:531]):
+        return False
+    for y, old, new in zip(a["anchors"], a["rows"], b["rows"]):
+        if old["stp"] is not None and new["stp"] is not None and old["stp"] != new["stp"]:
+            return False
+        if not _same_field(first[y-35:y+12, 273:531], second[y-35:y+12, 273:531]):
+            return False
+        if not _same_field(first[y+12:y+36, 273:419], second[y+12:y+36, 273:419]):
+            return False
+    return True
+
+
+def _compare_pages(*pages):
+    if not all(pages):
+        return False, "unreadable"
+    if any(p["price_conflict"] for p in pages) or not all(_same_table(a, b) for a, b in combinations(pages, 2)):
+        return False, "conflict"
+    if any(p["count_conflict"] or p["state"] in ("conflict", "other_conflict") for p in pages):
+        return True, "conflict"
+    if any(p["state"] != "readable" for p in pages):
+        return True, "unreadable"
+    target = pages[0]["target"]
+    start, *observed = (p["rows"][target]["clears"] for p in pages)
+    if len(set(observed)) != 1 or observed[0]-start not in (0, 1):
+        return True, "conflict"
+    for old, new in combinations(pages, 2):
+        for i, y in enumerate(old["anchors"]):
+            a, b = old["rows"][i], new["rows"][i]
+            left, right = old["gray"][y+40:y+71, 365:419], new["gray"][y+40:y+71, 365:419]
+            if i == target and a["clears"] != b["clears"]:
+                if _same_digits(old["glyphs"][i], new["glyphs"][i]) or _same_field(left, right):
+                    return True, "conflict"
+            else:
+                x, z = a.get("hint", a["clears"]), b.get("hint", b["clears"])
+                if x is not None and z is not None and x != z:
+                    return True, "conflict"
+                if not _same_field(left, right):
+                    return True, "unreadable" if x is None or z is None else "conflict"
+    return True, "advanced" if observed[0] == start+1 else "unchanged"
+
+
+def tier_retrospective(before, point, after, after_point):
+    return _compare_pages(_readback_page(before, point), _readback_page(after, after_point))[1]
+
+
+def tier_review(before, point, first, second):
+    if first is second:
+        return False, "unreadable"
+    return _compare_pages(*(_readback_page(image, point) for image in (before, first, second)))
+
+
+def tier_readback(before, point, first, second):
+    return tier_review(before, point, first, second)[1]
+
+
+def _tier_regions(before, after, old_y, new_y, x, dy):
     result = {}
     for name, left, right, top, bottom in (("main", 273, 419, -35, -13), ("subtitle", 419, 531, -35, -13),
                                             ("badge", 273, 531, -12, 12), ("touch", x-8, x+8, dy-8, dy+8)):
         a = before[old_y+top:old_y+bottom, left:right]
         b = after[new_y+top:new_y+bottom, left:right]
-        result[name] = bool(a.shape == (bottom-top, right-left) and a.shape == b.shape and np.ptp(a)
-                            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
-                            and _same_strokes(b, _detail(a), "$difficulty"))
+        result[name] = bool(a.shape == (bottom-top, right-left) and _same_field(a, b))
     return result
 
 

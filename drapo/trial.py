@@ -1,6 +1,19 @@
 import re
 
 
+def revisit_evidence(status, steps, stage=None):
+    counts = {"advanced": (2, 3), "unchanged": (2, 3), "conflict": (2, 3),
+              "unreadable": (0, 2, 3), "skipped": (0,), "uncertain": (0, 1, 2, 3)}
+    if type(status) is not str or type(steps) is not int or steps not in counts.get(status, ()):
+        return
+    result = dict(status=status, steps=steps)
+    if (status in ("skipped", "uncertain", "unreadable") and type(stage) is str and stage in (
+            "scope", "review", "sample", "path", "return", "time", "read", "auth", "frame", "safe",
+            "match", "tap", "layout", "finish")):
+        result["stage"] = stage
+    return result
+
+
 def _digest(value):
     return type(value) is str and re.fullmatch("[a-f0-9]{64}", value)
 

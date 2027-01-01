@@ -19,6 +19,7 @@ from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
 from drapo.stamina import READER, reader_available
+from drapo.trial import revisit_evidence
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -37,7 +38,7 @@ from .vmos_access import can_link, lease_current
 registry = {}
 gate = Lock()
 closing = False
-SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo")
+SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo", "tierRevisitCheck")
 
 RECOVERY_STATUS = {
     "checking": "已遮去其他區域，正請 Codex 判讀提示",
@@ -205,6 +206,46 @@ def verified_plays(data):
             and all(type(p) is dict and type(p.get("round")) is int and type(p.get("seq")) is int
                     and p["round"] == 1 and p["seq"] == i and p.get("outcome") == "seen_on_field"
                     for i, p in enumerate(plays, 1)))
+
+
+def tier_revisit_report(job, runner=None):
+    data = job.detail
+    if (job.active or job.action != "run" or job.result not in ("success", "incomplete", "error", "stopped")
+            or type(data) is not dict or type(data.get("count")) is not int or data["count"] != 1):
+        return
+    report = data.get("tierRevisit") if runner is None else getattr(runner, "tier_revisit", None)
+    if type(report) is not dict or report.keys() - {"status", "steps", "stage"}:
+        return
+    status, steps = report.get("status"), report.get("steps")
+    stage = report.get("stage") if runner is None else getattr(runner, "tier_revisit_stage", None)
+    if not revisit_evidence(status, steps) or not matches_revisit_request(job, True):
+        return
+    if runner is not None and (getattr(runner, "tier_revisit_enabled", False) is not True
+                               or getattr(runner, "tier_preflight", False) is not True
+                               or runner.job_id != job.pk or runner.execution != job.execution):
+        return
+    if status == "advanced":
+        usage, routes = data.get("usage"), data.get("routes", {})
+        row = usage.get("1") if type(usage) is dict else None
+        pair = {"tier_counter_readable", "tier_return_matched" if steps == 2 else "tier_return_matched_switch"}
+        if (job.result != "success" or job.stop or job.command or data.get("workerControl") != "vmos_session_v1"
+                or data.get("phase") != "off" or data.get("outcome_unknown") is not True
+                or "operatorReceipt" in data or "outcome_source" in data or not verified_plays(data)
+                or type(data.get("done")) is not int or data["done"] != 1
+                or type(data.get("victories")) is not int or data["victories"] != 0
+                or type(routes) is not dict or type(routes.get("agentInputs", 0)) is not int or routes.get("agentInputs")
+                or type(row) is not dict or not usage.keys() <= {"0", "1"}
+                or {k for k in row if k.startswith(("tier_counter_", "tier_return_"))} != pair
+                or any(type(row[k]) is not int or row[k] != 1 for k in pair)
+                or any(k.startswith(("neutral_pair_", "gap_pair_", "neutral_block_", "gap_block_"))
+                       and k.endswith(("_defeat", "_conflict", "_direction", "_hard")) for k in row)
+                or {"neutral_caption_defeat", "neutral_reject_conflict", "neutral_reject_direction"}.intersection(row)
+                or runner is not None and getattr(runner, "_tier_revisit_reviewed", None) != (
+                    getattr(runner, "_worker_session", None), data.get("id"), steps)):
+            if runner is None:
+                return
+            status, stage = "uncertain", "finish"
+    return revisit_evidence(status, steps, stage)
 
 
 def independent_clear_row(row, block):
@@ -500,6 +541,14 @@ class Runner(Panel):
         if (type(counter) is str and counter in SELECTED_COUNTERS and type(entry) is str and entry in RETURN_MATCHES
                 and not self.stop.is_set() and not self.finish.is_set()):
             log.usage.setdefault("1", {}).update({"tier_counter_" + counter: 1, "tier_return_" + entry: 1})
+            visit = getattr(self, "tier_revisit", None)
+            session = getattr(self, "_worker_session", None)
+            if (type(visit) is dict and visit.get("status") == "advanced" and session
+                    and getattr(self, "_tier_revisit_verified", None) == session
+                    and log.pair_source is None and not log._pending_selections and not log._return_pending
+                    and log._neutral_caption is None and log._pair_review is None and not log._opposed
+                    and counter == "readable" and (entry, visit.get("steps")) in (("matched", 2), ("matched_switch", 3))):
+                self._tier_revisit_reviewed = session, data["id"], visit["steps"]
 
     def _paired_result(self, log, verdict):
         from .screen_log import NEUTRAL_RESOURCE_BLOCKS
@@ -680,6 +729,11 @@ class Runner(Panel):
                                     reviewed = self.screen_log.usage.setdefault("1", {})
                                     reviewed["neutral_reject_runner"] = 1
                                 review_log = args.screen_log
+                            revisit = getattr(self, "tier_revisit", None)
+                            if (getattr(self, "pool_conflict", False) and type(revisit) is dict
+                                    and revisit.get("status") == "uncertain"):
+                                args.screen_log._latest = None
+                                args.screen_log.known()
                         if visit:
                             self._visit_result(visit)
                         if self.router.agent:
@@ -820,6 +874,10 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("workerControl", None)
+    data.pop("tierRevisit", None)
+    data.pop("tier_revisit", None)
+    data.pop("tier_revisit_steps", None)
+    data.pop("tier_revisit_stage", None)
     data.pop("operatorReceipt", None)
     data.pop("calendarReceipt", None)
     data.pop("recheckHome", None)
@@ -916,6 +974,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
             current.active = again
             current.result = "pending" if again else data["result"]
             if not again:
+                if report := tier_revisit_report(current, runner):
+                    data["tierRevisit"] = report
                 current.options = {}
             current.save()
         else:
@@ -929,8 +989,9 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    if "liveVideo" in detail or "liveVideoStats" in detail:
-        detail = {k: v for k, v in detail.items() if k not in ("liveVideo", "liveVideoStats")}
+    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit")
+    if any(k in detail for k in restricted):
+        detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"
     with transaction.atomic():
         rows = Job.objects.filter(pk=job.pk, tenant_id=job.tenant_id, active=True)
@@ -1079,8 +1140,8 @@ def _single_run_allowed(job, seconds, **checks):
             .defer("detail", "tenant__profile", "tenant__activities")
             .filter(pk=job.pk, actor_id=job.actor_id, tenant_id=job.tenant_id, active=True, action="run",
                     execution=job.execution, result="running", stop="", command="", options=job.options, **checks))
-    if job.options.get("liveVideo") is True:
-        rows = rows.exclude(detail__has_any_keys=["videoProbe", "seekShortage", "retryOf"])
+    if job.options.get("liveVideo") is True or job.options.get("tierRevisitCheck") is True:
+        rows = rows.exclude(detail__has_any_keys=["retryOf", *(k for k in SINGLE_RUN_MODES if k not in job.options)])
     current = rows.first()
     if not current:
         return False
@@ -1117,6 +1178,12 @@ def _tier_reused_slot(job, runner):
                 and tenant.pool.get("bound") and tenant.pool.get("grant") == opts["pool"]
                 and lease.get("verified") is True and lease.get("assigned") == tenant.device
                 and lease.get("order") == "dp" + slot.replace("-", ""))
+
+
+def _tier_revisit_allowed(job, seconds):
+    return (type(seconds) is int and seconds >= 0 and matches_revisit_request(job, True)
+            and _single_run_allowed(job, seconds, detail__tierRevisitCheck=True, detail__count=1,
+                                    detail__id=job.detail["id"]))
 
 
 def execute(job, runner, choice):
@@ -1157,9 +1224,12 @@ def execute(job, runner, choice):
     try:
         if not valid_run_modes(job):
             raise RuntimeError("Invalid run mode")
-        if "seekShortage" in job.options or "liveVideo" in job.options:
+        if "seekShortage" in job.options or "liveVideo" in job.options or "tierRevisitCheck" in job.options:
             live = "liveVideo" in job.options
+            revisit = "tierRevisitCheck" in job.options
             if not (pinned_run and job.execution and job.active and choice["id"] == job.detail["id"]
+                    and (not revisit or runner.tier_preflight is True and runner.job_id == job.pk
+                         and runner.execution == job.execution)
                     and job.detail.get("sent") == job.detail.get("verified") == 0
                     and (_live_video_allowed(job, runner, 0, initial=True) if live else
                          _single_run_allowed(job, 0, detail=job.detail))):
@@ -1167,6 +1237,9 @@ def execute(job, runner, choice):
             if live:
                 runner.live_video = True
                 runner.live_video_allowed = lambda seconds: _live_video_allowed(job, runner, seconds)
+            elif revisit:
+                runner.tier_revisit_enabled = True
+                runner.tier_revisit_allowed = lambda seconds: _tier_revisit_allowed(job, seconds)
             else:
                 runner.seek_shortage = True
         worker.start()
@@ -1287,6 +1360,10 @@ def matches_live_request(job, live_video):
     return _matches_single_request(job, live_video, "liveVideo")
 
 
+def matches_revisit_request(job, tier_revisit):
+    return _matches_single_request(job, tier_revisit, "tierRevisitCheck")
+
+
 def valid_run_modes(job):
     modes = [key for key in SINGLE_RUN_MODES if key in job.options or key in job.detail]
     if not modes:
@@ -1296,14 +1373,14 @@ def valid_run_modes(job):
 
 
 def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, video_probe=False, seek_shortage=False,
-                   live_video=False):
+                   live_video=False, tier_revisit=False):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
             or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous,
-                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
+                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video, tier_revisit=tier_revisit)
 
 
 def valid_panel_proof(proof):
@@ -1488,11 +1565,12 @@ def matches_home_request(job, home_only, origin, resume_login=False):
 
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
-            resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False):
+            resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False,
+            tier_revisit=False):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
-    flags = video_probe, seek_shortage, live_video
+    flags = video_probe, seek_shortage, live_video, tier_revisit
     if any(type(flag) is not bool for flag in flags) or sum(flags) > 1:
         raise Problem("只可指定一種單局測試模式。", 403)
     pinned_run = any(flags)
@@ -1601,6 +1679,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                         not matches_video_request(previous, video_probe) or
                         not matches_shortage_request(previous, seek_shortage) or
                         not matches_live_request(previous, live_video) or
+                        not matches_revisit_request(previous, tier_revisit) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("calendarReceipt") != calendar_receipt or

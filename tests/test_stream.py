@@ -391,6 +391,47 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["confirmed_cards"], sum(r["outcome"] == "seen_on_field" for r in rows))
         return rows, log.counts.get("same_hand_blocked", 0)
 
+    def test_caption_stats_keep_the_first_reason_and_distinguish_unchecked_from_not_ready(self):
+        from drapo.stream import _CaptionStats
+
+        for reason, board, pending in (("assist", None, False), ("pending", BOARD, True),
+                                       ("board_unknown", Board((), (3, 0, 10, 13), 737, .97), False)):
+            row = {}
+            stats = _CaptionStats(row, BOARD.hand)
+            stats.checked(True)
+            stats.close(board, pending)
+            stats.close(BOARD)
+            stats.checked(None)
+            self.assertEqual(row, {"caption_close_" + reason: 1})
+            stats.checked(False)
+            self.assertEqual(row["caption_board_checked"], 1)
+            self.assertNotIn("caption_board_ready", row)
+            stats.checked(True)
+            stats.checked(False)
+            self.assertEqual(row["caption_board_ready"], 1)
+
+    async def test_caption_stats_use_the_verified_hand_before_the_gate(self):
+        from portal.menu_session import MenuSession
+
+        changed = Board(BOARD.field, (1, 7, 10, 13), BOARD.y, .97)
+        for board, traced, runs, reason in ((OTHER, True, 1, "board_same"), (changed, True, 1, "board_changed"),
+                                            ("stale_hand", True, 1, None), (BOARD, False, 1, None), (BOARD, True, 2, None)):
+            row = {}
+
+            def setup(args, phone, reopen, skills):
+                args.runs = runs
+                args.pool_guard = True
+                args.screen_log = phone.screen_log = Mock(trace_selection=traced, review_outcome=True, round="1", counts={})
+                args.screen_log.start_caption_stats.return_value = row
+                phone.sequence = 82
+                route = args.visual_route
+                route.agent_navigation, route.menu_session, route.loss_return = True, MenuSession(), False
+
+            with self.subTest(board=board, traced=traced, runs=runs), patch.dict("sys.modules", {"portal.settlement": Mock()}):
+                plays, _ = await self.play_sequence(BOARD, BOARD, BOARD, "seen", board, setup=setup)
+                self.assertEqual([p["outcome"] for p in plays], ["seen_on_field"])
+                self.assertEqual(row, {"caption_close_" + reason: 1, "caption_board_checked": 1} if reason else {})
+
     async def test_gap_ticket_only_for_the_same_verified_hand_on_the_first_reopen(self):
         from portal.menu_session import MenuSession
 

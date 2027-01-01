@@ -230,6 +230,27 @@ class ScreenLogTests(TestCase):
         self.assertEqual((first["battle_ms"], first["local_observe_ms"], first["nav_replays"]), (3000, 2250, 2))
         self.assertEqual((second["battle_ms"], second["local_observe_ms"], second["nav_replays"]), (1000, 0, 0))
 
+    def test_caption_stats_reset_only_diagnostics_on_each_verified_window(self):
+        log = self.log
+        log.review_outcome = True
+        log.start_round(1)
+        log.observe_clear(1, played=True)
+        self.assertIsNone(log.start_caption_stats())
+        log.trace_selection = True
+        log.observe_clear(2, played=True)
+        row = log.start_caption_stats()
+        row.update(caption_close_board_changed=1, caption_board_checked=1, caption_board_ready=1, clear_samples=4)
+        self.assertEqual(log.snapshot()["1"]["caption_close_board_changed"], 1)
+        log.observe_clear(3)
+        self.assertEqual(log.caption_at_review(1), ("no_play", None))
+        log.observe_clear(4, played=True)
+        self.assertIs(log.start_caption_stats(), row)
+        self.assertFalse(row.keys() & set(screen_log.CAPTION_CLOSE_KEYS))
+        self.assertEqual(row["clear_samples"], 4)
+        self.assertEqual(log.caption_at_review(1), ("no_candidate", None))
+        log.start_round(2)
+        self.assertIsNone(log.start_caption_stats())
+
     def test_clear_probe_is_passive_and_isolates_confirmed_plays_and_gaps(self):
         log = self.log
         log.start_round(1)

@@ -628,7 +628,8 @@ def dorapo_stages(page: int = 0) -> dict:
                         stages=[fields(s, "id title level stp expired unlock previous_job") for s in stages[start:start+8]]))
 
 
-def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_shortage=False, live_video=False):
+def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_shortage=False, live_video=False,
+           tier_revisit=False):
     options = {} if rounds is None else {"rounds": rounds}
     if video_probe:
         options["video_probe"] = True
@@ -636,6 +637,8 @@ def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_sho
         options["seek_shortage"] = True
     if live_video:
         options["live_video"] = True
+    if tier_revisit:
+        options["tier_revisit"] = True
     intent = dict(stage_id=stage_id, nonce=str(nonce), **options)
     path = token_path.parent / f"start-{nonce}.json"
     try:
@@ -654,9 +657,14 @@ def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_sho
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false, choose either video_probe=true to measure the post-run stream without game input or live_video=true to use the stream during play. Repeat identical options and nonce on timeout.")
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false choose one of video_probe for passive stream measurement, live_video to play via stream, or tier_revisit to re-open the same difficulty list after an inconclusive result on the original phone. The counter observation does not change the score. Repeat identical options and nonce on timeout.")
 async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False,
-                       video_probe: StrictBool = False, seek_shortage: StrictBool = False, live_video: StrictBool = False) -> dict:
+                       video_probe: StrictBool = False, seek_shortage: StrictBool = False, live_video: StrictBool = False,
+                       tier_revisit: StrictBool = False) -> dict:
+    if type(tier_revisit) is not bool or (tier_revisit and (
+            type(rounds) is not int or rounds != 1 or auto_recover is not False
+            or video_probe is not False or seek_shortage is not False or live_video is not False)):
+        return {"error": "invalid_tier_revisit"}
     if type(live_video) is not bool or (live_video and (
             type(rounds) is not int or rounds != 1 or auto_recover is not False
             or video_probe is not False or seek_shortage is not False)):
@@ -674,6 +682,8 @@ async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = No
         options["seek_shortage"] = True
     if live_video:
         options["live_video"] = True
+    if tier_revisit:
+        options["tier_revisit"] = True
     run = await asyncio.to_thread(launch, stage_id, nonce, rounds, auto_recover, **options)
     result = dict(run, nonce=str(nonce))
     if not auto_recover or "job_id" not in run:
@@ -895,6 +905,16 @@ def dorapo_trial(job_id: UUID, page: StrictInt = 0) -> dict:
     return bounded(result)
 
 
+def _caption_counts(row):
+    keys = {k for k in row if k.startswith(("caption_close_", "caption_board_"))}
+    causes = {"caption_close_" + key for key in ("board_same", "board_changed", "board_unknown", "pending", "assist")}
+    if (len(keys & causes) != 1 or keys - causes - {"caption_board_checked", "caption_board_ready"}
+            or "caption_board_ready" in keys and "caption_board_checked" not in keys
+            or any(type(row[key]) is not int or row[key] != 1 for key in keys)):
+        return {}
+    return {k: 1 for k in sorted(keys)}
+
+
 @server.tool(description="Inspect a real job. For single-round tests inspect_frames includes retained taps leading to battle (540x1200, last per target, count includes earlier taps). These do not prove the tier matched.")
 def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     data = request("get_job_log", job_id=str(job_id), **({"inspect_frames": True} if inspect_frames else {}))
@@ -1000,6 +1020,16 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                              "neutral_return_reconnect", "neutral_clear_shadow", "neutral_local_shadow", "operatorReceipt"}.intersection(data)):
                 result["outcome_source"] = data["outcome_source"]
             verified = unknown and complete
+            if inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}:
+                rounds["1"].update(_caption_counts(data["usage"]["1"]))
+            revisit, steps = data.get("tier_revisit"), data.get("tier_revisit_steps")
+            if inspect_frames is True and revisit is not None and revisit != "advanced":
+                project_path()
+                from drapo.trial import revisit_evidence
+                if report := revisit_evidence(revisit, steps, data.get("tier_revisit_stage")):
+                    result.update(tier_revisit=revisit, tier_revisit_steps=steps)
+                    if "stage" in report:
+                        result["tier_revisit_stage"] = report["stage"]
             if (verified and inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}
                     and "outcome_source" not in data):
                 row = data["usage"]["1"]
@@ -1013,6 +1043,10 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                             "readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
                         and all(type(row[k]) is int and row[k] == 1 for k in (entries[0], counters[0]))):
                     rounds["1"].update({entries[0]: 1, counters[0]: 1})
+                    if (revisit == "advanced" and type(steps) is int and steps in (2, 3)
+                            and counters[0] == "tier_counter_readable" and "operatorReceipt" not in data
+                            and entries[0] == ("tier_return_matched" if steps == 2 else "tier_return_matched_switch")):
+                        result.update(tier_revisit=revisit, tier_revisit_steps=steps)
                 if (type(row.get("neutral_independent_clear")) is int and row["neutral_independent_clear"] == 1
                         and data.get("neutral_caption") == "clear" and data.get("neutral_pair") == "blocked"
                         and not {"gap_pair", "gap_block", "neutral_return_reconnect", "operatorReceipt"}.intersection(data)
@@ -1319,7 +1353,7 @@ def _replay_template(data):
     return data
 
 
-@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Use inspect_tiers alone for retained tier rows. For inspect_template, compare an event_run or selection frame with an earlier selection via reference_incident_id alone. Filtering out newer examples cannot reconstruct overwritten memory.")
+@server.tool(description="Retrospective cloud comparison of event_run targets, results against earlier defeats, or loss_return against verified menus. Use inspect_tiers for retained rows or add reference_incident_id to compare two closed selections of the same target. Historical changes never adjudicate a game. For inspect_template, compare an event_run or selection frame with an earlier selection via reference_incident_id alone.")
 def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | None = None,
                   reference_incident_id: StrictInt | None = None, inspect_outcome: StrictBool = False,
                   inspect_tiers: StrictBool = False, inspect_template: StrictBool = False) -> dict:
@@ -1335,8 +1369,19 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
         return _replay_template(request("replay_test_frame", job_id=str(job_id), incident_id=incident_id,
                                         inspect_template=True, reference_incident_id=reference_incident_id))
     if inspect_tiers:
-        if compare_stage_id is not None or reference_incident_id is not None or inspect_outcome:
+        if compare_stage_id is not None or inspect_outcome is not False:
             return {"error": "conflicting_replay_options"}
+        if reference_incident_id is not None:
+            if (incident_id == reference_incident_id
+                    or any(type(v) is not int or not 0 < v < 2**63 for v in (incident_id, reference_incident_id))):
+                return {"error": "invalid_tier_reference"}
+            data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id,
+                           inspect_tiers=True, reference_incident_id=reference_incident_id)
+            if (type(data) is dict and data.keys() == {"retrospective_only", "tier_change"}
+                    and data["retrospective_only"] is True and type(data["tier_change"]) is str
+                    and data["tier_change"] in ("advanced", "unchanged", "conflict", "unreadable")):
+                return data
+            return {"error": "tiers_unavailable"}
         options["inspect_tiers"] = True
     if inspect_outcome:
         if compare_stage_id is not None or reference_incident_id is not None:

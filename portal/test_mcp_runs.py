@@ -781,6 +781,42 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(job.detail, dict(id="retired", count=1))
         self.assertEqual(job.screen_incidents.get().decisions, frame.decisions)
 
+    def test_tier_reference_requires_two_granted_ordered_selections_for_the_same_target(self):
+        prior, old, _ = self.tier_inspection()
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 created=timezone.now(), result="incomplete", detail=prior.detail)
+        frame = job.screen_incidents.create(phase="selection", decisions=[dict(old.decisions[0], x=401)],
+                                            screenshot=old.screenshot)
+        job.save()
+        args = dict(job_id=str(job.pk), incident_id=frame.pk, inspect_tiers=True, reference_incident_id=old.pk)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        with patch("portal.tier_rule.tier_retrospective") as compare:
+            self.call("replay_test_frame", error=True, **args)
+            self.grant.job_ids.append(str(prior.pk))
+            self.grant.save()
+            self.call("replay_test_frame", error=True, **dict(args, job_id=str(prior.pk), incident_id=old.pk,
+                                                             reference_incident_id=frame.pk))
+            for change in (dict(detail=dict(id="different", count=1)), dict(detail=dict(prior.detail, count=2)),
+                           dict(active=True), dict(updated=job.created)):
+                Job.objects.filter(pk=prior.pk).update(**change)
+                self.call("replay_test_frame", error=True, **args)
+                Job.objects.filter(pk=prior.pk).update(detail=prior.detail, active=False, updated=prior.updated)
+            ScreenIncident.objects.filter(pk=old.pk).update(decisions=old.decisions*2)
+            self.call("replay_test_frame", error=True, **args)
+            ScreenIncident.objects.filter(pk=old.pk).update(decisions=old.decisions)
+            compare.assert_not_called()
+            compare.return_value = "advanced"
+            self.assertEqual(self.call("replay_test_frame", **args), dict(retrospective_only=True, tier_change="advanced"))
+            compare.assert_called_once()
+            before, point, after, current = compare.call_args.args
+            self.assertIsNot(before, after)
+            self.assertEqual((point, current), ((400, 540), (401, 540)))
+            compare.return_value = "private"
+            self.call("replay_test_frame", error=True, **args)
+        job.refresh_from_db()
+        self.assertEqual(job.detail, prior.detail)
+
     def test_tier_inspection_uses_the_difficulty_receipt_when_row_context_is_separate(self):
         job, frame, args = self.tier_inspection()
         tap, = frame.decisions
@@ -2176,6 +2212,33 @@ class TestRunTransport(TransactionTestCase):
         self.assertIsNone(self.t.device)
         self.assertTrue(PoolSlot.objects.filter(pk=slot.pk, state="quarantined", tenant=None, job=None).exists())
         self.wake.assert_not_called()
+
+    def test_revisit_requires_one_explicit_new_round_and_its_own_nonce(self):
+        args, retry = self.verified_test_phone()
+        start = dict(args, tier_revisit=True)
+        tools = {t["name"]: t["inputSchema"] for t in self.rpc().json()["result"]["tools"]}
+        self.assertIn("tier_revisit", tools["start_test_run"]["properties"])
+        self.assertNotIn("tier_revisit", tools["start_test_run"]["required"])
+        self.assertNotIn("tier_revisit", tools["retry_test_run"]["properties"])
+        self.assertTrue(self.rpc(name="retry_test_run", **retry, tier_revisit=True).json()["result"]["isError"])
+        for value in (1, "true", None):
+            self.assertTrue(self.rpc(name="start_test_run", **args, tier_revisit=value).json()["result"]["isError"])
+        for change in (dict(rounds=2), dict(video_probe=True), dict(live_video=True), dict(seek_shortage=True)):
+            self.call("start_test_run", **dict(start, **change), error=True)
+        self.call("start_test_run", stage_id="grass", nonce=args["nonce"], tier_revisit=True, error=True)
+        self.wake.assert_not_called()
+        summary = self.call("start_test_run", **start)
+        self.assertEqual(self.call("start_test_run", **start), summary)
+        job = Job.objects.get(pk=summary["job_id"])
+        self.assertIs(job.options["tierRevisitCheck"], True)
+        self.assertIs(job.detail["tierRevisitCheck"], True)
+        self.call("start_test_run", **args, error=True)
+        job.active, job.options, job.result = False, {}, "incomplete"
+        job.save()
+        self.assertEqual(self.call("start_test_run", **start)["job_id"], str(job.pk))
+        self.call("start_test_run", **args, tier_revisit=False, error=True)
+        self.call("retry_test_run", **dict(retry, job_id=str(job.pk)), error=True)
+        self.wake.assert_called_once()
 
     def test_live_video_binds_one_new_round_and_exposes_only_closed_inspected_stats(self):
         args, retry = self.verified_test_phone()

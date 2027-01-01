@@ -27,15 +27,15 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import (RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, valid_calendar_receipt,
-                   valid_operator_receipt, verified_plays)
+from .jobs import (RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, tier_revisit_report,
+                   valid_calendar_receipt, valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import (DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE, NAV_MISS_KEYS,
-                         NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
+from .screen_log import (CAPTION_CLOSE_KEYS, DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
+                         NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
                          NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES,
                          NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
 
@@ -213,7 +213,7 @@ def _log(job):
                   "memory", "replayed", "replay_success", "local_waits", "wait_success",
                   "nav_replays", "battle_ms", "local_observe_ms", "clear_samples", "clear_hits", "clear_segments_hit",
                   "clear_before_play", "clear_before_gap", "clear_gaps", "clear_errors", "clear_gap_samples",
-                  "clear_gap_hits", *REPLAY_KEYS, *NAV_MISS_KEYS)
+                  "clear_gap_hits", *CAPTION_CLOSE_KEYS, *REPLAY_KEYS, *NAV_MISS_KEYS)
         result["usage"] = {n: _counts(row, fields) for n, row in data["usage"].items()
                            if re.fullmatch(r"[0-9]{1,8}", str(n))}
         totals = result["usage_total"] = {key: sum(row.get(key, 0) for row in result["usage"].values()) for key in fields}
@@ -424,14 +424,13 @@ def _inspect_template(grant, history, job, incident_id, reference_id):
     return result
 
 
-def _inspect_tiers(scoped, job, incident_id):
+def _tier_selection(history, job, incident_id):
     import cv2 as cv
     import numpy as np
-    from .tier_rule import inspect_tier_counts
 
     if job.action != "run" or job.active or _counts(job.detail, ("count",)).get("count") != 1:
         raise HTTPException(404, "No closed single run")
-    frames = _incidents(scoped).filter(phase="selection")
+    frames = _incidents(history.filter(pk=job.pk)).filter(phase="selection")
     denied = HTTPException(404, "No unique difficulty selection")
     seen, selected = set(), None
     for pk, records in frames.values_list("pk", "decisions")[:3]:
@@ -458,6 +457,25 @@ def _inspect_tiers(scoped, job, incident_id):
         image = None
     if image is None or image.shape != (1200, 540, 3):
         raise HTTPException(404, "Invalid retained frame")
+    return image, point
+
+
+def _inspect_tiers(history, job, incident_id, reference_incident_id):
+    from .tier_rule import inspect_tier_counts, tier_retrospective
+
+    image, point = _tier_selection(history, job, incident_id)
+    if reference_incident_id is not None:
+        target = job.detail.get("id")
+        prior = history.exclude(pk=job.pk).filter(screen_incidents__pk=reference_incident_id,
+                                                  updated__lt=job.created).first()
+        if (type(target) is not str or not target.strip() or not prior
+                or type(prior.detail) is not dict or prior.detail.get("id") != target):
+            raise HTTPException(404, "No earlier matching run")
+        before, origin = _tier_selection(history, prior, reference_incident_id)
+        state = tier_retrospective(before, origin, image, point)
+        if type(state) is not str or state not in ("advanced", "unchanged", "conflict", "unreadable"):
+            raise HTTPException(404, "Invalid tier comparison")
+        return dict(retrospective_only=True, tier_change=state)
     tiers = inspect_tier_counts(image, point)
     invalid = HTTPException(404, "Invalid tier measurements")
     if type(tiers) is not list or len(tiers) > 10:
@@ -698,18 +716,18 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=False):
+def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False):
     return (jobs.matches_video_request(job, video_probe) and jobs.matches_shortage_request(job, seek_shortage)
-            and jobs.matches_live_request(job, live_video))
+            and jobs.matches_live_request(job, live_video) and jobs.matches_revisit_request(job, tier_revisit))
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
            panel_proof=None, home_only=False, resume_login=False, calendar_proof=None,
-           video_probe=False, seek_shortage=False, live_video=False):
+           video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
-    modes = video_probe, seek_shortage, live_video
+    modes = video_probe, seek_shortage, live_video, tier_revisit
     if any(type(mode) is not bool for mode in modes) or sum(modes) > 1:
         raise HTTPException(400, "Invalid test run options")
     if any(modes) and (
@@ -737,7 +755,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         raise HTTPException(403, "Home verification outside grant")
     if action == "run" and previous:
         source = history.filter(pk=previous, action="run", active=False).first()
-        if not source or source.detail.get("id") != stage_id or count != 1:
+        if not source or source.detail.get("id") != stage_id or count != 1 or not jobs.matches_revisit_request(source, False):
             raise HTTPException(409, "Unknown prior run")
     proof = {"proof": panel_proof} if panel_proof is not None else {}
     receipt = dict(job=str(checked_job), at=observed_at, **proof) if checked_job is not None else None
@@ -766,7 +784,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             raise HTTPException(409, "Test cost threshold reached")
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous,
-                                  video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
+                                  video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video,
+                                  tier_revisit=tier_revisit)
         if not _matches_run_modes(job, *modes):
             raise HTTPException(409, "Test run options mismatch")
     elif home_only:
@@ -984,7 +1003,7 @@ def tools(*, test=False):
                    compare_stage_id: str | None = None, reference_incident_id: int | None = None,
                    inspect_outcome: bool = False, inspect_tiers: bool = False, inspect_template: bool = False):
             """Compare event_run to current memory, results to earlier defeats, or loss_return to confirmed returns.
-            Use inspect_tiers alone for historical counts on a single run's difficulty selection."""
+            Use inspect_tiers for historical counts. Add reference_incident_id for a retrospective same-target comparison."""
             close_old_connections()
             try:
                 grant = _grant(request)
@@ -998,9 +1017,9 @@ def tools(*, test=False):
                         raise HTTPException(400, "Conflicting replay options")
                     return _inspect_template(grant, history, job, incident_id, reference_incident_id)
                 if inspect_tiers:
-                    if inspect_outcome or compare_stage_id is not None or reference_incident_id is not None:
+                    if inspect_outcome or compare_stage_id is not None:
                         raise HTTPException(400, "Conflicting replay options")
-                    return _inspect_tiers(scoped, job, incident_id)
+                    return _inspect_tiers(history, job, incident_id, reference_incident_id)
                 from .replay_frame import replay_frame
                 if inspect_outcome:
                     from .replay_frame import replay_outcome
@@ -1114,10 +1133,12 @@ def tools(*, test=False):
 
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None,
-                  video_probe: bool = False, seek_shortage: bool = False, live_video: bool = False):
+                  video_probe: bool = False, seek_shortage: bool = False, live_video: bool = False,
+                  tier_revisit: bool = False):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
             return _mutate(request, _start, stage_id, nonce, "run", None, rounds,
-                           video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
+                           video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video,
+                           tier_revisit=tier_revisit)
 
         @service.post("/runs/{job_id}/retry/{nonce}", operation_id="retry_test_run")
         def retry_run(request: Request, job_id: UUID, nonce: UUID, stage_id: str):
@@ -1262,6 +1283,13 @@ def tools(*, test=False):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
+            if closed_run and "worker_version" in result and result.get("id") and "tierRevisit" in job.detail:
+                grant = _grant(request)
+                if (grant.tenant.provider == "vmos" and (grant.all_stages or result["id"] in grant.stage_ids)
+                        and (report := tier_revisit_report(job))):
+                    result.update(tier_revisit=report["status"], tier_revisit_steps=report["steps"])
+                    if "stage" in report:
+                        result["tier_revisit_stage"] = report["stage"]
             if (closed_run and metadata_only and result.get("count") == 1 and "worker_version" in result
                     and job.result in ("success", "incomplete", "stopped", "error")):
                 if job.detail.get("workerControl") == "vmos_session_v1":
@@ -1446,7 +1474,7 @@ class _DrapoMCP(FastApiMCP):
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "calendar_job_id", "login_job_id", "inspect_frames", "metadata_only",
                                     "inspect_outcome", "inspect_tiers",
-                                    "inspect_template", "video_probe", "seek_shortage", "live_video", "evidence",
+                                    "inspect_template", "video_probe", "seek_shortage", "live_video", "tier_revisit", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
             expected.add("device_proof")
@@ -1468,7 +1496,7 @@ class _DrapoMCP(FastApiMCP):
                 if type(value) is not int or not 1 <= value <= 10:
                     raise ValueError("Invalid round count")
             elif key in ("inspect_frames", "metadata_only", "inspect_outcome", "inspect_tiers", "inspect_template",
-                         "video_probe", "seek_shortage", "live_video"):
+                         "video_probe", "seek_shortage", "live_video", "tier_revisit"):
                 if type(value) is not bool:
                     raise ValueError("Invalid frame option")
             elif key == "evidence":

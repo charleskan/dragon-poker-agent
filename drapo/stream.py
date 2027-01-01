@@ -293,6 +293,38 @@ def _hand_changed(previous, current):
         for a, b in zip(previous, current))
 
 
+class _CaptionStats:
+    def __init__(self, row, hand):
+        self.row = row
+        self.hand = tuple(hand)
+
+    def close(self, board=None, pending=False):
+        if self.hand is None:
+            return
+        if pending:
+            reason = "pending"
+        elif board is None:
+            reason = "assist"
+        else:
+            hand = getattr(board, "hand", None)
+            current = tuple(hand) if isinstance(hand, (tuple, list)) else ()
+            if _hand_changed(self.hand, current):
+                reason = "board_changed"
+            elif (len(current) == 4 and all(type(n) is int and 1 <= n <= 13 for n in self.hand + current)
+                  and self.hand == current):
+                reason = "board_same"
+            else:
+                reason = "board_unknown"
+        self.row["caption_close_" + reason] = 1
+        self.hand = None
+
+    def checked(self, ready):
+        if self.hand is None and type(ready) is bool:
+            self.row["caption_board_checked"] = 1
+            if ready:
+                self.row["caption_board_ready"] = 1
+
+
 class _FirstBoard:
     def __init__(self, row, board, epoch, at, start, end):
         self.row, self.board, self.epoch, self.at = row, board, epoch, at
@@ -466,6 +498,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     sealed_seq = None
     central_proof = None
     first_board = None
+    caption_stats = None
     battle_seq = verified_seq = verified_hand = None
     resumed_gap = False
     victory=False
@@ -851,6 +884,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if clear_probe and runs.in_battle and not win_return:
                 if board or pending:
                     observe_clear(at)
+                    if caption_stats:
+                        caption_stats.close(board, pending)
                 elif window.items:
                     observe_clear(at, frame.image)
             menu_blocked = board is not None or marker >= .58
@@ -1122,10 +1157,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         stamp("first_verified_ms")
                     stamp("last_verified_ms")
                     played_slot=slot
+                    caption_stats = None
                     if clear_probe and runs.in_battle and pending.connection == restarts:
                         observe_clear(at, played=True)
                         verified_seq = seq
                         verified_hand = prior.hand
+                    if trace_selection and runs.started == runs.limit == 1:
+                        with suppress(Exception):
+                            caption_row = screen_log.start_caption_stats()
+                            if type(caption_row) is dict and pending.connection == restarts:
+                                caption_stats = _CaptionStats(caption_row, prior.hand)
                     stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)), **stats)
@@ -1149,6 +1190,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not same_hand_blocked:
                     nav_count('same_hand_blocked')
                     same_hand_blocked = True
+            if caption_stats and board and runs.in_battle and not win_return:
+                caption_stats.checked(ready)
             if first_board:
                 first_board.checked(ready)
             if navigating and not menu_blocked:
@@ -1429,6 +1472,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if swipe:
                     if clear_probe:
                         observe_clear(at)
+                        if caption_stats and runs.in_battle:
+                            caption_stats.close()
                     first_board = None
                     seq,partial,slot,details=swipe
                     count+=1
