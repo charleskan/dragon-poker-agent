@@ -1123,6 +1123,52 @@ class TestClosedRefill(TestCase):
         self.assertEqual(self.recover()["after_source"], "retained_menu")
         self.phone.assert_not_called()
 
+    def test_live_results_use_the_same_role_and_only_report_matching_readouts(self):
+        marker = dict(hand_detected=False, sp_label=.1, cpu_seats=0)
+        title = dict(text="レベルアップまで", x=266, y=529, w=138, h=24)
+        items = dict(title, text="入手カード", x=34, y=156)
+        button = dict(text="次へ", x=376, y=1108, w=50, h=25)
+        retry = dict(button, text="もう一度遊ぶ", x=105)
+        rows = [title, items, button, retry]
+        phone = self.phone.return_value
+        with (patch("portal.vmos_panels.patterns", return_value={"results": [True, False, True]}),
+              patch("portal.vmos_panels.same", side_effect=lambda value, ref: ref),
+              patch.object(stp, "marker_evidence", return_value=marker),
+              patch.object(stp, "read", return_value=rows) as read,
+              patch.object(stp, "observed_balance", return_value=self.after)):
+            live = stp.live_view(self.request, self.root, self.scope, self.run)
+            self.assertEqual((live["view"], live["result_pair"], live["result_anchor"], live["result_page"]),
+                             ("results", "stable", "both", "both"))
+            self.assertEqual(live["result_next"], "right")
+            self.assertTrue(live["result_retry"] and live["result_opposite_retry"])
+            self.assertFalse(live["result_central"] or live["result_battle"] or live["result_confirm"])
+            self.assertEqual(phone.frame.call_args_list, [call(inspect=True)]*2)
+            read.return_value = [title, button]
+            self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="changed"))
+            read.return_value = []
+            self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="unknown"))
+            phone.frame.side_effect = stp.Halt("role_changed")
+            self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="changed"))
+            phone.touch.assert_not_called()
+
+    def test_result_risks_and_next_require_exact_label_and_button_band(self):
+        marker = dict(hand_detected=False, sp_label=.1, cpu_seats=0)
+        button = dict(text="次へ", x=238, y=1101, w=64, h=30)
+        with (patch("portal.vmos_panels.patterns", return_value={"results": [False, True, True]}),
+              patch("portal.vmos_panels.same", side_effect=lambda value, ref: ref)):
+            for rows, expected in (([button], "central"), ([dict(button, x=50)], "left"),
+                                   ([dict(button, text="次へ進む")], "none"), ([button]*2, "multiple"),
+                                   ([dict(button, y=400)], "unknown")):
+                result = stp._result_markers(self.frame, rows, marker)
+                self.assertEqual((result["result_next"], result["result_anchor"], result["result_central"]),
+                                 (expected, "third", True))
+            for text, flag in (("復活", "revive"), ("コンティニュー", "revive"), ("支払", "payment"),
+                               ("再挑戦", "retry"), ("はい", "confirm"), ("出発する", "depart")):
+                result = stp._result_markers(self.frame, [button, dict(button, text=text)], marker)
+                self.assertTrue(result["result_" + flag])
+            for changes in (dict(hand_detected=True), dict(cpu_seats=1), dict(sp_label=.93)):
+                self.assertTrue(stp._result_markers(self.frame, [button], marker | changes)["result_battle"])
+
     def test_worker_panel_diagnostic_only_reports_same_hole_and_consistent_raw_red_components(self):
         frame = np.zeros_like(self.frame)
         hole = np.array([(90, 500), (450, 500), (450, 735), (90, 735)], dtype=np.int32)
