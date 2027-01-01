@@ -759,6 +759,70 @@ def checked_reading(frame):
     return values
 
 
+def _refill_view(frame, stage, stages, state):
+    from portal.menus import SESSION_CONFLICT, UNSAFE, protected_game
+
+    rows = read(frame)
+    labels = [_literal(r["text"]) for r in rows]
+    text = "".join(labels)
+    if (protected_game(rows) or SESSION_CONFLICT.search(text) or UNSAFE.search(text)
+            or re.search(r"復活|再挑戦|蘇生|有償|[竜龍]石|商品|交換|[¥$円]", text)):
+        return "risk", False, "none"
+    header = True
+    try:
+        _check_named_header(frame, rows, stage, stages, state.copy(), None, "live")
+    except Halt:
+        header = False
+    if any(t in labels for t in ("YES", "NO", "はい", "いいえ", "スタミナ不足")):
+        return "dialog", header, "prompt"
+    if "OK" in labels:
+        done = labels.count("OK") == 1 and re.search(r"スタミナ(?:が|を)(?:全)?回復しました", text)
+        return "refill_ok" if done else "dialog", header, "ok"
+    if re.search(r"回復|よろし|同意|承認|確認|ますか|ですか", text):
+        return "dialog", header, "prompt"
+    band = state["header_band"]
+    if band == "departure":
+        label, box = "出発する", (41, 1093, 282, 1135)
+    else:
+        label, box = "部屋作成", (222, 615, 324, 659)
+    left, top, right, bottom = box
+    controls = [t for t, r in zip(labels, rows) if left <= r["x"] + r["w"]/2 < right
+                and top <= r["y"] + r["h"]/2 < bottom]
+    control = band if controls == [label] and (band == "preview" or "メンバー募集中" in text) else "none"
+    return ("header_unavailable" if not header else "other" if control == "none" else band), header, control
+
+
+def _live_overflow(call, directory, scope, job, phone, frame, current):
+    try:
+        state = json.loads((directory / f"stp-{job['job_id']}.json").read_text())
+        before = state["before"]
+        stage, = [s for s in scope["stages"] if s["id"] == job["id"] and not s.get("expired") and not s.get("unlock")]
+        require(job["action"] == "run" and job["count"] == 1 and job["result"] == "incomplete"
+                and state["named_shortage"] == job["job_id"] and state["sent"] == ["shortage", "free"]
+                and not any(state.get(k) for k in ("task", "uncertain", "attaching", "job_id"))
+                and state["stage"] == stage["id"] and state["level"] == stage["level"]
+                and state["header_band"] in ("preview", "departure") and scope.get("all_stages")
+                and sum(norm(_literal(s.get("level") or "")) == norm(_literal(stage["level"])) for s in scope["stages"]) == 1
+                and state["device"] == phone.device and _matches_proof(scope, phone.device)
+                and 0 < before["stp"] < state["cost"] == stage["stp"] <= before["maximum"]
+                and current == dict(before, stp=before["stp"] + before["maximum"])
+                and matches(frame[43:80, 15:126], phone.base[43:80, 15:126], .96), "stp_unclear")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Halt("stp_unclear") from None
+    time.sleep(.65)
+    second = phone.frame()
+    require(balance(second) == current, "stp_unclear")
+    latest = call("get_test_scope")
+    require(latest.get("original_device_available") and _matches_proof(latest, phone.device), "device_changed")
+    try:
+        first, last = [_refill_view(im, stage, scope["stages"], state) for im in (frame, second)]
+    except subprocess.TimeoutExpired:
+        return dict(observed="other")
+    if first != last:
+        return dict(observed="changed")
+    return dict(observed=first[0], header_match=first[1], control=first[2])
+
+
 def live_view(call, directory, scope, latest):
     context = {}
     try:
@@ -819,8 +883,15 @@ def live_view(call, directory, scope, latest):
         phone = Phone(directory, ref, base, scope)
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
-        current = observed_balance(frame) or checked_reading(frame)
+        current = observed_balance(frame) or balance(frame)
+        require(0 <= current["stp"] <= 9999 and 10 <= current["maximum"] <= 9999, "stp_unclear")
         require(current["maximum"] == maximum, "role_changed")
+        if current["stp"] > maximum:
+            details = _live_overflow(call, directory, scope, job, phone, frame, current)
+            check(call, job["job_id"], job["id"])
+            require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
+            return dict(observed_at=observed.isoformat(timespec="seconds"), ref_id=ref_id,
+                        view=details["observed"], tiers=[], **current, **details)
         lines = read(frame)
         labels = {norm(r["text"]) for r in lines}
         home = all(any(900 < r["y"] < 992 and r["x"] // 180 == column and name in norm(r["text"])

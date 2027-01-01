@@ -909,6 +909,51 @@ class TestClosedRefill(TestCase):
         self.assertEqual(self.recover()["after_source"], "retained_menu")
         self.phone.assert_not_called()
 
+    def test_live_overflow_requires_original_ack_and_identical_balance_without_any_input(self):
+        self.original.update(victories=0)
+        self.original["incidents"][0]["created"] = self.original["created"]
+        self.status["recent"] = [self.original]
+        stage = self.scope["stages"][0]
+        stage.update(event=True, title="祭", level="甲【鬼級】")
+        self.scope["device_proof"] = dict(salt="a" * 32, digest=stp.device_digest("a" * 32, "original"))
+        phone = self.phone.return_value
+        phone.base = self.frame
+        state = dict(self.state, named_shortage=self.source, header_band="departure", level=stage["level"])
+        del state["job_id"]
+        after = dict(state["before"], stp=105)
+        head = dict(text=stage["level"], x=120, y=114, w=150, h=20)
+        depart = dict(text="出発する", x=60, y=1096, w=80, h=20)
+        lobby = dict(text="メンバー募集中", x=70, y=222, w=110, h=20)
+        rows = [head, depart, lobby]
+        with (patch.object(stp, "observed_balance", side_effect=lambda frame, stats=None: state["before"] if stats else None),
+              patch.object(stp, "read") as read, patch.object(stp, "save") as save):
+            def inspect(receipt, second=after):
+                self.path.write_text(json.dumps(receipt))
+                self.balance.side_effect = [after, second]
+                return stp.live_view(self.request, self.root, self.scope, self.original)
+
+            for bad in (dict(task="task"), dict(uncertain=True), dict(sent=["shortage", "ticket"]),
+                        dict(named_shortage=self.resume), dict(device="other"),
+                        dict(before=dict(state["before"], stp=4)), dict(before=dict(state["before"], stones=19))):
+                self.assertEqual(inspect(dict(state, **bad))["error"], "stp_unclear")
+            self.assertEqual(inspect(state, dict(after, stp=106))["error"], "stp_unclear")
+            read.assert_not_called()
+            read.side_effect = [rows, [head], rows, [head]]
+            live = inspect(state)
+            self.assertEqual((live["observed"], live["header_match"], live["stp"]), ("departure", True, 105))
+            read.side_effect = [[depart, lobby], [], []] * 2
+            live = inspect(state)
+            self.assertEqual((live["observed"], live["header_match"], live["control"]),
+                             ("header_unavailable", False, "departure"))
+            for text, expected in (("復活", "risk"), ("購入", "risk"), ("YES", "dialog")):
+                read.side_effect = [[*rows, dict(head, text=text)], [head]] * 2 if expected == "dialog" else [
+                    [*rows, dict(head, text=text)]] * 2
+                self.assertEqual(inspect(state)["observed"], expected)
+            read.side_effect = [[head, dict(lobby, text="スタミナが回復しました"), dict(depart, text="OK")], [head]] * 2
+            self.assertEqual(inspect(state)["observed"], "refill_ok")
+            save.assert_not_called()
+            phone.touch.assert_not_called()
+
     def test_live_overflow_and_frame_spacing(self):
         self.state["before"]["maximum"] = 832
         self.path.write_text(json.dumps(self.state))
