@@ -49,10 +49,15 @@ _SINGLE_CALL = "Call exactly one offered tool. "
 _SAFE = _COMMON + "Never enter data, change accounts, grant consent, pay, spend resources, leave the game or start a battle. "
 _SYSTEM = _SAFE + _SINGLE_CALL
 _EVENTS = _SAFE + (
-    "Never claim rewards or exchange points while scanning. "
-    "On a dungeon list call record_event for each visible dungeon not listed this visit, even if previously known. "
+    "Scan special dungeon events first, then other visible PvE dungeons whose banner or tab clearly shows a limited-time or named event. "
+    "Skip ordinary permanent stages, practice, PvP, shops, exchanges, rankings and reward collection. "
+    "Never select a difficulty, depart, claim rewards or exchange points while scanning. "
+    "On each list call record_event for every visible event dungeon not listed this visit, even if previously known. "
+    "Report locked or unclear entrances too. Open only clearly accessible entrances. "
     "Use levels=[] when only a dungeon title is shown. Report visible difficulty pages with record_event. "
-    "Include all readable visible tiers in order, even if already reported. Batch reports in this response. "
+    "Include all readable visible tiers in order, even if locked or already reported. "
+    "Record STP and access for each tier. Use null for unreadable costs and unknown for unclear access. "
+    "Batch reports in this response. "
     "Then optionally call at most one other tool (gesture, wait, screenshot, finish or stop). "
     "With no reports, call exactly one other tool. "
 )

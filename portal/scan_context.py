@@ -9,10 +9,12 @@ DUNGEON_HINT = (
     "Home's Special banners can lead to promotions, rankings or rewards. "
 )
 _GOAL = (
-    "Explore special dungeon events only. " + DUNGEON_HINT +
-    "Read pending entrances first. Then check unread event categories, pages and carousels in screen order. "
+    "Explore special dungeon events first. " + DUNGEON_HINT +
+    "Then check other visible entrances to PvE dungeons whose banner or tab clearly shows a limited-time or named event. "
+    "Skip ordinary permanent stages, practice, PvP, shops, exchanges, rankings and reward collection. "
+    "Prioritize clearly accessible pending entrances. Then check unread event categories, pages and carousels in screen order. "
     "Scroll through event and difficulty lists. Stop scrolling or cycling when a page repeats. "
-    "Skip pages already read this visit unless they lead to pending entrances. "
+    "Skip pages already read this visit unless they lead to accessible pending entrances. "
     "Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
@@ -27,7 +29,7 @@ _GOAL = (
     "Read exact game names, STP and this account's access. Never copy player text. "
     "Use only an explicit end date and time (Japan). Never compute an end time from a countdown or clock. "
     "Save partial rows with null for unread times or costs and unknown for unclear access. "
-    "Leave promotions, rankings, rewards and exchanges without a dungeon entrance and skip revisiting them. "
+    "Leave promotions without a dungeon entrance and skip revisiting them. "
     "Do not revisit for missing metadata. If stuck, change approach. Return home and finish after exploring."
 )
 
@@ -64,19 +66,21 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
     parts = [_GOAL, "Japan date " + datetime.now(_JST).date().isoformat()]
     if listed:
         if "pending" in progress:
-            parts.append("Both pending and checked entrances are listed this visit. On the list choose a pending entrance to read its tiers.")
+            parts.append("Open a pending entrance only if clearly accessible. "
+                         "If none qualify, skip them and continue exploring or return home to finish.")
         else:
             parts.append("All listed entrances checked this visit. At the end of this list, "
                          "check for unread event categories, pages or carousels.")
     else:
-        parts.append("No titles listed this visit. On the dungeon list, report all visible dungeon banners and "
+        parts.append("No titles listed this visit. On a dungeon list, report all visible event dungeon banners, familiar or new, "
+                     "including those with locked or unclear access, and "
                      "in the same response open one clearly accessible entrance to inspect its tiers. "
-                     "Never select a difficulty or depart. If no entrance is clear, keep exploring safely.")
+                     "Never select a difficulty or depart. If none qualify, continue exploring or return home to finish.")
     if observed:
         parts.append("Resume saved exploration, possibly cached. Scroll for unread pages before leaving a difficulty list. "
                      "After leaving, do not reopen a checked entrance unless you see evidence of missed rows. "
                      "Old rows may be gone. "
-                     "When no unread event entrances or pages remain, retrace your route home "
+                     "When no accessible unread event entrances or pages remain, retrace your route home "
                      "and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:
