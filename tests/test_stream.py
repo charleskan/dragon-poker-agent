@@ -703,18 +703,21 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
         from drapo.tactics import Situation
         from portal.menu_session import MenuSession
 
-        same = Board(BOARD.field, (1, 7, 10, 13), 1013, .97)
-        changed = Board(OTHER.field, same.hand, same.y, .97)
+        same, changed = BOARD, OTHER
         image = np.zeros((1200, 540, 3), np.uint8)
         for baseline, tail, expected in (
             (5, ("seen",), []),
-            (None, (same, "seen"), None),
+            (None, ("seen",), []),
+            (None, (same, "seen"), [[100, 6]]),
+            (None, ("stale_hand", same, "seen"), []),
+            (None, ("foreign_hand", same, "seen"), []),
+            (None, (same, "gap_hand", same, "seen"), [[100, 6]]),
             (5, (same, same, "seen"), [[100, 0]]),
             (5, (same, "stale_hand", same, "seen"), [[100, 0]]),
             (5, (same, changed, *([same] * 7), "timeout"), [[100, 0]]),
             (5, (same, VideoLost, *([same] * 7), "seen"), [[100, 0]]),
         ):
-            counter = Mock(return_value=0)
+            counter = Mock(return_value=6 if baseline is None else 0)
 
             def setup(args, phone, reopen, skills):
                 args.pool_guard = args.screen_log.trace_selection = True
@@ -732,9 +735,8 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 row, = rows
                 self.assertEqual(row["outcome"], "seen_on_field" if tail[-1] == "seen" else "unverified")
                 self.assertEqual(row["tick_samples"], 0)
-                self.assertEqual("marker_after" in row, expected is not None)
-                self.assertEqual(row.get("marker_after"), expected)
-                self.assertEqual(counter.call_count, len(expected or []))
+                self.assertEqual(row["marker_after"], expected)
+                self.assertEqual(counter.call_count, len(expected))
 
     async def test_hand_after_survives_only_the_same_board_in_the_same_window(self):
         from unittest.mock import DEFAULT

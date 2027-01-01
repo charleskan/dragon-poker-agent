@@ -91,7 +91,11 @@ class ConfirmationTrace(SimpleTestCase):
         rows = safe_plays(detail["plays"])
         self.assertEqual([r.get("marker_after") for r in rows], [after, [], None, None, None])
         row = rows[0]
-        self.assertNotIn("marker_after", safe_plays([dict(row, marker_probe=[frame, dict(frame, ticks=None)])])[0])
+        missing = dict(frame, ticks=None)
+        for probe in ([frame, missing], [missing, missing]):
+            self.assertEqual(safe_plays([dict(row, marker_probe=probe)])[0]["marker_after"], after)
+        for probe in (None, [missing], [missing, dict(missing, ticks=False)]):
+            self.assertNotIn("marker_after", safe_plays([dict(row, marker_probe=probe)])[0])
         full = [[i * 500, 1] for i in range(21)]
         self.assertEqual(safe_plays([dict(row, after_ack_ms=10000, marker_after=full[1:])])[0]["marker_after"], full[1:])
         for bad in (full, [[0, 1], [499, 2]], [[True, 1]], [[0, False]], [[0, 8]], [[10001, 1]], [[0, 1, 2]]):

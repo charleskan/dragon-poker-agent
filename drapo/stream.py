@@ -624,8 +624,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 return
             samples.append(dict(ticks=bars, cpu_only=cpu, skills=list(slots)))
         info["marker_probe"] = samples
-        if samples[-1]["ticks"] is not None:
-            pending.tick_stats["marker_after"] = []
+        pending.tick_stats["marker_after"] = []
 
     def gap_ticket(session):
         if (not trace_selection or restarts or not reopen or hasattr(args, "live_source")
@@ -776,10 +775,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if navigating:
                     nav_count("nav_window_rejected")
                 if pending:
-                    pending.next_hand = float("inf")
-                if (board and pending and "marker_after" in pending.tick_stats
-                        and _hand_changed(pending.board.hand, board.hand)):
-                    pending.next_marker = float("inf")
+                    pending.next_hand = pending.next_marker = float("inf")
                 window.reset()
                 return frame,None,marker,None
             if pending and "hand_after" in pending.tick_stats:
@@ -790,7 +786,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         or type(current) is not int or current != seq or seq != pending.hand_seq
                         or not pending.sent_at <= at <= pending.sent_at + 10 or window.items[-1].received >= deadline
                         or board and not confirm_same(pending.board, None, board, None)):
-                    pending.next_hand = float("inf")
+                    pending.next_hand = pending.next_marker = float("inf")
             if menu_step and getattr(menu_step, "next_timing", None):
                 row, source_at = menu_step.next_timing
                 row.setdefault("neutral_frame_ms", round(1000 * (at - source_at)))

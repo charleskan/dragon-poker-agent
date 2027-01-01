@@ -90,7 +90,7 @@ def _input_timing(row):
 
 def _marker_after(row, play, elapsed):
     probe, after = play.get("marker_probe"), row.get("marker_after")
-    if (not probe or probe[-1]["ticks"] is None or type(after) is not list or len(after) > 20
+    if (not probe or type(after) is not list or len(after) > 20
             or type(elapsed) is not int or elapsed < 0):
         return {}
     previous = -500
