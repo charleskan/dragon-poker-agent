@@ -17,6 +17,7 @@ class LoginFrameTests(TestCase):
         self.enterContext(patch.object(login, "patterns", return_value=self.refs))
         self.enterContext(patch.object(login, "same", side_effect=lambda _, ref: ref))
         self.seen = self.enterContext(patch.object(login, "seen", return_value=False))
+        self.info_layout = self.enterContext(patch.object(login, "info_layout", return_value=False))
         self.fields = self.enterContext(patch.object(login, "rectangles", return_value=[]))
 
     def inspect(self, full=(), reward=(), ticket=(), notice=()):
@@ -98,6 +99,32 @@ class LoginFrameTests(TestCase):
         self.assertNotIn("button_shifted", self.inspect([token("OK")]))
         self.seen.side_effect = None
         self.assertFalse({"template_reward_ack", "popup", "blocked"} & self.inspect())
+
+    def test_login_info_or_only_its_panel_and_close_control_block_home(self):
+        self.refs["home"] = [True]*3
+        self.assertFalse(any(key.startswith("template_login_info_") for key in login.LOGIN_FLAGS))
+        for match, layout in ((True, True), (True, False), (False, True), (False, False)):
+            self.seen.side_effect = lambda im, name: name == "login_info" and match
+            self.info_layout.return_value = layout
+            flags = self.inspect()
+            self.assertIn("template_home", flags)
+            self.assertEqual("template_login_info" in flags, match)
+            self.assertEqual("popup" in flags, match or layout)
+            self.assertEqual("blocked" in flags, match or layout)
+            self.assertEqual("home" in flags, not (match or layout))
+        self.info_layout.return_value = True
+        self.assertTrue({"risk", "risk_spend", "blocked"} <= self.inspect([token("購入")]))
+
+    def test_login_info_checks_accept_only_whitelisted_booleans_and_keep_older_receipts(self):
+        from scripts.dorapo_harness import job
+
+        checks = dict(info_layout=True, info_content=False, info_control=True, info_outside=True)
+        current = dict(action="sync", resume_login=True, login_probe="login_info", login_checks=checks)
+        self.assertEqual(job(current), current)
+        old = dict(current, login_probe="reward_ack", login_checks=dict(gift_notice=True))
+        self.assertEqual(job(old), old)
+        for invalid in (dict(checks, info_layout=1), dict(checks, info_text="private")):
+            self.assertNotIn("login_checks", job(dict(current, login_checks=invalid)))
 
     def test_invalid_frame_and_reader_failure_disclose_no_text(self):
         read = Mock(side_effect=RuntimeError("private"))

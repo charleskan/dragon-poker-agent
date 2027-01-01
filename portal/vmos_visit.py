@@ -19,7 +19,9 @@ from .menu_session import MenuSession, WAIT, device_action
 from .menus import UnsafeMenu
 from .models import Job, Tenant
 from .transfer_screen import Page, UNKNOWN, rectangles
-from .vmos_panels import BUTTONS, LOGIN_PROMPTS, login_identity_changed, login_prompt, name_strip, seen, ticket_layout
+from .vmos_panels import (
+    BUTTONS, LOGIN_PROMPTS, info_layout, login_identity_changed, login_prompt, name_strip, seen, ticket_layout,
+)
 from .vmos_route import MENU_MAX_AGE, NavigationIncomplete, V08Identity, readings
 from .vmos_transfer import Transfer, transfer_title
 from .vmos_update import check_prompt, UpdateRequired
@@ -38,7 +40,7 @@ _RETURN = {
 
 
 def _blocked(image):
-    return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414")) or ticket_layout(image)
+    return any(seen(image, cue) for cue in (*BUTTONS, "depart", "depart_414")) or ticket_layout(image) or info_layout(image)
 
 
 class StaleTap(Unrecognized):
@@ -413,7 +415,7 @@ class VmosVisit(CloudVisit):
                 break
             state["login_probe"] = "stale"
             gauge = calendar is not None and state.get("login_checks", {}).get("gauge_match") is True
-            pair_fresh = gauge or (calendar is None and kind in ("reward", "ticket", "reward_ack"))
+            pair_fresh = gauge or (calendar is None and kind in ("reward", "ticket", "reward_ack", "login_info"))
             try:
                 self.check_frame(frame)
             except StaleTap:

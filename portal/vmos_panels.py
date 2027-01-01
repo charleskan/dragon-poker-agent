@@ -35,6 +35,7 @@ BOXES = {
     "ticket": ((80, 515, 379, 25), (90, 461, 345, 48), (155, 565, 241, 86),
                (251, 622, 47, 26), (150, 708, 231, 83)),
     "notice": ((118, 391, 291, 111), (120, 668, 277, 129), (473, 353, 42, 41)),
+    "login_info": ((88, 501, 357, 61), (88, 583, 357, 70), (88, 655, 357, 83), (423, 459, 42, 41)),
     "reminder": ((180, 520, 178, 23), (138, 559, 267, 88), (219, 656, 108, 51)),
     "milestone": ((225, 520, 90, 25), (152, 570, 235, 65), (220, 657, 104, 49)),
 }
@@ -42,10 +43,10 @@ _DOWNLOAD_CONTROLS = ((208, 438, 133, 23), (127, 624, 111, 48), (299, 622, 103, 
 _DOWNLOAD_LINES = ((134, 484, 270, 25), (134, 509, 270, 23), (134, 532, 270, 29))
 BUTTONS = {"title": (250, 622), "download": None, "bonus": (397, 730), "reward": (266, 800),
            "reward_ack": (270, 590), "ticket": (265, 749), "notice": (494, 373),
-           "reminder": (273, 681), "milestone": (272, 682)}
+           "login_info": (444, 479), "reminder": (273, 681), "milestone": (272, 682)}
 LOGIN_TEMPLATES = ("bonus", "reward", "ticket", "notice")
 TICKET_ANCHORS = (0, 1, 4)
-LOGIN_PROMPTS = (*LOGIN_TEMPLATES, "reward_ack")
+LOGIN_PROMPTS = (*LOGIN_TEMPLATES, "reward_ack", "login_info")
 LOGIN_PROBES = frozenset((*LOGIN_PROMPTS, "identity", "protected", "ambiguous", "unknown", "calendar", "tap_wait",
                           "repeat", "stale", "ack", "timeout", "home", "keyboard", "transfer_title", "fields",
                           "other_screen", "credentials", "session", "spend", "account", "at_mark", "choice",
@@ -63,7 +64,8 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_upper", "at_profile", "at_gauge", "at_balance", "at_cross_field",
                           "gauge_match", "gauge_stp", "tap_seen", "tap_pair", "tap_frame_expired",
                           "tap_gap_expired", "tap_pair_over_8s", "claim_panel", "claim_title", "claim_exact",
-                          "claim_reference", "gift_notice"))
+                          "claim_reference", "gift_notice", "info_layout", "info_content", "info_control",
+                          "info_outside"))
 
 
 def crop(im, box):
@@ -277,6 +279,18 @@ def ticket_layout(image):
     if image.shape != (1200, 540, 3):
         return False
     return all(same(feature(crop(image, BOXES["ticket"][i])), patterns()["ticket"][i]) for i in TICKET_ANCHORS)
+
+
+def info_layout(image):
+    if image.shape != (1200, 540, 3):
+        return False
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+    for band, offset, start, stop in ((gray, 480, 130, 410), (gray, 756, 130, 410),
+                                      (gray.T, 73, 514, 687), (gray.T, 461, 514, 687)):
+        delta = band[offset, start:stop].astype(np.int16) - band[offset-1, start:stop]
+        if np.count_nonzero(np.abs(delta) > 25) * 20 < 19 * len(delta):
+            return False
+    return same(feature(crop(image, BOXES["login_info"][-1])), patterns()["notice"][-1])
 
 
 def login_identity_changed(image, identity):
@@ -555,6 +569,12 @@ def _calendar_region(image, rows, mark, checks, identity):
 
 _REWARD_CONTROL = "44757a9f3835fdd6c202477a1ecbeafe6bd1d7f7d301a8034dbc067e2632a915"
 _TICKET_CONTROL = "638139ceba27e839f2442fc15bbf775ff1550571d1b7719edca62a435a115345"
+_INFO_CONTROL = "05e5a83639fbd57d702e4ca86cdd186a9e1e81b6c4cf14fd07301a468e8bb655"
+
+
+def _info_control(image):
+    button = crop(image, BOXES["login_info"][-1])
+    return sha256(cv.inRange(button, (145,)*3, (255,)*3).tobytes()).hexdigest()
 
 
 def _ticket_control(image):
@@ -633,6 +653,11 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
     if variant:
         hits.append("ticket")
     gift_notice = seen(image, "reward_ack")
+    info = info_layout(image)
+    if info:
+        checks.update(info_layout=True, info_content=seen(image, "login_info"),
+                      info_control=compare_digest(_info_control(image), _INFO_CONTROL),
+                      info_outside=any(r["y"] > 756 and CHARGE.search(clean(r["text"])) for r in rows))
     if gift_notice or after_reward:
         checks["gift_notice"] = gift_notice
     clear = [r for r in rows if 100 <= r["y"] < 680 and r["confidence"] >= .5]
@@ -656,7 +681,7 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
             checks["tap_crop"] = _login_tap_visible(image)
     if (receipt is not None or header and calendar or anchor and checks["crop_match"]) and "bonus" not in hits:
         hits.append("bonus")
-    risk = _login_risk(rows, text, panel if len(hits) == 1 or gift_notice or variant else "")
+    risk = _login_risk(rows, text, panel if len(hits) == 1 or gift_notice or variant or info else "")
     if receipt is not None and checks["at_single"]:
         valid = _calendar_mark(mark, text, checks)
         if not valid and checks["at_fixed"] and risk == "at_mark":
@@ -666,6 +691,17 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None,
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)
     if local_risk or risk:
         return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
+    if info:
+        if (not checks["info_content"] or not checks["info_control"] or hits or calendar or taps or gift_notice
+                or receipt is not None or seen(image, "reminder") or seen(image, "milestone")):
+            return "ambiguous"
+        crosses = [r for r in rows if re.fullmatch(r"[×xX✕✖╳]", clean(r["text"]))]
+        if len(crosses) > 1 or any(not (423 <= r["x"]+r["w"]/2 < 465 and 459 <= r["y"]+r["h"]/2 < 500)
+                                   for r in crosses):
+            return "ambiguous"
+        if re.search(r"申請|招待|送信|削除|受け?取|確認|タップ|贈呈|呼び戻|詳しく|OK|[?？]", panel, re.I):
+            return "protected"
+        return "login_info"
     if gift_notice:
         if (hits or receipt is not None or calendar or taps or seen(image, "reminder") or seen(image, "milestone")):
             return "ambiguous"

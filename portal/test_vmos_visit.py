@@ -410,6 +410,72 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(im, **opts), "unknown")
             self.assertFalse(checks["claim_reference"])
 
+    def test_login_info_requires_four_edges_public_contents_and_exact_close_without_conflicts(self):
+        from .vmos_panels import BOXES, BUTTONS, crop, feature, info_layout, seen
+
+        im = np.zeros((1200, 540, 3), np.uint8)
+        im[[480, 756], 130:410] = 26
+        im[514:687, [73, 461]] = 26
+        boxes = BOXES["login_info"]
+        for i, box in enumerate(boxes[:3]):
+            crop(im, box)[:] = 60 + 30*i
+        button = crop(im, boxes[3])
+        button[:] = 144
+        button[:, ::4] = 145
+        control = sha256(cv.inRange(button, (145,)*3, (255,)*3).tobytes()).hexdigest()
+        ref = [feature(crop(im, box)) for box in boxes]
+        templates = dict(login_info=ref, notice=ref[-3:], bonus=ref[:3])
+        close = dict(x=434, y=469, w=20, h=20, text="×", confidence=.95)
+        rows, hits = [], set()
+
+        def detect(frame, key):
+            return seen(frame, key) if key == "login_info" else key in hits
+
+        def blocked(frame):
+            self.assertNotIn(login_prompt(frame, home=True), ("home", "login_info", *BUTTONS))
+
+        with (patch("portal.vmos_panels.patterns", return_value=templates),
+              patch("portal.vmos_panels._INFO_CONTROL", control),
+              patch("portal.vmos_panels.rectangles", return_value=[]),
+              patch("portal.vmos_panels.seen", side_effect=detect),
+              patch("portal.vmos_panels.ticket_layout", return_value=False),
+              patch("portal.vmos_panels._login_tap_visible", return_value=False),
+              patch("portal.vmos_panels.login_rows", return_value=rows)):
+            for edge in (im[480, 130:410], im[756, 130:410], im[514:687, 73], im[514:687, 461]):
+                n = len(edge)//20
+                edge[:n] = 25
+                self.assertTrue(info_layout(im))
+                edge[n] = 25
+                self.assertFalse(info_layout(im))
+                edge[:] = 26
+            templates["notice"][-1] = ref[0]
+            self.assertFalse(info_layout(im))
+            templates["notice"][-1] = ref[-1]
+            self.assertEqual(login_prompt(im, home=True), "login_info")
+            for box in boxes[:3]:
+                other = im.copy()
+                crop(other, box)[:] = 0
+                self.assertTrue(info_layout(other))
+                self.assertFalse(seen(other, "login_info"))
+                blocked(other)
+            other = im.copy()
+            crop(other, boxes[3])[0, 1] = 145
+            self.assertTrue(info_layout(other) and seen(other, "login_info"))
+            blocked(other)
+            crop(other, boxes[3])[:] = 0
+            self.assertFalse(info_layout(other))
+            for key in ("reward_ack", "bonus", "reward", "ticket", "notice", "reminder", "milestone"):
+                hits.add(key)
+                blocked(im)
+                hits.clear()
+            rows.append(close)
+            self.assertEqual(login_prompt(im, home=True), "login_info")
+            for word in ("3日目", "OK", "×", "申請", "招待", "購入"):
+                rows[:] = [close, dict(close, x=146, y=612, text=word)]
+                blocked(im)
+            rows[:] = [dict(close, y=25, text="消費")]
+            self.assertEqual(login_prompt(im, home=True), "spend")
+
     def test_gift_notice_requires_both_public_regions_prior_reward_and_no_conflicting_controls(self):
         from .vmos_panels import BOXES, _gift_control, _ink_profile, crop, feature, patterns, same, seen
 
@@ -1658,10 +1724,18 @@ class VisitTests(TestCase):
         checks = self.v.runner.current["login_checks"]
         self.assertTrue(checks["tap_frame_expired"] and checks["tap_gap_expired"])
 
+    def test_info_close_is_never_repeated_after_ack(self):
+        self.timed_login_prompts([(0, 5, "login_info"), (5, 5, "login_info"), (12, 0, "login_info")])
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.assertEqual(self.inputs, [("login_info", 2)])
+        self.assertEqual(self.lease["login_prompts"], ["login_info"])
+        self.assertEqual(self.v.runner.current["login_probe"], "repeat")
+
     def test_ticket_layout_blocks_home_when_all_other_cues_are_absent(self):
         from .vmos_visit import _blocked
 
-        image = object()
+        image = np.zeros((1200, 540, 3), np.uint8)
         with (patch("portal.vmos_visit.seen", return_value=False) as seen,
               patch("portal.vmos_visit.ticket_layout", return_value=True) as layout):
             self.assertTrue(_blocked(image))

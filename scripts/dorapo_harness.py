@@ -21,7 +21,7 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
-                          "home bonus reward reward_ack ticket notice keyboard transfer_title fields other_screen credentials "
+                          "home bonus reward reward_ack ticket notice login_info keyboard transfer_title fields other_screen credentials "
                           "session spend account at_mark choice currency draw ocr_error calendar_mismatch").split())
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
                           "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
@@ -33,7 +33,8 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
                           "at_upper at_profile at_gauge at_balance at_cross_field gauge_match gauge_stp "
                           "tap_seen tap_pair tap_frame_expired tap_gap_expired tap_pair_over_8s "
-                          "claim_panel claim_title claim_exact claim_reference gift_notice").split())
+                          "claim_panel claim_title claim_exact claim_reference gift_notice "
+                          "info_layout info_content info_control info_outside").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "

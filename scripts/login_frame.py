@@ -8,7 +8,7 @@ from drapo.registration import clean
 from portal.menus import normalize
 from portal.transfer_screen import rectangles
 from portal.vmos_panels import (
-    BOXES, BUTTONS, LOGIN_TEMPLATES, TICKET_ANCHORS, _login_risk, crop, feature, patterns, same, seen,
+    BOXES, BUTTONS, LOGIN_TEMPLATES, TICKET_ANCHORS, _login_risk, crop, feature, info_layout, patterns, same, seen,
 )
 
 
@@ -23,6 +23,7 @@ _REGION = (*_BUTTONS, *_WORDS, "button_unique", "button_multiple", "unreadable",
 _RISKS = ("credentials", "session", "at_mark", "spend", "draw", "account", "currency", "choice", "protected")
 LOGIN_FLAGS = frozenset((
     "blocked", "home", "other_screen", "fields", "popup", "button_shifted", "ocr_error", "template_reward_ack",
+    "template_login_info",
     *(f"risk_{name}" for name in _RISKS),
     *(f"template_{name}" for name in _TEMPLATES),
     *(f"template_{name}_{i}" for name in _TEMPLATES for i in range(len(BOXES[name]))),
@@ -78,9 +79,11 @@ def inspect_login(image, read) -> dict[str, bool]:
             flags[f"template_{name}"] = all(flags[f"template_{name}_{i}"] for i in range(len(BOXES[name])))
         flags["other_screen"] = any(seen(im, name) for name in ("title", "download", "depart", "depart_414"))
         flags["template_reward_ack"] = bool(seen(im, "reward_ack"))
+        flags["template_login_info"] = bool(seen(im, "login_info"))
         flags["popup"] = flags["template_reward_ack"] or any(
             flags[f"template_{name}"] for name in BUTTONS if name in _TEMPLATES)
         flags["popup"] |= all(flags[f"template_ticket_{i}"] for i in TICKET_ANCHORS)
+        flags["popup"] |= flags["template_login_info"] or bool(info_layout(im))
         flags["blocked"] = flags["other_screen"] or flags["popup"]
         flags["home"] = flags["template_home"] and not flags["blocked"]
         _inspect(flags, read(im), "")
