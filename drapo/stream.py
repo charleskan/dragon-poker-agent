@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, AsyncExitStack, suppress
 from dataclasses import replace
 import time
 import secrets
+from uuid import UUID
 
 import cv2 as cv
 
@@ -558,6 +559,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     finish=getattr(args,'finish_round',None)
     entry_session = None
     departure = entered_departure = None
+    refill_from = getattr(getattr(args, "screen_log", None), "__dict__", {}).get("refill_done_from")
+    refill_view = None
     first_next = None
     return_ack = None
     sealed_seq = None
@@ -579,6 +582,20 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         raise RuntimeError('Game observation required before streaming')
     if screen_log is not None:
         screen_log.remember(initial.image, 'menu')
+    if refill_from is not None:
+        if not navigating or screen_log is None:
+            raise RuntimeError("Missing VMOS navigation session")
+        try:
+            valid = type(refill_from) is str and str(UUID(refill_from)) == refill_from
+        except ValueError:
+            valid = False
+        if (not valid or not trace_selection or runs.limit != 1
+                or getattr(args, "pool_guard", False) is not True or getattr(args, "live_source", None) is not None
+                or getattr(screen_log, "seek_shortage", False) is True or router.agent is not None
+                or phone.screen_log is not screen_log or learning.screen_log is not screen_log
+                or identity is not learning.identity or type(phone.sequence) is not int
+                or phone.sequence != seq):
+            raise NavigationIncomplete("未能核實回體完成提示的單局來源。")
     number=observed=count=skipped=0
     began=time.monotonic()
     deadline=min(began+args.seconds, getattr(args, "vmos_until", float("inf")))
@@ -627,6 +644,17 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         except Exception:
             pass
         raise NavigationIncomplete("出發畫面已變更或無法核對，沒有操作。")
+
+    def verify_refill_input():
+        verify_menu_input()
+        video, captured = latest.last
+        current = _game_frame(video, initial, seq, screen_log)
+        if (latest.error or not frame.captured <= captured <= time.monotonic()
+                or not learning.refill_tap_allowed(current.image, refill_view, decision)
+                or time.monotonic() - captured > window.max_age or phone.sequence != seq
+                or screen_log.refill_done_from != refill_from or menu_step.connection != restarts):
+            raise NavigationIncomplete("回體提示已改變，沒有操作。")
+        verify_menu_input()
 
     def neutral_ack_matches(session, first_seq):
         expected = {RESULTS_GOAL: first_seq, "loss_return": first_seq + 1}
@@ -874,6 +902,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 except (asyncio.TimeoutError,VideoLost) as error:
                     fault = "video_lost" if isinstance(error, VideoLost) else "timeout"
             if rotate or fault:
+                if refill_from is not None:
+                    raise NavigationIncomplete("回體提示核對期間畫面中斷，沒有重試。")
                 first_board = None
                 next_deal = None
                 return_ack = None
@@ -969,6 +999,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             prior_deal = next_deal
             frame,board,marker,page=read(video,at,number)
             observed+=1
+            if refill_from is not None:
+                if (seq != initial.seq + navigation_actions or type(phone.sequence) is not int or phone.sequence != seq
+                        or phone.screen_log is not screen_log or screen_log.refill_done_from != refill_from
+                        or not navigation_actions and (board or marker >= .58)):
+                    raise NavigationIncomplete("回體提示核對期間出現其他操作或戰鬥。")
+                if board:
+                    refill_from = refill_view = None
             if track_load and not restarts and window.items and window.items[-1].number == number:
                 if rotating_at is not None:
                     if "load_resume_ms" not in screen_log.counts:
@@ -1388,7 +1425,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                     screen_log.review_motion = facts["motion"] == "moving"
                     session.single_battle = (runs.in_battle and runs.started == runs.limit == 1
                                              and getattr(screen_log, "round", None) == "1")
-                    request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
+                    if refill_from is not None and navigation_actions:
+                        if not learning.refill_closed(frame.image, refill_view):
+                            raise NavigationIncomplete("未確認完成提示已關閉，沒有重按。")
+                        refill_from = refill_view = None
+                    if refill_from is not None:
+                        if not initial_review or refill_view is not None or check_menu or restarts:
+                            raise NavigationIncomplete("未能核實首次回體提示，沒有重試。")
+                        request, refill_view = await asyncio.to_thread(learning.refill_request, initial.image, frame, deadline)
+                    else:
+                        request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and (requested := time.monotonic()) < deadline:
                         ack, return_ack = return_ack, None
                         if (ack and runs.returning and not in_round and not learning.recheck_return
@@ -1435,6 +1481,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
+                if refill_from is not None and (
+                        menu_step.connection != restarts or menu_step.check_menu
+                        or not session.frames or not 0 < at - session.frames[-1].at <= MENU_MAX_AGE
+                        or not learning.refill_tap_allowed(frame.image, refill_view, proposal)):
+                    raise NavigationIncomplete("未能確認唯一免費關閉方式，沒有操作。")
                 if session.neutral_return:
                     if proposal.choice == 'tap':
                         if (not runs.returning or session.neutral_epoch != window.epoch or menu_step.check_menu
@@ -1599,6 +1650,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     verify_menu_input()
                     action = menu_step.action(decision)
                     before_input = verify_live_menu_input if live_guarded(phone) else verify_menu_input
+                    if refill_from is not None:
+                        before_input = verify_refill_input
                     if (runs.limit == 1 and session.phase == "event_run"
                             and getattr(screen_log, "seek_shortage", False) is True):
                         try:
@@ -1641,7 +1694,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 elif (sealed is False and menu_step.late_caption and menu_step.connection == restarts
                                       and seq == menu_step.seq + 1 and type(phone.sequence) is int and phone.sequence == seq):
                                     late_tap = menu_step.late_caption
-                    await asyncio.to_thread(session.acknowledge, decision)
+                    if refill_from is not None:
+                        session._local("tap", "acknowledged")
+                        session.progress()
+                    else:
+                        await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
                         if (session.pending and session.pending.action == "tap" and seq == frame.seq + 1
                                 and ((session.phase == "loss_return" and session.pending.source == "loss_return")

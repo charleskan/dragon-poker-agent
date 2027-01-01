@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -89,6 +90,140 @@ class OfflineStream:
         y = (self.phone.act.call_count - 1) % 4 * 240 + 160
         self.frame.image[y:y + 150] ^= 255
         return {"seq": frame.seq + 1}
+
+
+class RefillDoneInput(OfflineStream, SimpleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.select(Quest("scan-test", "祭", "祭", 0, 24, "祭【初級】", vmos_event=True))
+        self.recording, self.error = (10., 175), None
+        self.log.refill_done_from = "aabbccdd-1122-3344-5566-778899aabbcc"
+        self.log.trace_selection, self.log.round, self.log.seek_shortage = True, "1", False
+        self.log.counts = {}
+        self.identity.owns.side_effect = None
+        self.identity.owns.return_value = True
+        self.memory.recommend.return_value = self.memory.wait_for.return_value = None
+        image = self.frame.image
+        image[118:137, 120:390:3] = 160
+        image[450:750, 70:470] = 240
+        image[460:740, 80:460] = 30
+        image[570:599, 130:410:3] = 170
+        image[654:677, 230:310:3] = 170
+        self.tap = RecoveryDecision("tap", None, None, None, points=(500, 555), state="refill_done",
+                                    intent="dismiss_only", target="OK", target_box=(400, 535, 600, 575))
+        self.model = self.enterContext(patch("drapo.vision_agent.recover", return_value=self.tap))
+
+    async def get(self, *args):
+        number, image, at = await super().get(*args)
+        self.last = image, at
+        return number, image, at
+
+    def ack(self, action, *, frame, before_input):
+        before_input()
+        self.phone.sequence = frame.seq + 1
+        return {"seq": self.phone.sequence}
+
+    async def test_only_masked_prompt_reaches_model_once_and_unchanged_stops_without_learning(self):
+        with self.assertRaisesRegex(NavigationIncomplete, "沒有重按"):
+            await self.run_stream(act=self.ack)
+        self.model.assert_called_once()
+        picture = self.model.call_args.args[0][-1].image
+        self.assertFalse(picture[:440].any() or picture[760:].any() or picture[:, :65].any())
+        self.assertTrue(picture[570:599].any())
+        self.assertEqual(self.model.call_args.kwargs["phase"], "event_run")
+        self.assertEqual(self.log.counts["vision"], 1)
+        self.phone.act.assert_called_once()
+        self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=1332))
+        self.memory.recommend.assert_not_called()
+        self.memory.learn.assert_not_called()
+        self.assertIsNone(self.route.menu_session.pending)
+
+    async def test_explicit_tap_anywhere_allows_body_then_returns_to_navigation(self):
+        message = replace(self.tap, intent="tap_anywhere", target="message",
+                          points=(500, 487), target_box=(220, 470, 780, 505))
+        self.model.side_effect = [message, tool("stop")]
+
+        def close(*args, **kwargs):
+            result = self.ack(*args, **kwargs)
+            self.frame.image = self.frame.image.copy()
+            self.frame.image[450:750] = 0
+            return result
+
+        with self.assertRaisesRegex(NavigationIncomplete, "Agent"):
+            await self.run_stream(act=close)
+        self.phone.act.assert_called_once()
+        self.assertEqual(self.phone.act.call_args.args[0]["y"], 1168)
+        self.assertEqual(self.model.call_count, 2)
+        self.memory.recommend.assert_called()
+        self.memory.learn.assert_not_called()
+
+    async def test_rejects_unconfirmed_choice_background_or_shared_target(self):
+        for proposal in (tool("finish"), tool("wait"), tool("back"), replace(self.tap, target="YES"),
+                         replace(self.tap, state="confirm"), replace(self.tap, intent="buy"),
+                         replace(self.tap, shared=True), replace(self.tap, target_box=()),
+                         replace(self.tap, target_box=(10, 535, 600, 575)), replace(self.tap, points=(300, 555))):
+            with self.subTest(proposal=proposal):
+                self.select(self.route.quest)
+                self.model.return_value = proposal
+                with self.assertRaises(NavigationIncomplete):
+                    await self.run_stream()
+                self.phone.act.assert_not_called()
+                self.memory.recommend.assert_not_called()
+
+    async def test_wrong_owner_missing_dialog_and_multiple_buttons_never_reach_model(self):
+        self.identity.owns.return_value = False
+        with self.assertRaises(NavigationIncomplete):
+            await self.run_stream()
+        self.identity.owns.return_value = True
+        for x in (110, 320):
+            self.frame.image[644:696, x:x+100] = (0, 0, 220)
+        with self.assertRaises(NavigationIncomplete):
+            await self.run_stream()
+        self.frame.image[450:750] = 0
+        with self.assertRaises(NavigationIncomplete):
+            await self.run_stream()
+        self.model.assert_not_called()
+        self.phone.act.assert_not_called()
+
+    async def test_latest_panel_or_header_change_under_device_lock_vetoes_input(self):
+        for top, bottom in ((108, 190), (654, 677)):
+            self.select(self.route.quest)
+            def change(action, *, frame, before_input):
+                altered = frame.image.copy()
+                altered[top:bottom] = 0
+                self.last = altered, self.now
+                before_input()
+                self.fail("changed frame accepted")
+            with self.assertRaises(NavigationIncomplete):
+                await self.run_stream(act=change)
+            self.phone.act.assert_called_once()
+            self.assertFalse(self.events[-1]["sent"])
+
+    async def test_disconnect_after_ack_cannot_repeat_or_resume(self):
+        from drapo.stream import VideoLost
+
+        get, reopen = self.get, Mock()
+        async def disconnect(*args):
+            if self.phone.act.called:
+                raise VideoLost()
+            return await get(*args)
+        with patch.object(self, "get", disconnect), self.assertRaises(NavigationIncomplete):
+            await self.run_stream(act=self.ack, reopen=reopen)
+        self.phone.act.assert_called_once()
+        self.model.assert_called_once()
+        reopen.assert_not_called()
+
+    async def test_first_real_hand_after_close_goes_directly_to_battle(self):
+        stop = Event()
+        def read(image):
+            if self.phone.act.called:
+                stop.set()
+                return Board((5, 6, 8), (3, 7, 10, 13), 737, .97)
+        await self.run_stream(reader=SimpleNamespace(detail={}, read=read), act=self.ack, stop=stop)
+        self.assertTrue(self.route.battle_seen)
+        self.phone.act.assert_called_once()
+        self.model.assert_called_once()
+        self.memory.learn.assert_not_called()
 
 
 class ShortageInput(OfflineStream, SimpleTestCase):

@@ -728,23 +728,26 @@ def _jobs(request, job_id):
     return Job.objects.filter(pk=job_id, tenant_id__in=tenants.values("pk"))
 
 
-def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False):
+def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False, refill_done_from=None):
     return (jobs.matches_video_request(job, video_probe) and jobs.matches_shortage_request(job, seek_shortage)
-            and jobs.matches_live_request(job, live_video) and jobs.matches_revisit_request(job, tier_revisit))
+            and jobs.matches_live_request(job, live_video) and jobs.matches_revisit_request(job, tier_revisit)
+            and jobs.matches_refill_request(job, refill_done_from))
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
            panel_proof=None, home_only=False, resume_login=False, calendar_proof=None,
-           video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False):
+           video_probe=False, seek_shortage=False, live_video=False, tier_revisit=False, refill_done_from=None):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
     modes = video_probe, seek_shortage, live_video, tier_revisit
-    if any(type(mode) is not bool for mode in modes) or sum(modes) > 1:
+    if (any(type(mode) is not bool for mode in modes) or sum(modes) > 1
+            or refill_done_from is not None and (not isinstance(refill_done_from, UUID) or any(modes))):
         raise HTTPException(400, "Invalid test run options")
-    if any(modes) and (
+    if (any(modes) or refill_done_from is not None) and (
             action != "run" or previous is not None or type(rounds) is not int or rounds != 1
-            or grant.tenant.provider != "vmos" or not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
+            or any(modes) and (grant.tenant.provider != "vmos" or not grant.pool_grant
+                               or grant.pool_grant != grant.tenant.pool.get("grant"))):
         raise HTTPException(403, "This option requires one new test round on the granted phone")
     calendar = None
     if calendar_proof is not None:
@@ -767,7 +770,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         raise HTTPException(403, "Home verification outside grant")
     if action == "run" and previous:
         source = history.filter(pk=previous, action="run", active=False).first()
-        if not source or source.detail.get("id") != stage_id or count != 1 or not jobs.matches_revisit_request(source, False):
+        if (not source or source.detail.get("id") != stage_id or count != 1
+                or not jobs.matches_revisit_request(source, False) or not jobs.matches_refill_request(source, None)):
             raise HTTPException(409, "Unknown prior run")
     proof = {"proof": panel_proof} if panel_proof is not None else {}
     receipt = dict(job=str(checked_job), at=observed_at, **proof) if checked_job is not None else None
@@ -780,7 +784,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
                                          or prior.detail.get("operatorReceipt") != receipt)
                 or action == "run" and (prior.detail.get("id") != stage_id or prior.detail.get("count") != count
                                         or prior.detail.get("retryOf") != origin
-                                        or not _matches_run_modes(prior, *modes))):
+                                        or not _matches_run_modes(prior, *modes, refill_done_from))):
             raise HTTPException(409, "Nonce already used for a different batch")
         return prior
     if grant.budget_micro_usd:
@@ -797,8 +801,8 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
     if action == "run":
         job = jobs.start_test_run(grant.user, grant.tenant_id, stage_id, count, nonce, grant, previous=previous,
                                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video,
-                                  tier_revisit=tier_revisit)
-        if not _matches_run_modes(job, *modes):
+                                  tier_revisit=tier_revisit, refill_done_from=refill_done_from)
+        if not _matches_run_modes(job, *modes, refill_done_from):
             raise HTTPException(409, "Test run options mismatch")
     elif home_only:
         options = {"resume_login": True} if resume_login else {}
@@ -1169,11 +1173,11 @@ def tools(*, test=False):
         @service.post("/runs/{nonce}", operation_id="start_test_run")
         def start(request: Request, nonce: UUID, stage_id: str, rounds: int | None = None,
                   video_probe: bool = False, seek_shortage: bool = False, live_video: bool = False,
-                  tier_revisit: bool = False):
+                  tier_revisit: bool = False, refill_done_from: UUID | None = None):
             """Start a paid run of 1 to the granted rounds. Defaults to the grant. Reuse its UUID on retries."""
             return _mutate(request, _start, stage_id, nonce, "run", None, rounds,
                            video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video,
-                           tier_revisit=tier_revisit)
+                           tier_revisit=tier_revisit, refill_done_from=refill_done_from)
 
         @service.post("/runs/{job_id}/retry/{nonce}", operation_id="retry_test_run")
         def retry_run(request: Request, job_id: UUID, nonce: UUID, stage_id: str):
@@ -1531,7 +1535,8 @@ class _DrapoMCP(FastApiMCP):
         expected = {p["name"] for p in operation_map[tool_name]["parameters"]}
         expected.difference_update({"rounds", "calendar_job_id", "login_job_id", "inspect_frames", "metadata_only",
                                     "inspect_outcome", "inspect_tiers", "inspect_tier_identity",
-                                    "inspect_template", "video_probe", "seek_shortage", "live_video", "tier_revisit", "evidence",
+                                    "inspect_template", "video_probe", "seek_shortage", "live_video", "tier_revisit",
+                                    "refill_done_from", "evidence",
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
             expected.add("device_proof")

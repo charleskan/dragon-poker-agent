@@ -15,8 +15,9 @@ from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next,
                          next_page_point, result_tap_matches, return_menu_match, taught_alternate, taught_next,
                          terminal_tap, verified_return)
 from .sync import Snapshot
-from .transfer_screen import rectangles
+from .transfer_screen import completion_panels, inside, rectangles, refill_panel
 from .vmos_hud import read_stats
+from .vmos_observer import same_menu
 from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
 
 
@@ -36,6 +37,18 @@ def _inside(box, x, y):
 
 def _heading(text):
     return re.sub(r"[【】「」〔〕()\[\]]", "", clean(text))
+
+
+def _refill_panel(screen):
+    panel = refill_panel(screen)
+    if panel is None:
+        raise NavigationIncomplete("未能核實唯一的回體完成提示。")
+    return panel
+
+
+def _same_refill_region(before, current):
+    a, b = (cv.cvtColor(image, cv.COLOR_BGR2GRAY) for image in (before, current))
+    return a.std() >= 4 and b.std() >= 4 and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .97
 
 
 def _departure_level(text, level):
@@ -217,6 +230,76 @@ class V08Route(CloudRoute):
         if cv.countNonZero(cv.inRange(button, (0, 0, 170), (155, 155, 255))) < 40 or self.identity.owns(screen) is not True:
             return
         return cv.cvtColor(screen[108:142, 88:445], cv.COLOR_BGR2GRAY)
+
+    def refill_request(self, initial, frame, deadline):
+        session = self.menu_session
+        before, screen = normalize(initial), normalize(frame.image)
+        if (self.seek_shortage or not self.quest.vmos_event or session.phase is not None or session.frames
+                or session.pending or session.completed or self.identity.owns(before) is not True
+                or self.identity.owns(screen) is not True):
+            raise NavigationIncomplete("未能確認原角色的首次回體完成提示。")
+        original, _, _ = _refill_panel(before)
+        box, _, _ = _refill_panel(screen)
+        x, y, w, h = box
+        title = screen[108:190, 88:445]
+        if (any(abs(a-b) > 2 for a, b in zip(original, box))
+                or not _same_refill_region(before[108:190, 88:445], title)
+                or not _same_refill_region(before[y:y+h, x:x+w], screen[y:y+h, x:x+w])):
+            raise NavigationIncomplete("關卡或回體提示已改變。")
+        masked = screen.copy()
+        masked.fill(0)
+        masked[y:y+h, x:x+w] = screen[y:y+h, x:x+w]
+        goal = ("Only inspect the visible dialog. Stop unless it clearly says stamina was ALREADY restored, "
+                "with exactly one free dismissal and no other choice, purchase, use, recovery, revive, start "
+                "or confirmation. Never act on the background. For a visible OK or close button, tap its center "
+                "with its exact target label and intent=dismiss_only. ONLY if explicitly told to tap anywhere "
+                "to dismiss, tap the center of the completed restoration sentence with target=message and "
+                "intent=tap_anywhere. In both cases give state=refill_done, shared=false and a tight target_box "
+                "around the button or sentence. Stop on ambiguity.")
+        session.read(masked, phase="event_run", goal=goal, options={}, seq=frame.number, at=frame.captured,
+                     memory=None, rows=(), reader=None, screen_log=self.screen_log, deadline=deadline)
+        return session.recovery(), (box, title.copy(), masked[y:y+h, x:x+w].copy())
+
+    def refill_tap_allowed(self, image, reference, decision):
+        session = self.menu_session
+        if (session.phase != "event_run" or session.review_source != "model" or session.memory is not None
+                or session.replay is not None or session.learned is not None or len(session.frames) != 1
+                or not isinstance(decision, RecoveryDecision) or decision.choice != "tap"
+                or decision.state != "refill_done" or decision.shared is not False
+                or len(decision.points) != 2 or len(decision.target_box) != 4
+                or any(type(n) is not int or not 0 <= n <= 1000 for n in decision.points + decision.target_box)):
+            return False
+        message = decision.intent == "tap_anywhere" and decision.target == "message"
+        if not message and (decision.intent != "dismiss_only"
+                            or decision.target not in ("OK", "閉じる", "とじる", "クローズ", "CLOSE")):
+            return False
+        screen = normalize(image)
+        box, hole, controls = _refill_panel(screen)
+        x, y, w, h = box
+        before = session.frames[-1].image
+        l, t, r, b = (round(n*s) for n, s in zip(decision.target_box, (.54, 1.2, .54, 1.2)))
+        tap = decision.gesture()
+        px, py = tap["x"], tap["y"]
+        if (self.identity.owns(screen) is not True or any(abs(a-b) > 2 for a, b in zip(box, reference[0]))
+                or not same_menu(reference[1], screen[108:190, 88:445])
+                or not same_menu(before[y+3:y+h-3, x+3:x+w-3], screen[y+3:y+h-3, x+3:x+w-3])
+                or not (l < px < r and t < py < b and 8 <= r-l < w and 8 <= b-t < h/2)
+                or abs(2*px-l-r) > (r-l)/2 or abs(2*py-t-b) > (b-t)/2
+                or message and not 490 < py < 711
+                or not inside(hole, l, t, r-l, b-t) or not inside(hole, px, py, 1, 1)
+                or not _same_refill_region(before[t:b, l:r], screen[t:b, l:r])):
+            return False
+        if controls:
+            a, c, width, height = controls[0]
+            return not message and abs(a-px) < width/2 and abs(c-py) < height/2
+        return True
+
+    def refill_closed(self, image, reference):
+        screen = normalize(image)
+        x, y, w, h = reference[0]
+        return (self.identity.owns(screen) is True and not completion_panels(screen, (270, 600, 1, 1))
+                and not rectangles(screen) and _same_refill_region(reference[1], screen[108:190, 88:445])
+                and not _same_refill_region(reference[2], screen[y:y+h, x:x+w]))
 
     @staticmethod
     def loadout_key(groups):

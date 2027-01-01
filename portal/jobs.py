@@ -5,7 +5,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread, Event
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid5
 import logging
 import json
 import re
@@ -39,7 +39,7 @@ from .vmos_access import can_link, lease_current
 registry = {}
 gate = Lock()
 closing = False
-SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo", "tierRevisitCheck")
+SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo", "tierRevisitCheck", "refillDone")
 
 RECOVERY_STATUS = {
     "checking": "已遮去其他區域，正請 Codex 判讀提示",
@@ -733,6 +733,8 @@ class Runner(Panel):
                 if (self.screen_log.review_outcome and self.screen_log.trace_selection is True
                         and getattr(self, "seek_shortage", False) is True):
                     self.screen_log.seek_shortage = True
+                if getattr(self, "refill_done_from", None):
+                    self.screen_log.refill_done_from = self.refill_done_from
                 self.screen_log.counts = self.router.counts
                 if self.current is not None:
                     self.current["routes"] = self.router.counts
@@ -969,7 +971,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
-    for key in (*SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS):
+    for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS):
         data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
@@ -981,7 +983,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
                 or not valid_live_video_stats(data["liveVideoStats"])):
             data.pop("liveVideoStats")
     for key in ("retryOf", "recheckTransfer", "operatorReceipt", "recheckHome", "resumeLogin",
-                "calendarReceipt", *SINGLE_RUN_MODES):
+                "calendarReceipt", "refillDoneFrom", *SINGLE_RUN_MODES):
         if key in before:
             data[key] = before[key]
     for key in ("done", "sent", "verified", "victories"):
@@ -1079,7 +1081,7 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", *LATE_CAPTION_KEYS, *DEPARTURE_KEYS)
+    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom", *LATE_CAPTION_KEYS, *DEPARTURE_KEYS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"
@@ -1209,7 +1211,7 @@ def _live_video_allowed(job, runner, seconds, *, initial=False):
         close_old_connections()
 
 
-def _grant_binding(grant, user, nonce, mode, stage, slot):
+def _grant_binding(grant, user, nonce, mode, stage, slot, source=None):
     from hmac import digest
     from re import fullmatch
 
@@ -1218,6 +1220,10 @@ def _grant_binding(grant, user, nonce, mode, stage, slot):
             or not all(type(v) is str and v for v in (stage, slot, user.password))
             or not all(type(v) is str and fullmatch("[0-9a-f]{64}", v) for v in (grant.auth_hash, grant.digest))):
         return None
+    if mode == "refillDone":
+        if not source:
+            return None
+        mode = mode + ":" + source
     payload = json.dumps(["single-run-v1", str(nonce), user.pk, str(grant.tenant_id), mode, stage, slot,
                           grant.digest, user.password], separators=(",", ":")).encode()
     return digest(grant.auth_hash.encode("ascii"), payload, "sha256").hex()
@@ -1241,7 +1247,10 @@ def _single_run_allowed(job, seconds, **checks):
     modes = [key for key in SINGLE_RUN_MODES if key in opts]
     if len(modes) != 1 or opts[modes[0]] is not True or type(opts.get("grantBinding")) is not str:
         return False
-    binding = _grant_binding(grant, user, current.request_key, modes[0], job.detail.get("id"), opts.get("sameSlot"))
+    if modes[0] == "refillDone" and (not grant or grant.job_ids[-2:-1] != [opts.get("refillDoneFrom")]):
+        return False
+    binding = _grant_binding(grant, user, current.request_key, modes[0], job.detail.get("id"),
+                             opts.get("sameSlot"), opts.get("refillDoneFrom"))
     until = timezone.now() + timedelta(seconds=seconds)
     return bool(t.enabled and t.provider == "vmos" and grant and grant.tenant_id == t.pk
                 and grant.pool_grant == opts["pool"] == test_pool_grant(t, user)
@@ -1314,11 +1323,11 @@ def execute(job, runner, choice):
     try:
         if not valid_run_modes(job):
             raise RuntimeError("Invalid run mode")
-        if "seekShortage" in job.options or "liveVideo" in job.options or "tierRevisitCheck" in job.options:
+        if any(k in job.options for k in ("seekShortage", "liveVideo", "tierRevisitCheck", "refillDone")):
             live = "liveVideo" in job.options
             revisit = "tierRevisitCheck" in job.options
             if not (pinned_run and job.execution and job.active and choice["id"] == job.detail["id"]
-                    and (not revisit or runner.tier_preflight is True and runner.job_id == job.pk
+                    and (not (revisit or "refillDone" in job.options) or runner.tier_preflight is True and runner.job_id == job.pk
                          and runner.execution == job.execution)
                     and job.detail.get("sent") == job.detail.get("verified") == 0
                     and (_live_video_allowed(job, runner, 0, initial=True) if live else
@@ -1330,6 +1339,13 @@ def execute(job, runner, choice):
             elif revisit:
                 runner.tier_revisit_enabled = True
                 runner.tier_revisit_allowed = lambda seconds: _tier_revisit_allowed(job, seconds)
+            elif "refillDone" in job.options:
+                claimed = dict(job.options, refillClaimed=True)
+                if not Job.objects.filter(pk=job.pk, execution=job.execution, active=True, stop="", command="",
+                                          result="running", detail=job.detail, options=job.options).update(options=claimed):
+                    raise RuntimeError("Refill handoff already claimed")
+                job.options = claimed
+                runner.refill_done_from = claimed["refillDoneFrom"]
             else:
                 runner.seek_shortage = True
         worker.start()
@@ -1454,7 +1470,43 @@ def matches_revisit_request(job, tier_revisit):
     return _matches_single_request(job, tier_revisit, "tierRevisitCheck")
 
 
+def matches_refill_request(job, source):
+    if not _matches_single_request(job, source is not None, "refillDone"):
+        return False
+    if source is None:
+        return all("refillDoneFrom" not in row for row in (job.detail, job.options))
+    return (isinstance(source, UUID) and job.detail.get("refillDoneFrom") == str(source)
+            and (not job.options or job.options.get("refillDoneFrom") == str(source)))
+
+
+def _refill_source(t, grant, source, key, stage, slot):
+    job = t.jobs.first()
+    if (not job or job.pk != source or grant.job_ids[-1:] != [str(source)] or job.actor_id != grant.user_id
+            or job.action != "run" or job.active or job.stop or job.command or not job.execution
+            or job.result != "incomplete" or uuid5(job.request_key, "stp") != key
+            or not job.created <= slot.updated <= job.updated or type(job.detail) is not dict):
+        return False
+    data = job.detail
+    usage = data.get("usage")
+    return (data.get("phase") == "off" and data.get("id") == stage and data.get("workerControl") == "vmos_session_v1"
+            and type(data.get("count")) is int and data["count"] == 1
+            and all(type(data.get(k)) is int and data[k] == 0 for k in ("done", "sent", "verified", "victories"))
+            and not any(k in data for k in (*SINGLE_RUN_MODES, "retryOf", "operatorReceipt", "outcome_source"))
+            and not data.get("plays") and not data.get("outcome_unknown")
+            and type(usage) is dict and usage
+            and all(type(row) is dict and type(row.get("battle_ms", 0)) is int and not row.get("battle_ms")
+                    and not row.get("outcome") for row in usage.values())
+            and job.screen_incidents.filter(phase="menu").exists()
+            and not job.screen_incidents.filter(phase__in=("battle", "results")).exists())
+
+
 def valid_run_modes(job):
+    try:
+        source = UUID(job.options["refillDoneFrom"]) if "refillDoneFrom" in job.options else None
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not matches_refill_request(job, source) or "refillClaimed" in job.options:
+        return False
     modes = [key for key in SINGLE_RUN_MODES if key in job.options or key in job.detail]
     if not modes:
         return "grantBinding" not in job.options
@@ -1463,14 +1515,15 @@ def valid_run_modes(job):
 
 
 def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, video_probe=False, seek_shortage=False,
-                   live_video=False, tier_revisit=False):
+                   live_video=False, tier_revisit=False, refill_done_from=None):
     if (not settings.CLOUD or grant.user_id != user.pk or grant.tenant_id != tid
             or (stage_id not in grant.stage_ids and not getattr(grant, "all_stages", False))
             or type(count) is not int or not 1 <= count <= grant.rounds):
         raise Problem("不在測試授權範圍內。", 403)
     data = dict(action="run", id=stage_id, count=count, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=user, data=data), tid, grant=grant, retry_run=previous,
-                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video, tier_revisit=tier_revisit)
+                   video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video, tier_revisit=tier_revisit,
+                   refill_done_from=refill_done_from)
 
 
 def valid_panel_proof(proof):
@@ -1656,11 +1709,13 @@ def matches_home_request(job, home_only, origin, resume_login=False):
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
             resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False,
-            tier_revisit=False):
+            tier_revisit=False, refill_done_from=None):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
-    flags = video_probe, seek_shortage, live_video, tier_revisit
+    if refill_done_from is not None and not isinstance(refill_done_from, UUID):
+        raise Problem("原工作編號無效。", 400)
+    flags = video_probe, seek_shortage, live_video, tier_revisit, refill_done_from is not None
     if any(type(flag) is not bool for flag in flags) or sum(flags) > 1:
         raise Problem("只可指定一種單局測試模式。", 403)
     pinned_run = any(flags)
@@ -1770,6 +1825,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                         not matches_shortage_request(previous, seek_shortage) or
                         not matches_live_request(previous, live_video) or
                         not matches_revisit_request(previous, tier_revisit) or
+                        not matches_refill_request(previous, refill_done_from) or
                         previous.detail.get("recheckTransfer") != transfer or
                         previous.detail.get("operatorReceipt") != operator_receipt or
                         previous.detail.get("calendarReceipt") != calendar_receipt or
@@ -1800,6 +1856,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 from .pool import navigation_retry_slot, update
                 if not automatic_pool or action != "run" or data["count"] != 1:
                     raise Problem("沒有接續導航的授權。", 403)
+                if t.jobs.filter(pk=retry_run, detail__refillDone=True).exists():
+                    raise Problem("不可重派回體後接續工作。", 409)
                 recovery = navigation_retry_slot(t, grant, retry_run, data["id"])
                 t.pool["paused"] = False
                 update(t)
@@ -1910,11 +1968,16 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 from django.utils.crypto import constant_time_compare
 
                 mode = SINGLE_RUN_MODES[flags.index(True)]
-                binding = _grant_binding(grant, request.user, key, mode, choice["id"], str(recovery.pk))
+                source = str(refill_done_from) if refill_done_from else None
+                if source and not _refill_source(t, grant, refill_done_from, key, choice["id"], recovery):
+                    raise Problem("未核對原機回體前的單局工作。", 409)
+                binding = _grant_binding(grant, request.user, key, mode, choice["id"], str(recovery.pk), source)
                 if not binding or not constant_time_compare(grant.auth_hash, request.user.get_session_auth_hash()):
                     raise Problem("測試授權已變更，未啟動手機。", 403)
                 first[mode] = True
                 mode_options = {mode: True, "grantBinding": binding}
+                if source:
+                    first["refillDoneFrom"] = mode_options["refillDoneFrom"] = source
             if retry_run:
                 first["retryOf"] = str(retry_run)
             if transfer is not None:

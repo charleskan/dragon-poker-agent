@@ -3,7 +3,7 @@ from datetime import timedelta
 from hashlib import sha256
 import json
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 from django.db import transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
@@ -2437,6 +2437,57 @@ class TestRunTransport(TransactionTestCase):
         self.assertIsNone(self.t.device)
         self.assertTrue(PoolSlot.objects.filter(pk=slot.pk, state="quarantined", tenant=None, job=None).exists())
         self.wake.assert_not_called()
+
+    def test_refill_done_requires_original_unplayed_run_and_can_only_be_claimed_once(self):
+        from unittest.mock import Mock
+        from . import dispatch
+
+        args, retry = self.verified_test_phone()
+        source = Job.objects.get(pk=retry["job_id"])
+        source.detail.update(phase="off", workerControl="vmos_session_v1")
+        source.save()
+        args.update(nonce=str(uuid5(source.request_key, "stp")))
+        start = dict(args, refill_done_from=str(source.pk))
+        for change in (dict(rounds=2), dict(nonce=str(uuid4())), dict(refill_done_from=str(uuid4())),
+                       dict(stage_id="stage2"), dict(video_probe=True), dict(live_video=True),
+                       dict(tier_revisit=True), dict(seek_shortage=True)):
+            self.call("start_test_run", **dict(start, **change), error=True)
+        for change in (dict(sent=1), dict(done=False), dict(usage={"1": {"battle_ms": 1}}),
+                       dict(phase="paused"), dict(workerControl=None), dict(refillDone=True)):
+            Job.objects.filter(pk=source.pk).update(detail=dict(source.detail, **change))
+            self.call("start_test_run", **start, error=True)
+        Job.objects.filter(pk=source.pk).update(detail=source.detail)
+        PoolSlot.objects.filter(tenant=self.t).update(updated=timezone.now())
+        self.call("start_test_run", **start, error=True)
+        source.save()
+        self.wake.assert_not_called()
+        task = self.call("start_test_run", **start)
+        self.assertEqual(self.call("start_test_run", **start), task)
+        self.call("start_test_run", **args, error=True)
+        with transaction.atomic(), patch("portal.cloud_vision.prepare"), patch("portal.pool._can_transfer", return_value=True):
+            dispatch.lock()
+            job, = dispatch._claim("worker", 1)
+        self.assertEqual(job.options["slot"], job.options["sameSlot"])
+        self.assertIs(job.options["refillDone"], True)
+        self.assertEqual(job.detail["refillDoneFrom"], str(source.pk))
+        with patch("portal.dispatch.Thread"):
+            runner, _ = dispatch._launch(job)
+        runner.updates = Mock()
+        runner.updates.get.return_value = ("end", {}, {}, {})
+        with patch("portal.jobs.Thread"), patch("portal.jobs.persist"), patch("django.db.connections.close_all"):
+            jobs.execute(job, runner, job.detail)
+        self.assertEqual(runner.refill_done_from, str(source.pk))
+        self.assertFalse(getattr(runner, "seek_shortage", False))
+        job.refresh_from_db()
+        self.assertIs(job.options["refillClaimed"], True)
+        self.assertFalse(jobs.valid_run_modes(job))
+        job.active, job.options, job.result = False, {}, "incomplete"
+        job.save()
+        self.assertEqual(self.call("start_test_run", **start)["job_id"], str(job.pk))
+        self.call("start_test_run", **dict(start, refill_done_from=str(uuid4())), error=True)
+        self.call("start_test_run", **args, error=True)
+        self.call("retry_test_run", **dict(retry, job_id=str(job.pk)), error=True)
+        self.wake.assert_called_once()
 
     def test_revisit_requires_one_explicit_new_round_and_its_own_nonce(self):
         args, retry = self.verified_test_phone()
