@@ -7,8 +7,8 @@ from drapo.linux_ocr import lines
 from drapo.registration import recognize
 
 
-def word(n, text, x=24, w=32, confidence=95, line=1):
-    return f"5\t1\t3\t2\t{line}\t{n}\t{x}\t2088\t{w}\t32\t{confidence}\t{text}"
+def word(n, text, x=24, w=32, confidence=95, line=1, *, y=2088, h=32):
+    return f"5\t1\t3\t2\t{line}\t{n}\t{x}\t{y}\t{w}\t{h}\t{confidence}\t{text}"
 
 
 def marked(*words):
@@ -50,6 +50,8 @@ class WordEvidenceTests(TestCase):
                       (word(1, "1234", 96), word(2, "5678", 60)),
                       (word(1, "1234", 60), word(2, "5678", 91)),
                       (word(1, "1234", 63, 31), word(2, "5678", 94)),
+                      (word(1, "1234", 63, 31), word(2, "5678", 93)),
+                      (word(1, "1234", 61, 1), word(2, "5678", 64)),
                       (word(1, "@"), word(2, "123", 54)),
                       (word(1, "@"), word(2, "123", 60), word(3, "123", 60))):
             with self.subTest(words=words):
@@ -57,6 +59,36 @@ class WordEvidenceTests(TestCase):
                 self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=False)])
         touching, = marked(word(1, "1234", 60), word(2, "5678", 92))
         self.assertIs(touching["words_complete"], True)
+
+    def test_word_containment_preserves_accepted_rows_and_checks_rounding_overflow(self):
+        for words in ((word(1, "1234", 61), word(2, "5678", 93, 33)),
+                      (word(1, "1234", 60, 90), word(2, "5678", 151, 95)),
+                      (word(1, "1234", 60, 90), word(2, "5678", 152, 94, y=2091, h=31))):
+            with self.subTest(words=words):
+                plain, = lines("\n".join(("header", *words)), 1080, 2400)
+                self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=True)])
+
+    def test_overflow_requires_all_four_native_edges_inside_the_published_row(self):
+        for words in ((word(1, "1234", 60, 90), word(2, "5678", 151, 114)),
+                      (word(1, "1234", 60, 90), word(2, "5678", 152, 94, y=2091, h=42)),
+                      (word(1, "1234", 63, 90), word(2, "5678", 156, 94, y=2091, h=31)),
+                      (word(1, "1234", 60, 90, y=2087), word(2, "5678", 151, 95)),
+                      (word(1, "1234", 60, 90), word(2, "5678", 151, 95, y=2089))):
+            with self.subTest(words=words):
+                row, = marked(*words)
+                self.assertIs(row["words_complete"], False)
+
+    def test_marked_lines_keep_the_original_symbol_width_and_overlap_check(self):
+        for symbol in ("@", "＠"):
+            first = word(1, symbol, 23, 34)
+            row, = marked(first, word(2, "12345678", 60, 192))
+            self.assertEqual(row["coin_mark_box"], (12, 1044, 17, 16))
+            touching, = marked(first, word(2, "12345678", 57, 192))
+            self.assertIs(touching["words_complete"], False)
+            self.assertNotIn("coin_mark_box", touching)
+            overflow, = marked(word(1, symbol), word(2, "12345678", 151, 95))
+            self.assertIs(overflow["words_complete"], False)
+            self.assertNotIn("coin_mark_box", overflow)
 
     def test_a_truncated_group_or_collapsed_box_cannot_prove_completeness(self):
         for words in ((word(1, "@"), "5\t1\t3\t2"), (word(1, "@", w=1),)):

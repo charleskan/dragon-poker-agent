@@ -15,21 +15,31 @@ def _mark_words(row, source, key, words, width, height):
     row["words_complete"] = False
     if len(raw) != len(words) or any(key[:i] in source for i in range(len(key))):
         return
+    end_x, end_y = row["x"] + row["w"], row["y"] + row["h"]
+    if end_x > 540 or end_y > 1200:
+        return
+    overflow = False
     right = scaled_right = 0
     for index, (fields, word) in enumerate(zip(raw, words), 1):
         if (not all(v.isascii() and v.isdecimal() for v in fields[1:10]) or fields[5] != str(index)
                 or not 0 <= word[4] <= 100 or not fields[-1].isprintable() or len(fields[-1].split()) != 1):
             return
         x, y, w, h = _box(*word[:4], width, height)
-        if not (right <= word[0] and scaled_right <= x
-                and row["x"] <= x < x+w <= row["x"] + row["w"] <= 540
-                and row["y"] <= y < y+h <= row["y"] + row["h"] <= 1200):
+        if not (right <= word[0] and scaled_right <= x and w > 0 and h > 0
+                and row["x"] <= x and row["y"] <= y):
             return
+        overflow = overflow or x+w > end_x or y+h > end_y
         right, scaled_right = word[2], x+w
         if index == 1:
             first_box = (x, y, w, h)
+    marks = normalize("NFKC", row["text"]).count("@")
+    if overflow and (marks or not all(
+            row["x"]*width <= 540*left < 540*r <= end_x*width
+            and row["y"]*height <= 1200*top < 1200*bottom <= end_y*height
+            for left, top, r, bottom, *_ in words)):
+        return
     row["words_complete"] = True
-    if words[0][5] in ("@", "＠") and normalize("NFKC", row["text"]).count("@") == 1:
+    if words[0][5] in ("@", "＠") and marks == 1:
         row["coin_mark_box"] = first_box
 
 
