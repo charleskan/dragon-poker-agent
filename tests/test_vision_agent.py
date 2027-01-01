@@ -13,7 +13,8 @@ import requests
 
 from drapo.jev import Box, Decision
 from drapo.openrouter_agent import API, OpenRouterAgent
-from drapo.vision_agent import MODEL, REFILL_GOAL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
+from drapo.vision_agent import (MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, VisionAgent, VisionError,
+                                check, configured, decide, get_agent, recover)
 
 
 def tool(name="notice", **args):
@@ -90,6 +91,39 @@ class VisionAgentTests(TestCase):
         self.assertEqual((caught.exception.reason, caught.exception.cost), ("tool_count", .001))
         for phase, goal in (("event_run", REFILL_GOAL + "x"), ("events", REFILL_GOAL)):
             self.assertEqual(self.recover(tool("back"), phase=phase, goal=goal).choice, "back")
+
+    def test_restoration_heading_boxes_are_required_only_for_the_exact_header_goal(self):
+        context = dict(phase="event_run", goal=REFILL_HEADER_GOAL, frames=self.history()[-1:])
+        args = dict(x=500, y=555, state="refill_done", shared=False, target_box=[400, 535, 600, 575],
+                    intent="dismiss_only", target="OK", heading="回復完了", heading_box=[367, 404, 634, 438],
+                    restored_box=[308, 469, 702, 501])
+        for heading in REFILL_HEADINGS:
+            reply = self.recover(tool("tap", **dict(args, heading=heading)), **context)
+            self.assertEqual((reply.heading, reply.heading_box, reply.restored_box),
+                             (heading, tuple(args["heading_box"]), tuple(args["restored_box"])))
+            self.assertEqual((reply.input_tokens, reply.cost), (412, .001))
+        body = json.loads(self.send.call_args.args[0].body)
+        tools = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        self.assertEqual(set(tools), {"tap", "stop"})
+        self.assertEqual(set(tools["tap"]["required"]), set(args))
+        self.assertEqual(tools["tap"]["properties"]["heading"]["enum"], list(REFILL_HEADINGS))
+        self.assertEqual(self.recover(tool("stop"), **context).heading_box, ())
+        anywhere = dict(args, intent="tap_anywhere", target="message", restored_box=[401, 535, 600, 575])
+        self.assertEqual(self.recover(tool("tap", **anywhere), **context).restored_box, tuple(anywhere["restored_box"]))
+        invalid = [{k: v for k, v in args.items() if k != key} for key in args]
+        invalid.extend(dict(args, heading=h) for h in ("", "購入", "回復完了 ", None, []))
+        invalid.extend(dict(args, **{key: box}) for key in ("heading_box", "restored_box")
+                       for box in (None, [1, 2, 3], [0, True, 10, 20], [0, 2.5, 3, 4], [-1, 2, 3, 4],
+                                   [0, 0, 2, 1001], [4, 2, 3, 6], [1, 3, 9, 3]))
+        for values in invalid:
+            with self.assertRaises(VisionError) as caught:
+                self.recover(tool("tap", **values), **context)
+            self.assertEqual((caught.exception.reason, caught.exception.input_tokens, caught.exception.cost),
+                             ("tool_args", 412, .001))
+        for phase, goal in (("event_run", REFILL_GOAL), ("event_run", REFILL_HEADER_GOAL + "x"),
+                            ("events", REFILL_HEADER_GOAL), ("results", REFILL_HEADER_GOAL)):
+            with self.assertRaises(VisionError):
+                self.recover(tool("tap", **args), phase=phase, goal=goal)
 
     def test_restoration_rejection_does_not_guess_price_or_take_another_models_usage(self):
         for payload, expected in ((dict(usage=dict(prompt_tokens=4)), (4, None)),

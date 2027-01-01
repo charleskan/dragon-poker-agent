@@ -940,6 +940,7 @@ class TestReplay(TestCase):
                            "empty", "multiple", "rectangles", "geometry", "controls",
                            "dismiss_frame", "dismiss_session", "dismiss_semantics", "dismiss_panel", "dismiss_identity",
                            "dismiss_title", "dismiss_region", "dismiss_bounds", "dismiss_target", "dismiss_control",
+                           "dismiss_control_changed", "dismiss_header", "dismiss_control_message", "dismiss_control_point",
                            "activity", "dismissal", "pre_input", "not_closed", "other"):
                 request.reset_mock()
                 request.return_value = dict(data, refill_stop=reason)

@@ -14,6 +14,12 @@ REFILL_GOAL = (
     "intent=tap_anywhere. In both cases give state=refill_done, shared=false and a tight target_box "
     "around the button or sentence. Stop on ambiguity."
 )
+REFILL_HEADINGS = ("スタミナ回復", "スタミナ全回復", "スタミナ回復完了", "スタミナ全回復完了", "回復完了", "お知らせ")
+REFILL_HEADER_GOAL = REFILL_GOAL + (
+    " Require exactly one non-interactive red heading above a sentence explicitly confirming restoration. "
+    "Never tap the heading. Only tap the free close button or, for explicit tap-anywhere instructions, "
+    "the restored sentence. Otherwise stop. Give the exact heading and tight text boxes for both lines."
+)
 
 
 def completion_tool(phase):
@@ -33,6 +39,9 @@ class RecoveryDecision(Decision):
     events: tuple[dict, ...] = ()
     win_box: tuple = ()
     gain_box: tuple = ()
+    heading: str = ""
+    heading_box: tuple = ()
+    restored_box: tuple = ()
 
     def gesture(self):
         if self.choice == "back":

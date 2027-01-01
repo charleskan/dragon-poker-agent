@@ -13,7 +13,8 @@ import requests
 from .jev import Box, Decision, _image_url
 from .jev_engine import model_image
 from .provider_errors import failure_reason, response_error
-from .vision_agent import GESTURES, MODEL, REFILL_GOAL, RecoveryDecision, VisionError, completion_tool
+from .vision_agent import (GESTURES, MODEL, REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS,
+                           RecoveryDecision, VisionError, completion_tool)
 
 
 API = "https://openrouter.ai/api/v1/chat/completions"
@@ -70,7 +71,7 @@ _RUN = _COMMON + _SINGLE_CALL + (
 )
 
 
-def _tool(name, *, single=False, phase=None, refill=False):
+def _tool(name, *, single=False, phase=None, goal=None):
     coordinate = dict(type="integer", minimum=0, maximum=1000)
     props = {}
     if single and name in _SINGLE:
@@ -101,7 +102,7 @@ def _tool(name, *, single=False, phase=None, refill=False):
             required.extend(("target_box", "target"))
             props["target_box"]["description"] = "Tight [left,top,right,bottom] around the result button including the tap."
             props["target"]["description"] = "Visible result button label."
-        elif phase == "event_run" and refill:
+        elif phase == "event_run" and goal in (REFILL_GOAL, REFILL_HEADER_GOAL):
             props.update(
                 shared=dict(type="boolean", enum=[False]),
                 state=dict(type="string", enum=["refill_done"]),
@@ -109,6 +110,12 @@ def _tool(name, *, single=False, phase=None, refill=False):
                 target=dict(type="string", enum=["OK", "閉じる", "とじる", "クローズ", "CLOSE", "message"],
                             description="Exact free close button for dismiss_only. Use message only for explicit tap_anywhere."))
             props["target_box"]["description"] = "Tight [left,top,right,bottom] around the button or sentence. Tap its center."
+            if goal == REFILL_HEADER_GOAL:
+                props.update(
+                    heading=dict(type="string", enum=list(REFILL_HEADINGS)),
+                    heading_box=dict(props["target_box"], description="Tight [left,top,right,bottom] around the heading text."),
+                    restored_box=dict(props["target_box"], description="Tight [left,top,right,bottom] around the completed "
+                                                                      "restoration sentence. For tap_anywhere use target_box exactly."))
             required = list(props)
     if phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
@@ -190,9 +197,9 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     context = dict(phase=phase, goal=goal, last_action=last_action, verified_hint=hint,
                    frame_ages_ms=[round(1000 * (now - f.at)) for f in history],
                    span_ms=round(1000 * (now - history[0].first_at)), duplicates=sum(f.duplicates for f in history))
-    if phase == "event_run" and goal == REFILL_GOAL:
+    if phase == "event_run" and goal in (REFILL_GOAL, REFILL_HEADER_GOAL):
         return _body(_SYSTEM, json.dumps(context, ensure_ascii=False), urls,
-                     tools=[_tool("tap", phase=phase, refill=True), _tool("stop")])
+                     tools=[_tool("tap", phase=phase, goal=goal), _tool("stop")])
     gestures = ("tap",) if phase == "loss_return" else GESTURES
     tools = [_tool(name, phase=phase) for name in ("screenshot", *gestures, "wait", completion, "stop")]
     if phase == "results":
@@ -316,12 +323,19 @@ def _parse_call(call, tools, elapsed, tokens, cost):
                     annotations[name] = value.strip()
             if annotations.get("target") in ("$deck", "$sp"):
                 shared = False
-            for name in ("target_box", "win_box", "gain_box"):
+            if "heading" in fields:
+                heading = args.pop("heading")
+                if heading not in fields["heading"]["enum"]:
+                    raise ValueError
+                annotations["heading"] = heading
+            for name in ("target_box", "win_box", "gain_box", "heading_box", "restored_box"):
                 crop = args.pop(name, None)
                 if (isinstance(crop, list) and len(crop) == 4
                         and all(type(v) is int and 0 <= v <= 1000 for v in crop)
                         and crop[0] < crop[2] and crop[1] < crop[3]):
                     annotations[name] = tuple(crop)
+                elif name in tools[action]["required"]:
+                    raise ValueError
             if "target_box" in tools[action]["required"]:
                 left, top, right, bottom = annotations["target_box"]
                 if not (left <= args["x"] <= right and top <= args["y"] <= bottom):

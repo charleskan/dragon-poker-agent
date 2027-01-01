@@ -15,7 +15,7 @@ from drapo.semantic import Router
 from drapo.stream import process
 from drapo.trial import REFILL_DISMISSALS
 from drapo.vision import Board
-from drapo.vision_agent import REFILL_GOAL, RecoveryDecision
+from drapo.vision_agent import REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, RecoveryDecision
 from .test_event_scan import banner
 from .transfer_screen import refill_panel
 from .vmos_route import NavigationIncomplete, V08Route
@@ -126,6 +126,58 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
         self.phone.sequence = frame.seq + 1
         return {"seq": self.phone.sequence}
 
+    def headed_prompt(self):
+        self.frame.image[489:535, 155:385] = (0, 0, 220)
+        self.frame.image[497:525, 190:350:3] = 170
+        button = replace(self.tap, heading=REFILL_HEADINGS[0], heading_box=(345, 412, 655, 440),
+                         restored_box=(225, 470, 775, 505))
+        return button, replace(button, intent="tap_anywhere", target="message",
+                               points=(500, 487), target_box=(220, 471, 780, 504))
+
+    async def test_red_heading_allows_only_a_lower_close_button_or_the_restored_sentence(self):
+        for proposal in self.headed_prompt():
+            self.select(self.route.quest)
+            self.model.reset_mock()
+            self.model.return_value = proposal
+            with self.assertRaisesRegex(NavigationIncomplete, "沒有重按"):
+                await self.run_stream(act=self.ack)
+            self.model.assert_called_once()
+            self.assertEqual(self.model.call_args.kwargs["goal"], REFILL_HEADER_GOAL)
+            self.phone.act.assert_called_once()
+            self.assertEqual(self.phone.act.call_args.args[0]["y"], proposal.gesture()["y"]*2)
+            self.memory.recommend.assert_not_called()
+
+    def test_header_requires_both_lines_and_never_accepts_a_tap_on_itself(self):
+        button, message = self.headed_prompt()
+        image = self.frame.image
+        frame = SimpleNamespace(image=image, number=1, captured=1.)
+        _, reference = self.route.refill_request(image, frame, float("inf"))
+        for proposal in (self.tap, replace(button, heading="回復する"), replace(button, heading_box=()),
+                         replace(button, heading_box=(0, 412, 655, 440)),
+                         replace(button, heading_box=(160, 412, 315, 440)),
+                         replace(button, restored_box=(225, 420, 775, 505)),
+                         replace(button, restored_box=(225, 470, 965, 505)),
+                         replace(button, points=(500, 426), target_box=button.heading_box),
+                         replace(button, points=message.points, target_box=message.target_box),
+                         replace(message, points=button.points, target_box=button.target_box),
+                         replace(message, points=(540, 487), restored_box=(490, 470, 510, 505))):
+            with self.subTest(proposal=proposal):
+                self.assertEqual(self.route.refill_tap_rejection(image, reference, proposal), "dismiss_header")
+
+    def test_lower_red_button_stays_required_and_cannot_authorize_tap_anywhere(self):
+        image = self.frame.image
+        image[644:696, 200:340] = (0, 0, 220)
+        image[654:677, 230:310:3] = 170
+        frame = SimpleNamespace(image=image, number=1, captured=1.)
+        _, reference = self.route.refill_request(image, frame, float("inf"))
+        self.assertEqual(self.route.menu_session.goal, REFILL_GOAL)
+        check = self.route.refill_tap_rejection
+        self.assertIsNone(check(image, reference, self.tap))
+        other = replace(self.tap, points=(500, 487), target_box=(220, 470, 780, 505))
+        self.assertEqual(check(image, reference, other), "dismiss_control_point")
+        message = replace(other, intent="tap_anywhere", target="message")
+        self.assertEqual(check(image, reference, message), "dismiss_control_message")
+
     async def test_only_masked_prompt_reaches_model_once_and_unchanged_stops_without_learning(self):
         acknowledgements = []
 
@@ -207,7 +259,7 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
                 ("dismiss_title", slice(108, 190), slice(88, 445), 0),
                 ("dismiss_region", slice(570, 599), slice(130, 410), 30),
                 ("dismiss_panel", slice(260, 300), slice(100, 410), 240),
-                ("dismiss_control", slice(644, 696), slice(220, 320), (0, 0, 220))):
+                ("dismiss_control_changed", slice(644, 696), slice(220, 320), (0, 0, 220))):
             changed = image.copy()
             changed[rows, columns] = value
             self.assertEqual(check(changed, reference, self.tap), reason)

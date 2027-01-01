@@ -5,7 +5,7 @@ import cv2 as cv
 from drapo.linux_ocr import single_line
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.trial import REFILL_PANEL_ERRORS
-from drapo.vision_agent import REFILL_GOAL, RecoveryDecision
+from drapo.vision_agent import REFILL_GOAL, REFILL_HEADER_GOAL, REFILL_HEADINGS, RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
@@ -16,7 +16,7 @@ from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next,
                          next_page_point, result_tap_matches, return_menu_match, taught_alternate, taught_next,
                          terminal_tap, verified_return)
 from .sync import Snapshot
-from .transfer_screen import check_refill_panel, completion_panels, inside, rectangles
+from .transfer_screen import _control_edges, check_refill_panel, completion_panels, inside, rectangles
 from .vmos_hud import read_stats
 from .vmos_observer import same_menu
 from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
@@ -50,6 +50,46 @@ def _refill_panel(screen, anchor=None, *, allow_empty=False):
 def _refill_patch(screen, box):
     x, y, w, h = box
     return screen[max(0, y-6):y+h+6, max(0, x-6):x+w+6]
+
+
+def _refill_red_role(panel):
+    (_, y, _, h), _, controls = panel
+    if len(controls) == 1:
+        _, top, _, bottom = _control_edges(controls[0])
+        if bottom <= y+h/2:
+            return "header"
+        if top >= y+h/2:
+            return "button"
+
+
+def _refill_box(values):
+    if (type(values) is tuple and len(values) == 4
+            and all(type(n) is int and 0 <= n <= 1000 for n in values)):
+        l, t, r, b = (round(n*s) for n, s in zip(values, (.54, 1.2, .54, 1.2)))
+        if l < r and t < b:
+            return l, t, r, b
+
+
+def _refill_header_matches(decision, panels, target, px, py):
+    def center(box):
+        l, t, r, b = box
+        return (l+r)/2, (t+b)/2
+
+    heading = _refill_box(decision.heading_box)
+    restored = _refill_box(decision.restored_box)
+    if not heading or not restored or decision.heading not in REFILL_HEADINGS:
+        return False
+    for panel in panels:
+        if _refill_red_role(panel) != "header":
+            return False
+        red = _control_edges(panel[2][0])
+        if (not _inside(red, *center(heading)) or max(red[3], heading[3]) > min(restored[1], target[1])
+                or any(not inside(panel[1], l, t, r-l, b-t) for l, t, r, b in (heading, restored))):
+            return False
+    if decision.intent == "tap_anywhere":
+        return (_inside(restored, px, py) and _inside(restored, *center(target))
+                and _inside(target, *center(restored)))
+    return target[1] >= restored[3]
 
 
 def _same_refill_region(before, current):
@@ -248,7 +288,7 @@ class V08Route(CloudRoute):
         observed = _refill_panel(screen, anchor)
         if anchor is None:
             anchor = observed
-            _refill_panel(before, anchor)
+            observed = _refill_panel(before, anchor)
         box = anchor[0]
         x, y, w, h = box
         title = screen[108:190, 88:445]
@@ -260,7 +300,8 @@ class V08Route(CloudRoute):
         masked = screen.copy()
         masked.fill(0)
         masked[y:y+h, x:x+w] = screen[y:y+h, x:x+w]
-        session.read(masked, phase="event_run", goal=REFILL_GOAL, options={}, seq=frame.number, at=frame.captured,
+        goal = REFILL_HEADER_GOAL if all(_refill_red_role(p) == "header" for p in (anchor, observed)) else REFILL_GOAL
+        session.read(masked, phase="event_run", goal=goal, options={}, seq=frame.number, at=frame.captured,
                      memory=None, rows=(), reader=None, screen_log=self.screen_log, deadline=deadline)
         return session.recovery(), (anchor, title.copy(), patch.copy())
 
@@ -276,14 +317,15 @@ class V08Route(CloudRoute):
         if not message and (decision.intent != "dismiss_only"
                             or decision.target not in ("OK", "閉じる", "とじる", "クローズ", "CLOSE")):
             return "dismiss_semantics"
-        if (len(decision.points) != 2 or len(decision.target_box) != 4
-                or any(type(n) is not int or not 0 <= n <= 1000 for n in decision.points + decision.target_box)):
+        target = _refill_box(decision.target_box)
+        if (not target or len(decision.points) != 2
+                or any(type(n) is not int or not 0 <= n <= 1000 for n in decision.points)):
             return "dismiss_bounds"
         screen = normalize(image)
         anchor, title, patch = reference
         current, reason = check_refill_panel(screen, anchor)
         if reason:
-            return "dismiss_control" if reason == "controls" else "dismiss_panel"
+            return "dismiss_control_changed" if reason == "controls" else "dismiss_panel"
         box, hole, controls = anchor
         if self.identity.owns(screen) is not True:
             return "dismiss_identity"
@@ -293,7 +335,7 @@ class V08Route(CloudRoute):
             return "dismiss_region"
         _, _, w, h = box
         before = session.frames[-1].image
-        l, t, r, b = (round(n*s) for n, s in zip(decision.target_box, (.54, 1.2, .54, 1.2)))
+        l, t, r, b = target
         tap = decision.gesture()
         px, py = tap["x"], tap["y"]
         if (not (l < px < r and t < py < b and 8 <= r-l < w and 8 <= b-t < h/2)
@@ -302,11 +344,19 @@ class V08Route(CloudRoute):
                 or any(not inside(contour, l, t, r-l, b-t) or not inside(contour, px, py, 1, 1)
                        for contour in (hole, current[1]))):
             return "dismiss_bounds"
+        if session.goal == REFILL_HEADER_GOAL:
+            if not _refill_header_matches(decision, (anchor, current), target, px, py):
+                return "dismiss_header"
+        elif controls:
+            if any(_refill_red_role(p) != "button" for p in (anchor, current)):
+                return "dismiss_header"
+            if message:
+                return "dismiss_control_message"
+            if any(abs(a-px) >= width/2 or abs(c-py) >= height/2
+                   for a, c, width, height in (controls[0], current[2][0])):
+                return "dismiss_control_point"
         if not _same_refill_region(before[t:b, l:r], screen[t:b, l:r]):
             return "dismiss_target"
-        if controls and (message or any(abs(a-px) >= width/2 or abs(c-py) >= height/2
-                                       for a, c, width, height in (controls[0], current[2][0]))):
-            return "dismiss_control"
         return None
 
     def refill_closed(self, image, reference):

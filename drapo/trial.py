@@ -22,6 +22,10 @@ REFILL_DISMISSALS = {
     "dismiss_bounds": _DISMISSAL + "目標位置不符。",
     "dismiss_target": _DISMISSAL + "目標內容不符。",
     "dismiss_control": _DISMISSAL + "關閉按鈕不符。",
+    "dismiss_control_changed": _DISMISSAL + "紅色區塊已改變。",
+    "dismiss_header": _DISMISSAL + "未能核對標題與回體完成句。",
+    "dismiss_control_message": _DISMISSAL + "任意點按與可見按鈕衝突。",
+    "dismiss_control_point": _DISMISSAL + "落點不在關閉按鈕內。",
 }
 
 
