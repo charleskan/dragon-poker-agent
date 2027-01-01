@@ -1065,6 +1065,8 @@ def tools(*, test=False):
         @service.post("/sync/{job_id}/resume-login/{nonce}", operation_id="resume_test_login",
                       description="After confirmed transfer and download request on the original phone, dismiss recognized login bonus, "
                                   "reward, ticket or notice panels and verify the role at home. Use the original run or event scan UUID. "
+                                  "Only supply calendar_proof and observed_at together after independently verifying the login bonus calendar, "
+                                  "fixed HUD and one bright TAP on both live frames. Send no images or OCR text. "
                                   "Successful verification resumes automatic management. Reuse the nonce on retries.")
         def resume_login(request: Request, job_id: UUID, nonce: UUID,
                          calendar_proof: str | None = Body(None, embed=True, description="Nonce-bound proof for a verified login bonus calendar only"),

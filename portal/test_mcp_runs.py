@@ -2362,7 +2362,8 @@ class TestRunTransport(TransactionTestCase):
                 self.assertTrue(reply.json()["result"]["isError"])
                 self.assertNotIn(proof, reply.text)
             start.assert_not_called()
-            checks = dict(calendar_match=False, at_name=True, at_icon=False, role_match=True)
+            checks = dict(calendar_match=False, at_name=True, at_icon=False, role_match=True,
+                          at_fixed=False, at_complete=True, at_contact=False, tap_seen=True, tap_pair=False)
             marker = dict(recheckTransfer=origin, recheckHome=True, resumeLogin=True, login_probe="calendar_mismatch",
                           login_checks=checks, calendarReceipt=dict(proof=proof, at=at))
             check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,

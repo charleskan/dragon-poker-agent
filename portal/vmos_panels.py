@@ -50,7 +50,8 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_single", "at_isolated", "at_hud", "at_body", "at_word", "at_day", "at_gift",
                           "at_tap", "at_template", "at_other", "at_flat", "crop_login", "crop_day",
                           "crop_bonus", "crop_gift", "crop_match", "crop_risk", "calendar_match",
-                          "at_name", "at_icon", "role_match"))
+                          "at_name", "at_icon", "role_match", "at_fixed", "at_complete", "at_contact",
+                          "tap_seen", "tap_pair"))
 
 
 def crop(im, box):
@@ -330,7 +331,9 @@ def _login_calendar(image, checks):
 
 def _calendar_rows(image, receipt, identity, checks):
     nonce, proof = receipt
-    digest = sha256(b"dorapo-calendar-v1\0" + nonce.encode("ascii") + b"\0" + image[114:680, 25:515].tobytes())
+    digest = sha256(b"dorapo-calendar-v2\0" + nonce.encode("ascii") + b"\0")
+    for region in (image[114:680, 25:515], image[:40, :108], image[:40, 144:], image[40:100]):
+        digest.update(region.tobytes())
     checks["calendar_match"] = compare_digest(digest.hexdigest(), proof)
     checks["role_match"] = bool(identity and identity.owns(image))
     if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
@@ -349,7 +352,11 @@ def _calendar_mark(mark, text, checks):
     x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
     checks["at_icon"] = _observed_slot(clean(mark["text"]), mark) == "coin_icon"
     checks["at_name"] = (mark.get("words_complete") is True and 18 <= x < x+w <= 126 and 43 <= y < y+h <= 63)
-    return checks["at_name"] and not re.search(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]", text)
+    checks["at_complete"] = mark.get("words_complete") is True
+    checks["at_fixed"] = (all(type(n) is int for n in (x, y, w, h)) and 0 <= x < x+w <= 540 and 0 <= y < y+h <= 100
+                          and (y >= 40 or x+w <= 108 or x >= 144))
+    checks["at_contact"] = bool(re.search(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]|[\w.+%-]+@[\w.-]+\.\w+", text))
+    return checks["at_complete"] and checks["at_fixed"] and not checks["at_contact"]
 
 
 def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):

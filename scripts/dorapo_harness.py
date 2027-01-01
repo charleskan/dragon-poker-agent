@@ -24,7 +24,7 @@ LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wai
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
                           "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
                           "at_word at_day at_gift at_tap at_template at_other at_flat calendar_match at_name "
-                          "at_icon role_match").split())
+                          "at_icon role_match at_fixed at_complete at_contact tap_seen tap_pair").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
@@ -612,7 +612,7 @@ def dorapo_verify_home(job_id: UUID, nonce: UUID) -> dict:
     return dict(job(request("verify_test_home", job_id=str(job_id), nonce=str(nonce))), nonce=str(nonce))
 
 
-@server.tool(description="After a confirmed transfer and download request, dismiss recognized login bonus, reward, ticket or notice panels on the original phone and verify the role at home. Use the original run or scan ID and reuse this nonce on retries. Supply calendar_proof and observed_at together only for an independently verified login bonus calendar.")
+@server.tool(description="After confirmed transfer and download request, dismiss recognized login bonus, reward, ticket or notice panels on the original phone and verify the role at home. Use the original run or scan ID and reuse this nonce on retries. Supply calendar_proof and observed_at together only after independently verifying the login bonus calendar, fixed HUD and one bright TAP on both live frames. Send no images or OCR text.")
 def dorapo_resume_login(job_id: UUID, nonce: UUID, calendar_proof: str | None = None,
                         observed_at: StrictInt | None = None) -> dict:
     options = {}

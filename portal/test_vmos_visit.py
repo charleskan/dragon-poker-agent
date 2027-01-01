@@ -310,7 +310,10 @@ class VisitTests(TestCase):
 
         self.v.capture = Mock(side_effect=owned)
         nonce = "00000000-0000-4000-8000-000000000004"
-        digest = sha256(b"dorapo-calendar-v1\0" + nonce.encode() + b"\0" + bytes(566*490*3)).hexdigest()
+        hud = np.zeros((100, 540, 3), np.uint8)
+        hud[43:63, 18:126] = self.v.identity.label[:, :, None]
+        digest = sha256(b"dorapo-calendar-v2\0" + nonce.encode() + b"\0" + bytes(566*490*3)
+                        + hud[:40, :108].tobytes() + hud[:40, 144:].tobytes() + hud[40:].tobytes()).hexdigest()
         self.v.rental.operator_calendar = (nonce, digest)
         self.enterContext(patch("portal.vmos_panels.same", side_effect=lambda feature, _: feature[0] == 0))
         self.enterContext(patch("portal.vmos_panels.seen", return_value=False))
@@ -330,6 +333,8 @@ class VisitTests(TestCase):
         call = self.v.phone.login_tap.call_args
         self.assertEqual((call.args, call.kwargs["frame"].seq), (("bonus",), 3))
         self.assertTrue(self.lease["verified"])
+        checks = self.v.runner.current["login_checks"]
+        self.assertTrue(checks["tap_seen"] and checks["tap_pair"])
         self.v.phone.act.assert_not_called()
         self.decide.assert_not_called()
 
@@ -348,6 +353,9 @@ class VisitTests(TestCase):
         with self.assertRaises(Unrecognized):
             self.v.bind()
         self.assertEqual(self.v.runner.current["login_probe"], "calendar_mismatch")
+        checks = self.v.runner.current["login_checks"]
+        self.assertTrue(checks["tap_seen"])
+        self.assertFalse(checks["tap_pair"])
         self.v.phone.login_tap.assert_not_called()
         self.v.sequence = 0
         second.image[679, 514, 0] ^= 1
@@ -372,13 +380,42 @@ class VisitTests(TestCase):
         with patch.object(self.v.identity, "owns", return_value=False):
             self.assertEqual(login_prompt(image, **options), "identity")
         mark = rows[0]
-        for change in (dict(y=400), dict(x=17), dict(words_complete=False), dict(text="a@b"),
+        for change in (dict(y=400), dict(x=85, y=20), dict(words_complete=False), dict(text="a@b"),
                        dict(text="a@example.org"), dict(text="購@入"), dict(text="名@@名")):
             rows[:] = [dict(mark, **change)]
             self.assertNotEqual(login_prompt(image, **options), "bonus")
         rows[:] = [mark]
         local.append(dict(mark, text="支払い"))
         self.assertEqual(login_prompt(image, **options), "spend")
+
+    def test_calendar_receipt_covers_only_static_hud_and_requires_complete_non_contact_row(self):
+        rows, _, _ = self.calendar_receipt()
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        image[:40, 108:144] = 97
+        mark = rows[0]
+        for x, y in ((50, 10), (144, 12), (110, 40), (420, 84)):
+            rows[:] = [dict(mark, x=x, y=y)]
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            self.assertTrue(checks["at_fixed"] and checks["at_complete"])
+            self.assertFalse(checks["at_contact"] or checks["at_name"])
+        for x, y in ((51, 10), (143, 39), (110, 39), (420, 85), (-1, 4), (483, 41)):
+            rows[:] = [dict(mark, x=x, y=y)]
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            self.assertFalse(checks["at_fixed"])
+        rows[:] = [dict(mark, x=330, text="a@b")]
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        self.assertTrue(checks["at_contact"])
+        rows[:] = [mark]
+        for x, y in ((107, 39), (144, 39), (130, 40), (539, 99)):
+            changed = image.copy()
+            changed[y, x, 0] ^= 1
+            self.assertEqual(login_prompt(changed, **options), "calendar_mismatch")
+        nonce = self.v.rental.operator_calendar[0]
+        old = sha256(b"dorapo-calendar-v1\0" + nonce.encode() + b"\0" + image[114:680, 25:515].tobytes())
+        options["receipt"] = (nonce, old.hexdigest())
+        self.assertEqual(login_prompt(image, **options), "calendar_mismatch")
 
     def test_login_recovery_reports_only_the_latest_observed_checks_and_preserves_errors(self):
         self.configure_home_recheck()

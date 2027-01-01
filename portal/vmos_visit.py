@@ -360,6 +360,11 @@ class VmosVisit(CloudVisit):
             state["login_probe"] = "ocr_error"
             raise
         finally:
+            history = getattr(self, "_calendar_stats", {})
+            if receipt is not None and "tap_crop" in checks:
+                history["tap_seen"] = history.get("tap_seen", False) or checks["tap_crop"]
+                history.setdefault("tap_pair", False)
+            checks.update(history)
             if checks:
                 state["login_checks"] = checks
         state["login_probe"] = kind
@@ -370,6 +375,7 @@ class VmosVisit(CloudVisit):
         state = self.runner.current
         last = previous = None
         calendar = getattr(self.rental, "operator_calendar", None)
+        self._calendar_stats = {}
         submitted = False
         until = min(self.navigation_deadline, time.monotonic()+120)
         while time.monotonic() < until:
@@ -411,6 +417,9 @@ class VmosVisit(CloudVisit):
                         raise Unrecognized("登入提示已過期，沒有確認。")
 
                 fresh()
+                if calendar is not None:
+                    self._calendar_stats["tap_pair"] = True
+                    state.setdefault("login_checks", {}).update(self._calendar_stats)
                 state["login_probe"] = "ack"
                 reply = self.phone.login_tap(kind, frame=frame, before_input=fresh)
                 seq = reply.get("seq") if isinstance(reply, dict) else None
