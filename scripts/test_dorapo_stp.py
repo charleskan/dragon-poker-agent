@@ -986,6 +986,18 @@ class TestClosedRefill(TestCase):
             panels.assert_called_once_with(self.frame, (270, 575, 270, 22))
             self.assertEqual(observe(close)["done_control"], "close")
             self.assertEqual(observe(phrase), dict(done_frame="multiple"))
+            title = dict(close, text="スタミナ回復", y=520)
+            amount = dict(close, text="STP＋100", y=602)
+            self.assertEqual(observe(title, amount, close), dict(done_frame="unique", done_red=False,
+                                                                 done_context="amount,title", done_control="close"))
+            for text, category, control in (("画面をタップして閉じる", "tap_close", "none"),
+                                             ("TAP SCREEN", "tap_hint", "none"), ("不明", "unknown", "unclear"),
+                                             ("復活", "risk", "conflict"), ("キャンセル", "choice", "conflict")):
+                value = observe(title, dict(close, text=text))
+                self.assertEqual((value["done_context"], value["done_control"]),
+                                 (",".join(sorted([category, "title"])), control))
+            self.assertEqual(observe(dict(close, x=72))["done_context"], "crossing")
+            self.assertEqual(observe(close, dict(close, text="OK"))["done_control"], "multiple")
             red.return_value = [(270, 650, 106, 50), (270, 704, 106, 40)]
             self.assertEqual(observe()["done_control"], "multiple")
             red.return_value = red.return_value[:1]

@@ -793,7 +793,7 @@ def _refill_center(frame, rows):
 
 
 def _completion_control(frame, rows):
-    from portal.transfer_screen import completion_panels, inside, red_boxes
+    from portal.transfer_screen import completion_panels, inside, panel_control, red_boxes
 
     def box(r):
         return r["x"] + r["w"]//2, r["y"] + r["h"]//2, r["w"], r["h"]
@@ -811,14 +811,43 @@ def _completion_control(frame, rows):
     red = [(x, y, w, h) for x, y, w, h in red_boxes(frame) if 60 <= w <= 158 and 30 <= h <= 85
            and y-h//2 > bottom and inside(hole, x-w//2, y-h//2, w, h)]
     result = dict(done_frame="unique", done_red=bool(red))
-    controls = {"OK": "ok", "閉じる": "close"}
-    others = [r for r in rows if r is not seed and inside(hole, r["x"], r["y"], r["w"], r["h"])]
+    controls = {"OK": "ok", "閉じる": "close", "とじる": "close", "クローズ": "close", "CLOSE": "close"}
+    others, context = [], set()
+    left, top, width, height = cv.boundingRect(hole)
+    for r in rows:
+        x, y, w, h = (r[k] for k in ("x", "y", "w", "h"))
+        if r is seed or x+w <= left or y+h <= top or x >= left+width or y >= top+height:
+            continue
+        text = _literal(r["text"])
+        if not inside(hole, x, y, w, h):
+            context.add("crossing")
+        elif y+h <= seed["y"] and re.fullmatch(r"スタミナ(?:全)?回復(?:完了)?|回復完了|お知らせ", text):
+            context.add("title")
+        elif re.fullmatch(r"(?:STP|スタミナ)?(?:\+[0-9]+|[0-9]+→[0-9]+|[0-9]+回復)[!。]?", text):
+            context.add("amount")
+        elif re.search(r"購入|支払|有償|[竜龍]石|復活|チケット|再挑戦|交換|[¥$円]", text):
+            context.add("risk")
+        elif text in controls:
+            others.append(r)
+        elif re.fullmatch(r"画面を(?:タップ|タッチ)(?:して閉じる|すると閉じます)[!。]?", text):
+            context.add("tap_close")
+        elif re.search(r"タップ|タッチ|TAP|TOUCH", text, re.I):
+            context.add("tap_hint")
+        elif panel_control(text) or text in ("キャンセル", "出発する", "戻る"):
+            context.add("choice")
+        else:
+            context.add("unknown")
+    if context:
+        result["done_context"] = ",".join(sorted(context))
+    if context & {"risk", "choice", "crossing"}:
+        return dict(result, done_control="conflict")
     if len(red) > 1 or len(others) > 1:
         return dict(result, done_control="multiple")
-    if others and (others[0]["y"] <= bottom or _literal(others[0]["text"]) not in controls):
+    if others and others[0]["y"] <= bottom:
         return dict(result, done_control="conflict")
     if not red:
-        return dict(result, done_control=controls[_literal(others[0]["text"])] if others else "none")
+        return dict(result, done_control=controls[_literal(others[0]["text"])] if others else
+                    "unclear" if "unknown" in context else "none")
     x, y, w, h = red[0]
     if others and (abs(box(others[0])[0]-x) > w//2 or abs(box(others[0])[1]-y) > h//2):
         return dict(result, done_control="conflict")
