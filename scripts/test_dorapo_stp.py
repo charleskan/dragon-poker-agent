@@ -374,14 +374,43 @@ class TestNamedTiers(TestCase):
         for hint, reads, reason in (
                 (plain, [], "other_band"), (exact + other, [], "multiple"),
                 ([], [other, exact], "multiple"), ([], [[], []], "empty"),
-                ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "partial"),
-                ([], [[], [dict(text="甲&乙鬼級】")]], "partial"),
-                ([], [[], [dict(text="甲&乙【鬼級")]], "partial"),
-                ([], [[], [dict(text="鬼級")]], "partial"), ([], [[], [dict(text="他")]], "unknown")):
+                ([], [[], other], "other_level"), ([], [[], [dict(text="甲乙【鬼級】")]], "crop_norm_conflict"),
+                ([dict(text="甲乙【鬼級】", y=118)], [], "full_norm_conflict"),
+                ([], [[], [dict(text="甲&乙鬼級】")]], "crop_single_bracket"),
+                ([], [[], [dict(text="甲&乙【鬼級")]], "crop_single_bracket"),
+                ([], [[], [dict(text="鬼級")]], "fragment"), ([], [[], [dict(text="他")]], "unknown")):
             self.read.side_effect = reads
             with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
                 stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "fresh")
             self.assertEqual(diagnostics, dict(header_source="fresh", header_status=reason))
+
+    def test_named_header_only_joins_a_complete_adjacent_pair_in_one_band(self):
+        stage = dict(self.stage, level="甲＆乙【鬼級】")
+        stages = [stage, self.stages[0]]
+        first = dict(text="甲&乙", x=55, y=200, w=120, h=510)
+        last = dict(text="【鬼級】", x=180, y=246, w=155, h=468)
+        hint = [dict(text="甲&乙【鬼級", y=116, h=20)]
+        state, diagnostics = {}, {}
+        for suffix in (last, dict(last, text="鬼級")):
+            self.read.reset_mock()
+            self.read.side_effect = [[suffix, first]]
+            stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "base")
+            self.assertEqual(state, dict(header_band="departure"))
+            self.read.assert_called_once()
+        for left, right, reason in (
+                (dict(first, x=0), last, "partial_pair"), (first, dict(last, x=174), "partial_pair"),
+                (first, dict(last, x=200), "partial_pair"), (first, dict(last, y=720), "partial_pair"),
+                (first, dict(last, h=90), "partial_pair"), (first, dict(last, text="【鬼級"), "crop_single_bracket"),
+                (dict(first, text="甲乙"), last, "crop_norm_conflict")):
+            self.read.side_effect = [[left, right]]
+            with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+                stp._check_named_header(self.frame, hint, stage, stages, state, diagnostics, "live")
+            self.assertEqual(diagnostics, dict(header_source="live", header_status=reason))
+        for reads in ([[first], [last]], [[], [first, last, dict(first, text="別")]],
+                      [[dict(text=self.stages[0]["level"])], [first, last]]):
+            self.read.side_effect = reads
+            with self.assertRaisesRegex(stp.Halt, "need_full_stage_name"):
+                stp._check_named_header(self.frame, [], stage, stages, state, diagnostics, "fresh")
 
     def test_named_shortage_only_accepts_a_single_literal_refill(self):
         stage = dict(self.stage, title="別の祭")

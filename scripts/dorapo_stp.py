@@ -407,33 +407,54 @@ def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
     bands = {"preview": (150, 190), "departure": (108, 142)}
     level = _literal(stage["level"])
     plain = re.sub(r"^([^【】]+)【([^【】]+)】$", r"\1\2", level)
+    one_bracket = {level.replace("【", ""), level.replace("】", "")} if plain != level else set()
     levels = {norm(_literal(s.get("level") or "")) for s in stages} - {""}
 
-    def select(parts):
+    def select(parts, *, full=False):
         candidates = [(band, text) for band, text in parts if norm(text) in levels]
         if len(candidates) > 1:
             reject("multiple")
         if candidates:
             band, text = candidates[0]
-            if text not in (level, plain):
-                reject("partial" if norm(text) == norm(level) else "other_level")
+            if text in one_bracket:
+                if not full:
+                    reject("crop_single_bracket")
+            elif text not in (level, plain):
+                if norm(text) != norm(level):
+                    reject("other_level")
+                reject("full_norm_conflict" if full else "crop_norm_conflict")
             if state.get("header_band", band) != band:
                 reject("other_band")
             return band
 
-    hint = select((band, _literal(r["text"])) for band, (start, end) in bands.items()
-                  for r in rows if start <= r["y"] + r.get("h", 0)/2 < end)
+    hint = select(((band, _literal(r["text"])) for band, (start, end) in bands.items()
+                   for r in rows if start <= r["y"] + r.get("h", 0)/2 < end), full=True)
     parts = []
+    partial_pair = False
     for band, (start, end) in bands.items():
         if hint and hint != band:
             continue
         header = cv.resize(image[start:end, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
-        parts.extend((band, _literal(r["text"])) for r in read(header))
+        lines = read(header)
+        labels = [_literal(r["text"]) for r in lines]
+        if len(lines) == 2 and all(labels) and not any(norm(text) in levels for text in labels):
+            partial_pair |= any(text in level or text in plain for text in labels)
+            a, b = sorted(lines, key=lambda r: r.get("x", 0))
+            if (all(0 < r.get("x", 0) < r["x"]+r.get("w", 0) < 540
+                    and 0 < r.get("y", 0) < r["y"]+r.get("h", 0) < 1200 for r in lines)
+                    and 0 <= (b["x"]-a["x"]-a["w"])*357/540 <= 10
+                    and max(a["y"], b["y"]) < min(a["y"]+a["h"], b["y"]+b["h"])
+                    and abs(a["y"]-b["y"])*(end-start)/1200 <= 5
+                    and abs(a["y"]+a["h"]-b["y"]-b["h"])*(end-start)/1200 <= 5):
+                labels = [_literal(a["text"]) + _literal(b["text"])]
+        parts.extend((band, text) for text in labels)
     found = select(parts)
     if not found:
         if not parts:
             reject("empty")
-        reject("partial" if any(text and text in level for _, text in parts) else "unknown")
+        if partial_pair:
+            reject("partial_pair")
+        reject("fragment" if any(text and (text in level or text in plain) for _, text in parts) else "unknown")
     state["header_band"] = found
 
 
