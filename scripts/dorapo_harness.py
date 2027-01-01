@@ -1002,11 +1002,12 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             result["neutral_next_receipt"] = fields(step, "from_x from_y to_x to_y ack_seq returned")
         if (data.get("action") == "run" and data.get("active") is False
                 and type(data.get("count")) is int and data["count"] == 1):
+            success = data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
+            inspected_worker = (inspect_frames is True and success and "operatorReceipt" not in data
+                                and type(data.get("worker_version")) is str
+                                and re.fullmatch("[0-9a-f]{64}", data["worker_version"]))
             identity, seq = data.get("departure_identity"), data.get("departure_seq")
-            if (inspect_frames is True and data.get("result") == "success" and type(data.get("done")) is int
-                    and data["done"] == 1 and "operatorReceipt" not in data
-                    and type(data.get("worker_version")) is str and re.fullmatch("[0-9a-f]{64}", data["worker_version"])
-                    and type(identity) is str and identity in ("matched", "mismatch", "ambiguous", "unreadable")
+            if (inspected_worker and type(identity) is str and identity in ("matched", "mismatch", "ambiguous", "unreadable")
                     and type(seq) is int and 1 <= seq < 2**53):
                 result.update(departure_identity=identity, departure_seq=seq)
             live = "live_video_stats" in data
@@ -1029,8 +1030,15 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if data.get("neutral_return_reconnect") is True:
                 result["neutral_return_reconnect"] = True
             unknown = (data.get("outcome_unknown") is True and type(data.get("victories")) is int and data["victories"] == 0)
-            complete = (data.get("result") == "success" and type(data.get("done")) is int and data["done"] == 1
-                        and type(data.get("sent")) is type(data.get("verified")) is int and data["sent"] == data["verified"] > 0)
+            complete = (success and type(data.get("sent")) is type(data.get("verified")) is int
+                        and data["sent"] == data["verified"] > 0)
+            pair, ack = data.get("reward_pair"), data.get("reward_seq")
+            if (inspected_worker and complete and data.get("phase") == "off" and "neutral_return_reconnect" not in data
+                    and data.get("plays_truncated", False) is False and type(pair) is str
+                    and pair in ("increased", "unchanged", "conflict", "changed", "unreadable", "single_panel", "no_panel")
+                    and type(ack) is int and 0 < ack < 2**53
+                    and ("neutral_next_receipt" not in data or result.get("neutral_next_receipt", {}).get("ack_seq") == ack + 1)):
+                result.update(reward_pair=pair, reward_seq=ack)
             if (inspect_frames is True and complete and data.get("outcome_source") in ("paired_caption", "paired_hud")
                     and type(data.get("victories")) is int and data["victories"] in (0, 1) and not review
                     and data.get("neutral_caption") != ("defeat" if data["victories"] else "clear")

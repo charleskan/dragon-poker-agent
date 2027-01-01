@@ -211,9 +211,11 @@ def verified_plays(data):
 
 LATE_CAPTION_KEYS = ("late_caption_source", "late_caption_state")
 DEPARTURE_KEYS = ("departure_identity", "departure_seq")
+REWARD_KEYS = ("reward_pair", "reward_seq")
+REWARD_PAIRS = frozenset(("increased", "unchanged", "conflict", "changed", "unreadable", "single_panel", "no_panel"))
 
 
-def departure_report(job, runner=None):
+def _scan_receipt(job, runner, keys, name):
     data = job.detail
     if (job.active or job.action != "run" or job.result != "success" or job.stop or job.command
             or type(data) is not dict or data.get("workerControl") != "vmos_session_v1"
@@ -224,17 +226,57 @@ def departure_report(job, runner=None):
             or data["routes"].get("agentInputs", 0)):
         return
     if runner is None:
-        state, seq = (data.get(key) for key in DEPARTURE_KEYS)
+        state, seq = (data.get(key) for key in keys)
     else:
-        receipt = getattr(runner, "_departure", None)
+        receipt = getattr(runner, name, None)
         if (type(receipt) is not tuple or len(receipt) != 3 or receipt[0] != data["id"]
                 or job.options.get("testRun") is not True or runner.job_id != job.pk
                 or not runner.execution or runner.execution != job.execution):
             return
         _, state, seq = receipt
-    if (type(state) is str and state in ("matched", "mismatch", "ambiguous", "unreadable")
-            and type(seq) is int and 0 < seq < 2**53):
-        return dict(departure_identity=state, departure_seq=seq)
+    if type(state) is str and type(seq) is int and 0 < seq < 2**53:
+        return state, seq
+
+
+def departure_report(job, runner=None):
+    receipt = _scan_receipt(job, runner, DEPARTURE_KEYS, "_departure")
+    if receipt and receipt[0] in ("matched", "mismatch", "ambiguous", "unreadable"):
+        return dict(departure_identity=receipt[0], departure_seq=receipt[1])
+
+
+def reward_report(job, runner=None):
+    data = job.detail
+    receipt = _scan_receipt(job, runner, REWARD_KEYS, "_reward")
+    if not receipt or not verified_plays(data):
+        return
+    state, seq = receipt
+    usage = data.get("usage", {})
+    row = usage.get("1", {}) if type(usage) is dict else None
+    if (state in REWARD_PAIRS
+            and type(row) is dict and usage.keys() <= {"0", "1"} and "neutral_return_reconnect" not in row
+            and ("neutral_next_seq" not in row or type(row["neutral_next_seq"]) is int and row["neutral_next_seq"] == seq + 1)):
+        return dict(reward_pair=state, reward_seq=seq)
+
+
+def _reward_pair(before, current):
+    from .vmos_panels import reward_evidence, reward_panel
+
+    panels = reward_panel(before), reward_panel(current)
+    if not all(panels):
+        return "single_panel" if any(panels) else "no_panel"
+    values = []
+    for image in (before, current):
+        evidence = reward_evidence(image)
+        xp, gold = evidence.get("xp_delta"), evidence.get("gold_delta")
+        if (evidence.get("panel") is not True or evidence.get("complete") is not True
+                or type(xp) is not int or type(gold) is not int):
+            return "unreadable"
+        values.append((xp, gold))
+    if values[0] != values[1]:
+        return "changed"
+    if min(values[0]) > 0:
+        return "increased"
+    return "unchanged" if values[0] == (0, 0) else "conflict"
 
 
 def late_caption_report(job, runner=None):
@@ -698,6 +740,18 @@ class Runner(Panel):
         seq, header = sample
         self._departure = args.quest, departure_identity(self.tenant, route.quest, header), seq
 
+    def _reward_frames(self, args, completed):
+        route, log = args.visual_route, args.screen_log
+        sample, route.reward_frames = getattr(route, "reward_frames", None), None
+        if (sample is None or type(completed) is not int or completed != 1 or not self._verified_return(log)
+                or log is not route.screen_log or log.review_outcome is not True or not verified_plays(self.current)
+                or route.quest is not args.quest_entry or route.identity is not args.identity
+                or self.current.get("id") != args.quest or args.quest != route.quest.key
+                or self.current["count"] != 1 or self.current["done"] != 1 or self.stop.is_set() or self.finish.is_set()
+                or getattr(self, "pool_closed", False) is not True):
+            return
+        return sample
+
     def live(self, key, count, sp, when):
         if settings.TESTING:
             raise RuntimeError("No network in test mode")
@@ -713,6 +767,7 @@ class Runner(Panel):
         self.neutral_conflict = False
         self._late_caption = None
         self._departure = None
+        self._reward = None
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -896,6 +951,10 @@ class Runner(Panel):
                     self._review_departure(args, completed)
             if self.neutral_returned and self.current is not None and self.current.get("done") == completed:
                 decision = source = local_clear = paired = None
+                reward_frames = None
+                if t.provider == "vmos" and self.action == "run" and count == 1 and not getattr(self, "round_offset", 0):
+                    with suppress(Exception):
+                        reward_frames = self._reward_frames(args, completed)
                 if review_log is not None and type(completed) is int and type(count) is int:
                     with suppress(Exception):
                         decision, source = self._paired_result(review_log, verdict) or (None, None)
@@ -932,6 +991,10 @@ class Runner(Panel):
                         if (review_log.late_caption is not None and self._verified_return(review_log)
                                 and review_log.review_outcome is True and verified_plays(self.current)):
                             self._late_caption = review_log.late_caption
+                if reward_frames is not None and not self.stop.is_set() and not self.finish.is_set():
+                    with suppress(Exception):
+                        seq, before, current = reward_frames
+                        self._reward = args.quest, _reward_pair(before, current), seq
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
@@ -971,7 +1034,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
-    for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS):
+    for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS):
         data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
@@ -1068,6 +1131,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
                     data.update(report)
                 if report := departure_report(current, runner):
                     data.update(report)
+                if report := reward_report(current, runner):
+                    data.update(report)
                 current.options = {}
             current.save()
         else:
@@ -1081,7 +1146,8 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom", *LATE_CAPTION_KEYS, *DEPARTURE_KEYS)
+    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
+                  *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"

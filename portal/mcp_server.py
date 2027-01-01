@@ -28,7 +28,8 @@ from .audience import PHASES
 from .game import value
 from .http import Problem
 from .jobs import (RECOVERY_STATUS, catalogue_for, departure_report, independent_clear_row, late_caption_report,
-                   matches_home_request, tier_revisit_report, valid_calendar_receipt, valid_operator_receipt, verified_plays)
+                   matches_home_request, reward_report, tier_revisit_report, valid_calendar_receipt,
+                   valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -1325,6 +1326,9 @@ def tools(*, test=False):
             if (closed_run and "worker_version" in result and "departure_identity" in job.detail
                     and job.tenant.provider == "vmos" and (departure := departure_report(job))):
                 result.update(departure_identity=departure["departure_identity"], departure_seq=departure["departure_seq"])
+            if (closed_run and "worker_version" in result and "reward_pair" in job.detail
+                    and job.tenant.provider == "vmos" and (reward := reward_report(job))):
+                result.update(reward_pair=reward["reward_pair"], reward_seq=reward["reward_seq"])
             if closed_run and "worker_version" in result and result.get("id") and "tierRevisit" in job.detail:
                 grant = _grant(request)
                 if (grant.tenant.provider == "vmos" and (grant.all_stages or result["id"] in grant.stage_ids)

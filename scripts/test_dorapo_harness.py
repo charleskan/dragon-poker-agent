@@ -916,6 +916,45 @@ class TestReplay(TestCase):
                 request.return_value = data | {name: pair[name]}
                 self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
 
+    def test_reward_pair_is_a_closed_worker_diagnostic_independent_of_departure_and_outcome(self):
+        key = uuid4()
+        data = dict(action="run", active=False, result="success", phase="off", count=1, done=1, worker_version="a"*64,
+                    outcome_unknown=True, victories=0, sent=1, verified=1)
+        departure = dict(departure_identity="matched", departure_seq=2)
+        with patch.object(harness, "request") as request:
+            for state in ("increased", "unchanged", "conflict", "changed", "unreadable", "single_panel", "no_panel"):
+                pair = dict(reward_pair=state, reward_seq=2**53-1)
+                request.return_value = data | pair
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual({k: result[k] for k in pair}, pair)
+                self.assertTrue(departure.keys().isdisjoint(result))
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["victories"], 0)
+                self.assertNotIn("outcome_source", result)
+                self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key)))
+            request.return_value = data | pair | dict(victories=1, outcome_source="paired_caption")
+            del request.return_value["outcome_unknown"]
+            result = harness.dorapo_job(key, inspect_frames=True)
+            self.assertEqual({k: result[k] for k in pair}, pair)
+            self.assertEqual((result["victories"], result["outcome_source"]), (1, "paired_caption"))
+            for change in (dict(active=True), dict(count=2), dict(result="incomplete"), dict(done=True), dict(verified=0),
+                           dict(reward_seq=True), dict(reward_seq=0), dict(reward_seq=2**53), dict(operatorReceipt={}),
+                           dict(reward_pair="private"), dict(reward_pair=[]), dict(worker_version="mixed"),
+                           dict(phase="paused"), dict(plays_truncated=True), dict(neutral_return_reconnect=True)):
+                request.return_value = data | pair | change
+                self.assertTrue(pair.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+            for name in pair:
+                request.return_value = data | departure | {name: pair[name]}
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertTrue(pair.keys().isdisjoint(result))
+                self.assertEqual({k: result[k] for k in departure}, departure)
+            step = dict(from_x=270, from_y=1129, to_x=396, to_y=1129, ack_seq=13, returned=True)
+            for ack in (12, 13):
+                request.return_value = data | departure | dict(pair, reward_seq=ack, neutral_next_receipt=step)
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual("reward_pair" in result, ack == 12)
+                self.assertEqual({k: result[k] for k in departure}, departure)
+
     def test_late_caption_preserves_zero_without_inferring_either_field(self):
         key = uuid4()
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,
