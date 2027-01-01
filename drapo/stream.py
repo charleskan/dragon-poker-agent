@@ -350,6 +350,44 @@ class _CaptionStats:
         self.row[key] = self.row.get(key, 0) + 1
 
 
+class _LateCaption:
+    def __init__(self, seq, connection):
+        self.seq, self.connection = seq, connection
+        self.reset()
+
+    def reset(self):
+        self.state = self.previous = None
+
+    def sample(self, item, image, hud):
+        from .stream_menu import ScreenObserver
+        from portal.vmos_panels import caption_candidate
+
+        if item.sequence != self.seq or item.cue != "unknown":
+            self.reset()
+            return
+        if not self.state:
+            self.state = int(ScreenObserver.strong_hud(hud, image))
+            return
+        if self.state == 4:
+            return
+        prior, self.previous = self.previous, None
+        bands = frozenset(band.shape for _, band in caption_candidate(image))
+        if not bands:
+            return
+        strong = ScreenObserver.strong_hud(hud, image)
+        self.state = max(2, self.state)
+        if (prior and prior[0] == item.epoch and prior[1] < item.number
+                and 0 < item.at - prior[2] <= 1 and prior[3] & bands):
+            self.state = max(self.state, 3 + int(strong and prior[4]))
+        self.previous = item.epoch, item.number, item.at, bands, strong
+
+    def take(self, connection):
+        state = self.state
+        self.reset()
+        if state is not None:
+            return 1 + int(connection != self.connection), state
+
+
 class _FirstBoard:
     def __init__(self, row, board, epoch, at, start, end):
         self.row, self.board, self.epoch, self.at = row, board, epoch, at
@@ -507,8 +545,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
 
     def observe_clear(at, image=None, *, played=False):
         try:
-            clear_probe(at, image, played=played, epoch=window.epoch, frame_number=number,
-                        seq=seq, connection=restarts)
+            return clear_probe(at, image, played=played, epoch=window.epoch, frame_number=number,
+                               seq=seq, connection=restarts)
         except Exception:
             pass
 
@@ -525,6 +563,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     neutral_proof = None
     first_board = None
     caption_stats = None
+    late_probe = late_return = None
     next_deal = None
     battle_seq = verified_seq = verified_hand = None
     resumed_gap = False
@@ -626,8 +665,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         info["marker_probe"] = samples
         pending.tick_stats["marker_after"] = []
 
-    def gap_ticket(session):
-        if (not trace_selection or restarts or not reopen or hasattr(args, "live_source")
+    def controlled_hand(session):
+        return not (not trace_selection or hasattr(args, "live_source")
                 or getattr(args, "pool_guard", False) is not True or phone.screen_log is not screen_log
                 or screen_log.round != "1" or runs.started != 1 or runs.limit != 1 or runs.finished
                 or not runs.in_battle or runs.returning or entry_session is not None or not learning.battle_seen
@@ -636,7 +675,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 or discarded_result or discarded_request and not discarded_request.done()
                 or assist and (assist.task or assist.response or assist.watching) or router.counts.get("agentInputs")
                 or not count == confirmed > 0 or battle_seq is None or battle_seq + confirmed != seq
-                or verified_seq != seq or type(current := phone.sequence) is not int or current != seq):
+                or type(current := phone.sequence) is not int or current != seq)
+
+    def gap_ticket(session):
+        if restarts or not reopen or verified_seq != seq or not controlled_hand(session):
             return None
         ticket = screen_log.gap_ticket(seq, restarts)
         return ticket if type(ticket) is int and ticket == seq else None
@@ -656,6 +698,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         nonlocal menu_step, discarded_request, discarded_result, discarded_hand
         nav_count(reason, menu_step)
         menu_step.review_caption = None
+        menu_step.late_caption = None
         session = learning.menu_session
         discarded_result = None
         discarded_hand = False
@@ -695,7 +738,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         assist=TurnFallback(router.agent,stop,clock=time.monotonic)
 
     def record_play(board, slot, hand, *, native=False, renewed=False):
-        nonlocal pending, locked_hand, same_hand_blocked, next_deal
+        nonlocal pending, locked_hand, same_hand_blocked, next_deal, late_probe
+        late_probe = None
         next_deal = None
         locked_hand = board.hand
         same_hand_blocked = False
@@ -744,7 +788,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             assist.result(False)
 
     def read(video,at,n):
-        nonlocal cue, first_board, verified_seq, verified_hand, resumed_gap, next_deal
+        nonlocal cue, first_board, verified_seq, verified_hand, resumed_gap, next_deal, late_return
         cue = None
         frame = _game_frame(video, initial, seq, screen_log)
         try:
@@ -761,6 +805,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     with suppress(Exception):
                         screen_log.discard_gap()
             marker=reader.detail.get('marker',0.)
+            if late_probe and (board or not runs.returning and marker >= .58):
+                late_probe.reset()
+                late_return = None
+                if menu_step:
+                    menu_step.late_caption = None
             page=route.match(frame) if not navigating and not board and marker<.58 else None
             cue='hand' if board else page[0] if page else 'unknown'
         finally:
@@ -827,6 +876,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 first_board = None
                 next_deal = None
                 return_ack = None
+                late_return = None
+                if late_probe:
+                    late_probe.reset()
                 ticket = None
                 if clear_probe:
                     with suppress(Exception):
@@ -943,7 +995,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if caption_stats:
                         caption_stats.close(board, pending)
                 elif window.items:
-                    observe_clear(at, frame.image)
+                    sampled = observe_clear(at, frame.image)
+                    if sampled is True and late_probe and not menu_step and marker < .58:
+                        try:
+                            if late_probe.seq == seq and controlled_hand(learning.menu_session):
+                                late_probe.sample(window.items[-1], frame.image, battle_indicators)
+                            else:
+                                late_probe.reset()
+                        except Exception:
+                            late_probe = None
             menu_blocked = board is not None or marker >= .58
             if navigating and runs.returning:
                 session = learning.menu_session
@@ -982,6 +1042,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if not menu_step.matches(frames[-1], frame.image):
                         check = "reject_target"
                 nav_count("nav_menu_" + check)
+                if check == "wait_identity":
+                    late_return = None
                 if check.startswith("wait"):
                     continue
                 menu_blocked = check != "confirmed"
@@ -1236,6 +1298,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             caption_row = screen_log.start_caption_stats()
                             if type(caption_row) is dict and pending.connection == restarts:
                                 caption_stats = _CaptionStats(caption_row, prior.hand, restarts)
+                                if (fresh and verified_seq == pending.hand_seq == seq and not live_guarded(phone)
+                                        and type(phone.sequence) is int and phone.sequence == seq):
+                                    late_probe = _LateCaption(seq, restarts)
                     stats = dict(hand=pending.hand, **pending.tick_stats) if pending.tick_stats else {}
                     event(device=phone.name,play='seen_on_field',slot=slot,
                           after_ack_ms=round(1000*(at-sent_at)), **stats)
@@ -1320,9 +1385,16 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 observer.transition_until = observer.review_at
                                 continue
                             nav_count("nav_return_expired")
+                        late_snapshot = None
+                        if late_probe:
+                            with suppress(Exception):
+                                sample = late_probe.take(restarts)
+                                if sample and late_probe.seq == seq and controlled_hand(session):
+                                    late_snapshot = sample
                         menu_step = MenuStep(seq, request)
                         menu_step.connection = restarts
                         menu_step.review_caption = None
+                        menu_step.late_caption = None
                         menu_step.next_epoch = window.epoch
                         followup = (session.neutral_return and session.review_source == "local" and session.learned
                                     and session.learned.choice == "tap" and not check_menu)
@@ -1338,6 +1410,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 if identity.owns(frame.image):
                                     menu_step.review_epoch = window.epoch
                                     menu_step.review_caption = screen_log.caption_at_review(window.epoch)
+                                    if late_snapshot and menu_step.review_caption == ("no_play", None):
+                                        menu_step.late_caption = late_snapshot
                         menu_step.check_menu = bool(check_menu)
                     continue
                 if not menu_step.task.done():
@@ -1391,6 +1465,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         nav_count("nav_menu_motion_confirmed")
                         check = "confirmed"
                     nav_count("nav_menu_" + check)
+                    if check == "wait_identity":
+                        late_return = None
                     if check.startswith("wait"):
                         continue
                     if check != "confirmed":
@@ -1406,6 +1482,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if single_finish and neutral and session.pending.source in (RESULTS_GOAL, "loss_return"):
                         with suppress(Exception):
                             screen_log.note_pair_return(seq - int(session.pending.source == "loss_return"), restarts)
+                            if (late_return and session.pending is late_return[0] and seq == late_return[1]
+                                    and restarts == late_return[2] and neutral_ack_matches(session, seq)
+                                    and type(phone.sequence) is int and phone.sequence == seq):
+                                screen_log.late_caption = late_return[3]
                     if single_finish and neutral and neutral_proof:
                         first_seq, connection, key, source, vector, row = neutral_proof
                         if (restarts == connection and neutral_ack_matches(session, first_seq)
@@ -1527,6 +1607,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 neutral_from_x=first_next[1], neutral_from_y=first_next[2],
                                 neutral_to_x=action["x"] // 2, neutral_to_y=action["y"] // 2, neutral_next_seq=seq)
                         first_next = None
+                    late_tap = late_return = None
                     if (menu_step.review_caption is not None and session.phase == "results"
                             and decision.choice == "tap" and session.result_tap == "neutral"):
                         with suppress(Exception):
@@ -1537,6 +1618,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                                                  seq=seq, connection=restarts)
                                 if sealed is True:
                                     sealed_seq = seq
+                                elif (sealed is False and menu_step.late_caption and menu_step.connection == restarts
+                                      and seq == menu_step.seq + 1 and type(phone.sequence) is int and phone.sequence == seq):
+                                    late_tap = menu_step.late_caption
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
                         if (session.pending and session.pending.action == "tap" and seq == frame.seq + 1
@@ -1544,6 +1628,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                      or (session.phase == "results" and session.single_battle
                                          and session.pending.source == RESULTS_GOAL))):
                             return_ack = (session.pending, seq)
+                            if late_tap and session.pending.source == RESULTS_GOAL:
+                                late_return = session.pending, seq, restarts, late_tap
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
                         pending = watching = locked_hand = None

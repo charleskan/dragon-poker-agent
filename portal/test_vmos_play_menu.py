@@ -615,6 +615,49 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertEqual(self.phone.act.call_count, 4)
         self.assertTrue(next(e["outcome_unknown"] for e in self.events if e.get("returned")))
 
+    async def test_late_caption_only_follows_the_original_neutral_tap_back_to_its_owner(self):
+        self.recording = None
+        self.log.trace_selection = self.log.review_outcome = True
+        self.log.round = "1"
+        self.log.start_caption_stats.return_value = {}
+        self.log.caption_at_review.return_value = ("no_play", None)
+        self.log.seal_caption.return_value = False
+        advance = self.advance
+
+        def act(action, **kwargs):
+            result = advance(action, **kwargs)
+            self.phone.sequence = result["seq"]
+            return result
+
+        self.advance = act
+        for case in ("ok", "absent", "second", "identity", "seq", "error"):
+            self.select(self.route.quest)
+            self.frame.image.fill(0)
+            self.log.late_caption = None
+            self.log.observe_clear.return_value = case != "absent"
+            waited = False
+
+            def check(*args, **kwargs):
+                nonlocal waited
+                if case == "identity" and not waited:
+                    waited = True
+                    return "wait_identity"
+                if case == "seq":
+                    self.phone.sequence += 1
+                return "confirmed"
+
+            with (self.subTest(case=case),
+                  patch("drapo.skills.SkillReader.battle_indicators", return_value=dict(sp_label=0, cpu_seats=0)),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[]) as bands):
+                if case == "error":
+                    self.enterContext(patch("drapo.stream._LateCaption.sample", side_effect=ValueError))
+                second = case == "second"
+                self.assertEqual(await self.neutral_play(second, tool("finish"), runs=1, played=True, menu_result=check), 1)
+                self.assertEqual(self.log.late_caption, (1, 0) if case == "ok" else None)
+                self.assertEqual(self.phone.act.call_count, 3 + int(second))
+                self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+                bands.assert_not_called()
+
     async def test_central_teacher_rejects_reconnect_after_ack(self):
         from drapo.stream import VideoLost
         confirm = self.central_teacher()

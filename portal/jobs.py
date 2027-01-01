@@ -208,6 +208,39 @@ def verified_plays(data):
                     for i, p in enumerate(plays, 1)))
 
 
+LATE_CAPTION_KEYS = ("late_caption_source", "late_caption_state")
+
+
+def late_caption_report(job, runner=None):
+    data = job.detail
+    if (job.active or job.action != "run" or job.result != "success" or job.stop or job.command
+            or type(data) is not dict or data.get("workerControl") != "vmos_session_v1"
+            or data.get("phase") != "off" or data.get("outcome_unknown") is not True
+            or any(type(data.get(k)) is not int or data[k] != v for k, v in (("done", 1), ("count", 1), ("victories", 0)))
+            or "operatorReceipt" in data or "outcome_source" in data or not verified_plays(data)):
+        return
+    usage, routes = data.get("usage"), data.get("routes")
+    row = usage.get("1") if type(usage) is dict else None
+    if (type(row) is not dict or not usage.keys() <= {"0", "1"} or type(routes) is not dict
+            or {k for k in row if k.startswith("neutral_caption_")} != {"neutral_caption_no_play"}
+            or type(row["neutral_caption_no_play"]) is not int or row["neutral_caption_no_play"] != 1
+            or "neutral_return_reconnect" in row or "neutral_next_seq" in row
+            or any(type(n) is not int or n for n in (routes.get("agentInputs", 0),
+                   routes.get("neutral_next_sent", 0), row.get("neutral_next_sent", 0)))):
+        return
+    if runner is None:
+        source, state = (data.get(key) for key in LATE_CAPTION_KEYS)
+    else:
+        receipt = getattr(runner, "_late_caption", None)
+        if (type(receipt) is not tuple or len(receipt) != 2 or job.options.get("testRun") is not True
+                or runner.job_id != job.pk or runner.execution != job.execution):
+            return
+        source, state = receipt
+    if (type(source) is int and source in (1, 2) and type(state) is int and 0 <= state <= 4
+            and (source == 1 or type(row.get("clear_gaps")) is int and row["clear_gaps"] >= 1)):
+        return dict(late_caption_source=source, late_caption_state=state)
+
+
 def tier_revisit_report(job, runner=None):
     data = job.detail
     if (job.active or job.action != "run" or job.result not in ("success", "incomplete", "error", "stopped")
@@ -636,6 +669,7 @@ class Runner(Panel):
         self.loss_returned = False
         self.neutral_returned = False
         self.neutral_conflict = False
+        self._late_caption = None
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -844,6 +878,11 @@ class Runner(Panel):
                     with suppress(Exception):
                         self._tier_precheck(review_log, tier_sample, args.identity)
                     tier_sample = None
+                if review_log is not None:
+                    with suppress(Exception):
+                        if (review_log.late_caption is not None and self._verified_return(review_log)
+                                and review_log.review_outcome is True and verified_plays(self.current)):
+                            self._late_caption = review_log.late_caption
                 return ("success" if completed == count else "incomplete"), self.reason
             if t.pool and self.action == "run":
                 if self.stop.is_set() or self.finish.is_set():
@@ -883,7 +922,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
-    for key in SINGLE_RUN_MODES:
+    for key in (*SINGLE_RUN_MODES, *LATE_CAPTION_KEYS):
         data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
@@ -976,6 +1015,8 @@ def persist_pool(job, runner, kind, detail, device, profile):
             if not again:
                 if report := tier_revisit_report(current, runner):
                     data["tierRevisit"] = report
+                if report := late_caption_report(current, runner):
+                    data.update(report)
                 current.options = {}
             current.save()
         else:
@@ -989,7 +1030,7 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit")
+    restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", *LATE_CAPTION_KEYS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"

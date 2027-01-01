@@ -895,6 +895,28 @@ class TestReplay(TestCase):
                 self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["rounds"]["1"],
                                  dict(caption_close_assist=1, micro_usd=0))
 
+    def test_late_caption_preserves_zero_without_inferring_either_field(self):
+        key = uuid4()
+        data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,
+                    worker_version="b"*64, phase="off", victories=0, outcome_unknown=True,
+                    neutral_caption="no_play", usage={"1": dict(clear_gaps=1)})
+        with patch.object(harness, "request") as request:
+            for source, state in ((1, 0), (2, 4)):
+                flags = dict(late_caption_source=source, late_caption_state=state)
+                request.return_value = data | flags
+                log = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual({k: log[k] for k in flags}, flags)
+                self.assertTrue(flags.keys().isdisjoint(harness.dorapo_job(key)))
+            for change in (dict(late_caption_source=True), dict(late_caption_source=3), dict(late_caption_state=False),
+                           dict(late_caption_state=-1), dict(late_caption_state=5), dict(verified=0), dict(count=2),
+                           dict(neutral_caption="unknown"), dict(neutral_return_reconnect=True), dict(outcome_source="paired_hud"),
+                           dict(usage={"1": dict(clear_gaps=0)})):
+                request.return_value = data | flags | change
+                self.assertTrue(flags.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+            for name in flags:
+                request.return_value = data | {name: flags[name]}
+                self.assertTrue(flags.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_pre_gap_counts_keep_zero_and_do_not_require_a_review_candidate(self):
         key, flags = uuid4(), dict(pre_gap_pair=0, pre_gap_ticket=0)
         row = dict(flags, clear_gaps=1)

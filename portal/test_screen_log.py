@@ -251,6 +251,73 @@ class ScreenLogTests(TestCase):
         log.start_round(2)
         self.assertIsNone(log.start_caption_stats())
 
+    def test_late_sampling_only_on_existing_closed_caption_ticks(self):
+        log = self.log
+        log.trace_selection = log.review_outcome = True
+        log.start_round(1)
+        fields = dict(seq=5, connection=0, epoch=1, frame_number=1)
+        with (patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.caption_candidate", return_value=[]) as candidate):
+            log.observe_clear(1, played=True, **fields)
+            fields["frame_number"] = 2
+            self.assertFalse(log.observe_clear(1.1, self.public, **fields))
+            log.observe_clear(1.2)
+            self.assertFalse(log.observe_clear(1.4, self.public, **fields))
+            self.assertIs(log.observe_clear(1.7, self.public, **fields), True)
+            log.observe_clear(None)
+            fields.update(epoch=2, connection=1)
+            self.assertIs(log.observe_clear(2, self.public, **fields), True)
+            review = log.caption_at_review(2)
+            self.assertEqual(review, ("no_play", None))
+            self.assertIs(log.seal_caption(review, False, seq=6, connection=1), False)
+            self.assertFalse(log.observe_clear(3, self.public, **fields))
+            candidate.assert_called_once()
+        self.ocr.assert_not_called()
+        self.assertIsNone(log.late_caption)
+
+    def test_late_pair_requires_an_earlier_hud_and_two_adjacent_samples_in_one_segment(self):
+        from drapo.stream import _LateCaption
+
+        probe = _LateCaption(5, 0)
+        candidate = self.enterContext(patch("portal.vmos_panels.caption_candidate"))
+        def sample(n, *, hud=True, epoch=1, shape=(50, 444), seq=5, at=None):
+            candidate.return_value = [(1, SimpleNamespace(shape=shape))] if shape else []
+            item = SimpleNamespace(number=n, at=n / 2 if at is None else at, sequence=seq, epoch=epoch, cue="unknown")
+            probe.sample(item, self.public, lambda _: dict(sp_label=.91, cpu_seats=2 if hud else 0))
+
+        sample(1, hud=False)
+        self.assertEqual(probe.take(0), (1, 0))
+        sample(1)
+        candidate.assert_not_called()
+        sample(2, shape=None)
+        self.assertEqual(probe.take(0), (1, 1))
+        for options in (dict(epoch=2), dict(shape=(88, 472)), dict(at=2.01), dict(at=1)):
+            sample(1)
+            sample(2)
+            sample(3, **options)
+            self.assertEqual(probe.take(0), (1, 2))
+        sample(1)
+        sample(2)
+        sample(3, shape=None)
+        sample(4)
+        self.assertEqual(probe.take(0), (1, 2))
+        for first, second, expected in ((False, False, 3), (False, True, 3), (True, True, 4)):
+            sample(1)
+            sample(2, hud=first)
+            sample(3, hud=second, at=2)
+            self.assertEqual(probe.take(0), (1, expected))
+            self.assertIsNone(probe.take(0))
+        sample(1)
+        sample(2)
+        probe.reset()
+        sample(3, hud=False)
+        self.assertEqual(probe.take(1), (2, 0))
+        sample(1)
+        sample(2)
+        sample(3, seq=6)
+        self.assertIsNone(probe.take(1))
+        self.ocr.assert_not_called()
+
     def test_clear_probe_is_passive_and_isolates_confirmed_plays_and_gaps(self):
         log = self.log
         log.start_round(1)

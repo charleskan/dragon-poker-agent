@@ -658,7 +658,7 @@ def launch(stage_id, nonce, rounds, auto_recover, *, video_probe=False, seek_sho
         return {"error": "unavailable"}
 
 
-@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill set rounds=1 and auto_recover=true. This waits until battle or a stop. With these options, seek_shortage=true lets the original phone navigate to the shortage prompt and stop for the same refill checks. With rounds=1 and auto_recover=false choose one of video_probe for passive stream measurement, live_video to play via stream, or tier_revisit to re-open the same difficulty list after an inconclusive result on the original phone. The counter observation does not change the score. Repeat identical options and nonce on timeout.")
+@server.tool(description="Launch a paid live batch. For one authorized free or single-ticket STP refill, start with rounds=1, auto_recover=true and seek_shortage=false. This waits until battle or a stop. Use seek_shortage=true only if the original phone is already at the exact stage preview or departure lobby and the unique non-star level starts with the event title. Recruitment selection requires room creation in the same run. With rounds=1 and auto_recover=false choose one of video_probe for passive stream measurement, live_video to play via stream, or tier_revisit to re-open the same difficulty list after an inconclusive result on the original phone. The counter observation does not change the score. Repeat identical options and nonce on timeout.")
 async def dorapo_start(stage_id: str, nonce: UUID, rounds: StrictInt | None = None, auto_recover: StrictBool = False,
                        video_probe: StrictBool = False, seek_shortage: StrictBool = False, live_video: StrictBool = False,
                        tier_revisit: StrictBool = False) -> dict:
@@ -1045,6 +1045,13 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if (verified and inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}
                     and "outcome_source" not in data):
                 row = data["usage"]["1"]
+                source, state = data.get("late_caption_source"), data.get("late_caption_state")
+                if (type(source) is int and source in (1, 2) and type(state) is int and 0 <= state <= 4
+                        and data.get("neutral_caption") == "no_play" and data.get("phase") == "off"
+                        and type(data.get("worker_version")) is str and re.fullmatch("[0-9a-f]{64}", data["worker_version"])
+                        and not {"neutral_return_reconnect", "operatorReceipt", "neutral_next_receipt"}.intersection(data)
+                        and (source == 1 or type(row.get("clear_gaps")) is int and row["clear_gaps"] > 0)):
+                    result.update(late_caption_source=source, late_caption_state=state)
                 pre = {k: v for k, v in row.items() if k.startswith("pre_gap_")}
                 if (not {"neutral_return_reconnect", "operatorReceipt"}.intersection(data)
                         and type(row.get("clear_gaps")) is int and row["clear_gaps"] == 1

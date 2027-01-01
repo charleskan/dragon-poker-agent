@@ -782,6 +782,31 @@ class PoolTest(TestCase):
                 self.assertNotIn("outcome_source", runner.current)
                 self.assertIsNone(log.pair_source)
 
+    def test_late_caption_diagnostics_only_on_a_closed_controlled_verified_return(self):
+        job = SimpleNamespace(active=False, pk=uuid4(), execution="one", action="run", result="success",
+                              stop="", command="", options={"testRun": True})
+        row = dict(neutral_caption_no_play=1, clear_gaps=1)
+        job.detail = dict(workerControl="vmos_session_v1", phase="off", count=1, done=1, victories=0,
+                          outcome_unknown=True, sent=1, verified=1, plays=[dict(round=1, seq=1, outcome="seen_on_field")],
+                          routes={}, usage={"1": row}, late_caption_source=1, late_caption_state=0)
+        runner = SimpleNamespace(job_id=job.pk, execution="one")
+        self.assertIsNone(jobs.late_caption_report(job, runner))
+        runner._late_caption = (2, 4)
+        self.assertEqual(jobs.late_caption_report(job, runner), dict(late_caption_source=2, late_caption_state=4))
+        self.assertEqual(jobs.late_caption_report(job), dict(late_caption_source=1, late_caption_state=0))
+        for changes in (dict(late_caption_state=True), dict(late_caption_source=0), dict(late_caption_state=5),
+                        dict(plays=[]), dict(verified=0), dict(plays_truncated=True), dict(operatorReceipt={}),
+                        dict(outcome_source="paired_caption"), dict(routes=dict(agentInputs=1)),
+                        dict(workerControl="other"), dict(usage={"1": dict(row, neutral_next_seq=9)}),
+                        dict(usage={"1": dict(row, neutral_return_reconnect=1)}),
+                        dict(usage={"1": dict(row, neutral_caption_defeat=1)}),
+                        dict(late_caption_source=2, usage={"1": dict(row, clear_gaps=0)})):
+            with self.subTest(changes=changes), patch.dict(job.detail, changes):
+                self.assertIsNone(jobs.late_caption_report(job))
+        job.active = True
+        self.assertIsNone(jobs.late_caption_report(job, runner))
+        self.assertIs(job.detail["outcome_unknown"], True)
+
     def test_paired_result_is_counted_once_only_on_verified_pool_close(self):
         self.link(self.t)
         grant = SimpleNamespace(user_id=self.u.pk, tenant_id=self.t.pk, pool_grant=None,

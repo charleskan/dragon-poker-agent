@@ -267,6 +267,7 @@ class ScreenLog:
         self._play_epoch = None
         self._caption_open = False
         self._neutral_caption = None
+        self.late_caption = None
         self._gap_ticket = None
         self._selection_seq = None
         self._opposed = set()
@@ -320,6 +321,7 @@ class ScreenLog:
 
     def start_round(self, number):
         self.snapshot()
+        self.late_caption = None
         self.tier_prefix = None
         self.tier_veto = False
         self._gap_ticket = None
@@ -578,16 +580,19 @@ class ScreenLog:
             return
         if hit:
             self._saw_clear = True
+        late = (tracked and not self._caption_open and self._neutral_caption is None
+                and not self.failed and not self._opposed and self.pair_decision is None)
         if self._clear_gap:
             row["clear_gap_samples"] = row.get("clear_gap_samples", 0) + 1
             row["clear_gap_hits"] = row.get("clear_gap_hits", 0) + int(hit)
-            return
+            return late
         row["clear_samples"] = row.get("clear_samples", 0) + 1
         if hit:
             row["clear_hits"] = row.get("clear_hits", 0) + 1
             if not self._clear_hit:
                 row["clear_segments_hit"] = row.get("clear_segments_hit", 0) + 1
                 self._clear_hit = True
+        return late
 
     def remember(self, image, phase=None):
         self._latest = image

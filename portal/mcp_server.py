@@ -27,7 +27,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import (RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, tier_revisit_report,
+from .jobs import (RECOVERY_STATUS, catalogue_for, independent_clear_row, late_caption_report, matches_home_request, tier_revisit_report,
                    valid_calendar_receipt, valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
@@ -1401,6 +1401,9 @@ def tools(*, test=False):
                         if match and counter:
                             result["usage"]["1"].update({"tier_return_" + match: 1, "tier_counter_" + counter: 1})
                     if verified_unknown and "neutral_return_reconnect" not in row:
+                        if ("late_caption_source" in job.detail and "worker_version" in result
+                                and job.tenant.provider == "vmos" and (report := late_caption_report(job))):
+                            result.update(report)
                         if ("outcome_source" not in job.detail and result["usage"]["1"].get("clear_gaps") == 1
                                 and {k for k in row if k.startswith("pre_gap_")} == set(PRE_GAP_KEYS)):
                             pre = _counts(row, PRE_GAP_KEYS)
