@@ -400,7 +400,7 @@ class MenuSession:
                     if self.lookup_miss == "target_missing" and gates:
                         self.target_gate = next(iter(gates)) if len(gates) == 1 else "mixed"
             if phase == "events" and isinstance(step, tuple):
-                if (step[0], step[3]) in moves:
+                if step[1] == "home" or (step[0], step[3]) in moves:
                     step = None
             hint = memory.hint(step, None if phase == "login" else self.last_action)
             self.hint = hint if isinstance(hint, str) else ""

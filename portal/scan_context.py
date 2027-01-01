@@ -9,8 +9,11 @@ DUNGEON_HINT = (
     "Home's Special banners can lead to promotions, rankings or rewards. "
 )
 _GOAL = (
-    "Find special dungeons. " + DUNGEON_HINT +
-    "Scroll through all dungeon events and difficulty lists. Never select a level or depart. "
+    "Explore special dungeon events only. " + DUNGEON_HINT +
+    "Read pending entrances first. Then check unread event categories, pages and carousels in screen order. "
+    "Scroll through event and difficulty lists. Stop scrolling or cycling when a page repeats. "
+    "Skip pages already read this visit unless they lead to pending entrances. "
+    "Never select a level or depart. "
     "Before scrolling or leaving a difficulty page, report every readable visible tier from top to bottom, "
     "including overlaps and rows known from earlier scans. The catalogue merges duplicates. "
     "Use the complete written tier name alone when it identifies the row. "
@@ -63,7 +66,8 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
         if "pending" in progress:
             parts.append("Both pending and checked entrances are listed this visit. On the list choose a pending entrance to read its tiers.")
         else:
-            parts.append("All listed entrances checked this visit. Look for new entries further down the list or return home if at the end.")
+            parts.append("All listed entrances checked this visit. At the end of this list, "
+                         "check for unread event categories, pages or carousels.")
     else:
         parts.append("No titles listed this visit. On the dungeon list, report all visible dungeon banners and "
                      "in the same response open one clearly accessible entrance to inspect its tiers. "
@@ -72,8 +76,8 @@ def scan_goal(catalogue, seen, feedback, previous_title, listed=(), checked=()):
         parts.append("Resume saved exploration, possibly cached. Scroll for unread pages before leaving a difficulty list. "
                      "After leaving, do not reopen a checked entrance unless you see evidence of missed rows. "
                      "Old rows may be gone. "
-                     "Once the special dungeon list is exhausted with no remaining "
-                     "entrances or pages to check, return home and call finish on the visible home screen "
+                     "When no unread event entrances or pages remain, retrace your route home "
+                     "and call finish on the visible home screen "
                      "instead of restarting. Wait through loading. Resume unfinished exploration after accidental returns.")
     elif progress:
         parts.append("All records so far are from earlier scans. Check current tiers even for familiar banners.")

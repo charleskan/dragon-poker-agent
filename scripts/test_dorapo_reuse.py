@@ -45,6 +45,8 @@ class TestTrialReuse(TestCase):
         self.assertEqual(result["outcomes"], ["complete"]*3)
         self.assertEqual(result["teaching"]["second"]["status"], "linked")
         self.assertEqual(result["teaching"]["third"]["revisit"]["incident_id"], 103)
+        first = dict(trial=1, source="model")
+        self.assertEqual(result["reuse_links"], dict(second=[first], third=[first, dict(trial=2, source="replay")]))
         move = result["decision"]
         self.assertEqual(move["change"], "same_rank_moved")
         self.assertEqual(move["slots"], [1, 3])
@@ -56,6 +58,44 @@ class TestTrialReuse(TestCase):
         self.assertNotIn("PRIVATE", json.dumps(result))
         self.assertNotIn("score", result)
 
+    def test_replay_precedents_do_not_claim_teaching(self):
+        self.a["incidents"][0]["selections"][0]["source"] = "replay"
+        self.a["reuse_trace"][0]["kind"] = "replay_verified"
+        result = compare_trials(*self.jobs)
+        first = dict(trial=1, source="replay")
+        self.assertEqual(result["reuse_links"], dict(second=[first], third=[first, dict(trial=2, source="replay")]))
+        self.assertEqual(result["teaching"]["second"]["status"], "replay_only")
+        self.assertEqual(result["teaching"]["third"]["status"], "replay_only")
+
+    def test_second_can_teach_third_independently(self):
+        self.b["incidents"][0]["selections"][0]["source"] = "model"
+        self.b["reuse_trace"][0]["kind"] = "model_verified"
+        self.a["result"] = "error"
+        result = compare_trials(*self.jobs)
+        self.assertEqual(result["reuse_links"], dict(second=[], third=[dict(trial=2, source="model")]))
+        self.assertEqual(result["teaching"]["third"]["status"], "run_unverified")
+        self.a["result"] = "success"
+        self.assertEqual(compare_trials(*self.jobs)["reuse_links"]["second"], [])
+        self.c["assisted"] = True
+        self.assertEqual(compare_trials(*self.jobs)["reuse_links"], dict(second=[], third=[]))
+
+    def test_unverified_second_preserves_only_first_to_third(self):
+        trace = self.b["reuse_trace"][0]
+        tap = self.b["incidents"][0]["selections"][0]
+        expected = dict(second=[], third=[dict(trial=1, source="model")])
+        for change in (dict(reuse_truncated=True), dict(moreIncidents=True), dict(plays_truncated=True),
+                       dict(active=True), dict(operator_checked=True), dict(incidents=self.b["incidents"] * 2),
+                       dict(reuse_trace=[trace, dict(trace, kind="model_verified")]),
+                       dict(reuse_trace=[dict(trace, kind="model_verified")]),
+                       dict(reuse_trace=[dict(trace, action="back")])):
+            jobs = deepcopy(self.jobs)
+            jobs[1].update(change)
+            self.assertEqual(compare_trials(*jobs)["reuse_links"], expected, change)
+        for change in (dict(target="row_context"), dict(source="rule", reference_id=101),
+                       dict(source="model"), dict(count=2), dict(source_key="f"*32)):
+            self.b["incidents"][0]["selections"][0] = dict(tap, **change)
+            self.assertEqual(compare_trials(*self.jobs)["reuse_links"], expected, change)
+
     def test_common_unrelated_step_never_certifies_the_target(self):
         b = self.b
         b["reuse_trace"].append(dict(b["reuse_trace"][0], key="c"*32))
@@ -63,6 +103,8 @@ class TestTrialReuse(TestCase):
         evidence = compare_trials(*self.jobs)["teaching"]["second"]
         self.assertTrue(evidence["trace_match"])
         self.assertEqual(evidence["status"], "replay_only")
+        self.assertEqual(compare_trials(*self.jobs)["reuse_links"],
+                         dict(second=[], third=[dict(trial=1, source="model")]))
         b["reuse_trace"][1]["action"] = "back"
         self.assertEqual(compare_trials(*self.jobs)["teaching"]["second"]["status"], "trace_mismatch")
         self.b["incidents"][0]["selections"][0]["count"] = 2
@@ -72,6 +114,7 @@ class TestTrialReuse(TestCase):
         unrelated = dict(self.b["reuse_trace"][0], key="f"*32)
         self.b["reuse_trace"].extend([unrelated, unrelated])
         self.assertEqual(compare_trials(*self.jobs)["teaching"]["second"]["status"], "linked")
+        self.assertEqual(compare_trials(*self.jobs)["reuse_links"]["second"], [dict(trial=1, source="model")])
         self.b["reuse_trace"] *= 2
         item = compare_trials(*self.jobs)["teaching"]["second"]
         self.assertIsNone(item["trace_match"])
@@ -86,6 +129,8 @@ class TestTrialReuse(TestCase):
         tap = self.a["incidents"][0]["selections"][0]
         del tap["source_key"]
         self.assertEqual(compare_trials(*self.jobs)["teaching"]["second"]["status"], "replay_only")
+        self.assertEqual(compare_trials(*self.jobs)["reuse_links"],
+                         dict(second=[], third=[dict(trial=2, source="replay")]))
         self.c["incidents"][0]["selections"][0].update(source="rule", reference_id=101)
         self.assertEqual(compare_trials(*self.jobs)["teaching"]["third"]["status"], "rule_reference")
 

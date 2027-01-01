@@ -355,7 +355,8 @@ class VmosVisit(CloudVisit):
         state = self.runner.current
         checks = {}
         try:
-            kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity)
+            kind = login_prompt(image, home=home, checks=checks, receipt=receipt, identity=self.identity,
+                                after_bonus="bonus" in self.rental.lease.get("login_prompts", []))
         except (Unrecognized, OSError, subprocess.SubprocessError, UnicodeError):
             state["login_probe"] = "ocr_error"
             raise
@@ -411,26 +412,27 @@ class VmosVisit(CloudVisit):
                 break
             state["login_probe"] = "stale"
             gauge = calendar is not None and state.get("login_checks", {}).get("gauge_match") is True
+            pair_fresh = gauge or (calendar is None and kind in ("reward", "ticket"))
             try:
                 self.check_frame(frame)
             except StaleTap:
-                if not gauge:
+                if not pair_fresh:
                     raise
                 self._calendar_stats["tap_frame_expired"] = True
-                state["login_checks"].update(self._calendar_stats)
+                state.setdefault("login_checks", {}).update(self._calendar_stats)
                 last = previous = None
                 continue
             if previous is not None and (frame.seq != previous.seq+1 or frame.captured < previous.captured):
                 break
-            if gauge and previous is not None and frame.captured-previous.captured > 8:
+            if pair_fresh and previous is not None and frame.captured-previous.captured > 8:
                 self._calendar_stats["tap_gap_expired"] = True
-                state["login_checks"].update(self._calendar_stats)
+                state.setdefault("login_checks", {}).update(self._calendar_stats)
                 last = previous = None
             if last == cue and kind != "tap_wait":
                 def fresh():
                     self.check_frame(frame)
                     now = time.monotonic()
-                    if now >= until or not gauge and now-previous.captured > 8:
+                    if now >= until or not pair_fresh and now-previous.captured > 8:
                         state["login_probe"] = "stale"
                         raise Unrecognized("登入提示已過期，沒有確認。")
 
@@ -455,7 +457,7 @@ class VmosVisit(CloudVisit):
                 else:
                     last, previous = cue, frame
                 state["login_probe"] = kind
-                if not gauge or kind == "tap_wait":
+                if not pair_fresh or kind == "tap_wait":
                     self.pause(.35)
         else:
             state["login_probe"] = "timeout"

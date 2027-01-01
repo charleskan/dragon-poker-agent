@@ -27,7 +27,8 @@ class ScanContextTests(TestCase):
         self.assertIn("Only for repeated labels without distinct written ranks", goal)
         self.assertIn("★ and its count in screen order", goal)
         self.assertIn("Prefer Dungeon and adventure menus", goal)
-        self.assertIn("special dungeon list is exhausted", goal)
+        self.assertIn("Explore special dungeon events only", goal)
+        self.assertIn("Never select a level or depart", goal)
         self.assertNotIn("Explore Special.", goal)
         self.assertNotIn("Skip duplicates", goal)
         self.assertIn('"levels":["初","EX+"]},"海"]', goal)
@@ -61,6 +62,9 @@ class ScanContextTests(TestCase):
         self.assertIn("instead of restarting", resumed)
         self.assertIn("unread pages", resumed)
         self.assertIn("possibly cached", resumed)
+        self.assertIn("Stop scrolling or cycling when a page repeats", resumed)
+        self.assertIn("Skip pages already read this visit", resumed)
+        self.assertIn("retrace your route home and call finish on the visible home screen", resumed)
 
     def test_prior_unseen_labels_are_not_an_instruction_to_keep_reopening_a_list(self):
         a, b = ("天空", None), ("森", None)
@@ -79,6 +83,8 @@ class ScanContextTests(TestCase):
         self.assertNotIn("No titles listed this visit", listed)
         self.assertNotIn("in the same response open one", listed)
         self.assertIn("choose a pending entrance", listed)
+        self.assertLess(listed.index("Read pending entrances first"),
+                        listed.index("check unread event categories, pages and carousels in screen order"))
         goal = scan_goal(catalogue, {a: {"初"}, b: set()}, "", "", {"天空", "森"})
         self.assertIn('"pending":["天空","森"]', goal)
         goal = scan_goal(catalogue, seen, "", "天空", {"天空", "森"}, {"天空"})
@@ -88,6 +94,8 @@ class ScanContextTests(TestCase):
         self.assertIn('"prior_names":["竜"]', goal)
         goal = scan_goal(catalogue, seen, "", "森", {"天空", "森"}, {"天空", "森"})
         self.assertIn("All listed entrances checked this visit", goal)
+        self.assertIn("At the end of this list, check for unread event categories, pages or carousels", goal)
+        self.assertNotIn("return home if at the end", goal)
         self.assertNotIn('"pending"', goal)
         self.assertEqual(goal.count("森"), 1)
 

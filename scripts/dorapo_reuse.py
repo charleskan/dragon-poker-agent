@@ -102,6 +102,14 @@ def _tap(job):
     return found[0] if len(found) == 1 else None
 
 
+def _verified_tap(job):
+    tap = _tap(job)
+    if not tap or not tap["key"] or tap["source"] not in ("model", "replay"):
+        return None
+    trace = _trace(job, tap["source"] + "_verified")
+    return tap if trace and trace.get((tap["key"], "tap")) == 1 else None
+
+
 def _teaching(first, later):
     prior, replay = _trace(first, "model_verified"), _trace(later, "replay_verified")
     if prior is None or replay is None:
@@ -197,12 +205,19 @@ def compare_trials(first, second, third, *, outcome_review=None):
     assisted = [_assisted(j) for j in jobs]
     outcomes = [_outcome(j, outcome_review, p, a) for j, p, a in zip(jobs, played, assisted)]
     usable = [status in ("complete", "assistance_unknown") for status in outcomes]
-    teaching = {}
+    taps = [_verified_tap(j) if ok else None for j, ok in zip(jobs, usable)]
+    teaching, reuse_links = {}, {}
     for i, label in ((1, "second"), (2, "third")):
+        current = taps[i]
+        reuse_links[label] = [
+            dict(trial=n, source=prior["source"]) for n, prior in enumerate(taps[:i], 1)
+            if current and current["source"] == "replay" and prior and prior["key"] == current["key"]
+        ]
         if usable[0] and usable[i]:
             teaching[label] = _teaching(first, jobs[i])
         else:
             teaching[label] = dict(status="run_unverified")
     decision = _decision(played[0], played[2]) if usable[0] and usable[2] else dict(status="run_unverified")
     return dict(result, outcomes=outcomes, assisted=assisted, configuration_known=first.get("memory_start") is not None,
-                link_scope="same_transition_only", policy_source="current_code", teaching=teaching, decision=decision)
+                link_scope="same_transition_only", policy_source="current_code", teaching=teaching,
+                reuse_links=reuse_links, decision=decision)

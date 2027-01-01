@@ -255,15 +255,16 @@ class AgentScan(TestCase):
         self.assertEqual(cold["new_tiers"], 2)
         self.assertEqual((cold["tier_reports"], cold["reported_rows"]), (2, 2))
         self.assertEqual(self.agent.call_count, 4)
-        warm = run(self.b, frames, [finish])
+        warm = run(self.b, frames, [tool("back", shared=True), finish])
         self.assertEqual(self.evidence["rows"], [
             dict(family=family, stage=key, source="cache", access="unknown") for key in keys
         ])
-        self.assertEqual(self.agent.call_count, 1)
-        self.assertEqual((warm["replayed"], warm["public_hits"]), (3, 2))
-        self.assertEqual((warm["cache_moves"], warm["empty_cache_moves"]), (3, 1))
+        self.assertEqual(self.agent.call_count, 2)
+        self.assertIn("check unread event categories", self.agent.call_args_list[0].kwargs["goal"])
+        self.assertEqual((warm["replayed"], warm["public_hits"]), (2, 2))
+        self.assertEqual((warm["cache_moves"], warm["empty_cache_moves"]), (2, 1))
         self.assertEqual((warm["checked_titles"], warm["checked_tiers"]), (1, 2))
-        self.assertEqual(warm["nav_replays"], 3)
+        self.assertEqual(warm["nav_replays"], 2)
         self.assertNotIn("locked", str(self.visit.activities["observations"]))
         changed = run(self.b, [30,30,90,90,210,210,30], [
             tool("back", shared=True, events=(self.report(tier("神", 20)).event,)), finish])

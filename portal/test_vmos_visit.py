@@ -244,6 +244,52 @@ class VisitTests(TestCase):
             rows[:] = [dict(day, text="表示しない")]
             self.assertEqual(login_prompt(image), "unknown")
 
+    def test_login_claim_requires_unique_template_and_whole_control_with_no_conflicting_read(self):
+        image = np.zeros((1200, 540, 3), np.uint8)
+        rows = [dict(x=60, y=435, w=300, h=80, text="表示", confidence=.94)]
+        hits = set()
+        checks = {}
+        with (patch("portal.vmos_panels.login_rows", return_value=rows),
+              patch("portal.vmos_panels.seen", side_effect=lambda _, k: k in hits),
+              patch("portal.vmos_panels.same", return_value=False),
+              patch("portal.vmos_panels.line") as read):
+            self.assertEqual(login_prompt(image), "unknown")
+            hits.add("notice")
+            self.assertEqual(login_prompt(image), "unknown")
+            hits.add("reward")
+            self.assertEqual(login_prompt(image), "ambiguous")
+            hits.remove("notice")
+            rows[0]["text"] = "購入"
+            self.assertEqual(login_prompt(image), "spend")
+            read.assert_not_called()
+            rows[0]["text"] = "表示"
+            for kind in ("reward", "ticket"):
+                hits.clear()
+                hits.add(kind)
+                read.side_effect = ["", "受け取る!"]
+                self.assertEqual(login_prompt(image, checks=checks), kind)
+                self.assertTrue(checks["claim_exact"] and checks["claim_panel"])
+                self.assertTrue(checks.keys() <= LOGIN_CHECKS)
+                for other, reason in (("購入", "spend"), ("受け取らない", "protected"), ("条件", "protected"),
+                                      ("キャンセル", "choice"), ("ログインID", "protected")):
+                    read.side_effect = ["受け取る", other]
+                    self.assertEqual(login_prompt(image), reason)
+                for word in ("受け取る場合", "無料", "OK", "報酬", ""):
+                    read.side_effect = [word, ""]
+                    self.assertEqual(login_prompt(image), "unknown")
+            rows.clear()
+            read.reset_mock()
+            self.assertEqual(login_prompt(image, after_bonus=True), "unknown")
+            hits.clear()
+            hits.add("reward")
+            self.assertEqual(login_prompt(image), "unknown")
+            read.assert_not_called()
+            for title, reason in (("ログインボーナス", "reward"), ("ボーナス", "unknown"), ("購入", "spend")):
+                read.side_effect = ["受取る", "", title]
+                self.assertEqual(login_prompt(image, after_bonus=True, checks=checks), reason)
+                self.assertFalse(checks["claim_panel"])
+                self.assertEqual(checks["claim_title"], reason == "reward")
+
     def test_calendar_crop_requires_the_day_anchor_and_keeps_both_risk_checks(self):
         image = np.zeros((1200, 540, 3), np.uint8)
         day = dict(x=60, y=435, w=300, h=80, text="ログイン3日目", confidence=.94)
@@ -1380,3 +1426,66 @@ class VisitTests(TestCase):
         with patch("portal.vmos_visit.rectangles", return_value=[(95, 512, 346, 30)]), self.assertRaises(Unrecognized):
             self.v.login_state(self.v.capture(), None, time.monotonic() + 20, before_transfer=True)
         self.decide.assert_not_called()
+
+    def timed_login_prompts(self, readings, *, write_delay=0):
+        self.configure_home_recheck()
+        self.screens(*("home" if kind == "home" else "unknown" for _, _, kind in readings))
+        capture = self.v.capture
+        start = time.monotonic()
+        now = [start]
+        self.enterContext(patch("portal.vmos_visit.time", monotonic=lambda: now[0]))
+
+        def frame():
+            f = capture()
+            now[0] = f.captured = start + readings[capture.call_count-1][0]
+            return f
+
+        def prompt(image, **kw):
+            _, duration, kind = readings[capture.call_count-1]
+            now[0] += duration
+            return kind
+
+        def submit(kind, *, frame, before_input):
+            before_input()
+            self.lease.setdefault("login_prompts", []).append(kind)
+            now[0] += write_delay
+            before_input()
+            self.inputs.append((kind, frame.seq))
+            return {"seq": frame.seq+1}
+
+        self.v.capture = Mock(side_effect=frame)
+        self.enterContext(patch("portal.vmos_visit.login_prompt", side_effect=prompt))
+        self.v.phone.login_tap.side_effect = submit
+
+    def test_login_reward_and_ticket_accept_individually_fresh_pairs_without_a_pause(self):
+        self.timed_login_prompts([(0, 5, "reward"), (5, 5, "reward"), (12, 8, "ticket"), (20, 8, "ticket"),
+                                  (30, 0, "home")])
+        self.v._resume_login()
+        self.assertEqual(self.inputs, [("reward", 2), ("ticket", 5)])
+        self.assertEqual(self.lease["login_prompts"], ["reward", "ticket"])
+        self.assertEqual([c.args for c in self.v.pause.call_args_list], [(1.3,), (1.3,)])
+
+    def test_login_reward_discards_stale_frames_and_excessive_gaps_without_existing_checks(self):
+        self.timed_login_prompts([(0, 9, "reward"), (10, 4, "reward"), (19, 5, "reward"), (24, 5, "reward"),
+                                  (31, 0, "home")])
+        self.v._resume_login()
+        self.assertEqual(self.inputs, [("reward", 4)])
+        checks = self.v.runner.current["login_checks"]
+        self.assertTrue(checks["tap_frame_expired"] and checks["tap_gap_expired"])
+
+    def test_login_ticket_never_retries_after_the_lease_write_expires_the_last_frame(self):
+        self.timed_login_prompts([(0, 5, "ticket"), (5, 5, "ticket")], write_delay=4)
+        with self.assertRaises(StaleTap):
+            self.v._resume_login()
+        self.v.phone.login_tap.assert_called_once()
+        self.assertEqual(self.lease["login_prompts"], ["ticket"])
+        self.assertEqual(self.inputs, [])
+
+    def test_login_notice_and_unattested_bonus_still_require_fresh_first_frame(self):
+        for kind in ("notice", "bonus"):
+            with self.subTest(kind=kind):
+                self.timed_login_prompts([(0, 5, kind), (6, 5, kind)])
+                with self.assertRaises(Unrecognized):
+                    self.v._resume_login()
+                self.v.phone.login_tap.assert_not_called()
+                self.v.pause.assert_called_with(.35)

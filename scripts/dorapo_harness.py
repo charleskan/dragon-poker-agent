@@ -32,7 +32,8 @@ LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact
                           "at_region_separated at_region_isolated at_region_missing at_region_near "
                           "at_role_field at_stat_field at_stat_read at_hud_reference at_hud_match "
                           "at_upper at_profile at_gauge at_balance at_cross_field gauge_match gauge_stp "
-                          "tap_seen tap_pair tap_frame_expired tap_gap_expired tap_pair_over_8s").split())
+                          "tap_seen tap_pair tap_frame_expired tap_gap_expired tap_pair_over_8s "
+                          "claim_panel claim_title claim_exact").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "
