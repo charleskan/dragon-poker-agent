@@ -678,7 +678,8 @@ class TransferCompletion(TestCase):
                 self.assertEqual(reader.call_args.kwargs, {"mark_words": True})
                 self.assertEqual([call.args[0][-2] for call in self.band.call_args_list], ["7", "8"])
                 self.assertTrue(check["band_ok"] and check["button_ok"])
-                expected = dict(body_phrase=True, body_boxes=flag is not None)
+                expected = dict(body_phrase=True, body_boxes=flag is not None, body_low=True,
+                                body_separate=True, body_inner_match=True)
                 if flag:
                     for key in ("body_inside", "body_outside", "body_crossing", "body_mixed"):
                         expected[key] = key == flag
@@ -705,6 +706,77 @@ class TransferCompletion(TestCase):
         rows[-1]["text"] = "購入"
         self.assertEqual(self.refused(image, "danger"), [])
         self.band.assert_not_called()
+
+    def crossing_panel(self):
+        image, rows, _ = self.panel()
+        rows[-1] = dict(text="OK", x=247, y=612, w=46, h=21, confidence=.97, _literal_ok=True)
+        rows.append(dict(text="枠", x=60, y=486, w=50, h=14, confidence=.2, _word_boxes=((60, 486, 50, 14),)))
+        local = dict(text=PHRASE + "。", x=40, y=390, w=430, h=150, confidence=.96)
+        self.body.return_value = [local]
+        return image, rows, local
+
+    def test_crossing_needs_the_same_verified_path_on_both_frames(self):
+        image, rows, _ = self.crossing_panel()
+        transfer = self.resume()
+        frame = Mock(image=image)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), frame]
+        transfer.resume_complete()
+        self.assertEqual(self.body.call_count, 2)
+        self.assertEqual([call.args[0][-2] for call in self.band.call_args_list], ["7", "8", "7", "8"])
+        transfer.visit.check_frame.assert_called_once_with(frame)
+        transfer.visit.tap.assert_called_once_with(frame, (267, 620))
+        transfer.visit.rental.receive.assert_not_called()
+        for pair in ((rows, rows[:-1]), (rows[:-1], rows)):
+            with patch("portal.vmos_transfer.recognize", side_effect=pair):
+                first, second = self.refused(image, "panel_mismatch", captures=2)
+                self.assertIs(second["pair"], False)
+                self.assertTrue(all(row[key] for row in (first, second) if "body_crossing" in row
+                                    for key in ("body_low", "body_separate", "body_inner_match",
+                                                "body_clean", "body_local_match")))
+
+    def test_crossing_cannot_supply_the_phrase_or_overlap_it_or_hide_a_control(self):
+        image, rows, _ = self.crossing_panel()
+        edge = rows[-1]
+        overlap = dict(edge, y=510, w=90, _word_boxes=((60, 510, 90, 14),))
+        subject = dict(rows[0], x=60, _word_boxes=((60, 510, 300, 22),))
+        for changed, flag in ((rows[:-1] + [dict(edge, confidence=.5)], "body_low"),
+                              (rows[:-1] + [dict(edge, _word_boxes=())], "body_boxes"),
+                              (rows[:-1] + [overlap], "body_separate"),
+                              ([subject, *rows[1:]], "body_inner_match"),
+                              (rows[:-1] + [dict(edge, text="機種変更完了")], "body_clean"),
+                              (rows[:-1] + [dict(edge, text="→")], "body_clean")):
+            with self.subTest(flag=flag), patch("portal.vmos_transfer.recognize", return_value=changed):
+                check, = self.refused(image, "panel_crossing")
+                self.assertIs(check[flag], False)
+        for left, right in (("購", "入"), ("G", "O"), ("未", "完了"), ("失", "敗"), ("機種変更", "完了")):
+            split = [dict(edge, text=s, y=1020) for s in (left, right)]
+            with self.subTest(left=left), patch("portal.vmos_transfer.recognize",
+                                                return_value=[*rows[:-1], split[0], edge, split[1]]):
+                check, = self.refused(image, "panel_crossing")
+                self.assertIs(check["body_clean"], False)
+        for text, reason in (("NO", "panel_control"), ("購入", "danger"), ("失敗", "negative"), ("?", "isolated_question")):
+            with self.subTest(text=text), patch("portal.vmos_transfer.recognize",
+                                                return_value=rows[:-1] + [dict(edge, text=text)]):
+                self.refused(image, reason)
+        self.body.assert_not_called()
+
+    def test_crossing_requires_independent_local_text_and_three_literal_ok_reads(self):
+        image, rows, local = self.crossing_panel()
+        for label in (dict(rows[2], _literal_ok=False), dict(rows[2], text="(OK)")):
+            with patch("portal.vmos_transfer.recognize", return_value=[*rows[:2], label, rows[3]]):
+                check, = self.refused(image, "panel_crossing", receipt=RECEIPT)
+                self.assertTrue(check["body_low"] and check["body_separate"] and check["body_inner_match"])
+        self.body.assert_not_called()
+        for change in (dict(text="機種変更完了。"), dict(text="変更が完了致しました。"), dict(confidence=.49),
+                       dict(x=-1), dict(text=PHRASE + "。NO"), dict(text=PHRASE + "。失敗")):
+            self.body.side_effect = [[local], [dict(local, **change)]]
+            first, second = self.refused(image, "panel_crossing", captures=2)
+            self.assertTrue(first["body_local_match"])
+            self.assertFalse(second["body_local_match"])
+        self.body.side_effect = None
+        for band, core, reason in (("ok", "OK", "band_conflict"), ("OK", "0K", "button_read")):
+            self.band.side_effect = [tsv(TOKEN), tsv(CORE), tsv((band, *TOKEN[1:])), tsv((core, *CORE[1:]))]
+            self.refused(image, reason, captures=2)
 
     def test_panel_requires_one_native_ok_and_a_closed_unchanged_outline(self):
         image, _, line = self.panel()

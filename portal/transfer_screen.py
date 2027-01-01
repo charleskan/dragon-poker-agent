@@ -27,6 +27,7 @@ TRANSFER_CHECKS = frozenset((
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
     "body_phrase", "body_boxes", "body_crossing", "body_mixed", "body_outside", "body_inside",
+    "body_low", "body_separate", "body_inner_match", "body_clean", "body_local_match",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -57,6 +58,8 @@ COMPLETE = re.compile(
 )
 SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
 BUTTON_CONTROL = re.compile(r"yes|no|cancel|close|back|はい|戻る|閉じる|次へ|決定|同意|[xyn×✕]", re.I)
+PANEL_ACTIONS = ("BUY", "SEND", "GO", "STOP", "QUIT", "PAY", "PURCHASE", "DELETE", "RESET",
+                 "SUBMIT", "CONTINUE", "取消", "次", "送信", "確認")
 BRACKET_OK = frozenset(("(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"))
 PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
 PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
@@ -464,9 +467,7 @@ def panel_button(image, panel, box, band, checks):
 
 def panel_command(word):
     token = "".join(c for c in unicode_normalize("NFKC", word) if c.isalnum())
-    return bool(BUTTON_CONTROL.fullmatch(token) or token.upper() in (
-                "BUY", "SEND", "GO", "STOP", "QUIT", "PAY", "PURCHASE", "DELETE", "RESET",
-                "SUBMIT", "CONTINUE", "取消", "次", "送信", "確認")
+    return bool(BUTTON_CONTROL.fullmatch(token) or token.upper() in PANEL_ACTIONS
                 or not token and re.search(r"[×✕✖]", word))
 
 
@@ -595,16 +596,11 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
-def crossing_words(image, body, hole):
-    mask = np.zeros(image.shape[:2], np.uint8)
-    cv.drawContours(mask, [hole], 0, 1, cv.FILLED)
-    cv.drawContours(mask, [hole], 0, 2, 1)
+def crossing_words(mask, crossing):
     locations = set()
     mixed = False
-    for row in body:
+    for row in crossing:
         x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
-        if inside(hole, x, y, w, h):
-            continue
         boxes = row.get("_word_boxes")
         if type(boxes) is not tuple or not boxes:
             return {}
@@ -624,14 +620,66 @@ def crossing_words(image, body, hole):
                 body_outside=locations == {"outside"}, body_inside=locations == {"inside"})
 
 
-def panel_phrase(image, rows, panel, hole, top, phrase, checks=None):
+def exact_sentence(rows, phrase):
+    text = "".join(r["text"] for r in rows)
+    return (text in (phrase, phrase + "。", phrase + "!", phrase + "！")
+            and all(.5 <= r["confidence"] <= 1 and 0 <= r["x"] < r["x"]+r["w"] <= 540
+                    and 0 <= r["y"] < r["y"]+r["h"] <= 1200 for r in rows))
+
+
+def clean_crossing(rows, phrase, button):
+    words = [clean(r["text"]) for r in rows if r is not button]
+    text = "".join(words)
+    rest = text.replace(phrase, "", 1)
+    compact = "".join(c for c in rest if c.isalnum())
+    return (phrase in text and not completion_risk(words)
+            and not any(panel_control(s) or SUBMIT.fullmatch(s) for s in words)
+            and not re.search(r"[@?×✕✖←→↑↓▶◀<>¥$€£]", rest)
+            and not any(completion_risk([s]) or MENU_UNSAFE.search(s) or panel_control(s)
+                        or SUBMIT.search(s) or BUTTON_CONTROL.search(s) or "完了" in s
+                        or any(command in s.upper() for command in PANEL_ACTIONS) for s in (rest, compact)))
+
+
+def crossing_phrase(image, rows, body, panel, hole, top, phrase, checks, bounds, button):
+    mask = np.zeros(image.shape[:2], np.uint8)
+    cv.drawContours(mask, [hole], 0, 1, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 2, 1)
+    inner, crossing = [], []
+    for row in body:
+        x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+        within = (0 <= x < x+w <= 540 and 0 <= y < y+h <= 1200 and (mask[y:y+h, x:x+w] == 1).all())
+        (inner if within else crossing).append(row)
+    checks.update(crossing_words(mask, crossing))
+    protected = [bounds] if bounds else []
+    protected.extend((r["x"], r["y"], r["x"]+r["w"], r["y"]+r["h"]) for r in inner)
+    checks["body_low"] = all(0 <= r["confidence"] < .5 for r in crossing)
+    checks["body_separate"] = all(r["x"]+r["w"] <= l or right <= r["x"] or r["y"]+r["h"] <= t or b <= r["y"]
+                                  for r in crossing for l, t, right, b in protected)
+    checks["body_inner_match"] = bool(phrase) and exact_sentence(inner, phrase)
+    if not (phrase and bounds and button):
+        return False
+    kept = [r for r in rows if r not in crossing]
+    checks["body_clean"] = clean_crossing(rows, phrase, button) and clean_crossing(kept, phrase, button)
+    if not (checks["body_boxes"] and checks["body_crossing"] and not checks["body_mixed"]
+            and checks["body_low"] and checks["body_separate"] and checks["body_inner_match"] and checks["body_clean"]):
+        return False
+    p, q, pw, _ = panel[1]
+    crop = image[q+6:top, p+6:p+pw-6].copy()
+    crop[mask[q+6:top, p+6:p+pw-6] != 1] = 0
+    local = recognize(crop)
+    checks["body_local_match"] = exact_sentence(local, phrase) and clean_crossing(local, phrase, None)
+    return checks["body_local_match"]
+
+
+def panel_phrase(image, rows, panel, hole, top, phrase, checks=None, bounds=(), button=None):
     p, q, pw, _ = panel[1]
     body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
     if any(not inside(hole, r["x"], r["y"], r["w"], r["h"]) for r in body):
         if checks is not None:
             checks.update(body_phrase=bool(phrase), body_boxes=False)
             with suppress(Exception):
-                checks.update(crossing_words(image, body, hole))
+                if crossing_phrase(image, rows, body, panel, hole, top, phrase, checks, bounds, button):
+                    return phrase, None
         return None, "panel_crossing"
     found = row_completions(body)
     if len(found) > 1:
@@ -721,7 +769,9 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                          and checks["frame_covers"] and checks["frame_print"])
             if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
                 return reject(probe, reason)
-            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase, checks)
+            literal = (not reason and same_ok and band[0]["text"] == "OK" and band[0].get("_literal_ok") is True)
+            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase, checks,
+                                           bounds, band[0] if literal else None)
             if failure:
                 if failure == "panel_missing":
                     checks["panel"] = False
@@ -752,7 +802,7 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             if reason or not location or not word:
                 return reject(probe, reason or ("band_conflict" if not location else "button_read"))
             return Page("complete", (x, y), completion=phrase, completion_box=boxes[0],
-                        completion_panel=(*panel, bounds, tuple(glyphs), location, word))
+                        completion_panel=(*panel, bounds, tuple(glyphs), location, word, "body_crossing" in checks))
     button = image[y-15:y+15, x-30:x+30]
     ink = 255 - cv.inRange(button, (115,)*3, (255,)*3)
     first = line(ink, "eng", scale=6)

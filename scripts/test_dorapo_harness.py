@@ -275,12 +275,13 @@ class TestTransfer(TestCase):
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             body = dict(body_phrase=True, body_boxes=True, body_crossing=False, body_mixed=True,
-                        body_outside=False, body_inside=False)
+                        body_outside=False, body_inside=False, body_low=True, body_separate=True,
+                        body_inner_match=True, body_clean=False, body_local_match=False)
             row.update(transfer_probe="panel_crossing", transfer_checks=[body])
             result = harness.dorapo_job(key, inspect_frames=True)
             self.assertEqual((result["transfer_probe"], result["transfer_checks"]), ("panel_crossing", [body]))
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)],
-                            [dict(body, body_boxes=1)], [dict(body, _word_boxes=True)]):
+                            [dict(body, body_boxes=1)], [dict(body, body_local_match=0)], [dict(body, _word_boxes=True)]):
                 row["transfer_checks"] = invalid
                 self.assertNotIn("transfer_checks", harness.dorapo_job(key, inspect_frames=True))
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
