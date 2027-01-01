@@ -21,6 +21,7 @@ from pydantic import StrictInt
 
 from drapo.quests import CATALOGUE
 from drapo.semantic import GROUPS, HANDLERS
+from drapo.trial import scan_costs
 from scripts.dashboard import PAGES, SP, STOPS, catalogue
 from . import jobs
 from .accounts import visible
@@ -237,6 +238,8 @@ def _log(job):
             for i, (n, row) in enumerate(result["usage"].items()):
                 row.update(_jev_usage(data["usage"][n]))
                 _add_jev(totals, row, first=i == 0)
+                if job.action == "events" and n == "0":
+                    row.update(scan_costs(data["usage"][n]))
         first = _counts(data["usage"].get("1"), ("first_board_samples", "first_observed_ms", "first_board_elapsed_ms",
                                                  "first_next_ms", "first_ready", "first_sent"))
         if first.get("first_board_samples") == 1:

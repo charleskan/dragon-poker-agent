@@ -986,6 +986,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
     if data.get("evidence_incomplete") is True:
         _partial_cost(usage)
     result = dict(job(data), usage=usage, rounds=rounds, replay_ids=frames[:16], home_ids=home[:4])
+    if data.get("action") == "events" and data.get("evidence_incomplete") is not True:
+        project_path()
+        from drapo.trial import scan_costs
+        if costs := scan_costs(data.get("usage", {}).get("0")):
+            result["scan_costs"] = costs
     if review := _outcome_review(data):
         result["outcome_review"] = review
     if inspect_frames:

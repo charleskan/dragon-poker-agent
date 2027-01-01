@@ -462,6 +462,41 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn(event, str(full))
         self.assertTrue(self.rpc(name="get_test_diagnostics", evidence="unknown").json()["result"]["isError"])
 
+    def test_scan_costs_are_setup_only_and_do_not_add_to_the_job_bill(self):
+        from drapo.trial import SCAN_COST_KEYS
+        from .screen_log import ScreenLog
+
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="events", result="incomplete", active=False)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.scan_events = self.grant.all_stages = True
+        self.grant.save()
+        meter = ScreenLog(job.pk, job.execution)
+        meter.usage["0"] = dict(calls=6, unpriced=1, micro_usd=110)
+        self.assertTrue(set(SCAN_COST_KEYS).isdisjoint(meter.snapshot()["0"]))
+        meter.counts.update(scan_new_calls=1, scan_new_micro_usd=30, scan_repeat_calls=1, scan_repeat_unpriced=1,
+                            scan_action_calls=2, scan_action_micro_usd=44, scan_candidates=1,
+                            scan_same_calls=1, scan_same_micro_usd=20)
+        expected = dict.fromkeys(SCAN_COST_KEYS, 0) | meter.counts
+        meter.start_round(1)
+        usage = meter.snapshot()
+        self.assertTrue(expected.keys().isdisjoint(usage["1"]))
+        setup = dict(usage["0"], scan_private="hidden")
+        job.detail = dict(usage={"0": setup})
+        job.save()
+        result = self.call("get_job_log", job_id=str(job.pk))
+        self.assertEqual({k: result["usage"]["0"][k] for k in expected}, expected)
+        self.assertNotIn("scan_private", result["usage"]["0"])
+        self.assertTrue(expected.keys().isdisjoint(result["usage_total"]))
+        self.assertEqual([result["usage_total"][k] for k in ("calls", "unpriced", "micro_usd")], [6, 1, 110])
+        for invalid in (dict(scan_action_calls=True), dict(scan_repeat_micro_usd=1), dict(scan_other_calls=3),
+                        dict(scan_candidates=True), dict(scan_candidates=0), dict(scan_candidates=3),
+                        dict(scan_changed_calls=2), dict(scan_same_micro_usd=45), dict(scan_new_micro_usd=2**31)):
+            job.detail = dict(usage={"0": setup | invalid})
+            job.save()
+            result = self.call("get_job_log", job_id=str(job.pk))
+            self.assertTrue(expected.keys().isdisjoint(result["usage"]["0"]))
+            self.assertEqual(result["usage_total"]["micro_usd"], 110)
+
     def test_jev_usage_keeps_setup_and_failed_calls_separate_from_gemini(self):
         setup = dict(jev_calls=8, jev_unpriced=0, jev_nano_usd=723681)
         zero = dict.fromkeys(setup, 0)

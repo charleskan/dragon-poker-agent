@@ -1,6 +1,29 @@
 import re
 
 
+_SCAN_GROUPS = ("scan_new_", "scan_repeat_", "scan_action_", "scan_other_", "scan_same_", "scan_changed_")
+_SCAN_METRICS = ("calls", "unpriced", "micro_usd")
+SCAN_COST_KEYS = tuple(group + metric for group in _SCAN_GROUPS for metric in _SCAN_METRICS) + ("scan_candidates",)
+
+
+def scan_costs(row):
+    if type(row) is not dict or not all(type(row.get(k)) is int and 0 <= row[k] < 2**31
+                                       for k in (*_SCAN_METRICS, *SCAN_COST_KEYS)):
+        return {}
+    if not row["scan_same_calls"] + row["scan_changed_calls"] <= row["scan_candidates"] <= row["scan_action_calls"]:
+        return {}
+    groups = {g: tuple(row[g + m] for m in _SCAN_METRICS) for g in ("", *_SCAN_GROUPS)}
+    if not any(groups[g][0] for g in _SCAN_GROUPS[:4]):
+        return {}
+    for parent, children in (("", _SCAN_GROUPS[:4]), ("scan_action_", _SCAN_GROUPS[4:])):
+        groups[parent + "residual"] = tuple(n - sum(groups[g][i] for g in children)
+                                             for i, n in enumerate(groups[parent]))
+    if any(not 0 <= unknown <= calls or cost < 0 or calls == unknown and cost
+           for calls, unknown, cost in groups.values()):
+        return {}
+    return {k: row[k] for k in SCAN_COST_KEYS}
+
+
 def revisit_evidence(status, steps, stage=None):
     counts = {"advanced": (2, 3), "unchanged": (2, 3), "conflict": (2, 3),
               "unreadable": (0, 2, 3), "skipped": (0,), "uncertain": (0, 1, 2, 3)}

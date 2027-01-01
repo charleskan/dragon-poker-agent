@@ -13,6 +13,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from drapo.provider_errors import details
+from drapo.trial import SCAN_COST_KEYS
 from .models import Job, ScreenIncident, Tenant
 
 IMAGE_TTL = timedelta(days=7)
@@ -313,8 +314,9 @@ class ScreenLog:
 
     def snapshot(self):
         row = self.usage.setdefault(self.round, {})
+        scan = SCAN_COST_KEYS if self.round == "0" and any(k in self.counts for k in SCAN_COST_KEYS) else ()
         for key in ("memory", "replayed", "replay_success", "local_waits", "wait_success",
-                    *SCAN_KEYS, "nav_replays", *REPLAY_KEYS, *NAV_MISS_KEYS):
+                    *SCAN_KEYS, *scan, "nav_replays", *REPLAY_KEYS, *NAV_MISS_KEYS):
             row[key] = self.counts.get(key, 0) - self.baseline.get(key, 0)
         empty = dict.fromkeys(JEV_KEYS, 0)
         return {k: empty | v for k, v in self.usage.items()}

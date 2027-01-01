@@ -1,3 +1,4 @@
+from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
 from time import monotonic
@@ -5,7 +6,7 @@ from time import monotonic
 from drapo.discovery import snapshot
 from drapo.registration import Unrecognized, clean
 from .cloud_vision import event_key
-from .menu_session import device_action
+from .menu_session import WAIT, device_action
 from .scan_cache import ScanCache, conflicting_tiers, fingerprint, tier_key, tier_name
 from .scan_context import scan_goal
 from .scan_stars import star_conflict
@@ -148,6 +149,7 @@ class Exploration:
                            listed_pending=len(self.listed - self.checked))
         current = activity_snapshot(self.catalogue, self.visit.memory.version)
         changed |= current["observations"] != (self.visit.activities or {}).get("observations")
+        self.invalid_date = invalid_date
         self.feedback = ("Invalid end time. Use ISO 8601 or null." if invalid_date else
                          "Catalogue updated." if changed else
                          "Page already read. Scroll if more rows are unseen, otherwise return to the next entrance.")
@@ -184,12 +186,80 @@ class Exploration:
                                  complete=not visit.scan_error and covered and self.listed <= self.checked)
 
 
+class _ScanMeter:
+    fields = ("calls", "micro_usd", "unpriced")
+
+    def __init__(self, progress):
+        self.progress = progress
+        self.listed = {}
+        self.checked = set()
+        self.reported = set()
+        self.pending = None
+
+    def totals(self, log):
+        row = log.usage.get(log.round, {})
+        return tuple(row.get(k, 0) for k in self.fields)
+
+    def add(self, bucket, amounts, sign=1):
+        for field, value in zip(self.fields, amounts):
+            self.progress.count(f"scan_{bucket}_{field}", sign * value)
+
+    def begin(self, log, screen):
+        self.before = self.locked = self.charge = None
+        self.prior, self.pending = self.pending, None
+        with suppress(Exception):
+            self.before = self.totals(log)
+            known = {scan_family(t) for t in self.progress.checked}
+            for family, (page, count) in self.listed.items():
+                if family not in known:
+                    if len(self.checked) > count:
+                        self.locked = family, "same" if page == screen else "changed"
+                    break
+
+    def bill(self, log):
+        with suppress(Exception):
+            delta = tuple(a - b for a, b in zip(self.totals(log), self.before))
+            if delta[0] > 0:
+                self.add("other", delta)
+                if delta[0] == 1:
+                    self.charge = delta
+
+    def accepted(self, screen, proposal, reports, observed, *, fresh=None):
+        with suppress(Exception):
+            if (not self.charge or proposal is WAIT or proposal.choice in ("rescan", "unknown", "stop")
+                    or reports and self.progress.invalid_date):
+                return
+            titles = [scan_family(r["title"]) for r in reports]
+            facts = {(family, r.get("until"), t.get("name", "").strip(), t.get("stp"), t.get("access", "unknown"))
+                     for family, r in zip(titles, reports) for t in r["levels"] or [{}]}
+            bucket = ("new" if facts - self.reported else "repeat") if facts else "action"
+            self.reported.update(facts)
+            self.add(bucket, self.charge)
+            self.add("other", self.charge, -1)
+            if not reports:
+                if proposal.choice == "tap" and fresh == screen and self.locked:
+                    self.pending = (*self.locked, screen, self.charge)
+                    self.progress.count("scan_candidates", 1)
+                elif proposal.choice in ("wait", "screenshot"):
+                    self.pending = self.prior
+                return
+            if all(not r["levels"] for r in reports):
+                for family in titles:
+                    self.listed.setdefault(family, (screen, len(self.checked)))
+            if self.prior and observed:
+                family, kind, page, amount = self.prior
+                if page != screen and set(titles) == {family} and all(r["levels"] for r in reports):
+                    self.add(kind, amount)
+            self.checked.update(f for f, r in zip(titles, reports) if r["levels"])
+
+
 def scan(visit):
     visit.scan_error, visit.scan_stage, visit.scan_home = "", "event_list", False
     visit.update("正在探索活動和難度", phase="events")
     session = visit.menu_session
     session.reset()
     progress = Exploration(visit)
+    meter = _ScanMeter(progress)
     visit.activities = None
     deadline = visit.navigation_deadline
     log = getattr(visit.runner, "screen_log", None)
@@ -225,7 +295,11 @@ def scan(visit):
         if step.choice == "wait":
             visit.pause(1)
             continue
-        proposal = session.recovery()()
+        meter.begin(log, screen)
+        try:
+            proposal = session.recovery()()
+        finally:
+            meter.bill(log)
         visit.check()
         from_cache = session.review_source == "local" and cached is not None
         reports = getattr(proposal, "events", ()) or ((proposal.event,) if proposal.choice == "record_event" else ())
@@ -257,8 +331,9 @@ def scan(visit):
             redirected = False
         elif session.review_source == "model":
             visit.update()
+        observed = False
         if cached or changed:
-            session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
+            observed = session.observed("difficulty" if any(r["levels"] for r in reports or cached) else "event_list")
         if conflicts:
             issues = {badge[1]} if badge else conflicts
             if issues - retried and proposal.choice != "stop":
@@ -272,6 +347,8 @@ def scan(visit):
         if proposal.choice == "finish":
             session.observed("home")
         decision = session.resolve(proposal)
+        if source == "model" and not conflicts and decision.choice in ("finish", "record_event", "wait"):
+            meter.accepted(screen, proposal, reports, observed)
         if decision.choice == "finish":
             if unverified:
                 visit.scan_error = "部分難度的星數尚未核實。"
@@ -305,6 +382,8 @@ def scan(visit):
             last = (fingerprint(fresh.image), gesture)
             redirected = False
             session.acknowledge(decision)
+            if source == "model" and not conflicts:
+                meter.accepted(screen, proposal, reports, observed, fresh=last[0])
             if not conflicts and screen not in unverified.values():
                 progress.cache.finish_screen(screen)
             progress.feedback = ""

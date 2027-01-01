@@ -1242,6 +1242,29 @@ class TestCostBound(TestCase):
         self.logs[str(key)] = dict(row, **fields)
         return key
 
+    def test_scan_action_subsets_never_reduce_or_duplicate_the_charged_cost(self):
+        from drapo.trial import SCAN_COST_KEYS
+
+        bill = dict(calls=4, micro_usd=100, unpriced=0)
+        costs = dict.fromkeys(SCAN_COST_KEYS, 0)
+        costs.update(scan_new_calls=1, scan_new_micro_usd=20, scan_action_calls=2, scan_action_micro_usd=60, scan_candidates=2,
+                     scan_same_calls=1, scan_same_micro_usd=25, scan_changed_calls=1, scan_changed_micro_usd=35)
+        setup = bill | costs
+        record = dict(action="events", usage={"0": setup}, usage_total=bill)
+        scan = self.job(100, **record)
+        result = harness.dorapo_job(scan)
+        self.assertEqual(result["scan_costs"], costs)
+        self.assertEqual(result["usage"], bill)
+        trials = [[self.job(50)], [self.job(10)], [self.job(5)]]
+        self.assertEqual(harness.dorapo_cost_bound(trials, [scan])["total_micro_usd"], 165)
+        for change in (dict(action="run"), dict(evidence_incomplete=True), dict(usage={"0": bill}),
+                       dict(usage={"0": dict(setup, scan_candidates=1)}),
+                       dict(usage={"0": {k: v for k, v in setup.items() if k != "scan_candidates"}}),
+                       dict(usage={"0": dict(setup, scan_same_calls=True)}),
+                       dict(usage={"0": dict(setup, scan_changed_micro_usd=36)})):
+            key = self.job(100, **(record | change))
+            self.assertNotIn("scan_costs", harness.dorapo_job(key))
+
     def test_jev_meter_is_separate_from_gemini_and_missing_prices(self):
         meter = dict(jev_calls=2, jev_unpriced=1, jev_nano_usd=2**32)
         paid = dict(meter, calls=1, micro_usd=23, unpriced=0)

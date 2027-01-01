@@ -13,6 +13,7 @@ from .models import Job, Tenant
 from .menus import UnsafeMenu
 from .scan_cache import fingerprint
 from .scan_stars import star_conflict
+from .screen_log import ScreenLog
 from .test_vmos_navigation import Phone, screen
 from .vmos_scan import activity_snapshot, record, scan, scan_family
 from .vmos_visit import VmosVisit
@@ -296,10 +297,12 @@ class AgentScan(TestCase):
         self.assertFalse(self.visit.scan_error)
 
     def test_bad_date_can_be_corrected_without_a_gesture(self):
+        log = self.scan_ledger()
         self.agent.side_effect = [self.report(until="tomorrow"), self.report(tier("EX", 101), until=self.until),
                                   tool("finish")]
         scan(self.visit)
         self.assertIn("Invalid end time", self.agent.call_args_list[1].kwargs["goal"])
+        self.assertEqual(log.counts["scan_other_calls"], 1)
         self.assertEqual(len(self.visit.activities["keys"]), 1)
         self.assertFalse(self.visit.phone.actions)
 
@@ -426,6 +429,73 @@ class AgentScan(TestCase):
         scan(self.visit)
         self.visit.update.assert_any_call()
 
+    def scan_ledger(self):
+        log = self.visit.runner.screen_log = ScreenLog(self.job.pk, self.job.execution)
+        log.unknown = Mock()
+        return log
+
+    def test_return_tap_requires_first_pending_family_and_stable_ack(self):
+        first = self.report().event
+        second = self.report(title="Z").event
+        third = self.report(title="A").event
+        for page, fresh, target, expected in ((90, 90, "Z", "same"), (60, 60, "Z", "changed"),
+                                              (90, 60, "Z", None), (90, 90, "A", None)):
+            with self.subTest(page=page, fresh=fresh, target=target):
+                log = self.scan_ledger()
+                self.a.activities = {}
+                self.visit.sequence = None
+                self.visit.phone = Phone(*(screen(banner=i) for i in [90, 90, 150, 150, page, fresh, 30, 210]))
+                price = 0 if target == "A" else 3000
+                self.agent.side_effect = [
+                    tool("tap", points=(300, 500), events=(first, second, third), cost=.001),
+                    tool("back", events=(self.report(tier("初", 5)).event,), cost=.002),
+                    tool("tap", points=(300, 650), cost=price / 1_000_000),
+                    tool("wait", cost=0),
+                    tool("finish", events=(self.report(tier("上", 8), title=target).event,), cost=.004),
+                ]
+                scan(self.visit)
+                row = log.snapshot()["0"]
+                self.assertEqual(row["scan_new_calls"], 3)
+                self.assertEqual(row["scan_new_micro_usd"], 7000)
+                self.assertEqual(row["scan_action_micro_usd"], price)
+                self.assertEqual(row["scan_candidates"], int(page == fresh))
+                self.assertEqual(row["scan_other_calls"], 0)
+                for kind in ("same", "changed"):
+                    self.assertEqual(row[f"scan_{kind}_calls"], int(expected == kind))
+                    self.assertEqual(row[f"scan_{kind}_micro_usd"], 3000 if expected == kind else 0)
+                self.assertEqual(len(self.visit.phone.actions), 3)
+
+    def test_intervening_gesture_cancels_pending_return_observation(self):
+        log = self.scan_ledger()
+        self.visit.phone = Phone(*(screen(banner=i) for i in [90, 90, 150, 150, 90, 90, 45, 45, 210]))
+        self.agent.side_effect = [
+            tool("tap", points=(300, 500), events=(self.report().event, self.report(title="B").event)),
+            tool("back", events=(self.report(tier("初", 5)).event,)),
+            tool("tap", points=(300, 650)), tool("back"),
+            tool("finish", events=(self.report(tier("上", 8), title="B").event,)),
+        ]
+        scan(self.visit)
+        row = log.snapshot()["0"]
+        self.assertEqual(row["scan_action_calls"], 2)
+        self.assertEqual(row["scan_candidates"], 1)
+        self.assertEqual(row["scan_same_calls"] + row["scan_changed_calls"], 0)
+
+    def test_scan_costs_reconcile_duplicates_failed_calls_and_missing_prices(self):
+        log = self.scan_ledger()
+        report = self.report(tier("初", 5)).event
+        self.agent.side_effect = [tool("record_event", event=report, cost=.001),
+                                  VisionError("timeout", called=True),
+                                  tool("record_event", event=report), tool("finish", cost=0)]
+        scan(self.visit)
+        row = log.snapshot()["0"]
+        for key in ("calls", "unpriced", "micro_usd"):
+            self.assertEqual(sum(row[f"scan_{k}_{key}"] for k in ("new", "repeat", "action", "other")), row[key])
+        self.assertEqual(row["scan_repeat_unpriced"], 1)
+        self.assertEqual(row["scan_other_unpriced"], 1)
+        self.assertEqual(row["scan_action_unpriced"], 0)
+        self.assertEqual(row["scan_action_calls"], 1)
+        self.assertEqual(row["scan_candidates"], 0)
+
     def test_same_stalled_gesture_prompts_a_different_route(self):
         self.visit.phone = Phone(*(screen(banner=100) for _ in range(12)))
         tap = tool("tap", points=(300, 600))
@@ -446,11 +516,13 @@ class AgentScan(TestCase):
         self.assertEqual(len(self.visit.activities["keys"]), 1)
 
     def test_unacknowledged_input_does_not_repeat(self):
+        log = self.scan_ledger()
         self.visit.phone.act = Mock(return_value=None)
         self.agent.return_value = tool("tap", points=(300, 600))
         with self.assertRaises(UnsafeMenu):
             scan(self.visit)
         self.visit.phone.act.assert_called_once()
+        self.assertEqual(log.counts["scan_other_calls"], 1)
 
     def test_repeated_difficulty_screen_uses_catalogue_not_a_saved_swipe(self):
         self.visit.memory.recommend.return_value = ("swipe", "menu", None, (400, 700, 400, 200), "old")
