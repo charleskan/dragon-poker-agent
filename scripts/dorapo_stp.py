@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from unicodedata import category
+from unicodedata import category, normalize
 from urllib.parse import urlsplit
 
 import cv2 as cv
@@ -378,16 +378,39 @@ def _refill_checks(rows):
     return checks
 
 
-def choose(frame, base, stage, stages, state, diagnostics=None):
+def _literal(text):
+    return re.sub(r"\s+", "", normalize("NFKC", text))
+
+
+def _named_panel(rows, refill):
+    panel = sorted((r for r in rows if 490 < r["y"] < 711), key=lambda r: (r["y"], r.get("x", 0)))
+    text = [_literal(r["text"]).rstrip("。、?") for r in panel]
+    if not text or text[0] != "スタミナ不足" or sorted(text[-2:]) != ["NO", "YES"]:
+        return False
+    body = text[1:-2]
+    if not refill:
+        return body == ["スタミナがありません", "スタミナを回復させますか"]
+    if len(body) != 4 or body[2:] != ["ダンジョンを開始します", "よろしいですか"]:
+        return False
+    return (body[:2] == ["1日全回復無料残り1回", "スタミナを全回復させて"]
+            or (re.fullmatch(r"全回復チケット残り[1-9][0-9]*枚", body[0])
+                and not re.search(r"\d\s+\d", panel[1]["text"])
+                and body[1] == "全回復チケット1枚でスタミナを全回復させて"))
+
+
+def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False):
     rows = read(frame)
     prefix, _, stars = stage["level"].rpartition(" ")
     ranked = bool(re.fullmatch(r"(?:[金銀]★[1-9][0-9]*)+", stars))
     sent = state["sent"]
+    named = state.get("named_shortage")
     retreat = sent in (["decline"], ["decline", "cancel"])
     offset = 2 if sent[:2] == ["decline", "cancel"] else 1 if sent[:1] == ["decline"] else 0
     route = sent[offset:]
 
-    def find(label, low, high, source=rows):
+    def find(label, low, high, source=None):
+        if source is None:
+            source = rows
         hits = [r for r in source if low < r["y"] < high and norm(r["text"]) == norm(label)]
         return hits[0] if len(hits) == 1 else None
 
@@ -397,8 +420,23 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
 
     def named_header(image):
         header = cv.resize(image[150:190, 88:445], None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
-        hits = sum(norm(r["text"]) == norm(stage["level"]) for r in read(header))
+        lines = read(header)
+        if named:
+            levels = {norm(_literal(s.get("level") or "")) for s in stages}
+            return [_literal(r["text"]) for r in lines if norm(_literal(r["text"])) in levels] == [_literal(stage["level"])]
+        hits = sum(norm(r["text"]) == norm(stage["level"]) for r in lines)
         return hits == 1 if state.get("seek_shortage") else hits > 0
+
+    if named:
+        require(sent in ([], ["shortage"]), "unexpected_transition")
+        if not sent and not recheck:
+            original = read(base)
+            require(ordinary(original) and _named_panel(original, False)
+                    and matches(frame[125:1070], base[125:1070], .96), "unrecognized_shortage")
+            require(named_header(base), "need_full_stage_name")
+        require(_named_panel(rows, bool(sent)), "unrecognized_refill" if sent else "unrecognized_shortage")
+        rows = [dict(r, text=_literal(r["text"])) for r in rows]
+        require(find("スタミナ不足", 490, 550), "unrecognized_shortage")
 
     if state.get("seek_shortage"):
         title, level = norm(stage["title"]), norm(stage["level"])
@@ -417,7 +455,7 @@ def choose(frame, base, stage, stages, state, diagnostics=None):
             header = [norm(r["text"]) for r in read(frame[150:225, 88:445])]
             require(norm(stage["title"]) in header, "stage_changed")
         else:
-            require(named_header(frame), "stage_changed")
+            require(named_header(frame), "need_full_stage_name" if named else "stage_changed")
         yes, no = find("YES", 640, 711), find("NO", 640, 711)
         require(yes and no and no["x"] < 240 < yes["x"] and abs(yes["y"] - no["y"]) < 12,
                 "unrecognized_shortage")
@@ -716,9 +754,10 @@ def handoff(phone, call, stage, result, state, path):
         frame = phone.capture()
         hud = skills.battle_indicators(frame)
         if reader.read(frame) or (hud.get("sp_label", 0) >= .90 and hud.get("cpu_seats", 0) >= 2):
-            require(not state.get("seek_shortage") or state["sent"][-1] != "shortage", "verify_departure")
+            guarded = state.get("seek_shortage") or state.get("named_shortage")
+            require(not guarded or state["sent"][-1] != "shortage", "verify_departure")
             check(call, result["source_job"], stage["id"])
-            if state.get("seek_shortage"):
+            if guarded:
                 scope = call("get_test_scope")
                 require(scope.get("original_device_available") is True and _matches_proof(scope, state["device"]),
                         "device_changed")
@@ -890,7 +929,7 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
                "tier": ("intro", "shortage"),
                "intro": ("shortage",), "shortage": ("free", "ticket")}
     require(step in allowed.get(previous, ()), "unexpected_transition")
-    if state.get("seek_shortage") and previous is None:
+    if (state.get("seek_shortage") or state.get("named_shortage")) and previous is None:
         require(step == "shortage", "unexpected_transition")
     if step == "tier" and "price_anchor" in row:
         prefix, _, stars = stage["level"].rpartition(" ")
@@ -912,6 +951,11 @@ def advance(phone, stage, stages, result, state, path, use_stone, verify):
     start = time.monotonic()
     fresh = phone.frame()
     require(matches(frame[125:1070], fresh[125:1070], .98) and balance(fresh) == current, "screen_changed")
+    if state.get("named_shortage"):
+        confirmed = state.copy()
+        again, target = choose(fresh, phone.base, stage, stages, confirmed, recheck=True)
+        require(again == step and confirmed.get("tickets_before") == state.get("tickets_before")
+                and all(target[k] == row[k] for k in ("x", "y", "w", "h")), "screen_changed")
     if step == "tier" and "price_check" in row:
         again, target = choose(fresh, phone.base, stage, stages, state.copy())
         require(again == "tier" and all(target.get(k) == row[k] for k in ("price_check", "x", "y", "w", "h")),
@@ -967,9 +1011,20 @@ def recover(call, directory, job_id, nonce, use_stone, *, require_seek=False):
         require(len(stages) == 1 and stages[0]["stp"] > 0, "stage_unavailable")
         stage = stages[0]
         base = menu_frame(call, job)
-        if norm(stage["title"]) not in norm(stage["level"]):
-            require(any(row["id"] == stage["id"] and row.get("stp") == stage["stp"]
-                        for row in visible_tiers(base, scope["stages"])), "need_full_stage_name")
+        if state.get("named_shortage") or (norm(stage["title"]) not in norm(stage["level"])
+                and not any(row["id"] == stage["id"] and row.get("stp") == stage["stp"]
+                            for row in visible_tiers(base, scope["stages"]))):
+            require(not seek and job.get("job_id") == job_id and (not state["sent"] or (
+                    state.get("named_shortage") == job_id and state.get("level") == stage["level"]
+                    and state.get("before") and state.get("device") and state.get("stage") == stage["id"]
+                    and state.get("cost") == stage["stp"])), "job_changed")
+            require("device_proof" in scope, "invalid_device_proof")
+            level = norm(_literal(stage["level"]))
+            require(stage.get("event") and level and "★" not in stage["level"]
+                    and norm(stage["title"]) not in norm(stage["level"])
+                    and sum(norm(_literal(s.get("level") or "")) == level for s in scope["stages"]) == 1,
+                    "need_full_stage_name")
+            state.update(named_shortage=job_id, level=stage["level"])
         require(state.setdefault("stage", stage["id"]) == stage["id"]
                 and state.setdefault("cost", stage["stp"]) == stage["stp"], "stage_changed")
         phone = Phone(directory, job, base, scope)

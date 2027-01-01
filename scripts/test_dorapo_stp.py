@@ -355,6 +355,36 @@ class TestNamedTiers(TestCase):
                 save.assert_not_called()
                 phone.touch.assert_not_called()
 
+    def test_named_shortage_only_accepts_a_single_literal_refill(self):
+        stage = dict(self.stage, title="別の祭")
+        state = dict(named_shortage="job", sent=["shortage"])
+        header = [dict(text=stage["level"])]
+        ticket = ("全回復チケット残り3枚", "全回復チケット1枚でスタミナを全回復させて")
+        for method, body in (("free", ("1日全回復無料残り1回", "スタミナを全回復させて")), ("ticket", ticket)):
+            rows = self.refill_rows(*body)
+            self.read.side_effect = [rows, header]
+            self.assertEqual(stp.choose(self.frame, self.frame, stage, self.stages, state.copy()), (method, rows[-1]))
+        for method, body in (("free", ("１日全回復無料残り１回", "スタミナを全回復させて")),
+                             ("ticket", ("全回復チケット残り３枚", "全回復チケット１枚でスタミナを全回復させて"))):
+            rows = self.refill_rows(*body)
+            rows[-1]["text"] = "ＹＥＳ"
+            self.read.side_effect = [rows, header]
+            candidate = state.copy()
+            step, target = stp.choose(self.frame, self.frame, stage, self.stages, candidate)
+            self.assertEqual((step, target["text"]), (method, "YES"))
+            self.assertEqual(candidate.get("tickets_before"), 3 if method == "ticket" else None)
+        for amount in ("-1", "－１", "1.0", "１．０", "1 0", "2"):
+            self.read.side_effect = [self.refill_rows(ticket[0], ticket[1].replace("1", amount))]
+            with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
+                stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
+        self.read.side_effect = [self.refill_rows("全回復チケット残り１ ５枚", ticket[1])]
+        with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
+            stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
+        for extra in ("復活", "商品", "竜石1個", "￥120", "1日全回復無料残り1回"):
+            self.read.side_effect = [self.refill_rows(*ticket) + [dict(text=extra, y=603)]]
+            with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
+                stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
+
     def test_known_refills_do_not_collect_unknown_refill_flags(self):
         for method, body in (("free", ("1日全回復無料残り1回", "スタミナを全回復させて")),
                              ("ticket", ("全回復チケット残り3枚", "全回復チケット1枚でスタミナを全回復させて"))):
@@ -528,6 +558,53 @@ class TestClosedRefill(TestCase):
             result = stp.recover(self.request, self.root, self.source, "retry", True, require_seek=True)
             self.assertEqual(result["status"], "job_changed")
         self.phone.assert_not_called()
+
+    def test_ordinary_shortage_uses_original_and_live_unique_names_before_both_inputs(self):
+        self.original.update(victories=0, sent=0, done=0, usage_total=dict(battle_ms=0))
+        self.status["recent"] = [self.original]
+        stage = self.scope["stages"][0]
+        stage.update(event=True, title="祭", level="甲【鬼級】")
+        other = dict(stage, id="other", level="乙【鬼級】")
+        self.scope["stages"].append(other)
+        self.path.write_text(json.dumps(dict(nonce="retry", sent=[])))
+        self.balance.side_effect = None
+        self.balance.return_value = self.state["before"]
+        phone = self.phone.return_value
+        phone.capture.return_value = phone.base = self.frame
+        phone.touch.return_value = "task"
+        head = [dict(text="甲 【鬼級】")]
+        wrong = [dict(text=other["level"])]
+        title = dict(text="スタミナ不足", y=510)
+        buttons = [dict(text="NO", x=100, y=669), dict(text="YES", x=380, y=669, w=56, h=30)]
+        rows = [title, dict(text="スタミナがありません", y=580), dict(text="スタミナを回復させますか？", y=615), *buttons]
+        refill = [title, dict(text="1日全回復無料残り1回", y=550), dict(text="スタミナを全回復させて", y=585),
+                  dict(text="ダンジョンを開始します", y=610), dict(text="よろしいですか？", y=630), *buttons]
+        with (patch.object(stp, "visible_tiers", return_value=[]), patch.object(stp, "read") as read,
+              patch.object(stp, "Reader") as reader, patch.object(stp, "SkillReader") as skills):
+            reader.return_value.read.return_value = None
+            skills.return_value.battle_indicators.return_value = {}
+
+            def recover(*reads):
+                read.side_effect = reads
+                return stp.recover(self.request, self.root, self.source, "retry", True)["status"]
+
+            self.assertEqual(recover(), "invalid_device_proof")
+            self.scope["device_proof"] = dict(salt="a" * 32, digest=stp.device_digest("a" * 32, "original"))
+            other["level"] = "甲 鬼級"
+            self.assertEqual(recover(), "need_full_stage_name")
+            other["level"] = wrong[0]["text"]
+            self.assertEqual(recover(rows, refill), "unrecognized_shortage")
+            for bad in ([], wrong, head * 2, head + wrong, [dict(text="甲鬼級")]):
+                self.assertEqual(recover(rows, rows, bad), "need_full_stage_name")
+                self.assertEqual(recover(rows, rows, head, bad), "need_full_stage_name")
+                self.assertEqual(recover(rows, rows, head, head, rows, bad), "need_full_stage_name")
+            phone.touch.assert_not_called()
+            self.assertEqual(recover(rows, rows, head, head, rows, head, refill, head, refill, wrong), "need_full_stage_name")
+            self.assertEqual(json.loads(self.path.read_text())["sent"], ["shortage"])
+            self.assertEqual(recover(refill, head, refill, head), "verify_departure")
+            self.assertEqual(recover(), "verify_departure")
+            self.assertEqual(json.loads(self.path.read_text())["sent"], ["shortage", "free"])
+            self.assertEqual(phone.touch.call_count, 2)
 
     def test_seek_does_not_restart_or_repeat_a_refill_while_verifying_departure(self):
         self.original.update(seek_shortage=True, victories=0, sent=0, done=0, usage_total=dict(battle_ms=0))
