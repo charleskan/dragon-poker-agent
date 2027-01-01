@@ -69,8 +69,8 @@ class TierReadbackTests(SimpleTestCase):
                 ([dict(name, text="甲"), price], "unreadable", "no_exact"),
                 ([dict(name, text="【初級】"), price], "unreadable", "no_exact"),
                 ([price], "unreadable", "empty"), ([name, name], "ambiguous", "duplicate"),
-                ([dict(name, y=800)], "unreadable", "empty"), ([dict(name, x=0)], "unreadable", "title_bounds"),
-                ([dict(name, y=540)], "unreadable", "title_bounds"), ([dict(name, x=-1)], "unreadable", "box"),
+                ([dict(name, y=800)], "unreadable", "title_bounds"), ([dict(name, x=0)], "unreadable", "title_bounds"),
+                ([dict(name, y=540)], "matched", None), ([dict(name, x=-1)], "unreadable", "box"),
                 ([dict(name, h=True)], "unreadable", "ocr")):
             with self.subTest(lines=lines):
                 self.ocr.reset_mock()
@@ -87,13 +87,50 @@ class TierReadbackTests(SimpleTestCase):
         self.assertEqual(inspect_tier_identity(tenant, quest, image, (335, 416)), "matched")
         self.ocr.assert_called_once()
         crop = cv.imdecode(np.frombuffer(self.ocr.call_args.args[0], np.uint8), cv.IMREAD_COLOR)
-        expected = cv.resize(image[388:459, 252:], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
+        padded = np.pad(image[381:459, 252:], ((4, 4), (4, 4), (0, 0)), constant_values=255)
+        expected = cv.resize(padded, None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
         np.testing.assert_array_equal(crop, expected)
         data = dict(jp="別", level="甲 【初級】", row=0, cost=36, until=None)
         key = event_key(data, vmos=True)
         tenant.activities["events"][key] = data
         tenant.activities["keys"].append(key)
         self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "ambiguous")
+
+    def test_tier_identity_separates_price_and_bounded_title_without_joining_fragments(self):
+        tenant, quest = self.identity_scope()
+        image = self.panel((0, 0, 0))
+        name = dict(text=quest.difficulty, x=40, y=170, w=220, h=230)
+        price = dict(text="STP15消費", x=42, y=588, w=180, h=280)
+        edge = dict(name, text="余白", x=7)
+        for lines, status, reason in (
+                ([edge, price, name], "matched", None),
+                ([name, dict(price, text="STP36消費")], "mismatch", "price"),
+                ([dict(name, x=7)], "unreadable", "title_bounds"),
+                ([dict(name, y=56)], "unreadable", "title_bounds"),
+                ([dict(name, h=660)], "unreadable", "title_bounds"),
+                ([name, dict(price, y=635, h=450)], "unreadable", "title_bounds"),
+                ([name, dict(price, y=864)], "unreadable", "title_bounds"),
+                ([dict(name, text="甲"), dict(name, text="【初級】", y=410)], "ambiguous", "duplicate")):
+            with self.subTest(lines=lines):
+                self.ocr.reset_mock()
+                self.ocr.return_value = lines
+                details = {}
+                self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), status)
+                self.assertEqual(details, dict(tier_identity_reason=reason) if reason else {})
+                self.ocr.assert_called_once()
+
+    def test_tier_identity_crop_never_extends_into_the_previous_row(self):
+        tenant, quest = self.identity_scope()
+        image = self.panel((0, 0, 0))
+        self.badges.return_value = [(318, "a"), (423, "b"), (528, "c")]
+        self.ocr.return_value = [dict(text=quest.difficulty, x=40, y=62, w=220, h=230)]
+        details = {}
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, (335, 416), diagnostics=details), "unreadable")
+        self.assertEqual(details, dict(tier_identity_reason="title_bounds"))
+        self.ocr.assert_called_once()
+        crop = cv.imdecode(np.frombuffer(self.ocr.call_args.args[0], np.uint8), cv.IMREAD_COLOR)
+        padded = np.pad(image[390:459, 252:], ((4, 4), (4, 4), (0, 0)), constant_values=255)
+        np.testing.assert_array_equal(crop, cv.resize(padded, None, fx=4, fy=4, interpolation=cv.INTER_CUBIC))
 
     def test_tier_identity_requires_owner_valid_point_and_complete_local_current_catalogue(self):
         tenant, quest = self.identity_scope()
@@ -283,6 +320,42 @@ class TierReadbackTests(SimpleTestCase):
             self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
             self.assertEqual(details["issues"], ["title_badge_correlation"])
             regions.assert_not_called()
+
+    def test_revisit_accepts_stable_neighbor_center_only_as_a_conflict(self):
+        for value in (0, 1):
+            for revisit in (False, True):
+                with self.subTest(value=value, revisit=revisit):
+                    self.ocr.reset_mock()
+                    self.digits.reset_mock()
+                    before, first, second = self.frames(b=(value, 0, 0), c=(value, 0, 0))
+                    for page in (first, second):
+                        page[419:422, 461:466] = 255
+                    self.assertEqual(tier_review(before, self.point, first, second, revisit=revisit), (revisit, "conflict"))
+                    self.assertEqual((self.ocr.call_count, self.digits.call_count), (3, 3))
+
+    def test_revisit_rejects_a_moving_neighbor_or_any_additional_issue(self):
+        price = self.line(324, "STP15消費")
+        count = self.line(354, "クリア回数1回")
+        for case in ("moving", "target", "header", "geometry", "price", "duplicate", "count", "delta", "other"):
+            with self.subTest(case=case):
+                values = (2 if case == "delta" else 1, int(case == "other"), 0)
+                before, first, second = self.frames(b=values, c=values)
+                lines = {"duplicate": [price, price], "count": [price, count, count]}.get(case, [price])
+                self.ocr.side_effect = [[price], lines,
+                                        [self.line(324, "STP36消費")] if case == "price" else [price]]
+                first[419:422, 461:466] = 255
+                if case != "moving":
+                    second[419:422, 461:466] = 255
+                if case == "target":
+                    first[304:307, 461:466] = 255
+                if case == "header":
+                    before[198:223, 277:402] = 0
+                if case == "geometry":
+                    badges = [(y, str(i)) for i, y in enumerate(self.anchors)]
+                    self.badges.side_effect = [[(308, "different"), *badges[1:]], badges, badges]
+                else:
+                    self.badges.side_effect = None
+                self.assertEqual(tier_review(before, self.point, first, second, revisit=True), (False, "conflict"))
 
     def test_only_the_selected_counter_can_advance(self):
         for a, b, c, expected in (

@@ -102,6 +102,7 @@ class TierRevisitTests(SimpleTestCase):
         self.assertEqual(self.phone.image.call_count, 8)
         self.assertEqual(self.phone.sequence, 21)
         before, point, first, second = self.review.call_args.args
+        self.assertEqual(self.review.call_args.kwargs, {"revisit": True})
         self.assertIs(before, self.log.tier_sample()[0])
         self.assertEqual(point, (327, 274))
         self.assertIsNot(first, second)
@@ -247,6 +248,28 @@ class TierRevisitTests(SimpleTestCase):
                 self.assertEqual(len(self.taps()), 2)
                 self.phone.cmd.reset_mock()
                 del self.runner.tier_revisit
+
+    def test_first_of_the_final_frames_must_still_be_fresh_after_review(self):
+        from .tier_revisit import MENU_MAX_AGE, _Revisit
+
+        pair = _Revisit.pair_at
+
+        def delayed(visit, prefix, index):
+            frames, point = pair(visit, prefix, index)
+            if index is None:
+                now = monotonic()
+                frames[0].captured = now - MENU_MAX_AGE - 1
+                frames[1].captured = now - 2
+            return frames, point
+
+        self.review.return_value = True, "conflict"
+        with patch.object(_Revisit, "pair_at", delayed), self.assertRaises(UnsafeMenu):
+            self.revisit()
+        self.review.assert_called_once()
+        self.assertEqual(len(self.taps()), 3)
+        self.assertEqual(self.phone.image.call_count, 8)
+        self.assertEqual(self.runner.tier_revisit, dict(status="uncertain", steps=3))
+        self.assertFalse(hasattr(self.runner, "_tier_revisit_verified"))
 
     def test_unverified_last_table_is_not_reported_as_a_known_lobby_after_close(self):
         self.review.return_value = False, "conflict"

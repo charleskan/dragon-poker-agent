@@ -130,24 +130,46 @@ def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
         if len(selected) != 1:
             return reject("point")
         y, = selected
+        i = anchors.index(y)
+        start = max(185, y-42, anchors[i-1]+72 if i else 185)
+        end = min(y+36, anchors[i+1]-35 if i+1 < len(anchors) else 1098)
+        if not start <= point[1] < end:
+            return reject("point")
         stage = "ocr"
-        crop = cv.resize(image[y-35:y+36, 252:], None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
+        pad = 4
+        region = image[start:end, 252:]
+        padded = cv.copyMakeBorder(region, pad, pad, pad, pad, cv.BORDER_CONSTANT, value=(255, 255, 255))
+        height, width = padded.shape[:2]
+        crop = cv.resize(padded, None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
         lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
         if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
             return reject("ocr")
+        names = {clean(q.difficulty) for q in tiers}
         labels, prices = [], []
+        outside = False
         for line in lines:
             x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
             if not (0 <= x < x+w <= 540 and 0 <= top < top+h <= 1200):
                 return reject("box")
             text = clean(line["text"])
             prices.extend(int(n) for n in re.findall(r"STP(?:最大)?([0-9]+)", text))
-            if top * 71 / 1200 < 35:
-                if not (0 < x and x+w < 540 and 0 < top and (top+h) * 71 / 1200 - 35 <= 11):
-                    return reject("title_bounds")
+            left = round(x * width / 540) - pad
+            right = round((x+w) * width / 540) - pad
+            bottom = start + round((top+h) * height / 1200) - pad
+            top = start + round(top * height / 1200) - pad
+            inside = 0 < left < right < region.shape[1] and start < top < bottom < end
+            center = (top+bottom)/2 - y
+            if re.fullmatch(r"STP(?:最大)?[0-9]+消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
+                if not inside or not 5 < center < 36 or bottom-top > 31:
+                    outside = True
+            elif inside and -35 < center < 11 and bottom-top <= 46:
                 labels.append(text)
+            elif text in names:
+                outside = True
         if quest.stp is not None and any(n != quest.stp for n in prices):
             return reject("price", "mismatch")
+        if outside:
+            return reject("title_bounds")
         if len(labels) > 1 or len(prices) > 1:
             return reject("duplicate", "ambiguous")
         if not labels:
@@ -450,10 +472,16 @@ def tier_retrospective(before, point, after, after_point, *, diagnostics=None):
     return status
 
 
-def tier_review(before, point, first, second):
+def tier_review(before, point, first, second, *, revisit=False):
     if first is second:
         return False, "unreadable"
-    return _compare_pages(*(_readback_page(image, point) for image in (before, first, second)))
+    pages = tuple(_readback_page(image, point) for image in (before, first, second))
+    issues = set() if revisit is True else None
+    result = _compare_pages(*pages, issues=issues)
+    if (issues == {"title_badge_strokes", "title_badge_neighbor_center"}
+            and _compare_pages(*pages[1:]) == (True, "unchanged")):
+        return True, "conflict"
+    return result
 
 
 def tier_readback(before, point, first, second):

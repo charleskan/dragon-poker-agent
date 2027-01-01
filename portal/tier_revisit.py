@@ -186,12 +186,12 @@ def revisit_tier(phone, rental, args, guard):
             visit.tap(frames[1], target, max_age=age_limit, until=args.quest_entry.until)
         (first, second), _ = visit.pair_at(prefix, None)
         runner.tier_revisit_stage = "layout"
-        layout, status = tier_review(before, point, first.image, second.image)
+        layout, status = tier_review(before, point, first.image, second.image, revisit=True)
         if layout is not True or type(status) is not str or status not in ("advanced", "unchanged", "conflict", "unreadable"):
             raise Unrecognized("無法核對原難度表。")
         visit.reserve = 0
         runner.tier_revisit_stage = "finish"
-        visit.check_frame(second, MENU_MAX_AGE, args.quest_entry.until)
+        visit.check_frame(second, MENU_MAX_AGE - (second.captured - first.captured), args.quest_entry.until)
         if log._latest is not returned or phone.sequence != second.seq or args.identity.owns(second.image) is not True:
             raise Unrecognized("回查期間畫面已變更。")
         runner._tier_revisit_verified = visit.owner
