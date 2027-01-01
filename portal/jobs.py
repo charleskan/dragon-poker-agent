@@ -1299,8 +1299,20 @@ def start_test_run(user, tid, stage_id, count, nonce, grant, *, previous=None, v
                    video_probe=video_probe, seek_shortage=seek_shortage, live_video=live_video)
 
 
+def valid_panel_proof(proof):
+    from re import fullmatch
+
+    return type(proof) is str and fullmatch("[0-9a-f]{64}", proof) is not None
+
+
+def valid_operator_receipt(receipt):
+    return (type(receipt) is dict and type(receipt.get("job")) is str and bool(receipt["job"])
+            and type(receipt.get("at")) is int and (receipt.keys() == {"job", "at"}
+            or receipt.keys() == {"job", "at", "proof"} and valid_panel_proof(receipt["proof"])))
+
+
 def _operator_route(last, previous, receipt, now):
-    if type(receipt) is not dict or receipt.keys() != {"job", "at"} or type(receipt["at"]) is not int:
+    if not valid_operator_receipt(receipt):
         return None
     if (not last or last.action != "sync" or last.active or last.result != "incomplete" or type(last.detail) is not dict
             or str(last.pk) != receipt["job"] or last.detail.get("recheckTransfer") != str(previous)
@@ -1315,6 +1327,8 @@ def _operator_route(last, previous, receipt, now):
                        and all(row.get(k) is False for k in veto) for row in rows)):
         return None
     probe = last.detail.get("transfer_probe")
+    if "proof" in receipt and probe != "panel_text":
+        return None
     if probe == "panel_crossing":
         return probe
     if probe not in ("button_text", "no_completion", "panel_text"):
@@ -1325,6 +1339,8 @@ def _operator_route(last, previous, receipt, now):
     if probe == "panel_text":
         affix.update(heading_body_exact=True, heading_body_position=True, heading_body_confident=True,
                      heading_extra_inside=True)
+        if "proof" in receipt:
+            affix.update(tail_single=True, tail_below=True)
     if probe != "button_text" or any(row.get("frame_other_symbol") is True or row.keys() & affix.keys() for row in rows):
         frame = rows[0]
         ordered = ("frame_extra", "frame_ordered_ok", "frame_pair", "frame_rim", "frame_other_symbol")
@@ -1357,14 +1373,18 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     return None
 
 
-def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, home_only=False):
+def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, proof=None,
+                         home_only=False):
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
         raise Problem("不在測試授權範圍內。", 403)
     receipt = None
-    if checked_job is not None or observed_at is not None:
-        if (home_only or action != "sync" or not previous or not isinstance(checked_job, UUID) or type(observed_at) is not int):
+    if checked_job is not None or observed_at is not None or proof is not None:
+        if (home_only or action != "sync" or not previous or not isinstance(checked_job, UUID)
+                or type(observed_at) is not int or proof is not None and not valid_panel_proof(proof)):
             raise Problem("引繼核對資料不完整。", 400)
         receipt = {"job": str(checked_job), "at": observed_at}
+        if proof is not None:
+            receipt["proof"] = proof
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
                    operator_receipt=receipt, home_only=home_only)

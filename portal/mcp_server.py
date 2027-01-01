@@ -26,7 +26,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, verified_plays
+from .jobs import RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, valid_operator_receipt, verified_plays
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -672,7 +672,7 @@ def _matches_run_modes(job, video_probe=False, seek_shortage=False, live_video=F
 
 
 def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, checked_job=None, observed_at=None,
-           home_only=False, video_probe=False, seek_shortage=False, live_video=False):
+           panel_proof=None, home_only=False, video_probe=False, seek_shortage=False, live_video=False):
     count = grant.rounds if rounds is None else rounds
     if action not in grant.actions or (action == "run" and not grant.all_stages and stage_id not in grant.stage_ids):
         raise HTTPException(403, "Stage outside grant")
@@ -684,6 +684,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             or grant.tenant.provider != "vmos" or not grant.pool_grant or grant.pool_grant != grant.tenant.pool.get("grant")):
         raise HTTPException(403, "This option requires one new test round on the granted phone")
     if ((checked_job is None) != (observed_at is None)
+            or panel_proof is not None and (checked_job is None or not jobs.valid_panel_proof(panel_proof))
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
     history = _grant_jobs(grant)
@@ -698,10 +699,11 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         source = history.filter(pk=previous, action="run", active=False).first()
         if not source or source.detail.get("id") != stage_id or count != 1:
             raise HTTPException(409, "Unknown prior run")
+    proof = {"proof": panel_proof} if panel_proof is not None else {}
+    receipt = dict(job=str(checked_job), at=observed_at, **proof) if checked_job is not None else None
     prior = history.filter(request_key=nonce).first()
     if prior:
         origin = str(previous) if previous else None
-        receipt = {"job": str(checked_job), "at": observed_at} if checked_job is not None else None
         if (prior.action != action or not matches_home_request(prior, home_only, origin)
                 or action == "sync" and (prior.detail.get("recheckTransfer") != origin
                                          or prior.detail.get("operatorReceipt") != receipt)
@@ -731,7 +733,9 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         if not matches_home_request(job, True, str(previous)):
             raise HTTPException(409, "Home verification job mismatch")
     elif checked_job is not None:
-        job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at)
+        job = jobs.start_test_operation(grant, action, nonce, previous, checked_job=checked_job, observed_at=observed_at, **proof)
+        if job.detail.get("operatorReceipt") != receipt:
+            raise HTTPException(409, "Operator verification job mismatch")
     else:
         job = jobs.start_test_operation(grant, action, nonce, previous)
     grant.job_ids.append(str(job.pk))
@@ -1028,8 +1032,12 @@ def tools(*, test=False):
                                   "Only supply checked_job (prior sync UUID) and observed_at (Unix seconds) together after "
                                   "verifying the full transfer completion message and a single OK on two fresh frames of that phone.")
         def retry_transfer(request: Request, job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
-                           observed_at: int | None = None):
-            return _mutate(request, _start, None, nonce, "sync", job_id, checked_job=checked_job, observed_at=observed_at)
+                           observed_at: int | None = None,
+                           panel_proof: str | None = Body(None, embed=True, description="Optional nonce-bound panel proof from matching lossless operator frames")):
+            if "panel_proof" in request.query_params:
+                raise HTTPException(400, "Panel proof belongs in the request body")
+            return _mutate(request, _start, None, nonce, "sync", job_id, checked_job=checked_job, observed_at=observed_at,
+                           panel_proof=panel_proof)
 
         @service.post("/sync/{job_id}/verify-home/{nonce}", operation_id="verify_test_home",
                       description="Use the original run or event scan UUID after transfer confirmation and a recorded download request. Briefly open and close ADB "
@@ -1135,8 +1143,7 @@ def tools(*, test=False):
             if recheck and inspect_frames and not job.active and matches_home_request(job, False, None):
                 from .pool import transfer_not_attempted
                 receipt = job.detail.get("operatorReceipt")
-                if (type(receipt) is dict and receipt.keys() == {"job", "at"}
-                        and type(receipt["at"]) is int and receipt["job"] in grant.job_ids):
+                if valid_operator_receipt(receipt) and receipt["job"] in grant.job_ids:
                     result["operator_checked"] = True
                 message = job.detail.get("message")
                 reason = message.removesuffix(" 已暫停管理。") if type(message) is str else ""
@@ -1332,6 +1339,8 @@ class _DrapoMCP(FastApiMCP):
                                     "compare_stage_id", "reference_incident_id", "checked_job", "observed_at"} - arguments.keys())
         if tool_name == "resolve_interrupted_test_run" and arguments.get("step") == "reattach":
             expected.add("device_proof")
+        if tool_name == "retry_test_transfer" and "panel_proof" in arguments and {"checked_job", "observed_at"} <= arguments.keys():
+            expected.add("panel_proof")
         if set(arguments) != expected:
             raise ValueError("Invalid tool arguments")
         arguments = arguments.copy()
@@ -1358,6 +1367,9 @@ class _DrapoMCP(FastApiMCP):
             elif key == "device_proof":
                 if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
                     raise ValueError("Invalid device proof")
+            elif key == "panel_proof":
+                if not jobs.valid_panel_proof(value):
+                    raise ValueError("Invalid panel proof")
             elif key in ("incident_id", "reference_incident_id", "observed_at"):
                 if type(value) is not int or not 1 <= value < 2**63:
                     raise ValueError("Invalid observation time" if key == "observed_at" else "Invalid incident ID")

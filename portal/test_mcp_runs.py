@@ -2371,6 +2371,45 @@ class TestRunTransport(TransactionTestCase):
             self.call("retry_test_transfer", error=True, **args)
             self.assertNotIn("home_only", self.call("get_job_log", job_id=str(home.pk)))
 
+    def test_transfer_panel_proof_is_private_and_bound_to_the_check_and_nonce(self):
+        tool, proof, nonce = "retry_test_transfer", "ab"*32, uuid4()
+        schema = next(item["inputSchema"] for item in self.rpc().json()["result"]["tools"] if item["name"] == tool)
+        self.assertEqual(set(schema["properties"]), {"job_id", "nonce", "checked_job", "observed_at", "panel_proof"})
+        self.assertEqual(set(schema["required"]), {"job_id", "nonce"})
+        source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="error",
+                                    detail=dict(id="grass"))
+        origin = str(source.pk)
+        checked = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                     detail=dict(recheckTransfer=origin))
+        self.grant.sync_role = True
+        self.grant.job_ids = [origin, str(checked.pk)]
+        self.grant.save()
+        at = int(timezone.now().timestamp())
+        args = dict(job_id=origin, nonce=str(nonce))
+        evidence = dict(checked_job=str(checked.pk), observed_at=at)
+        with patch.object(jobs, "start_test_operation") as start:
+            for invalid in (dict(args, panel_proof=proof), *(dict(args, **evidence, panel_proof=p)
+                            for p in (None, True, proof.upper(), proof[:-1], proof+"0", "z"*64))):
+                response = self.rpc(name=tool, **invalid)
+                self.assertTrue(response.json()["result"]["isError"])
+                if isinstance(invalid["panel_proof"], str):
+                    self.assertNotIn(invalid["panel_proof"], response.text)
+            start.assert_not_called()
+            receipt = dict(job=str(checked.pk), at=at, proof=proof)
+            check = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", request_key=nonce,
+                                       active=False, result="success", detail=dict(recheckTransfer=origin, operatorReceipt=receipt))
+            start.return_value = check
+            result = self.call(tool, **args, **evidence, panel_proof=proof)
+            self.assertEqual(self.call(tool, **args, **evidence, panel_proof=proof), result)
+            self.call(tool, error=True, **args, **evidence)
+            self.call(tool, error=True, **args, **evidence, panel_proof="cd"*32)
+            start.assert_called_once_with(self.grant, "sync", nonce, source.pk, checked_job=checked.pk,
+                                          observed_at=at, proof=proof)
+        inspected = self.call("get_job_log", job_id=str(check.pk), inspect_frames=True)
+        self.assertIs(inspected["operator_checked"], True)
+        self.assertNotIn(proof, str((result, inspected)))
+        self.assertFalse(Audit.objects.filter(note__contains=proof).exists())
+
     def test_transfer_operator_check_is_paired_and_bound_to_the_same_nonce(self):
         from fastapi import HTTPException
         from .mcp_server import _start
@@ -2431,7 +2470,8 @@ class TestRunTransport(TransactionTestCase):
 
         self.assertEqual(dorapo_harness.TRANSFER_CHECKS, TRANSFER_CHECKS | {"pair", "fresh"})
         self.assertEqual(dorapo_harness.TRANSFER_PROBES, TRANSFER_PROBES)
-        checks = [dict(panel=True, red=False), dict(fresh=False)]
+        checks = [dict(panel=True, red=False, tail_rim=False, tail_blank=False),
+                  dict(fresh=False, panel_match=True, tail_clear=True, tail_digit_outside=False)]
         source = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False)
         sync = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
                                   detail=dict(message="未能核對遊戲引繼，沒有重送。 已暫停管理。", transfer_probe="row_conflict",

@@ -1,3 +1,4 @@
+from hashlib import sha256
 import subprocess
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -9,7 +10,7 @@ from drapo.linux_ocr import lines
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
-from .transfer_screen import OPERATOR_HEADING, TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify
+from .transfer_screen import OPERATOR_HEADING, TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify, completion_panels
 from .vmos_transfer import Transfer, read_page
 
 
@@ -106,10 +107,11 @@ class TransferCompletion(TestCase):
             self.assertNotEqual(read_page(image, submitted=True).kind, "complete")
             reader.assert_not_called()
 
-    def resume(self, receipt=None, *, route="button_text"):
+    def resume(self, receipt=None, *, route="button_text", panel=None):
         visit = Mock()
         visit.runner.operator_receipt = receipt
         visit.rental.operator_probe = route if type(receipt) is dict else None
+        visit.rental.operator_panel = panel
         visit.runner.tenant.pool = {"saved": True}
         visit.runner.current = {}
         visit.phone.screen_log = None
@@ -119,8 +121,8 @@ class TransferCompletion(TestCase):
         transfer.enter = Mock()
         return transfer
 
-    def refused(self, image, reason, captures=1, *, following=None, receipt=None, route="button_text"):
-        transfer = self.resume(receipt, route=route)
+    def refused(self, image, reason, captures=1, *, following=None, receipt=None, route="button_text", panel=None):
+        transfer = self.resume(receipt, route=route, panel=panel)
         visit = transfer.visit
         images = [image, following] if following is not None else [image] * captures
         visit.capture.side_effect = [Mock(image=im) for im in images]
@@ -653,36 +655,71 @@ class TransferCompletion(TestCase):
         self.refused(image, "background_conflict", **route)
         self.band.assert_not_called()
 
-    def test_heading_tail_must_be_one_original_border_line_over_only_empty_space(self):
+    def test_heading_tail_requires_receipt_bound_to_every_pixel_and_both_frames(self):
         image, rows, _ = self.heading_panel(rim=True)
         rows[2]["_literal_button"] = True
         tail, = lines(tsv(("─", 250, 662, 32, 18, 98)).stdout.decode(), 1620, 3600, mark_words=True)
         rows.append(tail)
-        route = dict(receipt=RECEIPT, route="panel_crossing")
+        unbound, = self.refused(image, "panel_text", receipt=RECEIPT, route="panel_crossing")
+        self.assertTrue(unbound["tail_below"])
+        self.assertNotIn("panel_match", unbound)
+        (panel, _, _), = completion_panels(image, (267, 620, 97, 35))
+        x, y, w, h = panel[1]
+        nonce = "00000000-0000-4000-8000-000000000002"
+        digest = sha256(b"dorapo-panel-v1\0" + nonce.encode() + b"\0" + image[y:y+h, x:x+w].tobytes()).hexdigest()
+        receipt = dict(RECEIPT, proof=digest)
+        route = dict(receipt=receipt, route="panel_crossing", panel=(nonce, digest))
+        for options in (dict(route, panel=None), dict(route, panel=(nonce, "a"*64)), dict(route, route="button_text")):
+            transfer = self.resume(**options)
+            with self.assertRaises(Unrecognized):
+                transfer.resume_complete()
+            transfer.visit.capture.assert_not_called()
+            transfer.visit.tap.assert_not_called()
+        wrong, = self.refused(image, "panel_mismatch", **dict(route, panel=(RECEIPT["job"], digest)))
+        self.assertFalse(wrong["panel_match"])
+        for j, i in ((y, x), (y+h-1, x+w-1), (665, 260)):
+            changed = image.copy()
+            changed[j, i, 0] ^= 1
+            first, second = self.refused(image, "panel_mismatch", following=changed, **route)
+            self.assertTrue(first["panel_match"] and first["tail_clear"])
+            self.assertFalse(second["panel_match"])
+        self.band.reset_mock()
         transfer = self.resume(**route)
         transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
         transfer.resume_complete()
         transfer.visit.tap.assert_called_once()
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8", "7", "8"])
+        self.body.return_value = [dict(tail, text="別")]
+        local, = self.refused(image, "panel_text", **route)
+        self.assertFalse(local["tail_clear"])
+        self.body.return_value = []
         rows.append(dict(tail, x=295))
         multiple, = self.refused(image, "panel_text", **route)
         self.assertFalse(multiple["tail_single"])
         self.assertTrue(multiple["band_ok"] and multiple["button_ok"])
         rows.pop()
-        for change in (dict(_rim_line=False), dict(text="別"), dict(y=647, h=24), dict(y=638, h=66)):
+        for change in (dict(y=647, h=24), dict(y=638, h=66)):
             rows[-1] = dict(tail, **change)
             check, = self.refused(image, "panel_text", **route)
             self.assertTrue(check["tail_single"] and check["band_ok"] and check["button_ok"])
-            self.assertFalse(check["tail_below"] if "y" in change else check["tail_rim"])
-        rows[-1] = tail
-        for ink in ((160, 0, 0), (60, 60, 60)):
-            other = image.copy()
-            other[664:666, 261:264] = ink
-            marked, = self.refused(other, "panel_text", **route)
-            self.assertTrue(marked["tail_single"] and marked["tail_rim"] and marked["tail_below"])
-            self.assertFalse(marked["tail_blank"])
+            self.assertFalse(check["tail_below"])
+        for digit in (None, y+h-1, True, 680):
+            rows[-1] = dict(tail, text="─0", _digit_top=digit)
+            check, = self.refused(image, "panel_text", **route)
+            self.assertTrue(check["tail_digit"])
+            self.assertFalse(check["tail_digit_outside"])
+        for text in ("←0", "$0", "OK0", "完了", "チャージ", "アカウント"):
+            rows[-1] = dict(tail, text=text, _digit_top=y+h)
+            self.refused(image, "panel_text", **route)
+        rows[-1:] = [dict(tail, text="チャー", y=1050), dict(tail, text="ジ")]
+        self.refused(image, "background_conflict", **route)
+        rows.pop(-2)
+        rows[-1] = dict(tail, text="─0", _digit_top=y+h)
+        transfer = self.resume(**route)
+        transfer.visit.capture.side_effect = [Mock(image=image.copy()), Mock(image=image)]
+        transfer.resume_complete()
+        transfer.visit.tap.assert_called_once()
         self.band.reset_mock()
-        rows[-1] = dict(tail, text="0")
-        self.refused(image, "panel_text", **route)
         rows[-1:] = [dict(tail, text="購", y=1050), tail, dict(tail, text="入", y=1080)]
         self.refused(image, "background_conflict", **route)
         self.band.assert_not_called()

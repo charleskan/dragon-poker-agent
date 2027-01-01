@@ -275,13 +275,16 @@ class TestTransfer(TestCase):
                            frame_affix_p=False, frame_affix_s=True, frame_affix_other=False,
                            heading_body_exact=True, heading_body_confident=False,
                            heading_body_position=True, heading_extra_inside=False,
-                           tail_single=True, tail_rim=False, tail_below=True, tail_blank=False)]
+                           tail_single=True, tail_rim=False, tail_below=True, tail_blank=False),
+                      dict(panel_match=True, tail_control=False, tail_submit=False, tail_digit=True,
+                           tail_symbol=False, tail_digit_outside=True, tail_clear=True)]
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
             for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)],
                             [dict(frame_single_word=1)], [dict(frame_affix_other="private")],
                             [dict(heading_body_confident=1)], [dict(heading_body_position="private")],
-                            [dict(tail_single=1)], [dict(tail_blank="private")]):
+                            [dict(tail_single=1)], [dict(tail_blank="private")], [dict(panel_match=1)],
+                            [dict(tail_clear="private")], [dict(panel_proof=True)]):
                 row["transfer_checks"] = invalid
                 self.assertNotIn("transfer_checks", harness.dorapo_job(key, inspect_frames=True))
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",
@@ -339,6 +342,21 @@ class TestTransfer(TestCase):
             result = harness.dorapo_retry_transfer(source, nonce, checked, 1800000000)
             send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce),
                                          checked_job=str(checked), observed_at=1800000000)
+            self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
+
+    def test_operator_panel_proof_requires_a_complete_check_and_is_not_returned(self):
+        source, nonce, checked = uuid4(), uuid4(), uuid4()
+        proof = "ab"*32
+        with patch.object(harness, "request", return_value={"action": "sync", "panel_proof": proof}) as send:
+            self.assertEqual(harness.dorapo_retry_transfer(source, nonce, panel_proof=proof),
+                             {"error": "invalid_operator_check"})
+            for invalid in (True, proof.upper(), proof[:-1], proof+"0", "z"*64):
+                self.assertEqual(harness.dorapo_retry_transfer(source, nonce, checked, 1800000000, invalid),
+                                 {"error": "invalid_operator_check"})
+            send.assert_not_called()
+            result = harness.dorapo_retry_transfer(source, nonce, checked, 1800000000, proof)
+            send.assert_called_once_with("retry_test_transfer", job_id=str(source), nonce=str(nonce),
+                                         checked_job=str(checked), observed_at=1800000000, panel_proof=proof)
             self.assertEqual(result, dict(action="sync", nonce=str(nonce)))
 
 

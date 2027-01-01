@@ -1,5 +1,7 @@
 from base64 import b64decode
 from dataclasses import dataclass
+from hashlib import sha256
+from hmac import compare_digest
 import re
 import subprocess
 from unicodedata import normalize as unicode_normalize
@@ -8,7 +10,7 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
-from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS, RIM_LINES, literal_button
+from drapo.linux_ocr import BUTTON_RIM, PANEL_LAYOUT, PANEL_MARKS, literal_button
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
@@ -29,7 +31,8 @@ TRANSFER_CHECKS = frozenset((
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
     "frame_single_word", "frame_affix_p", "frame_affix_s", "frame_affix_other",
     "heading_body_exact", "heading_body_confident", "heading_body_position", "heading_extra_inside",
-    "tail_single", "tail_rim", "tail_below", "tail_blank",
+    "tail_single", "tail_below", "tail_rim", "tail_blank", "panel_match", "tail_control", "tail_submit",
+    "tail_digit", "tail_symbol", "tail_digit_outside", "tail_clear",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -603,24 +606,26 @@ def panel_row(r, panel, top):
     return q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p
 
 
-def bottom_line(image, r, area, bottom, button_bottom, checks):
+def matches_panel(image, inner, nonce, proof):
+    x, y, w, h = inner
+    pixels = image[y:y+h, x:x+w].tobytes()
+    digest = sha256(b"dorapo-panel-v1\0" + nonce.encode("ascii") + b"\0" + pixels)
+    return compare_digest(digest.hexdigest(), proof)
+
+
+def crosses_bottom(image, r, area, bottom, button_bottom):
     x, y, w, h = r["x"], r["y"], r["w"], r["h"]
-    checks["tail_rim"] = r.get("_rim_line") is True and bool(r["text"]) and all(c in RIM_LINES for c in r["text"])
-    source = image[y:y+h, x:x+w]
-    inside = area == 2
     edge = bottom-y
-    checks["tail_below"] = False
-    if 0 < edge < h:
-        bright = cv.inRange(source, (110,)*3, (255,)*3) != 0
-        border = inside[edge-1] & (area[edge] == 1) & bright[edge-1] & bright[edge]
-        checks["tail_below"] = bool(y >= button_bottom and 2*edge <= h and border.any())
-        inside[edge-1] &= ~border
-    checks["tail_blank"] = not (source[inside] >= 110).any()
-    if checks["tail_blank"] and inside.any():
-        end = int(np.flatnonzero(inside.any(axis=1))[-1])+1
-        edges = cv.Canny(image[y-1:y+end], 45, 110)[1:, x:x+w]
-        checks["tail_blank"] = not edges[inside[:end]].any()
-    return checks["tail_rim"] and checks["tail_below"] and checks["tail_blank"]
+    if y < button_bottom or not 0 < 2*edge <= h:
+        return False
+    bright = cv.inRange(image[y:y+h, x:x+w], (110,)*3, (255,)*3) != 0
+    return bool(((area[edge-1] == 2) & (area[edge] == 1) & bright[edge-1] & bright[edge]).any())
+
+
+def background_conflict(words):
+    text = "".join(words)
+    return (completion_risk(words) or MENU_UNSAFE.search(text) or SUBMIT.search(text) or panel_control(text)
+            or any(panel_control(s) for s in words) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", text))
 
 
 def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, checks):
@@ -671,20 +676,31 @@ def heading_sentence(image, rows, panel, hole, outer, button, rim, top, phrase, 
     if extras:
         checks["tail_single"] = len(extras) == 1
         tail = extras[0]
-        if checks["tail_single"] and bottom_line(image, tail, pixels(tail), q+ph-1, rim_top+rim_height, checks):
-            retained = [r for r in retained if r is not tail]
-        else:
-            extra = "".join(r["text"] for r in extras)
-            if panel_control(extra) or SUBMIT.search(extra) or re.search(r"[\d←→↑↓▶◀<>¥$€£]", extra):
-                return None, "panel_text"
-            failure = "panel_text"
+        checks["tail_below"] = checks["tail_single"] and crosses_bottom(
+            image, tail, pixels(tail), q+ph-1, rim_top+rim_height)
+        extra = "".join(r["text"] for r in extras)
+        checks.update(tail_control=panel_control(extra), tail_submit=bool(SUBMIT.search(extra)),
+                      tail_digit=bool(re.search(r"\d", extra)), tail_symbol=bool(re.search(r"[←→↑↓▶◀<>¥$€£]", extra)))
+        failure = "panel_text"
+        if checks["tail_below"] and checks.get("panel_match") is True:
+            local = image[rim_top+rim_height:q+ph-2, p+2:p+pw-2]
+            checks["tail_clear"] = bool(local.size) and not recognize(local)
+            if checks["tail_digit"]:
+                digit = tail.get("_digit_top")
+                checks["tail_digit_outside"] = (type(digit) is int and q+ph <= digit < tail["y"]+tail["h"])
+            if (checks["tail_clear"] and not background_conflict([extra])
+                    and (not checks["tail_digit"] or checks["tail_digit_outside"])):
+                if background_conflict([r["text"] for r in rows if r is tail or not pixels(r).any()]):
+                    return None, "background_conflict"
+                retained = [r for r in retained if r is not tail]
+                failure = None
+    elif "panel_match" in checks:
+        return None, "panel_text"
     if len(retained) != len(rows):
         clean_words = [r["text"] for r in retained]
         if completion_risk(clean_words) or MENU_UNSAFE.search("".join(clean_words)) or len(row_completions(retained)) > 1:
             return None, "background_conflict"
-    rest = "".join(outside)
-    if (border_conflict or completion_risk(outside) or MENU_UNSAFE.search(rest) or SUBMIT.search(rest) or panel_control(rest)
-            or any(panel_control(s) for s in outside) or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest)):
+    if border_conflict or background_conflict(outside):
         return None, "background_conflict"
     if not title or not .5 <= title["confidence"] <= 1:
         return None, "panel_crossing"
@@ -777,6 +793,10 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
         top = y - h // 2
         band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
         checks = probe["checks"] = {"panel": bool(panel)}
+        if heading and "operator_panel" in probe:
+            checks["panel_match"] = matches_panel(image, panel[1], *probe["operator_panel"])
+            if not checks["panel_match"]:
+                return reject(probe, "panel_mismatch")
         if not panel and not phrase:
             if not any(panel_control(word) for word in words) and sum(word.upper() == "OK" for word in words) <= 1:
                 probe["missing_phrase"] = True

@@ -1279,9 +1279,9 @@ class PoolTest(TestCase):
         checked.refresh_from_db()
         slot.refresh_from_db()
 
-    def launch_checked_transfer(self, grant, original, checked):
+    def launch_checked_transfer(self, grant, original, checked, *, proof=None):
         task = jobs.start_test_operation(grant, "sync", uuid4(), original, checked_job=checked.pk,
-                                         observed_at=int(timezone.now().timestamp()))
+                                         observed_at=int(timezone.now().timestamp()), proof=proof)
         grant.job_ids.append(str(task.pk))
         grant.save()
         return task
@@ -1299,6 +1299,7 @@ class PoolTest(TestCase):
         rental.runner.operator_receipt = job.options["operatorReceipt"]
         rental.prepare()
         self.assertEqual(rental.operator_probe, "button_text")
+        self.assertIsNone(rental.operator_panel)
         for kind in ("progress", "end"):
             detail = dict(result="incomplete", phase="off", done=0, operatorReceipt={"job": "wrong", "at": 0})
             jobs.persist(job, rental.runner, kind, detail, {"state": "leased"}, self.t.profile)
@@ -1426,6 +1427,63 @@ class PoolTest(TestCase):
         self.check_heading_evidence("panel_text", ("text", "frame_conflict", "frame_single_word", "frame_ordered_ok",
                                                    "heading_body_exact", "heading_body_position",
                                                    "heading_body_confident", "heading_extra_inside"))
+
+    def test_panel_proof_requires_a_checked_single_lower_edge_and_the_original_nonce(self):
+        grant, original, slot, _, first = self.checked_heading_retry()
+        prior = self.append_heading_retry(grant, original, slot, first, affix=True, probe="panel_text")
+        proof = "a9" * 32
+        with self.assertRaises(Problem):
+            self.launch_checked_transfer(grant, original, prior, proof=proof)
+        last = self.append_heading_retry(grant, original, slot, prior, affix=True, probe="panel_text")
+        frame = dict(last.detail["transfer_checks"][0], tail_single=True, tail_below=True,
+                     tail_rim=False, tail_blank=False)
+        last.detail["transfer_checks"] = [frame]
+        Job.objects.filter(pk=last.pk).update(detail=last.detail)
+        for invalid in ("", proof[:-1], proof.upper(), proof+"0", "g"*64, True):
+            with self.subTest(invalid=invalid), self.assertRaises(Problem):
+                self.launch_checked_transfer(grant, original, last, proof=invalid)
+        with self.assertRaises(Problem):
+            jobs.start_test_operation(grant, "sync", uuid4(), original, proof=proof)
+        for change in (dict(transfer_probe="panel_crossing"), dict(transfer_probe="no_completion"),
+                       dict(transfer_probe="button_text"), dict(transfer_checks=[dict(frame, tail_single=1)]),
+                       dict(transfer_checks=[dict(frame, tail_below=False)]),
+                       dict(transfer_checks=[dict(frame, heading_body_position=False)])):
+            with self.subTest(change=change), transaction.atomic():
+                Job.objects.filter(pk=last.pk).update(detail={**last.detail, **change})
+                with self.assertRaises(Problem):
+                    self.launch_checked_transfer(grant, original, last, proof=proof)
+                transaction.set_rollback(True)
+        task = self.launch_checked_transfer(grant, original, last, proof=proof)
+        receipt = task.detail["operatorReceipt"]
+        self.assertEqual(receipt, task.options["operatorReceipt"])
+        self.assertEqual(receipt["proof"], proof)
+        for replacement in (None, "0"*64):
+            with self.assertRaises(Problem):
+                jobs.start_test_operation(grant, "sync", task.request_key, original, checked_job=last.pk,
+                                          observed_at=receipt["at"], proof=replacement)
+        self.assertEqual(jobs.start_test_operation(grant, "sync", task.request_key, original, checked_job=last.pk,
+                                                  observed_at=receipt["at"], proof=proof).pk, task.pk)
+        job, rental = self.claim()
+        rental.runner.same_slot = job.options["sameSlot"]
+        rental.runner.recheck_transfer = job.options["recheckTransfer"]
+        rental.runner.operator_receipt = job.options["operatorReceipt"]
+        rental.prepare()
+        self.assertEqual(rental.operator_probe, "panel_crossing")
+        self.assertEqual(rental.operator_panel, (str(task.request_key), proof))
+        for change in (dict(request_key=uuid4()), dict(detail=dict(job.detail, operatorReceipt=dict(receipt, proof="0"*64)))):
+            with transaction.atomic():
+                Job.objects.filter(pk=job.pk).update(**change)
+                with self.assertRaises(InventoryError):
+                    rental.update(transfer_ack_sent=True)
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            Job.objects.filter(pk=last.pk).update(detail=dict(last.detail, transfer_checks=[dict(frame, tail_single=False)]))
+            with self.assertRaises(InventoryError):
+                rental.update(transfer_ack_sent=True)
+            transaction.set_rollback(True)
+        self.assertFalse(rental.lease.get("transfer_ack_sent"))
+        rental.update(transfer_ack_sent=True)
+        self.assertTrue(rental.lease["transfer_ack_sent"])
 
     def test_checked_heading_retry_stays_on_the_original_scan_and_rechecks_each_receipt(self):
         grant, original, slot, prior, middle = self.checked_heading_retry()

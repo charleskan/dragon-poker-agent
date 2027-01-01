@@ -204,11 +204,18 @@ class Transfer:
         self.visit.rental.update()
         self.visit.update("正在核對原機的引繼完成提示，不會重送。", phase="transfer")
         probe = {}
-        if type(getattr(self.visit.runner, "operator_receipt", None)) is dict:
+        receipt = getattr(self.visit.runner, "operator_receipt", None)
+        if type(receipt) is dict:
             route = getattr(self.visit.rental, "operator_probe", None)
             if route not in ("button_text", "panel_crossing"):
                 raise Unrecognized("未能核對原機引繼回執，沒有操作。")
             probe["operator"] = OPERATOR_HEADING if route == "panel_crossing" else OPERATOR_RECHECK
+            if "proof" in receipt:
+                panel = getattr(self.visit.rental, "operator_panel", None)
+                if (route != "panel_crossing" or type(panel) is not tuple or len(panel) != 2
+                        or panel[1] != receipt["proof"]):
+                    raise Unrecognized("未能核對原機引繼回執，沒有操作。")
+                probe["operator_panel"] = panel
         try:
             pair = self.stable({"complete"}, 65, probe=probe)
             self.acknowledge_complete(*pair, probe=probe)

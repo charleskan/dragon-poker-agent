@@ -29,7 +29,8 @@ TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing 
                              "frame_other_letter frame_other_text frame_other_symbol frame_layout "
                              "frame_single_word frame_affix_p frame_affix_s frame_affix_other "
                              "heading_body_exact heading_body_confident heading_body_position heading_extra_inside "
-                             "tail_single tail_rim tail_below tail_blank").split())
+                             "tail_single tail_rim tail_below tail_blank panel_match tail_control tail_submit "
+                             "tail_digit tail_symbol tail_digit_outside tail_clear").split())
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion", "isolated_at",
     "isolated_question", "danger", "denied", "confirm", "negative", "button_count", "button_shape", "phrase_position",
@@ -573,12 +574,16 @@ def dorapo_retry_scan(job_id: UUID, nonce: UUID) -> dict:
 
 @server.tool(description="Recheck the original phone using the interrupted run or event scan ID. Supply checked_job and observed_at (Unix seconds) only after independent operator confirmation of one clear transfer success prompt and one OK on two live frames. Reuse the nonce on retries.")
 def dorapo_retry_transfer(job_id: UUID, nonce: UUID, checked_job: UUID | None = None,
-                          observed_at: StrictInt | None = None) -> dict:
+                          observed_at: StrictInt | None = None, panel_proof: str | None = None) -> dict:
     options = {}
-    if checked_job is not None or observed_at is not None:
+    if checked_job is not None or observed_at is not None or panel_proof is not None:
         if not isinstance(checked_job, UUID) or type(observed_at) is not int:
             return {"error": "invalid_operator_check"}
         options.update(checked_job=str(checked_job), observed_at=observed_at)
+        if panel_proof is not None:
+            if type(panel_proof) is not str or not re.fullmatch(r"[0-9a-f]{64}", panel_proof):
+                return {"error": "invalid_operator_check"}
+            options["panel_proof"] = panel_proof
     return dict(job(request("retry_test_transfer", job_id=str(job_id), nonce=str(nonce), **options)), nonce=str(nonce))
 
 
