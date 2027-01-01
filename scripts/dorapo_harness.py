@@ -1315,6 +1315,31 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
     return fields(data, "error status evidence correlation mean_error dx dy correlation_ok error_ok")
 
 
+TIER_ISSUES = frozenset(("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
+                         *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
+                           for reason in ("correlation", "strokes"))))
+
+
+def _tier_comparison(data):
+    invalid = {"error": "tiers_unavailable"}
+    states = ("advanced", "unchanged", "conflict", "unreadable")
+    if (type(data) is not dict or data.get("retrospective_only") is not True
+            or type(data.get("tier_change")) is not str or data["tier_change"] not in states):
+        return invalid
+    extras = data.keys() - {"retrospective_only", "tier_change"}
+    if not extras:
+        return data
+    if (extras != {"issues", "unaligned", "unaligned_issues"}
+            or type(data["unaligned"]) is not str or data["unaligned"] not in states):
+        return invalid
+    for items in (data["issues"], data["unaligned_issues"]):
+        if (type(items) is not list or len(items) > len(TIER_ISSUES)
+                or any(type(k) is not str or k not in TIER_ISSUES for k in items)
+                or items != sorted(set(items))):
+            return invalid
+    return data
+
+
 def _replay_tiers(data):
     rows = data.get("tiers")
     invalid = {"error": "tiers_unavailable"}
@@ -1382,11 +1407,7 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
                 return {"error": "invalid_tier_reference"}
             data = request("replay_test_frame", job_id=str(job_id), incident_id=incident_id,
                            inspect_tiers=True, reference_incident_id=reference_incident_id)
-            if (type(data) is dict and data.keys() == {"retrospective_only", "tier_change"}
-                    and data["retrospective_only"] is True and type(data["tier_change"]) is str
-                    and data["tier_change"] in ("advanced", "unchanged", "conflict", "unreadable")):
-                return data
-            return {"error": "tiers_unavailable"}
+            return _tier_comparison(data)
         options["inspect_tiers"] = True
     if inspect_outcome:
         if compare_stage_id is not None or reference_incident_id is not None:

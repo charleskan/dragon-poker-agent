@@ -129,6 +129,16 @@ def _tick_observations(row, play):
         result["after_ack_ms"] = elapsed
     if play.get("round") == 1 and "hand_after" in row:
         result.update(_hand_after(row["hand_after"], elapsed))
+    if "after_ack_ms" in result or (play.get("outcome") == "unverified"
+                                    and type(row.get("after_ack_ms")) is int and 0 <= elapsed <= 600_000):
+        last, blocked, same = row.get("last_same_ms"), row.get("blocked_ms"), row.get("blocked_same_board")
+        if type(last) is int and 0 <= last <= min(elapsed, 10000):
+            result["last_same_ms"] = last
+        if (type(blocked) is int and 0 <= blocked <= min(elapsed, 10000) and type(same) is bool
+                and (not same or blocked <= result.get("last_same_ms", -1))):
+            result.update(blocked_ms=blocked, blocked_same_board=same)
+            if type(ticks := row.get("blocked_ticks")) is int and 0 <= ticks <= 7:
+                result["blocked_ticks"] = ticks
     if type(samples) is not int or not 0 <= samples <= 2**31 - 1:
         return result
     if not samples:

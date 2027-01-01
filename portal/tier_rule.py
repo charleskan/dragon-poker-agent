@@ -19,6 +19,9 @@ from .vmos_observer import same_menu
 
 
 SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
+TIER_ISSUES = ("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
+               *(f"{field}_{reason}" for field in ("header", "title_badge", "price_ink", "target_ink", "other_ink")
+                 for reason in ("correlation", "strokes")))
 
 
 def _ocr_line(line):
@@ -223,63 +226,105 @@ def tier_readable(before, point):
     return bool(page and page["state"] == "readable" and not page["price_conflict"] and not page["count_conflict"])
 
 
-def _same_field(a, b):
+def _field_failure(a, b):
     from .targets import _detail, _same_strokes
 
-    return (a.shape == b.shape and np.ptp(a) and np.ptp(b)
-            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94
-            and _same_strokes(b, _detail(a), "$difficulty"))
+    if not (a.shape == b.shape and np.ptp(a) and np.ptp(b)
+            and cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0] >= .94):
+        return "correlation"
+    if not _same_strokes(b, _detail(a), "$difficulty"):
+        return "strokes"
 
 
-def _same_table(a, b):
+def _same_field(a, b):
+    return _field_failure(a, b) is None
+
+
+def _bound_rows(a, b, aligned):
+    for i, (y, z) in enumerate(zip(a["anchors"], b["anchors"])):
+        if abs(y-z) <= 3:
+            yield i, y, z if aligned else y, a["rows"][i], b["rows"][i]
+
+
+def _table_issues(a, b, aligned):
     if (a["target"] != b["target"] or a["badges"] != b["badges"]
             or any(abs(x-y) > 3 for x, y in zip(a["anchors"], b["anchors"]))):
-        return False
+        yield "geometry"
     first, second = a["gray"], b["gray"]
     bottom = min(245, a["anchors"][0]-35, b["anchors"][0]-35)
-    if not _same_field(first[185:bottom, 252:531], second[185:bottom, 252:531]):
-        return False
-    for y, old, new in zip(a["anchors"], a["rows"], b["rows"]):
+    if reason := _field_failure(first[185:bottom, 252:531], second[185:bottom, 252:531]):
+        yield "header_" + reason
+    for _, y, z, old, new in _bound_rows(a, b, aligned):
         if old["stp"] is not None and new["stp"] is not None and old["stp"] != new["stp"]:
-            return False
-        if not _same_field(first[y-35:y+12, 273:531], second[y-35:y+12, 273:531]):
-            return False
-        if not _same_field(first[y+12:y+36, 273:419], second[y+12:y+36, 273:419]):
-            return False
-    return True
+            yield "price_value"
+        if reason := _field_failure(first[y-35:y+12, 273:531], second[z-35:z+12, 273:531]):
+            yield "title_badge_" + reason
+        if reason := _field_failure(first[y+12:y+36, 273:419], second[z+12:z+36, 273:419]):
+            yield "price_ink_" + reason
 
 
-def _compare_pages(*pages):
+def _page_issues(pages, aligned):
     if not all(pages):
-        return False, "unreadable"
-    if any(p["price_conflict"] for p in pages) or not all(_same_table(a, b) for a, b in combinations(pages, 2)):
-        return False, "conflict"
+        yield False, "unreadable", "geometry"
+        return
+    if any(p["price_conflict"] for p in pages):
+        yield False, "conflict", "price_ocr"
+    for a, b in combinations(pages, 2):
+        for issue in _table_issues(a, b, aligned):
+            yield False, "conflict", issue
     if any(p["count_conflict"] or p["state"] in ("conflict", "other_conflict") for p in pages):
-        return True, "conflict"
+        yield True, "conflict", "count_ocr"
     if any(p["state"] != "readable" for p in pages):
-        return True, "unreadable"
+        yield True, "unreadable", "count_ocr"
     target = pages[0]["target"]
+    if any(p["target"] != target or abs(p["anchors"][target]-pages[0]["anchors"][target]) > 3 for p in pages):
+        return
     start, *observed = (p["rows"][target]["clears"] for p in pages)
-    if len(set(observed)) != 1 or observed[0]-start not in (0, 1):
-        return True, "conflict"
+    if start is not None and None not in observed and (len(set(observed)) != 1 or observed[0]-start not in (0, 1)):
+        yield True, "conflict", "target_delta"
     for old, new in combinations(pages, 2):
-        for i, y in enumerate(old["anchors"]):
-            a, b = old["rows"][i], new["rows"][i]
-            left, right = old["gray"][y+40:y+71, 365:419], new["gray"][y+40:y+71, 365:419]
+        for i, y, z, a, b in _bound_rows(old, new, aligned):
+            left, right = old["gray"][y+40:y+71, 365:419], new["gray"][z+40:z+71, 365:419]
+            if i == target and (a["clears"] is None or b["clears"] is None):
+                continue
             if i == target and a["clears"] != b["clears"]:
-                if _same_digits(old["glyphs"][i], new["glyphs"][i]) or _same_field(left, right):
-                    return True, "conflict"
+                glyph, other = old["glyphs"][i], new["glyphs"][i]
+                if (glyph is not None and other is not None and _same_digits(glyph, other)) or _same_field(left, right):
+                    yield True, "conflict", "target_ink"
             else:
-                x, z = a.get("hint", a["clears"]), b.get("hint", b["clears"])
-                if x is not None and z is not None and x != z:
-                    return True, "conflict"
-                if not _same_field(left, right):
-                    return True, "unreadable" if x is None or z is None else "conflict"
-    return True, "advanced" if observed[0] == start+1 else "unchanged"
+                before, after = a.get("hint", a["clears"]), b.get("hint", b["clears"])
+                if before is not None and after is not None and before != after:
+                    yield True, "conflict", "other_value"
+                if reason := _field_failure(left, right):
+                    key = "target_ink_" if i == target else "other_ink_"
+                    yield True, "unreadable" if before is None or after is None else "conflict", key + reason
 
 
-def tier_retrospective(before, point, after, after_point):
-    return _compare_pages(_readback_page(before, point), _readback_page(after, after_point))[1]
+def _compare_pages(*pages, aligned=True, issues=None):
+    failures = _page_issues(pages, aligned)
+    first = next(failures, None)
+    if first:
+        if issues is not None:
+            issues.add(first[2])
+            issues.update(issue for _, _, issue in failures)
+        return first[:2]
+    target = pages[0]["target"]
+    start, end = (p["rows"][target]["clears"] for p in pages[:2])
+    return True, "advanced" if end == start+1 else "unchanged"
+
+
+def tier_retrospective(before, point, after, after_point, *, diagnostics=None):
+    pages = _readback_page(before, point), _readback_page(after, after_point)
+    if not isinstance(diagnostics, dict):
+        return _compare_pages(*pages)[1]
+    issues = set()
+    status = _compare_pages(*pages, issues=issues)[1]
+    unaligned, prior = status, issues
+    if all(pages) and pages[0]["anchors"] != pages[1]["anchors"]:
+        prior = set()
+        unaligned = _compare_pages(*pages, aligned=False, issues=prior)[1]
+    diagnostics.update(issues=sorted(issues), unaligned=unaligned, unaligned_issues=sorted(prior))
+    return status
 
 
 def tier_review(before, point, first, second):

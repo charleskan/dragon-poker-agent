@@ -461,7 +461,7 @@ def _tier_selection(history, job, incident_id):
 
 
 def _inspect_tiers(history, job, incident_id, reference_incident_id):
-    from .tier_rule import inspect_tier_counts, tier_retrospective
+    from .tier_rule import TIER_ISSUES, inspect_tier_counts, tier_retrospective
 
     image, point = _tier_selection(history, job, incident_id)
     if reference_incident_id is not None:
@@ -472,10 +472,22 @@ def _inspect_tiers(history, job, incident_id, reference_incident_id):
                 or type(prior.detail) is not dict or prior.detail.get("id") != target):
             raise HTTPException(404, "No earlier matching run")
         before, origin = _tier_selection(history, prior, reference_incident_id)
-        state = tier_retrospective(before, origin, image, point)
-        if type(state) is not str or state not in ("advanced", "unchanged", "conflict", "unreadable"):
-            raise HTTPException(404, "Invalid tier comparison")
-        return dict(retrospective_only=True, tier_change=state)
+        diagnostics = {}
+        state = tier_retrospective(before, origin, image, point, diagnostics=diagnostics)
+        states = ("advanced", "unchanged", "conflict", "unreadable")
+        invalid = HTTPException(404, "Invalid tier comparison")
+        if type(state) is not str or state not in states:
+            raise invalid
+        if diagnostics:
+            if (diagnostics.keys() != {"issues", "unaligned", "unaligned_issues"}
+                    or type(diagnostics["unaligned"]) is not str or diagnostics["unaligned"] not in states):
+                raise invalid
+            for items in (diagnostics["issues"], diagnostics["unaligned_issues"]):
+                if (type(items) is not list or len(items) > len(TIER_ISSUES)
+                        or any(type(k) is not str or k not in TIER_ISSUES for k in items)
+                        or items != sorted(set(items))):
+                    raise invalid
+        return dict(retrospective_only=True, tier_change=state, **diagnostics)
     tiers = inspect_tier_counts(image, point)
     invalid = HTTPException(404, "Invalid tier measurements")
     if type(tiers) is not list or len(tiers) > 10:

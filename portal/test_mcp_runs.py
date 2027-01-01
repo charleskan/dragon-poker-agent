@@ -120,6 +120,29 @@ class ConfirmationTrace(SimpleTestCase):
             self.assertNotIn("hand_after", clean)
             self.assertEqual(clean["tick_samples"], 0)
 
+    def test_last_same_and_block_observations_are_bounded_by_the_matching_receipt(self):
+        trace, detail = PlayTrace(0, 0), {}
+        sent = dict(sent=True, hand=["A", "2", "3", "4"], field=[], enabled=[1, 2, 3, 4],
+                    pick=dict(slot=2, rank="2"), reason="rank", input_start_ms=10, input_ack_ms=80)
+        stats = dict(last_same_ms=10000, blocked_ms=200, blocked_same_board=True, blocked_ticks=7)
+        seen = dict(play="seen_on_field", slot=2, hand=sent["hand"], after_ack_ms=10000, **stats)
+        for event in (seen, dict(seen, hand=sent["hand"][::-1]), dict(seen, slot=3)):
+            trace.record(detail, sent)
+            trace.record(detail, event)
+        row, wrong_hand, wrong_slot = safe_plays(detail["plays"])
+        self.assertEqual({k: row[k] for k in stats}, stats)
+        for invalid in (wrong_hand, wrong_slot, dict(row, outcome="unknown"), dict(row, input_ack_ms=False),
+                        dict(row, after_ack_ms=199), dict(row, last_same_ms=True), dict(row, last_same_ms=10001)):
+            self.assertTrue(stats.keys().isdisjoint(safe_plays([invalid])[0]))
+        for change in (dict(blocked_ms=True), dict(blocked_ms=-1), dict(blocked_ms=10001),
+                       dict(blocked_same_board=1), dict(last_same_ms=199)):
+            clean, = safe_plays([row | change])
+            self.assertTrue({"blocked_ms", "blocked_same_board", "blocked_ticks"}.isdisjoint(clean))
+        for ticks in (True, 8, -1, "7"):
+            clean, = safe_plays([dict(row, blocked_ticks=ticks, blocked_same_board=False)])
+            self.assertNotIn("blocked_ticks", clean)
+            self.assertIs(clean["blocked_same_board"], False)
+
     def test_invalid_tick_values_do_not_change_the_original_receipt(self):
         old = dict(round=1, seq=1, slot=2, rank="2", hand=["A", "2", "3", "4"], field=[],
                    enabled=[1, 2, 3, 4], strategy="policy", reason="rank", outcome="seen_on_field")
@@ -782,6 +805,10 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(job.screen_incidents.get().decisions, frame.decisions)
 
     def test_tier_reference_requires_two_granted_ordered_selections_for_the_same_target(self):
+        from scripts import dorapo_harness
+        from .tier_rule import TIER_ISSUES
+
+        self.assertEqual(dorapo_harness.TIER_ISSUES, frozenset(TIER_ISSUES))
         prior, old, _ = self.tier_inspection()
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
                                  created=timezone.now(), result="incomplete", detail=prior.detail)
@@ -814,6 +841,20 @@ class TestRunTransport(TransactionTestCase):
             self.assertEqual((point, current), ((400, 540), (401, 540)))
             compare.return_value = "private"
             self.call("replay_test_frame", error=True, **args)
+            profile = dict(issues=[], unaligned="conflict", unaligned_issues=["header_strokes", "price_ink_correlation"])
+
+            def comparison(*images, diagnostics):
+                diagnostics.update(profile)
+                return "advanced"
+
+            compare.side_effect = comparison
+            self.assertEqual(self.call("replay_test_frame", **args),
+                             dict(retrospective_only=True, tier_change="advanced", **profile))
+            for change in (dict(unaligned="private"), dict(issues=["count_ocr", "count_ocr"]),
+                           dict(issues=["target_delta", "geometry"]), dict(unaligned_issues=["private"]),
+                           dict(issues=[42]), dict(jpeg="private")):
+                profile = dict(issues=[], unaligned="unchanged", unaligned_issues=[]) | change
+                self.call("replay_test_frame", error=True, **args)
         job.refresh_from_db()
         self.assertEqual(job.detail, prior.detail)
 

@@ -780,8 +780,14 @@ class TestReplay(TestCase):
                 request.return_value = reply
                 self.assertEqual(harness.dorapo_replay(key, **args), reply)
                 request.assert_called_with("replay_test_frame", job_id=str(key), **args)
+            profile = dict(reply, issues=["count_ocr"], unaligned="conflict", unaligned_issues=sorted(harness.TIER_ISSUES))
+            request.return_value = profile
+            self.assertEqual(harness.dorapo_replay(key, **args), profile)
             for invalid in (None, dict(reply, jpeg="private"), dict(reply, retrospective_only=1),
-                            dict(reply, tier_change="private"), dict(reply, tier_change=[])):
+                            dict(reply, tier_change="private"), dict(reply, tier_change=[]), dict(reply, issues=[]),
+                            dict(profile, issues=[4]), dict(profile, unaligned_issues=["private"]),
+                            dict(profile, issues=["price_value", "geometry"]), dict(profile, unaligned="private"),
+                            dict(profile, issues=["count_ocr", "count_ocr"]), dict(profile, jpeg="private")):
                 request.return_value = invalid
                 self.assertEqual(harness.dorapo_replay(key, **args), {"error": "tiers_unavailable"})
 

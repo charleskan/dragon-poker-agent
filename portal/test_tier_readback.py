@@ -4,7 +4,7 @@ import numpy as np
 from django.test import SimpleTestCase
 
 from .test_tier_counts import paint
-from .tier_rule import read_selected_counter, tier_readable, tier_readback, tier_retrospective, tier_review
+from .tier_rule import TIER_ISSUES, read_selected_counter, tier_readable, tier_readback, tier_retrospective, tier_review
 
 
 class TierReadbackTests(SimpleTestCase):
@@ -16,10 +16,11 @@ class TierReadbackTests(SimpleTestCase):
         self.ocr = self.enterContext(patch("drapo.linux_ocr.read", return_value=[]))
         self.digits = self.enterContext(patch("portal.tier_rule._read_counters"))
 
-    def panel(self, numbers):
+    def panel(self, numbers, shift=0):
         image = np.zeros((1200, 540, 3), np.uint8)
         image[198:223, 277:502:4] = 180
         for i, (y, number) in enumerate(zip(self.anchors, numbers)):
+            y += shift
             image[y-30:y-14, 275:500:3+i] = 185
             image[y-8:y+8, 277:450:4+i] = 210
             image[y+16:y+31, 275:393:3+i] = 240
@@ -55,6 +56,67 @@ class TierReadbackTests(SimpleTestCase):
             with self.subTest(point=point):
                 before, after, _ = self.frames()
                 self.assertEqual(tier_retrospective(before, self.point, after, point), expected)
+
+    def shifted(self, *samples):
+        self.digits.side_effect = [{y+dy: n for y, n in zip(self.anchors, row)} for dy, row in samples]
+        return [self.panel(row, dy) for dy, row in samples]
+
+    def test_each_page_uses_its_own_anchors_but_the_same_header(self):
+        a, b = (0, 0, 0), (1, 0, 0)
+        before, after = self.shifted((0, a), (-3, b))
+        details = {}
+        self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "advanced")
+        self.assertEqual((self.ocr.call_count, self.digits.call_count), (2, 2))
+        self.assertEqual(details["issues"], [])
+        self.assertEqual(details["unaligned"], "conflict")
+        for field in ("title_badge", "price_ink", "other_ink"):
+            self.assertTrue(any(k.startswith(field + "_") for k in details["unaligned_issues"]))
+        for dy, expected in ((3, (True, "advanced")), (4, (False, "conflict"))):
+            before, first, second = self.shifted((0, a), (2, b), (dy, b))
+            self.assertEqual(tier_review(before, self.point, first, second), expected)
+
+    def test_unaligned_match_never_overrides_a_conflict(self):
+        before, after = self.panel((0, 0, 0)), self.panel((1, 0, 0))
+        self.digits.side_effect = [dict.fromkeys(self.anchors, 0), {y+3: int(i == 0) for i, y in enumerate(self.anchors)}]
+        self.badges.side_effect = [[(y+dy, str(i)) for i, y in enumerate(self.anchors)] for dy in (0, 3)]
+        details = {}
+        self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+        self.assertTrue(details["issues"])
+        self.assertEqual((details["unaligned"], details["unaligned_issues"]), ("advanced", []))
+
+    def test_aligned_rows_still_reject_skipped_counts_and_changed_unreadable_neighbors(self):
+        for target, neighbor, expected in ((2, 0, "conflict"), (1, 0, "advanced"), (1, 2, "unreadable")):
+            before, after = self.panel((0, 0, 0)), self.panel((target, neighbor, 0), 2)
+            self.digits.side_effect = [dict.fromkeys(self.anchors, 0), {310: target, 425: None, 540: 0}]
+            details = {}
+            self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), expected)
+            self.assertEqual("target_delta" in details["issues"], target == 2)
+            self.assertEqual(any(k.startswith("other_ink_") for k in details["issues"]), neighbor != 0)
+
+    def test_retrospective_collects_all_bound_failures_without_text_or_duplicates(self):
+        before, after, _ = self.frames(b=(2, 1, 1))
+        after[198:223, 277:402] = 0
+        after[278:294, 275:392] = 0
+        after[324:339, 275:340] = 0
+        self.ocr.side_effect = [[self.line(324, "STP15消費"), self.line(439, "STP15消費"), self.line(439, "STP15消費")],
+                                [self.line(324, "STP36消費"), self.line(390, "クリア回数2回")]]
+        details = {}
+        self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+        issues = details["issues"]
+        self.assertEqual(issues, sorted(set(issues) & set(TIER_ISSUES)))
+        self.assertTrue({"price_ocr", "price_value", "count_ocr", "target_delta", "other_value",
+                         "header_correlation", "title_badge_correlation", "price_ink_correlation"} <= set(issues))
+        self.assertTrue(any(k.startswith("other_ink_") for k in issues))
+        self.assertEqual(details, dict(issues=issues, unaligned="conflict", unaligned_issues=issues))
+
+    def test_stroke_failure_and_unreadable_geometry_are_distinct(self):
+        before, after, _ = self.frames()
+        details = {}
+        with patch("portal.targets._same_strokes", side_effect=lambda image, *_: image.shape != (60, 279)):
+            self.assertEqual(tier_retrospective(before, self.point, after, self.point, diagnostics=details), "conflict")
+        self.assertEqual(details["issues"], ["header_strokes"])
+        self.assertEqual(tier_retrospective(before, self.point, None, self.point, diagnostics=details), "unreadable")
+        self.assertEqual(details, dict(issues=["geometry"], unaligned="unreadable", unaligned_issues=["geometry"]))
 
     def test_only_the_selected_counter_can_advance(self):
         for a, b, c, expected in (

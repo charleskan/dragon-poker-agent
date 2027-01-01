@@ -732,6 +732,33 @@ class StreamGuard(unittest.IsolatedAsyncioTestCase):
                 if gap == ("timeout",):
                     self.assertEqual(row["confirmation_reason"], "no_confirmation")
 
+    async def test_first_block_and_last_same_board_are_observations_only(self):
+        from drapo.tactics import Situation
+
+        def setup(args, phone, reopen, skills):
+            phone.sequence = FIRST.seq + 1
+            skills.stable.return_value = skills.read.return_value = Situation()
+
+        for repeated, ticks in ((BOARD, 5), (OTHER, None)):
+            with self.subTest(repeated=repeated):
+                rows, blocked = await self.play_sequence(
+                    BOARD, BOARD, BOARD, None, None, repeated, repeated, None, None, BOARD, BOARD, "timeout",
+                    ticks=(None,) * 6 + (ticks, None, None, None, 3, None), setup=setup)
+                row, = rows
+                self.assertEqual((blocked, row["outcome"]), (1, "unverified"))
+                self.assertEqual((row["blocked_ms"], row["last_same_ms"]), (400, 800))
+                self.assertIs(row["blocked_same_board"], repeated is BOARD)
+                self.assertEqual(row.get("blocked_ticks"), ticks)
+                self.assertEqual("blocked_ticks" in row, ticks is not None)
+
+        for tail in (("foreign_hand", BOARD, "seen"), (VideoLost, BOARD, "seen"),
+                     ("stale_hand", "seen"), ("timeout", None, None, BOARD, BOARD)):
+            with self.subTest(tail=tail):
+                rows, _ = await self.play_sequence(BOARD, BOARD, BOARD, *tail, setup=setup)
+                row, = rows
+                self.assertNotIn("last_same_ms", row)
+                self.assertNotIn("blocked_ms", row)
+
     def test_partial_hands_need_a_known_rank_change_in_the_same_position(self):
         from drapo.stream import _hand_changed
 

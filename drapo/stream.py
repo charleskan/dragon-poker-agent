@@ -582,7 +582,6 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         if (not first.seq == frame.seq == seq - 1 or first is frame or first.image is frame.image
                 or not confirm_same(prior, None, board, None)):
             return
-        pending.hand_seq = seq
         pending.hand_epoch = None
         pending.tick_stats["hand_after"] = []
         if not skills:
@@ -675,6 +674,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         locked_hand = board.hand
         same_hand_blocked = False
         pending = _PendingPlay(board, slot, hand, last_progress, restarts) if len(board.enabled) == 4 else None
+        if pending:
+            pending.hand_seq = seq
 
     def unverified(reason, at, no_board=False):
         nonlocal pending
@@ -1133,6 +1134,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
             if retry=='wait' or not runs.allowed(page) or not runs.ready(frame,page,at):
                 page=None
             played_slot=None
+            observed_ms = None
             if pending:
                 prior,slot,sent_at=pending.board,pending.slot,pending.sent_at
                 usable = not router or bool(window.items)
@@ -1140,8 +1142,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 expired = False
                 tick_sample = None
                 if board and at > sent_at:
-                    if confirm_same(prior, None, board, None):
+                    same_board = confirm_same(prior, None, board, None)
+                    if fresh and at <= sent_at + 10 and "tick_samples" in pending.tick_stats:
+                        current = getattr(phone, "sequence", None)
+                        if type(current) is int and current == seq == frame.seq == pending.hand_seq:
+                            observed_ms = round(1000 * (at - sent_at))
+                    if same_board:
                         pending.same_board_frames += 1
+                        if observed_ms is not None:
+                            pending.tick_stats["last_same_ms"] = observed_ms
                         value = skills.ticks(frame.image, board) if skills else None
                         expired = bool(value == 0)
                         if fresh:
@@ -1192,6 +1201,10 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not same_hand_blocked:
                     nav_count('same_hand_blocked')
                     same_hand_blocked = True
+                    if pending and observed_ms is not None and board.hand == locked_hand:
+                        pending.tick_stats.update(blocked_ms=observed_ms, blocked_same_board=same_board)
+                        if _valid_ticks(ticks):
+                            pending.tick_stats["blocked_ticks"] = ticks
             if caption_stats and board and runs.in_battle and not win_return:
                 caption_stats.checked(ready)
             if first_board:
