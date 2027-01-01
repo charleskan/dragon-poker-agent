@@ -64,10 +64,10 @@ class CloudVisit(Visit):
         self.deck, self.sp = [], None
         return await asyncio.to_thread(self.session)
 
-    def capture(self, *, native=False):
+    def capture(self):
         self.check()
         require_foreground(self.phone)
-        frame = self.frame(self.sequence, native=native)
+        frame = self.frame(self.sequence)
         self.sequence = frame.seq
         return frame
 

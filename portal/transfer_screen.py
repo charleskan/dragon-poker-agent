@@ -684,12 +684,17 @@ def heading_dialog(image, rows, body, panel, hole, outer, box, phrase, button, b
             checks["heading_local"] = read_heading_lines(image, [title, *inner], p, b, p+pw,
                                                          min(top, bounds[1]) if bounds else top)
     location = word = ()
-    if button and button.get("_literal_button") is True and (button["text"] == "OK" or button["text"] in BRACKET_OK):
+    if (checks["heading_title"] and checks["heading_body"]
+            and all(checks.get(k) is True for k in ("red", "rim", "wings", "glyph_pair", "frame_single",
+                                                     "frame_button", "frame_covers"))
+            and all(checks.get(k) is False for k in ("control", "digit", "crossing", "external", "frame_control",
+                                                      "frame_danger", "frame_numeric_or_jp", "frame_other_text"))):
         with suppress(Exception):
             location = check_button_row(image, panel, box, bounds, glyphs, checks)
         with suppress(Exception):
             word = check_button_word(image, face, glyphs, checks)
-    checks["heading_button"] = bool(location and word)
+    checks["heading_button"] = bool(button and button.get("_literal_button") is True and location and word
+                                    and (button["text"] == "OK" or button["text"] in BRACKET_OK))
     if not all(checks[k] for k in ("heading_title", "heading_body", "heading_local", "heading_button")):
         return
     others = [r for r in rows if r is not button and r not in body]

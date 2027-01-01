@@ -628,6 +628,26 @@ class TransferCompletion(TestCase):
         self.refused(bare, "panel_missing", receipt=RECEIPT, route="panel_crossing")
         line.assert_not_called()
 
+    def test_heading_local_button_diagnostics_do_not_override_an_extra_symbol(self):
+        image, rows, _ = self.heading_panel()
+        rows[-1].update(text="OK+", _literal_button=False)
+        check, = self.refused(image, "panel_crossing", receipt=RECEIPT, route="panel_crossing")
+        self.assertTrue(check["heading_local"] and check["frame_other_symbol"] and check["frame_conflict"])
+        self.assertEqual([c.args[0][-2] for c in self.band.call_args_list], ["7", "8"])
+        self.assertTrue(check["band_ok"] and check["button_ok"])
+        self.assertFalse(check["heading_button"] or check["heading_ready"])
+        self.band.side_effect = [subprocess.TimeoutExpired("ocr", 1.8), tsv(CORE)]
+        check, = self.refused(image, "panel_crossing")
+        self.assertNotIn("band_ok", check)
+        self.assertTrue(check["button_ok"])
+        self.assertFalse(check["heading_button"] or check["heading_ready"])
+        self.band.reset_mock()
+        rows[-1]["w"] = 16
+        self.refused(image, "panel_crossing")
+        rows[-1].update(text="NO", w=46)
+        self.refused(image, "button_text")
+        self.band.assert_not_called()
+
     def test_heading_needs_a_unique_top_crossing_and_high_confidence_interior_sentence(self):
         image, rows, _ = self.heading_panel()
         for index, change in ((0, dict(text="機種変更完了")), (0, dict(confidence=.49)), (0, dict(y=447)),
@@ -644,6 +664,7 @@ class TransferCompletion(TestCase):
                 self.refused(image, reason, receipt=RECEIPT, route="panel_crossing")
         self.heading.assert_not_called()
         self.body.assert_not_called()
+        self.band.assert_not_called()
 
     def test_heading_rejects_local_disagreement_extra_text_and_independent_button_read_failure(self):
         image, rows, _ = self.heading_panel()
