@@ -1075,6 +1075,7 @@ def _live_overflow(call, directory, scope, job, phone, frame, current, reference
 
 
 def _result_markers(frame, rows, markers):
+    from portal.transfer_screen import rectangles
     from portal.vmos_hud import battle_hud
     from portal.vmos_panels import BOXES, crop, feature, patterns, same
 
@@ -1097,10 +1098,16 @@ def _result_markers(frame, rows, markers):
     items = any(t in ("入手カード", "入手アイテム", "獲得アイテム", "獲得カード") for t, _ in labels)
     targets = [side(r) for t, r in labels if t == "次へ"]
     position = targets[0] if len(targets) == 1 else "multiple" if targets else "none"
-    retries = [side(r) for t, r in labels if re.search(r"再挑戦|再戦|リトライ|もう一度", t)]
+    retry_rows = [(t, r) for t, r in labels if re.search(r"再挑戦|再戦|リトライ|もう一度|retry", t, re.I)]
+    retries = [side(r) for t, r in retry_rows]
+    across = any(r["x"] < 270 < r["x"] + r["w"] for t, r in retry_rows)
+    merged = any("次へ" in t for t, r in retry_rows)
+    row_kind = "joint" if merged else "spanning" if across else "separate" if retry_rows else "none"
     return dict(result_anchor=("none", "first", "third", "both")[int(first) + 2*int(third)],
                 result_central=bool(central), result_page=("unknown", "levelup", "items", "both")[int(levelup) + 2*int(items)],
                 result_next=position, result_retry=bool(retries),
+                result_retry_row=row_kind, result_fields=bool(rectangles(frame)),
+                result_marker_high=bool((markers.get("marker") or 0) >= .58),
                 result_opposite_retry={"left": "right", "right": "left"}.get(position) in retries,
                 result_revive=bool(re.search(r"復活|蘇生|コンティニュー", text)),
                 result_payment=bool(re.search(r"購入|課金|支払|決済|有償|[竜龍]石|[¥$円]", text)),
@@ -1132,13 +1139,37 @@ def live_view(call, directory, scope, latest):
         require(latest and latest.get("active") is False and latest.get("job_id"), "no_idle_job")
         job = call("get_job_log", job_id=latest["job_id"])
         require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
+        sync = job if "resultFrom" in job else None
+        if sync:
+            source = sync["resultFrom"]
+            try:
+                require(all(str(UUID(key)) == key for key in (source, sync["job_id"])) and source != sync["job_id"],
+                        "job_changed")
+            except (ValueError, TypeError, AttributeError):
+                raise Halt("job_changed") from None
+            require(sync.get("action") == "sync" and sync.get("phase") == "off"
+                    and sync.get("result") in ("success", "incomplete")
+                    and all(latest.get(k) == sync[k] for k in ("action", "phase", "result")), "job_changed")
+            require(scope.get("device_proof"), "invalid_device_proof")
+            job = call("get_job_log", job_id=source, inspect_frames=True, metadata_only=True)
+            require(job.get("job_id") == source and job.get("action") == "run" and job.get("active") is False
+                    and job.get("result") == "incomplete" and job.get("phase") == "off"
+                    and job.get("worker_control") == "vmos_session_v1", "job_changed")
+
+            def check_chain():
+                recent = call("get_test_diagnostics").get("recent", [])
+                require(len(recent) >= 2 and all(row.get("active") is False and expected.get("updated")
+                        and all(row.get(k) == expected[k] for k in ("job_id", "action", "result", "phase", "updated"))
+                        for row, expected in zip(recent, (sync, job))), "job_changed")
+
+            check_chain()
         refs = [r for r in job["incidents"] if r.get("has_image") and
                 r["phase"] in ("event_run", "menu", "events", "results", "loss_return")][:3]
         require(refs, "no_menu_reference")
 
         def references():
             yield from refs
-            inspected = call("get_job_log", job_id=job["job_id"], inspect_frames=True)
+            inspected = job if sync else call("get_job_log", job_id=job["job_id"], inspect_frames=True)
             require(inspected.get("active") is False and inspected.get("job_id") == job["job_id"], "job_changed")
             for row in inspected["incidents"]:
                 if row.get("has_image") and row["phase"] == "selection":
@@ -1183,11 +1214,15 @@ def live_view(call, directory, scope, latest):
         try:
             times = [datetime.fromisoformat(value.replace("Z", "+00:00"))
                      for value in (job["created"], ref["created"], job["updated"])]
+            if sync:
+                times.extend(datetime.fromisoformat(sync[key].replace("Z", "+00:00")) for key in ("created", "updated"))
         except (KeyError, AttributeError, TypeError, ValueError):
             raise Halt("invalid_reference_time") from None
-        require(all(t.tzinfo for t in times) and times[0] <= times[1] <= times[2], "invalid_reference_time")
+        require(all(t.tzinfo for t in times) and times == sorted(times), "invalid_reference_time")
         context["error_stage"] = "live"
         phone = Phone(directory, ref, base, scope)
+        if sync:
+            require(_matches_proof(scope, phone.device), "device_changed")
         frame = phone.frame(inspect=True)
         observed = datetime.now(timezone.utc)
         current = observed_balance(frame) or balance(frame)
@@ -1195,6 +1230,7 @@ def live_view(call, directory, scope, latest):
         require(current["maximum"] == maximum, "role_changed")
         require(overflow_reference is None or overflow_reference == current, "stp_unclear")
         if current["stp"] > maximum:
+            require(not sync, "stp_unclear")
             details = _live_overflow(call, directory, scope, job, phone, frame, current, overflow_reference)
             check(call, job["job_id"], job["id"])
             require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
@@ -1213,9 +1249,16 @@ def live_view(call, directory, scope, latest):
             view = "tiers"
         markers = marker_evidence(frame)
         details = _result_pair(phone, frame, lines, markers) if view == "results" else {}
-        recent = call("get_test_diagnostics").get("recent", [])
-        require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
-                "job_changed")
+        if sync:
+            current_scope = call("get_test_scope")
+            require(current_scope.get("sync_role") and current_scope.get("original_device_available")
+                    and _matches_proof(current_scope, phone.device), "device_changed")
+            require(call("get_job_log", job_id=sync["job_id"]) == sync, "job_changed")
+            check_chain()
+        else:
+            recent = call("get_test_diagnostics").get("recent", [])
+            require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
+                    "job_changed")
         require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
         return dict(observed_at=observed.isoformat(timespec="seconds"), ref_id=ref_id, view=view, **current, tiers=tiers,
                     live_jpeg=markers, **details)
