@@ -16,6 +16,62 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
+    def test_calendar_native_bounds_require_opt_in_and_preserve_original_word_checks(self):
+        for words, bounds, at in (
+            ((word(1, "名"), word(2, "Ａ＠", 54, y=2080)), (24, 2080, 86, 2120), (54, 2080, 86, 2112)),
+            ((word(1, "@"), word(2, "12345678", 151, 95)), (24, 2088, 246, 2120), (24, 2088, 56, 2120)),
+        ):
+            tsv = "\n".join(("header", *words))
+            plain, = marked(*words)
+            self.assertIs(plain["words_complete"], False)
+            self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(plain))
+            self.assertEqual(lines(tsv, 1080, 2400, calendar_bounds=True), lines(tsv, 1080, 2400))
+            row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+            self.assertEqual(row, dict(plain, _row_raw=(*bounds, 1080, 2400), _at_raw=(*at, 1080, 2400)))
+
+    def test_calendar_native_bounds_reject_incomplete_or_unordered_tsv(self):
+        for bad in (word(2, "", 60), word(2, " ", 60), word(2, "a b", 60), word(2, " a", 60),
+                    word(2, "x", 60, confidence=-1), word(2, "x", 60, confidence=101),
+                    word(2, "x", 60, confidence="nan"), word(2, "x", 60, confidence="1_2"),
+                    word(2, "x", 60, w=0), word(2, "x", 1070), word(2, "x", 60, y=2390),
+                    word(3, "x", 60), word(1, "x", 60), word("bad", "x", 60), "5\t1\t3\t2\t1",
+                    word(2, "x", 20, 60), word(2, "x", 24), word(2, "x", 24, 48), word(2, "x", 26, 30),
+                    word(2, "x", 27, 4), word(2, "x", 5, 10)):
+            with self.subTest(bad=bad):
+                tsv = "\n".join(("header", word(1, "@"), bad, word(1, "OK", line=2)))
+                row, other = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+                self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(row))
+                self.assertNotIn("_at_raw", other)
+                self.assertEqual(other, dict(marked(word(1, "OK"))[0], _row_raw=(24, 2088, 56, 2120, 1080, 2400)))
+        for words in ((word(1, "@"), word(2, "＠", 60)), (word(1, "@＠"),)):
+            tsv = "\n".join(("header", *words))
+            row, = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+            self.assertIn("_row_raw", row)
+            self.assertNotIn("_at_raw", row)
+
+    def test_entire_filtered_line_invalidates_all_calendar_bounds(self):
+        for dropped in (word(1, "", line=2), word(1, "a", line=2, confidence=-1),
+                        word(1, "a", line=2, x=1070), "5\t1\t3\t2\t2"):
+            with self.subTest(dropped=dropped):
+                words = word(1, "@"), dropped, word(1, "OK", line=3)
+                tsv = "\n".join(("header", *words))
+                rows = lines(tsv, 1080, 2400, mark_words=True, calendar_bounds=True)
+                self.assertEqual(rows, marked(*words))
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(rows[0]["words_complete"] and rows[1]["_literal_button"])
+                for row in rows:
+                    self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(row))
+
+    @patch.dict("os.environ", DRAPO_OCR="tesseract")
+    @patch("drapo.linux_ocr.subprocess.run")
+    def test_calendar_native_bounds_use_the_actual_resized_crop(self, run):
+        screen = np.zeros((40, 108, 3), np.uint8)
+        run.return_value.stdout = ("header\n"+word(1, "＠", 11, 12, y=8, h=40)).encode()
+        row, = recognize(screen, mark_words=True, calendar_bounds=True)
+        self.assertEqual(row["_at_raw"], (11, 8, 23, 48, 216, 80))
+        self.assertEqual(row["_row_raw"], row["_at_raw"])
+        self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(recognize(screen, mark_words=True)[0]))
+
     def test_non_ok_words_have_outward_rounded_boxes_only_with_complete_evidence(self):
         row, = marked(word(1, "ＯＫ"), word(2, "Ｘ", 61, y=2091))
         self.assertEqual(row["_other_letter_boxes"], ((30, 1045, 17, 17),))
@@ -197,7 +253,10 @@ class WordEvidenceTests(TestCase):
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
         run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
                                    b'"_literal_button":true,"_button_affix":[true,false,false],'
+                                   b'"_row_raw":[1,2,3,4,5,6],"_at_raw":[1,2,3,4,5,6],'
                                    b'"_other_letter_boxes":[[1,2,3,4]],"_digit_end":true,"_digit_top":true,"coin_mark_box":[1,2,3,4]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
         self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
+        self.assertEqual(recognize(screen, mark_words=True, calendar_bounds=True), [dict(text="OK")])
+        self.assertTrue({"_row_raw", "_at_raw"}.isdisjoint(recognize(screen)[0]))
         self.assertTrue({"_literal_button", "_button_affix", "_digit_top", "_digit_end", "_other_letter_boxes"}.isdisjoint(recognize(screen)[0]))

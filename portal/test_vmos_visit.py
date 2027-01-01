@@ -428,7 +428,7 @@ class VisitTests(TestCase):
                 self.assertEqual(login_prompt(image, **options), "at_mark")
                 self.assertEqual(len(regions), 1)
                 actual, kwargs = regions.pop()
-                self.assertEqual(kwargs, dict(mark_words=True))
+                self.assertEqual(kwargs, dict(mark_words=True, calendar_bounds=True))
                 np.testing.assert_array_equal(actual, region)
                 self.assertTrue(checks["at_contact"] and checks["at_row_contact"] and checks["at_region_mark"])
                 self.assertTrue(checks["at_region_complete"])
@@ -447,6 +447,61 @@ class VisitTests(TestCase):
             for result in ([], [dict(text=" ")], Unrecognized("private")):
                 self.assertEqual(login_prompt(image, **options), "at_mark")
                 self.assertFalse(any(k.startswith("at_region_") for k in checks))
+
+    def split_hud(self):
+        rows, local, _ = self.calendar_receipt()
+        rows[0].update(text="5@", words_complete=False, _row_raw=(48, 90, 164, 122, 1080, 2400),
+                       _at_raw=(130, 90, 164, 122, 1080, 2400))
+        rows.append(dict(x=72, y=195, w=40, h=20, text="7", confidence=.9,
+                         _row_raw=(144, 390, 224, 430, 1080, 2400)))
+        region = [dict(text="5@", words_complete=False, _row_raw=(48, 10, 164, 42, 1080, 120),
+                       _at_raw=(130, 10, 164, 42, 1080, 120))]
+        def read(im, **kw):
+            if im.shape[:2] == (60, 540):
+                return region
+            return local if im.shape[1] == 480 else rows
+        self.enterContext(patch("portal.vmos_panels.login_rows", side_effect=read))
+        return rows, region
+
+    def test_calendar_resolves_only_spatially_separate_contact_fragments(self):
+        rows, region = self.split_hud()
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        self.assertEqual(login_prompt(image), "at_mark")
+        self.assertEqual(login_prompt(image, **options), "bonus")
+        self.assertTrue(all(checks[k] for k in ("at_contact", "at_separated", "at_bounded",
+                                                "at_region_bounded", "at_aligned", "at_region_clear")))
+        self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+        mark, part = rows
+        other = region[0]
+        for change in (dict(_row_raw=None), dict(_at_raw=None), dict(text="5@7"),
+                       dict(_row_raw=(48, 79, 164, 122, 1080, 2400))):
+            rows[0] = dict(mark, **change)
+            self.assertNotEqual(login_prompt(image, **options), "bonus")
+        rows[0] = mark
+        for raw in (None, (166, 90, 230, 122, 1080, 2400), (122, 126, 200, 156, 1080, 2400)):
+            rows[1] = dict(part, _row_raw=raw)
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+        rows[1] = part
+        for change in (dict(text="5@7"), dict(text="購入5@"), dict(text="5@@"), dict(text="購@入"),
+                       dict(_row_raw=None), dict(_at_raw=None), dict(_at_raw=(50, 10, 80, 42, 1080, 120))):
+            region[0] = dict(other, **change)
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+        region[:] = [other, dict(other, text="7")]
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        region.insert(1, dict(other, text="別", _row_raw=(900, 80, 1020, 110, 1080, 120)))
+        self.assertEqual(login_prompt(image, **options), "at_mark")
+        self.assertFalse(checks["at_separated"])
+
+    def test_calendar_second_frame_must_independently_resolve_the_contact(self):
+        _, region = self.split_hud()
+        self.v.pause.side_effect = lambda _: region.clear()
+        with self.assertRaises(Unrecognized):
+            self.v._resume_login()
+        self.assertEqual(self.v.runner.current["login_probe"], "at_mark")
+        self.assertFalse(self.v.runner.current["login_checks"]["tap_pair"])
+        self.v.phone.login_tap.assert_not_called()
 
     def test_calendar_tap_ocr_error_is_not_a_dark_frame(self):
         _, _, taps = self.calendar_receipt()

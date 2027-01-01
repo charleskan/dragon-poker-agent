@@ -1,3 +1,4 @@
+import re
 import subprocess
 from collections import defaultdict
 from unicodedata import category, normalize
@@ -20,7 +21,24 @@ def _box(x, y, right, bottom, width, height):
     return round(540*x/width), round(1200*y/height), round(540*(right-x)/width), round(1200*(bottom-y)/height)
 
 
-def _mark_words(row, source, key, words, width, height):
+def _calendar_bounds(row, raw, words, width, height):
+    left = right = -1
+    at = None
+    for index, (fields, word) in enumerate(zip(raw, words), 1):
+        if (not all(v.isascii() and v.isdecimal() for v in fields[1:10]) or fields[5] != str(index)
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", fields[10]) or not 0 <= word[4] <= 100
+                or not fields[-1].isprintable() or fields[-1].split() != [word[5]] or fields[-1] != word[5]
+                or word[0] <= left or word[2] <= right):
+            return
+        left, right = word[0], word[2]
+        if "@" in normalize("NFKC", word[5]):
+            at = (*word[:4], width, height)
+    row["_row_raw"] = (words[0][0], min(w[1] for w in words), right, max(w[3] for w in words), width, height)
+    if at and normalize("NFKC", row["text"]).count("@") == 1:
+        row["_at_raw"] = at
+
+
+def _mark_words(row, source, key, words, width, height, calendar_bounds):
     raw = source[key]
     end_x, end_y = row["x"] + row["w"], row["y"] + row["h"]
     digits = [w for w in words if any(c.isdecimal() for c in normalize("NFKC", w[5]))]
@@ -32,6 +50,8 @@ def _mark_words(row, source, key, words, width, height):
     row["words_complete"] = False
     if len(raw) != len(words) or any(key[:i] in source for i in range(len(key))):
         return
+    if calendar_bounds:
+        _calendar_bounds(row, raw, words, width, height)
     if end_x > 540 or end_y > 1200:
         return
     overflow = False
@@ -75,7 +95,7 @@ def _mark_words(row, source, key, words, width, height):
         row["coin_mark_box"] = first_box
 
 
-def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=False):
+def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=False, calendar_bounds=False):
     groups = defaultdict(list)
     raw = defaultdict(list)
     for row in tsv.splitlines()[1:]:
@@ -88,6 +108,7 @@ def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=Fa
         confidence = float(values[10])
         if confidence >= 0 and w > 0 and h > 0 and 0 <= x < x+w <= width and 0 <= y < y+h <= height:
             groups[tuple(values[1:5])].append((x, y, x+w, y+h, confidence, values[-1].strip()))
+    calendar_bounds = calendar_bounds and raw.keys() == groups.keys()
     result = []
     for key, words in groups.items():
         x, y = min(w[0] for w in words), min(w[1] for w in words)
@@ -102,11 +123,11 @@ def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=Fa
                            confidence=sum(word[4] for word in words) / (100 * len(words)),
                            text="".join(parts)))
         if mark_words:
-            _mark_words(result[-1], raw, key, words, width, height)
+            _mark_words(result[-1], raw, key, words, width, height, calendar_bounds)
     return result
 
 
-def read(data, *, digits=False, preserve_number_boundaries=False, mark_words=False):
+def read(data, *, digits=False, preserve_number_boundaries=False, mark_words=False, calendar_bounds=False):
     import numpy as np
 
     gray = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_GRAYSCALE)
@@ -115,8 +136,10 @@ def read(data, *, digits=False, preserve_number_boundaries=False, mark_words=Fal
     if not digits and gray.shape[1] < 800:
         gray = cv.resize(gray, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
         data = cv.imencode(".png", gray)[1].tobytes()
-    return _recognize(data, gray.shape, "6" if digits else "11", digits,
-                      preserve_number_boundaries=preserve_number_boundaries, mark_words=mark_words)
+    options = dict(preserve_number_boundaries=preserve_number_boundaries, mark_words=mark_words)
+    if calendar_bounds and mark_words:
+        options["calendar_bounds"] = True
+    return _recognize(data, gray.shape, "6" if digits else "11", digits, **options)
 
 
 def single_line(gray, *, strict=False):
@@ -132,12 +155,14 @@ def single_line(gray, *, strict=False):
         return clean(rows[0]["text"]), rows[0]["confidence"]
 
 
-def _recognize(data, shape, mode, digits, *, preserve_number_boundaries=False, mark_words=False):
+def _recognize(data, shape, mode, digits, *, preserve_number_boundaries=False, mark_words=False, calendar_bounds=False):
     cmd = ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng" if digits else "jpn+eng",
            "--psm", mode]
     if digits:
         cmd.extend(["-c", "tessedit_char_whitelist=0123456789/"])
     out = subprocess.run([*cmd, "tsv"], input=data, capture_output=True, timeout=1.8 if digits or mode == "7" else 8,
                          check=True, env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"})
-    return lines(out.stdout.decode("utf-8"), shape[1], shape[0],
-                 preserve_number_boundaries=preserve_number_boundaries, mark_words=mark_words)
+    options = dict(preserve_number_boundaries=preserve_number_boundaries, mark_words=mark_words)
+    if calendar_bounds and mark_words:
+        options["calendar_bounds"] = True
+    return lines(out.stdout.decode("utf-8"), shape[1], shape[0], **options)

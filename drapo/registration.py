@@ -50,13 +50,19 @@ def load_screen(path):
     return cv.resize(frame,(540,1200),interpolation=cv.INTER_AREA)
 
 
-def recognize(screen, *, mark_words=False):
+def recognize(screen, *, mark_words=False, calendar_bounds=False):
     data=cv.imencode('.png',screen)[1].tobytes()
     try:
-        rows = text_lines(data, mark_words=True) if mark_words else text_lines(data)
+        if mark_words and calendar_bounds:
+            rows = text_lines(data, mark_words=True, calendar_bounds=True)
+        else:
+            rows = text_lines(data, mark_words=True) if mark_words else text_lines(data)
         result = []
         for source in rows:
             row = dict(source, text=clean(source["text"]))
+            if not calendar_bounds or not mark_words or "single_word" not in row:
+                row.pop("_row_raw", None)
+                row.pop("_at_raw", None)
             if not mark_words or "single_word" not in row:
                 row.pop("_literal_button", None)
                 row.pop("_button_affix", None)

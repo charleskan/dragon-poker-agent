@@ -16,9 +16,11 @@ def reader_available(reader=READER):
     return binary.is_file() and os.access(binary, os.X_OK)
 
 
-def text_lines(data, *, digits=False, reader=READER, timeout=None, mark_words=False):
+def text_lines(data, *, digits=False, reader=READER, timeout=None, mark_words=False, calendar_bounds=False):
     if os.getenv('DRAPO_COMPONENT') or os.getenv('DRAPO_OCR') == 'tesseract':
         from .linux_ocr import read
+        if mark_words and calendar_bounds:
+            return read(data, digits=digits, mark_words=True, calendar_bounds=True)
         if mark_words:
             return read(data, digits=digits, mark_words=True)
         return read(data, digits=digits)
@@ -27,8 +29,10 @@ def text_lines(data, *, digits=False, reader=READER, timeout=None, mark_words=Fa
         timeout = 1.8 if digits else 6
     out = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=True)
     rows = json.loads(out.stdout)
-    if mark_words:
-        for row in rows:
+    for row in rows:
+        row.pop("_row_raw", None)
+        row.pop("_at_raw", None)
+        if mark_words:
             row.pop("single_word", None)
     return rows
 

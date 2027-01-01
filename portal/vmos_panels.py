@@ -52,6 +52,7 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "crop_bonus", "crop_gift", "crop_match", "crop_risk", "calendar_match",
                           "at_name", "at_icon", "role_match", "at_fixed", "at_complete", "at_contact",
                           "at_row_contact", "at_region_mark", "at_region_contact", "at_region_complete",
+                          "at_bounded", "at_region_bounded", "at_aligned", "at_separated", "at_region_clear",
                           "tap_seen", "tap_pair"))
 
 
@@ -353,7 +354,7 @@ def _calendar_rows(image, receipt, identity, checks):
         return [], None
     with ThreadPoolExecutor(max_workers=1) as pool:
         local = pool.submit(_login_calendar, image, checks)
-        rows = login_rows(image, mark_words=True)
+        rows = login_rows(image, mark_words=True, calendar_bounds=True)
         return rows, local.result()
 
 
@@ -370,21 +371,87 @@ def _calendar_mark(mark, text, checks):
     return checks["at_complete"] and checks["at_fixed"] and not checks["at_contact"]
 
 
-def _calendar_mark_diagnostics(image, mark, checks):
+def _calendar_bounds(row, key, area=(0, 0, 540, 1200)):
+    raw = row.get(key)
+    if not isinstance(raw, tuple) or len(raw) != 6 or any(type(n) is not int for n in raw):
+        return None
+    x, y, r, b, w, h = raw
+    if not (0 <= x < r <= w and 0 <= y < b <= h):
+        return None
+    left, top, width, height = area
+    return (left+x*width//w, top+y*height//h,
+            left+(r*width+w-1)//w, top+(b*height+h-1)//h)
+
+
+def _separate_rows(rows, mark, box, area=(0, 0, 540, 1200)):
+    token = clean(mark["text"])
+    if token == "@":
+        return False
+    x, y, r, b = box
+    for other in rows:
+        if other is mark:
+            continue
+        part = clean(other["text"])
+        if not (_CONTACT.search(token+part) or _CONTACT.search(part+token)):
+            continue
+        near = _calendar_bounds(other, "_row_raw", area)
+        if not near:
+            return False
+        l2, t2, r2, b2 = near
+        height = max(b-y, b2-t2)
+        if max(t2-b, y-b2) < height and max(l2-r, x-r2) < 2*height:
+            return False
+    return True
+
+
+def _clear_hud(rows):
+    text = "".join(clean(r["text"]) for r in rows)
+    scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
+    plain = text.replace("@", "")
+    return (_login_risk(rows, text, text) == "at_mark" and not _CONTACT.search(text)
+            and _login_risk(scrubbed, plain, plain) is None)
+
+
+def _calendar_region(image, rows, mark, checks):
     checks["at_row_contact"] = bool(_CONTACT.search(clean(mark["text"])))
     x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
-    for left, top, width, height in _CALENDAR_HUD:
-        if left <= x and x+w <= left+width and top <= y and y+h <= top+height:
-            try:
-                rows = login_rows(crop(image, (left, top, width, height)), mark_words=True)
-                text = "".join(clean(r["text"]) for r in rows)
-                if text:
-                    checks.update(at_region_mark="@" in text, at_region_contact=bool(_CONTACT.search(text)))
-                    if all(type(r.get("words_complete")) is bool for r in rows):
-                        checks["at_region_complete"] = all(r["words_complete"] for r in rows)
-            except Exception:
-                pass
-            return
+    for area in _CALENDAR_HUD:
+        left, top, width, height = area
+        if not (left <= x and x+w <= left+width and top <= y and y+h <= top+height):
+            continue
+        bounds = _calendar_bounds(mark, "_row_raw")
+        word = _calendar_bounds(mark, "_at_raw")
+        checks["at_bounded"] = bool(bounds and word and left <= bounds[0] <= word[0] < word[2] <= bounds[2] <= left+width
+                                    and top <= bounds[1] <= word[1] < word[3] <= bounds[3] <= top+height)
+        if checks["at_bounded"]:
+            checks["at_separated"] = _separate_rows(rows, mark, bounds)
+        try:
+            region = login_rows(crop(image, area), mark_words=True, calendar_bounds=True)
+        except Exception:
+            return False
+        text = "".join(clean(r["text"]) for r in region)
+        if not text:
+            return False
+        checks.update(at_region_mark="@" in text, at_region_contact=bool(_CONTACT.search(text)))
+        if all(type(r.get("words_complete")) is bool for r in region):
+            checks["at_region_complete"] = all(r["words_complete"] for r in region)
+        checks["at_region_bounded"] = all(_calendar_bounds(r, "_row_raw", area) for r in region)
+        if text.count("@") != 1 or not checks["at_region_bounded"]:
+            return False
+        other = next(r for r in region if "@" in clean(r["text"]))
+        second = _calendar_bounds(other, "_at_raw", area)
+        region_box = _calendar_bounds(other, "_row_raw", area)
+        checks["at_aligned"] = bool(word and second and all(
+            region_box[i] <= second[i] < second[i+2] <= region_box[i+2]
+            and a[i]*2 <= b[i]+b[i+2] < a[i+2]*2 for a, b in ((word, second), (second, word)) for i in (0, 1)))
+        if checks.get("at_separated"):
+            checks["at_separated"] = _separate_rows(region, other, region_box, area)
+        ordered = sorted(region, key=lambda r: (r["_row_raw"][1], r["_row_raw"][0]))
+        checks["at_region_clear"] = _clear_hud(region) and _clear_hud(ordered)
+        return (checks["at_bounded"] and checks["at_aligned"] and checks["at_separated"]
+                and checks["at_contact"] and not checks["at_row_contact"] and not checks["at_region_contact"]
+                and checks["at_region_clear"])
+    return False
 
 
 def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):
@@ -437,12 +504,13 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None)
         hits.append("bonus")
     risk = _login_risk(rows, text, panel if len(hits) == 1 else "")
     if receipt is not None and checks["at_single"]:
-        if _calendar_mark(mark, text, checks) and risk == "at_mark":
+        valid = _calendar_mark(mark, text, checks)
+        if not valid and checks["at_fixed"] and risk == "at_mark":
+            valid = _calendar_region(image, rows, mark, checks)
+        if valid and risk == "at_mark":
             scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)
     if local_risk or risk:
-        if receipt is not None and checks.get("at_fixed") and risk == "at_mark":
-            _calendar_mark_diagnostics(image, mark, checks)
         return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
     if len(hits) > 1:
         return "ambiguous"
