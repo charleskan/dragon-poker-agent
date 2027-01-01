@@ -1013,6 +1013,30 @@ class TestReplay(TestCase):
                 self.assertEqual("reward_pair" in result, ack == 12)
                 self.assertEqual({k: result[k] for k in departure}, departure)
 
+    def test_reward_shadow_is_bounded_and_requires_an_unknown_verified_pair(self):
+        key = uuid4()
+        data = dict(action="run", active=False, result="success", phase="off", count=1, done=1, worker_version="a"*64,
+                    outcome_unknown=True, victories=0, sent=1, verified=1, reward_pair="unreadable", reward_seq=12)
+        with patch.object(harness, "request") as request:
+            for state, n in (("no_anchor", 0), ("short", 0), ("short", 1), ("none", 2), ("single", 5),
+                             ("clear_pair", 3), ("defeat_pair", 4), ("conflict", 2), ("error", 5)):
+                shadow = dict(reward_caption=state, reward_samples=n)
+                request.return_value = data | shadow
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual({k: result[k] for k in shadow}, shadow)
+                self.assertTrue(result["outcome_unknown"])
+            for state, n in (("no_anchor", 1), ("short", -1), ("short", 2), ("short", True), ("none", 1),
+                             ("single", 6), ("clear_pair", 2.0), ("error", None), ("private", 2), ([], 2)):
+                request.return_value = data | dict(reward_caption=state, reward_samples=n)
+                result = harness.dorapo_job(key, inspect_frames=True)
+                self.assertEqual(result["reward_seq"], 12)
+                self.assertTrue(shadow.keys().isdisjoint(result))
+            shadow = dict(reward_caption="clear_pair", reward_samples=2)
+            for change in (dict(reward_pair="single_panel"), dict(reward_pair="no_panel"), dict(reward_seq=True),
+                           dict(outcome_unknown=False), dict(victories=True), dict(victories=1), dict(outcome_source="paired_hud")):
+                request.return_value = data | shadow | change
+                self.assertTrue(shadow.keys().isdisjoint(harness.dorapo_job(key, inspect_frames=True)))
+
     def test_late_caption_preserves_zero_without_inferring_either_field(self):
         key = uuid4()
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=1, verified=1,

@@ -359,7 +359,7 @@ class _LateCaption:
     def reset(self):
         self.state = self.previous = None
 
-    def sample(self, item, image, hud):
+    def sample(self, item, image, hud, bands=None):
         from .stream_menu import ScreenObserver
         from portal.vmos_panels import caption_candidate
 
@@ -372,7 +372,7 @@ class _LateCaption:
         if self.state == 4:
             return
         prior, self.previous = self.previous, None
-        bands = frozenset(band.shape for _, band in caption_candidate(image))
+        bands = frozenset(band.shape for _, band in caption_candidate(image, bands=bands))
         if not bands:
             return
         strong = ScreenObserver.strong_hud(hud, image)
@@ -1060,11 +1060,15 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if sampled is True and late_probe and not menu_step and marker < .58:
                         try:
                             if late_probe.seq == seq and controlled_hand(learning.menu_session):
-                                late_probe.sample(window.items[-1], frame.image, battle_indicators)
+                                late_probe.sample(window.items[-1], frame.image, battle_indicators,
+                                                  getattr(screen_log, "reward_bands", None))
                             else:
                                 late_probe.reset()
                         except Exception:
                             late_probe = None
+                if trace_selection and cue == "hand" and not board:
+                    with suppress(Exception):
+                        screen_log.clear_reward()
             menu_blocked = board is not None or marker >= .58
             if navigating and runs.returning:
                 session = learning.menu_session
@@ -1504,6 +1508,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                     if (trace_selection and not session.pending and session.frames and frame.seq == seq
                                             and session.frames[-1].seq == frame.number and session.frames[-1].at == frame.captured):
                                         menu_step.reward_review = session.frames[-1]
+                                        screen_log.review_reward(seq, restarts, window.epoch, menu_step.reward_review)
                         menu_step.check_menu = bool(check_menu)
                     continue
                 if not menu_step.task.done():
@@ -1749,6 +1754,8 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                             if reward_owned:
                                 with suppress(Exception):
                                     reward_return = _reward_ack(session, menu_step, frame, seq, phone.sequence, restarts)
+                                    if reward_return:
+                                        screen_log.seal_reward(seq, restarts, menu_step.review_epoch, menu_step.reward_review)
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
                         pending = watching = locked_hand = None

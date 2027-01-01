@@ -591,7 +591,7 @@ class ScreenLogTests(TestCase):
                 log.decision(model=MODEL, phase="results", action=action, outcome="proposed",
                              win_box_supplied=case == "win_box")
 
-            def candidate(frame):
+            def candidate(frame, **kwargs):
                 bands = tuple(caption_bands(cv.cvtColor(frame, cv.COLOR_BGR2GRAY)))
                 return [(int(frame[0, 0, 0]) if case == "window_reset" else 1, bands[int(loss)])]
 

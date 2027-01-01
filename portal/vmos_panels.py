@@ -142,8 +142,10 @@ def caption_bands(frame):
         yield cv.warpAffine(frame, matrix, (width, height), flags=cv.INTER_CUBIC)
 
 
-def caption_candidate(image):
-    for band in caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY)):
+def caption_candidate(image, *, bands=None):
+    if bands is None:
+        bands = caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY))
+    for band in bands:
         light = band > 176
         dark = band < 92
         columns = (light.mean(axis=0) > .13) & (dark.mean(axis=0) > .16)

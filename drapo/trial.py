@@ -47,6 +47,16 @@ def revisit_evidence(status, steps, stage=None):
     return result
 
 
+def reward_caption_evidence(caption, samples):
+    if type(caption) is not str or type(samples) is not int:
+        return False
+    if caption == "no_anchor":
+        return samples == 0
+    if caption == "short":
+        return 0 <= samples <= 1
+    return caption in ("none", "single", "clear_pair", "defeat_pair", "conflict", "error") and 2 <= samples <= 5
+
+
 def _digest(value):
     return type(value) is str and re.fullmatch("[a-f0-9]{64}", value)
 

@@ -20,7 +20,7 @@ from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
 from drapo.stamina import READER, reader_available
-from drapo.trial import REFILL_PANEL_ERRORS, REFILL_PRECHECKS, revisit_evidence
+from drapo.trial import REFILL_PANEL_ERRORS, REFILL_PRECHECKS, revisit_evidence, reward_caption_evidence
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -212,6 +212,7 @@ def verified_plays(data):
 LATE_CAPTION_KEYS = ("late_caption_source", "late_caption_state")
 DEPARTURE_KEYS = ("departure_identity", "departure_seq")
 REWARD_KEYS = ("reward_pair", "reward_seq")
+REWARD_CAPTION_KEYS = ("reward_caption", "reward_samples")
 REWARD_PAIRS = frozenset(("increased", "unchanged", "conflict", "changed", "unreadable", "single_panel", "no_panel"))
 
 
@@ -244,6 +245,12 @@ def departure_report(job, runner=None):
         return dict(departure_identity=receipt[0], departure_seq=receipt[1])
 
 
+def _reward_unknown(data, state):
+    return (state in REWARD_PAIRS and state not in ("single_panel", "no_panel")
+            and data.get("outcome_unknown") is True and "outcome_source" not in data
+            and type(data.get("victories", 0)) is int and data.get("victories", 0) == 0)
+
+
 def reward_report(job, runner=None):
     data = job.detail
     receipt = _scan_receipt(job, runner, REWARD_KEYS, "_reward")
@@ -255,7 +262,52 @@ def reward_report(job, runner=None):
     if (state in REWARD_PAIRS
             and type(row) is dict and usage.keys() <= {"0", "1"} and "neutral_return_reconnect" not in row
             and ("neutral_next_seq" not in row or type(row["neutral_next_seq"]) is int and row["neutral_next_seq"] == seq + 1)):
-        return dict(reward_pair=state, reward_seq=seq)
+        report = dict(reward_pair=state, reward_seq=seq)
+        if _reward_unknown(data, state) and "victories" in data:
+            if runner is None:
+                caption, samples = (data.get(key) for key in REWARD_CAPTION_KEYS)
+            else:
+                shadow = getattr(runner, "_reward_caption", None)
+                if type(shadow) is not tuple or len(shadow) != 3 or shadow[0] != runner._reward:
+                    return report
+                _, caption, samples = shadow
+            if reward_caption_evidence(caption, samples):
+                report.update(reward_caption=caption, reward_samples=samples)
+        return report
+
+
+def _read_reward_caption(runner, samples):
+    from time import monotonic
+    from .vmos_panels import caption_views
+
+    if samples is None:
+        return "no_anchor", 0
+    size = len(samples)
+    if size < 2:
+        return "short", size
+    try:
+        deadline = monotonic() + 12
+        if (until := getattr(runner, "worker_until", None)) is not None:
+            deadline = min(deadline, until - 10)
+        words = set()
+        previous = pair = None
+        for sample in samples:
+            matched = None
+            for index, band in enumerate(sample):
+                if runner.stop.is_set() or runner.finish.is_set() or monotonic() + 4 >= deadline:
+                    return "error", size
+                a, b = caption_views(band, strict=True, exact=True)
+                words.update(word for word in (a, b) if word != "unknown")
+                if len(words) > 1:
+                    return "conflict", size
+                if a == b and (a in ("DUNGEONCLEAR", "QUESTCLEAR") if index == 0 else a == "defeat"):
+                    matched = a
+            if matched and matched == previous:
+                pair = "defeat_pair" if matched == "defeat" else "clear_pair"
+            previous = matched
+        return pair or ("single" if words else "none"), size
+    except Exception:
+        return "error", size
 
 
 def _reward_pair(before, current):
@@ -482,6 +534,8 @@ class Runner(Panel):
                     summary["reuse_trace"] = list(log.reuse_trace)
                     summary["reuse_truncated"] = log.reuse_truncated
             if msg["type"] == "end" and (log := getattr(self, "screen_log", None)):
+                with suppress(Exception):
+                    self._finish_reward(log, summary)
                 if not log.failed and not self.stop.is_set() and summary["result"] in ("error", "incomplete"):
                     log.failure(summary.get("phase"), "worker_error" if summary["result"] == "error" else "unknown")
                 log.remember(None)
@@ -752,6 +806,15 @@ class Runner(Panel):
             return
         return sample
 
+    def _finish_reward(self, log, summary):
+        window, log.reward_window = log.reward_window, None
+        if (window is None or not self._reward or self._reward[2] != window[0]
+                or self._reward[0] != summary["id"] or summary["result"] != "success" or summary.get("phase") != "off"
+                or not _reward_unknown(summary, self._reward[1]) or not verified_plays(summary)
+                or self.pool_closed is not True or self.stop.is_set() or self.finish.is_set()):
+            return
+        self._reward_caption = self._reward, *_read_reward_caption(self, window[1])
+
     def live(self, key, count, sp, when):
         if settings.TESTING:
             raise RuntimeError("No network in test mode")
@@ -768,6 +831,7 @@ class Runner(Panel):
         self._late_caption = None
         self._departure = None
         self._reward = None
+        self._reward_caption = None
         if (not t.device and not creating) or not t.label:
             raise RuntimeError("Missing handset")
         lock = Path("private/farm.lock") if t.original else t.folder / "phone.lock"
@@ -1034,7 +1098,7 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data.pop("recheckHome", None)
     data.pop("resumeLogin", None)
     data.pop("grantBinding", None)
-    for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS):
+    for key in ("refillDoneFrom", *SINGLE_RUN_MODES, *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS, *REWARD_CAPTION_KEYS):
         data.pop(key, None)
     if "videoStats" in data:
         from .vmos_runtime import valid_video_stats
@@ -1147,7 +1211,7 @@ def persist(job, runner, kind, detail, device, profile):
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
     restricted = ("liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
-                  *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS)
+                  *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_KEYS, *REWARD_CAPTION_KEYS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
     final = kind == "end"

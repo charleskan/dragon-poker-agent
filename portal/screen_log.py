@@ -269,6 +269,9 @@ class ScreenLog:
         self._caption_open = False
         self._neutral_caption = None
         self.late_caption = None
+        self._reward_tail = deque(maxlen=5)
+        self._reward_seq = self.reward_window = None
+        self.clear_reward()
         self._gap_ticket = None
         self._selection_seq = None
         self._opposed = set()
@@ -324,6 +327,8 @@ class ScreenLog:
     def start_round(self, number):
         self.snapshot()
         self.late_caption = None
+        self._reward_seq = self.reward_window = None
+        self.clear_reward()
         self.tier_prefix = None
         self.tier_veto = False
         self._gap_ticket = None
@@ -497,10 +502,57 @@ class ScreenLog:
         else:
             self._local_review = False
 
+    def clear_reward(self):
+        self._reward_tail.clear()
+        self._reward_last = self._reward_anchor = self.reward_bands = None
+
+    def _sample_reward(self, image, at, epoch, number, connection, *, review=False):
+        import cv2 as cv
+        from .vmos_panels import caption_bands, reward_panel
+
+        if self._reward_anchor is False:
+            return
+        panel = reward_panel(image)
+        if self._reward_anchor is not None:
+            if not panel or self._reward_anchor[0] != connection:
+                self.clear_reward()
+                self._reward_anchor = False
+            return
+        if review and not panel:
+            return
+        if self._reward_last is not None:
+            link, segment, prior, when = self._reward_last
+            if (link, segment) != (connection, epoch) or number <= prior or not 0 < at - when <= 1:
+                self.clear_reward()
+        if panel:
+            self._reward_anchor = connection, epoch, number, at
+            return
+        self.reward_bands = tuple(caption_bands(cv.cvtColor(image, cv.COLOR_BGR2GRAY)))
+        self._reward_tail.append(self.reward_bands)
+        self._reward_last = connection, epoch, number, at
+
+    def review_reward(self, seq, connection, epoch, review):
+        if seq == self._reward_seq:
+            self._sample_reward(review.image, review.at, epoch, review.seq, connection, review=True)
+
+    def seal_reward(self, seq, connection, epoch, review):
+        anchor = self._reward_anchor
+        valid = (self._reward_seq == seq - 1 and anchor and anchor[:2] == (connection, epoch)
+                 and anchor[2] <= review.seq and anchor[3] <= review.at)
+        self.reward_window = seq, tuple(self._reward_tail) if valid else None
+        self._reward_seq = None
+        self.clear_reward()
+
     def observe_clear(self, at, image=None, *, played=False, epoch=None, frame_number=None, seq=None, connection=None):
         tracked = (self.trace_selection is True and self.review_outcome is True and self.round == "1"
                    and type(at) in (int, float)
                    and all(type(n) is int and n >= 0 for n in (epoch, frame_number, seq, connection)))
+        self.reward_bands = None
+        if played or at is None or image is None or not tracked or seq != self._reward_seq:
+            self.clear_reward()
+            self.reward_window = None
+            if played or at is not None and seq != self._reward_seq:
+                self._reward_seq = seq if played and tracked and isfinite(at) else None
         if at is not None or self._clear_gap:
             self._gap_ticket = None
         if self._clear_gap and (at is None or image is None or played):
@@ -557,6 +609,14 @@ class ScreenLog:
         if self._clear_next is None or at < self._clear_next:
             return
         self._clear_next = at + .5
+        if tracked and self._reward_seq == seq and self._neutral_caption is None and not self.failed:
+            try:
+                if image.shape != (1200, 540, 3) or not isfinite(at):
+                    raise ValueError
+                self._sample_reward(image, at, epoch, frame_number, connection)
+            except Exception:
+                self.clear_reward()
+                self._reward_anchor = False
         try:
             from .vmos_panels import caption_candidate, seen
             if image.shape != (1200, 540, 3):
@@ -565,7 +625,7 @@ class ScreenLog:
             if self._caption_open and self._neutral_caption is None:
                 prior = self._caption
                 bands = []
-                for score, band in caption_candidate(image):
+                for score, band in caption_candidate(image, bands=self.reward_bands):
                     if self._caption is None or self._caption_epoch != epoch or score > self._caption[0]:
                         self._caption = (score, image.copy(), band, timezone.now(), self._clear_gap)
                         self._caption_epoch = epoch
@@ -601,6 +661,7 @@ class ScreenLog:
         if image is not None:
             self.failed = False
         else:
+            self.clear_reward()
             self._reset_pair()
             self._caption = None
             self._recent.clear()
@@ -891,6 +952,8 @@ class ScreenLog:
         self._incident, self._phase, self._signature = row.pk, normalized, signature
 
     def failure(self, phase, reason, image=None, *, elapsed_ms=0):
+        self.clear_reward()
+        self._reward_seq = self.reward_window = None
         self.invalidate_pair()
         self.failed = True
         self._local_review = False

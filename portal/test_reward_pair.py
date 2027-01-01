@@ -9,6 +9,7 @@ from django.test import SimpleTestCase
 from drapo.stream import _reward_ack
 from .jobs import Runner, _reward_pair, reward_report
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, Observation, Step
+from .screen_log import ScreenLog
 
 
 class RewardPair(SimpleTestCase):
@@ -17,6 +18,120 @@ class RewardPair(SimpleTestCase):
         self.data = dict(id=self.key, workerControl="vmos_session_v1", phase="off", routes={},
                          count=1, done=1, verified=1, sent=1, victories=0, outcome_unknown=True,
                          plays=[dict(round=1, seq=1, outcome="seen_on_field")])
+
+    def window(self):
+        log = ScreenLog("test", "one")
+        log.trace_selection = log.review_outcome = True
+        log.start_round(1)
+        fields = dict(seq=7, connection=2, epoch=3)
+        log.observe_clear(1., played=True, frame_number=1, **fields)
+        return log, fields
+
+    def test_window_uses_existing_ticks_and_first_panel_including_between_ticks(self):
+        frame = np.zeros((1200, 540, 3), np.uint8)
+        review = Observation(np.full_like(frame, 99), 10, 5.1, 5.1)
+        with (patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.caption_candidate", return_value=[]) as candidate,
+              patch("portal.vmos_panels.reward_panel", side_effect=lambda image: image[0, 0, 0] == 99),
+              patch("portal.vmos_panels.caption_views") as read):
+            log, fields = self.window()
+            for n in range(2, 10):
+                frame.fill(n)
+                log.observe_clear((n + 1) / 2, frame, frame_number=n, **fields)
+                self.assertIs(candidate.call_args.kwargs["bands"], log.reward_bands)
+            log.review_reward(7, 2, 3, review)
+            log.observe_clear(5.5, review.image, frame_number=11, **fields)
+            log.seal_reward(8, 2, 3, review)
+            seq, samples = log.reward_window
+            self.assertEqual(seq, 8)
+            self.assertEqual([[int(b[10, 200]) for b in pair] for pair in samples], [[n, n] for n in range(5, 10)])
+            self.assertTrue(all(b.ndim == 2 and not np.shares_memory(b, frame) for pair in samples for b in pair))
+            self.assertFalse(log._reward_tail)
+            read.assert_not_called()
+            log.start_round(2)
+            self.assertIsNone(log.reward_window)
+
+    def test_window_never_crosses_reset_or_replaces_unstable_anchor(self):
+        frame = np.zeros((1200, 540, 3), np.uint8)
+        review = Observation(frame, 10, 4., 4.)
+        with (patch("portal.vmos_panels.seen", return_value=False),
+              patch("portal.vmos_panels.caption_candidate", return_value=[]),
+              patch("portal.vmos_panels.reward_panel") as panel):
+            for case in ("epoch", "link", "hand", "played", "number", "gap", "delay", "input", "unstable", "review", "ack"):
+                with self.subTest(case=case):
+                    log, fields = self.window()
+                    panel.return_value = False
+                    log.observe_clear(1.5, frame, frame_number=2, **fields)
+                    if case == "gap":
+                        log.observe_clear(None)
+                        fields.update(connection=3, epoch=4)
+                    if case in ("hand", "played"):
+                        log.observe_clear(1.7, played=case == "played", frame_number=3, **fields)
+                    if case in ("unstable", "review"):
+                        panel.return_value = True
+                        log.observe_clear(2., frame, frame_number=3, **fields)
+                        panel.return_value = False
+                        if case == "review":
+                            log.review_reward(7, 2, 3, Observation(frame, 4, 2.1, 2.1))
+                            panel.return_value = True
+                    fields.update({"link": dict(connection=3), "epoch": dict(epoch=4), "input": dict(seq=8)}.get(case, {}))
+                    at = 3. if case == "delay" else 2.5
+                    log.observe_clear(at, frame, frame_number=2 if case == "number" else 5, **fields)
+                    panel.return_value = True
+                    log.observe_clear(at + .5, frame, frame_number=6, **fields)
+                    log.seal_reward(9 if case == "ack" else 8, fields["connection"], fields["epoch"], review)
+                    if case in ("input", "unstable", "review", "ack"):
+                        self.assertIsNone(log.reward_window[1])
+                    else:
+                        self.assertEqual(len(log.reward_window[1]), 1)
+
+    def test_reward_caption_only_reads_verified_unknown_after_close_once(self):
+        runner = SimpleNamespace(_reward=(self.key, "unchanged", 8), pool_closed=True, stop=Event(), finish=Event())
+        data = dict(self.data, result="success")
+        samples = ((1, 2), (3, 4))
+        with patch("portal.vmos_panels.caption_views", return_value=("unknown", "unknown")) as read:
+            for change in (dict(victories=1), dict(outcome_source="paired_caption"), dict(outcome_unknown=False),
+                           dict(verified=0), dict(result="incomplete"), dict(phase="running")):
+                log = SimpleNamespace(reward_window=(8, samples))
+                Runner._finish_reward(runner, log, data | change)
+                self.assertIsNone(log.reward_window)
+            for state, closed, seq in (("no_panel", True, 8), ("single_panel", True, 8),
+                                       ("changed", False, 8), ("increased", True, 9)):
+                with patch.dict(vars(runner), pool_closed=closed, _reward=(self.key, state, seq)):
+                    Runner._finish_reward(runner, SimpleNamespace(reward_window=(8, samples)), data)
+            read.assert_not_called()
+            log = SimpleNamespace(reward_window=(8, samples))
+            Runner._finish_reward(runner, log, data)
+            Runner._finish_reward(runner, log, data)
+            self.assertEqual(runner._reward_caption, (runner._reward, "none", 2))
+            self.assertEqual(read.call_count, 4)
+            self.assertTrue(all(c.kwargs == dict(strict=True, exact=True) for c in read.call_args_list))
+            self.assertEqual(data, dict(self.data, result="success"))
+
+    def test_reward_caption_requires_consecutive_matching_direction_word_and_views(self):
+        runner = SimpleNamespace(_reward=(self.key, "increased", 8), pool_closed=True, stop=Event(), finish=Event())
+        clear, other, defeat, empty = ((word, word) for word in ("DUNGEONCLEAR", "QUESTCLEAR", "defeat", "unknown"))
+        for reads, status in (((clear, empty, clear, empty), "clear_pair"), ((empty, defeat) * 2, "defeat_pair"),
+                              ((clear, empty, empty, empty, clear, empty), "single"), ((empty, clear) * 2, "single"),
+                              ((clear, empty, (clear[0], "unknown"), empty), "single"),
+                              ((clear, empty, other, empty), "conflict"), ((clear, empty) * 2 + (empty, defeat), "conflict"),
+                              ((OSError(), empty, empty, empty), "error")):
+            size = len(reads) // 2
+            with self.subTest(status=status), patch("portal.vmos_panels.caption_views", side_effect=reads):
+                log = SimpleNamespace(reward_window=(8, ((1, 2),) * size))
+                Runner._finish_reward(runner, log, dict(self.data, result="success"))
+                self.assertEqual(runner._reward_caption, (runner._reward, status, size))
+
+    def test_missing_short_or_out_of_time_windows_are_not_negative_reads(self):
+        runner = SimpleNamespace(_reward=(self.key, "unreadable", 8), pool_closed=True, stop=Event(), finish=Event(),
+                                 worker_until=0)
+        with patch("portal.vmos_panels.caption_views") as read:
+            for samples, state, size in ((None, "no_anchor", 0), ((), "short", 0), (((1, 2),), "short", 1),
+                                         (((1, 2), (3, 4)), "error", 2)):
+                log = SimpleNamespace(reward_window=(8, samples))
+                Runner._finish_reward(runner, log, dict(self.data, result="success"))
+                self.assertEqual(runner._reward_caption, (runner._reward, state, size))
+            read.assert_not_called()
 
     def test_ack_uses_two_distinct_pre_input_frames_without_ocr(self):
         prior = Observation(np.zeros((1200, 540, 3), np.uint8), 10, 1., 1.)
@@ -95,6 +210,10 @@ class RewardPair(SimpleTestCase):
                               detail=self.data, pk=3, execution="one", options=dict(testRun=True))
         runner = SimpleNamespace(job_id=3, execution="one", _reward=(self.key, "increased", 8))
         expected = dict(reward_pair="increased", reward_seq=8)
+        self.assertEqual(reward_report(job, runner), expected)
+        runner._reward_caption = runner._reward, "clear_pair", 3
+        self.assertEqual(reward_report(job, runner), dict(expected, reward_caption="clear_pair", reward_samples=3))
+        runner._reward_caption = (self.key, "increased", 9), "clear_pair", 3
         self.assertEqual(reward_report(job, runner), expected)
         self.data.update(expected)
         self.assertEqual(reward_report(job), expected)
