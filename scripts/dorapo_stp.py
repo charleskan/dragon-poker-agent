@@ -1098,7 +1098,7 @@ def _result_markers(frame, rows, markers):
     items = any(t in ("入手カード", "入手アイテム", "獲得アイテム", "獲得カード") for t, _ in labels)
     targets = [side(r) for t, r in labels if t == "次へ"]
     position = targets[0] if len(targets) == 1 else "multiple" if targets else "none"
-    retry_rows = [(t, r) for t, r in labels if re.search(r"再挑戦|再戦|リトライ|もう一度|retry", t, re.I)]
+    retry_rows = [(t, r) for t, r in labels if re.search(r"再挑戦|再戦|リトライ|もう一度|もう一回|retry", t, re.I)]
     retries = [side(r) for t, r in retry_rows]
     across = any(r["x"] < 270 < r["x"] + r["w"] for t, r in retry_rows)
     merged = any("次へ" in t for t, r in retry_rows)
@@ -1132,6 +1132,46 @@ def _result_pair(phone, frame, lines, markers):
         return dict(result_pair="unknown")
 
 
+def _return_references(call, sync):
+    def key(value):
+        try:
+            require(str(UUID(value)) == value, "job_changed")
+        except (ValueError, TypeError, AttributeError):
+            raise Halt("job_changed") from None
+        return value
+
+    source = key(sync["resultFrom"])
+    chain = []
+    seen = {source}
+    row = sync
+    while True:
+        current = key(row.get("job_id"))
+        require(current not in seen and row.get("resultFrom") == source and row.get("action") == "sync"
+                and row.get("active") is False and row.get("phase") == "off"
+                and row.get("result") in ("success", "incomplete"), "job_changed")
+        seen.add(current)
+        chain.append(row)
+        if "returnAfter" not in row:
+            break
+        previous = key(row["returnAfter"])
+        require(previous not in seen, "job_changed")
+        row = call("get_job_log", job_id=previous)
+        require(row.get("job_id") == previous and row.get("result") == "incomplete"
+                and row.get("returnClaim") == "unclaimed", "job_changed")
+    job = call("get_job_log", job_id=source, inspect_frames=True, metadata_only=True)
+    require(job.get("job_id") == source and job.get("action") == "run" and job.get("active") is False
+            and job.get("result") == "incomplete" and job.get("phase") == "off"
+            and job.get("worker_control") == "vmos_session_v1", "job_changed")
+    return [*chain, job]
+
+
+def _check_return_chain(call, chain):
+    recent = call("get_test_diagnostics").get("recent", [])
+    require(len(recent) >= len(chain) and all(row.get("active") is False and expected.get("updated")
+            and all(row.get(k) == expected[k] for k in ("job_id", "action", "result", "phase", "updated"))
+            for row, expected in zip(recent, chain)), "job_changed")
+
+
 def live_view(call, directory, scope, latest):
     context = {}
     try:
@@ -1141,28 +1181,11 @@ def live_view(call, directory, scope, latest):
         require(job.get("active") is False and job.get("job_id") == latest["job_id"], "job_changed")
         sync = job if "resultFrom" in job else None
         if sync:
-            source = sync["resultFrom"]
-            try:
-                require(all(str(UUID(key)) == key for key in (source, sync["job_id"])) and source != sync["job_id"],
-                        "job_changed")
-            except (ValueError, TypeError, AttributeError):
-                raise Halt("job_changed") from None
-            require(sync.get("action") == "sync" and sync.get("phase") == "off"
-                    and sync.get("result") in ("success", "incomplete")
-                    and all(latest.get(k) == sync[k] for k in ("action", "phase", "result")), "job_changed")
+            require(all(latest.get(k) == sync.get(k) for k in ("action", "phase", "result")), "job_changed")
             require(scope.get("device_proof"), "invalid_device_proof")
-            job = call("get_job_log", job_id=source, inspect_frames=True, metadata_only=True)
-            require(job.get("job_id") == source and job.get("action") == "run" and job.get("active") is False
-                    and job.get("result") == "incomplete" and job.get("phase") == "off"
-                    and job.get("worker_control") == "vmos_session_v1", "job_changed")
-
-            def check_chain():
-                recent = call("get_test_diagnostics").get("recent", [])
-                require(len(recent) >= 2 and all(row.get("active") is False and expected.get("updated")
-                        and all(row.get(k) == expected[k] for k in ("job_id", "action", "result", "phase", "updated"))
-                        for row, expected in zip(recent, (sync, job))), "job_changed")
-
-            check_chain()
+            chain = _return_references(call, sync)
+            _check_return_chain(call, chain)
+            job = chain[-1]
         refs = [r for r in job["incidents"] if r.get("has_image") and
                 r["phase"] in ("event_run", "menu", "events", "results", "loss_return")][:3]
         require(refs, "no_menu_reference")
@@ -1215,7 +1238,8 @@ def live_view(call, directory, scope, latest):
             times = [datetime.fromisoformat(value.replace("Z", "+00:00"))
                      for value in (job["created"], ref["created"], job["updated"])]
             if sync:
-                times.extend(datetime.fromisoformat(sync[key].replace("Z", "+00:00")) for key in ("created", "updated"))
+                times.extend(datetime.fromisoformat(row[key].replace("Z", "+00:00"))
+                             for row in reversed(chain[:-1]) for key in ("created", "updated"))
         except (KeyError, AttributeError, TypeError, ValueError):
             raise Halt("invalid_reference_time") from None
         require(all(t.tzinfo for t in times) and times == sorted(times), "invalid_reference_time")
@@ -1254,7 +1278,7 @@ def live_view(call, directory, scope, latest):
             require(current_scope.get("sync_role") and current_scope.get("original_device_available")
                     and _matches_proof(current_scope, phone.device), "device_changed")
             require(call("get_job_log", job_id=sync["job_id"]) == sync, "job_changed")
-            check_chain()
+            _check_return_chain(call, chain)
         else:
             recent = call("get_test_diagnostics").get("recent", [])
             require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,

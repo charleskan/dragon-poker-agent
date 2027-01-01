@@ -511,6 +511,23 @@ class TestTransfer(TestCase):
             self.assertEqual(harness.dorapo_return_results(source), send.return_value)
             send.assert_called_once_with("return_test_results", job_id=str(source))
 
+    def test_return_results_uses_only_the_immediate_parent(self):
+        source, after, target = uuid4(), uuid4(), uuid4()
+        reply = dict(job_id=str(target), action="sync", active=False, phase="off", result="incomplete",
+                     resultFrom=str(source), returnAfter=str(after), returnClaim="unclaimed", returnState="pre_panel")
+        with patch.object(harness, "exclusive"), patch.object(harness, "_request", return_value=reply) as send:
+            self.assertEqual(harness.dorapo_return_results(after), reply)
+            send.assert_called_once_with("return_test_results", job_id=str(after))
+            self.assertEqual(harness.dorapo_return_results(source), {"error": "invalid_result"})
+            for value in (str(target), str(source), str(uuid4()), "invalid", None):
+                send.return_value = dict(reply, returnAfter=value)
+                self.assertEqual(harness.dorapo_return_results(after), {"error": "invalid_result"})
+            send.return_value = dict(reply, returnClaim="claimed", returnState="post_unchanged")
+            self.assertEqual(harness.dorapo_job(target)["returnClaim"], "claimed")
+            for change in (dict(returnClaim=False), dict(returnClaim="private"), dict(active=True), dict(phase="check")):
+                send.return_value = dict(reply, **change)
+                self.assertNotIn("returnClaim", harness.dorapo_return_results(after))
+
     def test_verify_home_only_starts_a_separate_exclusive_verification_job(self):
         source, nonce, check = uuid4(), uuid4(), uuid4()
         reply = dict(action="sync", job_id=str(check), active=True, home_only=True)

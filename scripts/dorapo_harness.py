@@ -20,8 +20,6 @@ endpoint = "https://drapo-web-481892049079.asia-northeast1.run.app/mcp/test"
 
 
 token_path = Path.home() / ".config/dragon-poker-agent/test.token"
-RETURN_STATES = frozenset(("checking already_menu returned session foreground identity unsafe changed target model "
-                           "claim ack unverified").split())
 LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wait repeat stale ack timeout "
                           "home bonus reward reward_ack ticket notice login_info keyboard transfer_title fields other_screen credentials "
                           "session spend account at_mark choice currency draw ocr_error calendar_mismatch").split())
@@ -167,15 +165,24 @@ def job(data):
             summary["seek_shortage"] = True
     elif data.get("action") == "sync":
         if "resultFrom" in data:
+            project_path()
+            from drapo.trial import RETURN_STATES
             try:
                 source = UUID(data["resultFrom"])
                 target = UUID(data["job_id"])
+                after = UUID(data["returnAfter"]) if "returnAfter" in data else None
             except (KeyError, TypeError, ValueError, AttributeError):
                 return {"error": "invalid_result"}
             if (str(source) != data["resultFrom"] or str(target) != data["job_id"] or source == target
+                    or after is not None and (str(after) != data["returnAfter"] or after in (source, target))
                     or {"home_only", "resume_login", "transfer_ack", "transfer_check_reason"}.intersection(data)):
                 return {"error": "invalid_result"}
             summary["resultFrom"] = str(source)
+            if after is not None:
+                summary["returnAfter"] = str(after)
+            if (data.get("active") is False and data.get("phase") == "off"
+                    and data.get("returnClaim") in ("claimed", "unclaimed")):
+                summary["returnClaim"] = data["returnClaim"]
             state = data.get("returnState")
             if type(state) is str and state in RETURN_STATES:
                 summary["returnState"] = state
@@ -839,14 +846,14 @@ def dorapo_login_status(job_id: UUID) -> dict:
         return {"error": "unavailable"}
 
 
-@server.tool(description="Leave only the existing results of this run on its original phone. Never rent or start a run. Reuse the original run ID to retrieve the same job.")
+@server.tool(description="Leave existing results on the original phone. Pass the run ID, or a closed unclaimed return ID after a version change. Same ID retrieves the same job. Never rent or start a run.")
 def dorapo_return_results(job_id: UUID) -> dict:
     summary = job(request("return_test_results", job_id=str(job_id)))
     if "error" in summary:
         return fields(summary, "error status")
-    if summary.get("resultFrom") != str(job_id):
+    if summary.get("returnAfter", summary.get("resultFrom")) != str(job_id):
         return {"error": "invalid_result"}
-    return fields(summary, "job_id action active result phase resultFrom returnState")
+    return fields(summary, "job_id action active result phase resultFrom returnAfter returnClaim returnState")
 
 
 @server.tool(description="Sync the granted character. May incur rental and AI costs. Retry with the same nonce.")
@@ -1567,6 +1574,15 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
                 summary[name] = row[name]
         if row.get("next_after_results_position") in ("central", "shifted", "unavailable"):
             summary["next_after_results_position"] = row["next_after_results_position"]
+        if (row.get("next_after_results_position") == "shifted"
+                and row.get("split_current_only") in ("matched", "missing", "ambiguous", "central", "crossing_only",
+                                                       "crossing_with_same_point_alternative", "ordinary", "unavailable")):
+            project_path()
+            from drapo.trial import RETURN_PRE_STATES
+            summary["split_current_only"] = row["split_current_only"]
+            guard = row.get("split_guard_current_only")
+            if row["split_current_only"] == "matched" and type(guard) is str and (guard == "ready" or guard in RETURN_PRE_STATES):
+                summary["split_guard_current_only"] = guard
         if row.get("caption_direction") == "none":
             summary["caption_direction"] = "none"
         elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)

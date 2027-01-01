@@ -3217,6 +3217,43 @@ class TestRunTransport(TransactionTestCase):
             self.call(tool, job_id=origin, error=True)
             start.assert_called_once_with(self.grant, "sync", nonce, result_from=source.pk)
 
+    def test_results_return_child_is_bound_to_the_granted_parent(self):
+        _, retry = self.verified_test_phone()
+        origin = retry["job_id"]
+        source = Job.objects.get(pk=origin)
+        tool = "return_test_results"
+        self.grant.sync_role = True
+        self.grant.save()
+        parent = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                    detail=dict(resultFrom=origin, phase="off", returnState="unsafe"),
+                                    request_key=uuid5(source.pk, "return-results"))
+        after = str(parent.pk)
+        nonce = uuid5(parent.pk, "return-results")
+        child = Job.objects.create(tenant=self.t, actor=self.owner, action="sync", active=False, result="incomplete",
+                                   detail=dict(resultFrom=origin, returnAfter=after, phase="off", returnState="locked_target"),
+                                   request_key=nonce)
+        with patch.object(jobs, "start_test_operation", return_value=child) as start:
+            self.call(tool, job_id=after, error=True)
+            self.grant.job_ids.append(after)
+            self.grant.save()
+            self.call(tool, job_id=after, error=True)
+            start.assert_not_called()
+            first = dict(resultFrom=origin, returnClaim="unclaimed")
+            second = dict(first, returnAfter=after)
+            with (patch.object(jobs, "return_receipt", side_effect=lambda j: first if j.pk == parent.pk else second),
+                  patch.object(jobs, "result_history", return_value=True) as history):
+                self.assertEqual(self.call("get_job_log", job_id=after)["returnClaim"], "unclaimed")
+                result = self.call(tool, job_id=after)
+                self.assertEqual(result, dict(second, job_id=str(child.pk), action="sync", active=False,
+                                              phase="off", result="incomplete", returnState="locked_target"))
+                self.assertEqual(self.call(tool, job_id=after), result)
+                self.assertEqual(self.call(tool, job_id=origin)["job_id"], after)
+                self.call("sync_test_role", nonce=str(nonce), error=True)
+                history.return_value = False
+                self.assertNotIn("resultFrom", self.call("get_job_log", job_id=str(child.pk)))
+                self.call(tool, job_id=after, error=True)
+                start.assert_called_once_with(self.grant, "sync", nonce, result_from=source.pk, return_after=parent.pk)
+
     def test_transfer_panel_proof_is_private_and_bound_to_the_check_and_nonce(self):
         tool, proof, nonce = "retry_test_transfer", "ab"*32, uuid4()
         schema = next(item["inputSchema"] for item in self.rpc().json()["result"]["tools"] if item["name"] == tool)

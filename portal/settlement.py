@@ -95,17 +95,21 @@ def _button_cue(edge):
     return sha256(edge["template"] + pack(">dd", *edge["offset"])).hexdigest()[:24]
 
 
-def alternate_next(memory, image, *, central=False):
+def _result_matches(memory, image):
     from .game_memory import hints_enabled
     from .menu_session import RESULTS_GOAL
 
     if not hints_enabled() or not memory.version or not memory.signature:
-        return
+        return [], set()
     now = timezone.now()
     candidates = ((edge, key[3]) for key, edge in memory.edges.items()
                   if key[2] == "tap" and key not in memory.borrowed
                   and memory._active_edge(RESULTS_GOAL, key, now) and not memory.history[key].streak)
-    matches, shared = result_buttons(image, candidates)
+    return result_buttons(image, candidates)
+
+
+def alternate_next(memory, image, *, central=False):
+    matches, shared = _result_matches(memory, image)
     if central and matches:
         matches.sort(key=lambda item: _button_cue(item[0]))
     match, _ = next_consensus(matches, shared)
@@ -127,20 +131,33 @@ def central_next(memory, image):
 
 
 def split_next(memory, image):
+    return split_candidate(memory, image)[0]
+
+
+def split_candidate(memory, image):
     from .jev_menu import menu_image
     from .vmos_panels import reward_panel, seen
 
     if not memory or getattr(image, "shape", None) != (1200, 540, 3):
-        return
+        return None, "unavailable"
     screen = menu_image(image)
     if reward_panel(screen) or seen(screen, "results"):
-        return
-    match = alternate_next(memory, screen)
-    if not match or central_next_point(match[1]):
-        return
+        return None, "ordinary"
+    matches, shared = _result_matches(memory, screen)
+    match, _ = next_consensus(matches, shared)
+    if not match:
+        return None, "missing" if matches == [] else "ambiguous"
+    if central_next_point(match[1]):
+        return None, "central"
     left, _, right, _ = bounds(*match)
     if left >= 500 or right <= 500:
-        return match
+        return match, "matched"
+    for edge, point, dest in matches:
+        if point == match[1] and dest == "menu":
+            left, _, right, _ = bounds(edge, point)
+            if left >= 500 or right <= 500:
+                return None, "crossing_with_same_point_alternative"
+    return None, "crossing_only"
 
 
 def _split_control(box):

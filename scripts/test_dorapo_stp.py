@@ -674,6 +674,67 @@ class TestClosedRefill(TestCase):
                                                          called=False, reason="memory_hit")])
         return last
 
+    def return_view(self, *, previous=None, sync=None, device="original", changed=False, intervening=False,
+                    source=None, stamina=72):
+        run = dict(self.run, result="incomplete", done=0, victories=0, worker_control="vmos_session_v1")
+        run.update(source or {})
+        first = dict(job_id=str(uuid4()), action="sync", active=False, phase="off", result="incomplete",
+                     resultFrom=self.resume, returnClaim="unclaimed", created=run["updated"], updated=run["updated"])
+        last = dict(first, job_id=str(uuid4()), result="success", returnClaim="claimed")
+        rows = [last, run]
+        if previous is not None:
+            first.update(previous)
+            last["returnAfter"] = first["job_id"]
+            rows.insert(1, first)
+        last.update(sync or {})
+        if intervening:
+            rows.insert(1, self.original)
+        jobs = {row["job_id"]: row for row in rows}
+        reads = []
+
+        def scope(salt, phone):
+            return dict(self.scope, device_proof=dict(salt=salt, digest=stp.device_digest(salt, phone)))
+
+        def request(method, **params):
+            if method == "get_test_scope":
+                return scope("b"*32, device)
+            if method == "get_test_diagnostics":
+                return dict(recent=rows)
+            if method == "get_job_log":
+                row = jobs[params["job_id"]]
+                if row is run:
+                    self.assertEqual(params, dict(job_id=self.resume, inspect_frames=True, metadata_only=True))
+                if row is last:
+                    reads.append(row)
+                    if changed and len(reads) > 1:
+                        return dict(row, returnClaim="unclaimed")
+                return row
+            self.assertEqual((method, params), ("get_job_screenshot", dict(job_id=self.resume, incident_id=2)))
+            return dict(jpeg=b"frame")
+
+        with (patch.object(stp, "read", return_value=[]), patch.object(stp, "marker_evidence", return_value={}),
+              patch.object(stp, "visible_tiers", return_value=[]),
+              patch.object(stp, "observed_balance", side_effect=[self.after, dict(self.after, stp=stamina)])):
+            return stp.live_view(request, self.root, scope("a"*32, "original"), last)
+
+    def test_return_reference_requires_adjacent_unclaimed_sync_and_same_device(self):
+        for options in ({}, dict(sync=dict(result="incomplete")), dict(previous={})):
+            self.assertEqual(self.return_view(**options)["stp"], 72)
+        for options in (dict(previous=dict(returnClaim="claimed")), dict(previous=dict(returnClaim=False)),
+                        dict(previous=dict(resultFrom=self.source)), dict(previous=dict(result="success")),
+                        dict(sync=dict(resultFrom="bad")), dict(sync=dict(result="error")),
+                        dict(sync=dict(phase="paused")), dict(sync=dict(created=self.run["created"])),
+                        dict(source=dict(worker_control=None)), dict(device="other"), dict(changed=True),
+                        dict(intervening=True)):
+            with self.subTest(options=options):
+                view = self.return_view(**options)
+                self.assertIn("error", view)
+                self.assertNotIn("stp", view)
+        with patch.object(stp, "_live_overflow") as overflow, patch.object(stp, "check") as check:
+            self.assertEqual(self.return_view(stamina=110)["error"], "stp_unclear")
+            overflow.assert_not_called()
+            check.assert_not_called()
+
     def test_required_seek_cannot_fall_back_to_ordinary_recovery(self):
         self.path.write_text(json.dumps(dict(nonce="retry", sent=[])))
         for change in ({}, dict(seek_shortage=1), dict(seek_shortage=False)):
@@ -1150,6 +1211,21 @@ class TestClosedRefill(TestCase):
             phone.frame.side_effect = stp.Halt("role_changed")
             self.assertEqual(stp._result_pair(phone, self.frame, rows, marker), dict(result_pair="changed"))
             phone.touch.assert_not_called()
+
+    def test_results_distinguish_a_merged_row_from_two_controls(self):
+        marker = dict(hand_detected=False, marker=.59, sp_label=.1, cpu_seats=0)
+        row = dict(text="再挑戦", x=36, y=1112, w=120, h=20)
+        with (patch("portal.vmos_panels.patterns", return_value={"results": [False]*3}),
+              patch("portal.vmos_panels.same", return_value=False),
+              patch("portal.transfer_screen.rectangles", return_value=[])):
+            for sample, expected in ((row, "separate"), (dict(row, w=423), "spanning"),
+                                     (dict(row, w=423, text="再戦 次へ"), "joint")):
+                result = stp._result_markers(self.frame, [sample], marker)
+                self.assertEqual(result["result_retry_row"], expected)
+                self.assertTrue(result["result_marker_high"])
+                self.assertFalse(result["result_fields"])
+                self.assertEqual(result["result_next"], "none")
+                self.assertNotIn(sample["text"], str(result))
 
     def test_result_risks_and_next_require_exact_label_and_button_band(self):
         marker = dict(hand_detected=False, sp_label=.1, cpu_seats=0)

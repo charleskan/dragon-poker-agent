@@ -57,6 +57,20 @@ def _current_button(tenant, image):
     return status, "central" if central_next_point(match[1]) else "shifted", None
 
 
+def _split_status(tenant, image):
+    from drapo.trial import RETURN_PRE_STATES
+    from .result_return import _split_rejection
+    from .settlement import split_candidate
+
+    match, state = split_candidate(Memory(tenant, {}), image)
+    if not match:
+        return dict(split_current_only=state)
+    reason = _split_rejection(image, match[1])
+    guard = "pre_" + reason if reason else "ready"
+    return dict(split_current_only=state,
+                split_guard_current_only=guard if guard == "ready" or guard in RETURN_PRE_STATES else "pre_error")
+
+
 def replay_outcome(raw, tenant):
     from .screen_log import _resource_anchor
     from .vmos_panels import caption_bands, caption_candidate, caption_views, qualified_caption, reward_evidence, seen
@@ -114,6 +128,11 @@ def replay_outcome(raw, tenant):
     except Exception:
         button, position, reason = "unavailable", None, None
     panel = rewards["panel"]
+    if not panel and not single and position == "shifted":
+        try:
+            extra.update(_split_status(tenant, color))
+        except Exception:
+            extra["split_current_only"] = "unavailable"
     if panel and reason and not single:
         extra["alternate_next_rejection"] = reason
     return dict(gray=flat[0], contrast=flat[1], angled_gray=angled[0], angled_contrast=angled[1],

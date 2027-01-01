@@ -386,6 +386,7 @@ def _launch(job, *, worker_until=None):
             runner.worker_until = worker_until
         runner.same_slot = opts.get("sameSlot")
         runner.result_from = opts.get("resultFrom")
+        runner.return_after = opts.get("returnAfter")
         runner.recheck_transfer = opts.get("recheckTransfer")
         runner.recheck_home = opts.get("recheckHome") is True
         runner.resume_login = opts.get("resumeLogin") is True

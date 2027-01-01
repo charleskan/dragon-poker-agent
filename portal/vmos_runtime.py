@@ -235,6 +235,10 @@ def _confirmed_transfer(lease):
         "restored", "transfer_sent", "transfer_ack_sent", "transfer_confirmed", "download_sent"))
 
 
+def _returning(runner):
+    return getattr(runner, "result_from", None) is not None or getattr(runner, "return_after", None) is not None
+
+
 class Rental:
     def __init__(self, tenant, runner, client):
         self.t, self.runner, self.client = tenant, runner, client
@@ -245,7 +249,10 @@ class Rental:
         self.operator_reference = None
         self.operator_calendar = None
         self.result_from = getattr(runner, "result_from", None)
+        self.return_after = getattr(runner, "return_after", None)
         self.result_claimed = False
+        if self.result_from is not None and not hasattr(runner, "result_claimed"):
+            runner.result_claimed = False
 
     @property
     def lease(self):
@@ -280,7 +287,8 @@ class Rental:
             if (t.provider != "vmos" or t.device != self.t.device or t.revision != self.t.revision
                     or lease != self.lease or job.action != self.runner.action):
                 raise SetupError(ACCESS)
-            if self.result_from is not None or pool.result_request(job) or result_seconds is not None or claim_result:
+            if (_returning(self) or _returning(self.runner) or pool.result_request(job)
+                    or result_seconds is not None or claim_result):
                 from .models import MasterImage
 
                 runner = self.runner
@@ -288,6 +296,7 @@ class Rental:
                 require(type(seconds) is int and seconds >= 0 and not self.stop.is_set()
                         and not (record or device or changes or event or login_prompt or self.just_restored)
                         and type(self.result_from) is str and self.result_from == runner.result_from == job.options.get("resultFrom")
+                        and self.return_after == getattr(runner, "return_after", None) == job.options.get("returnAfter")
                         and job.execution and job.execution == runner.execution and t.signature == self.t.signature
                         and runner.same_slot == job.options.get("sameSlot") and runner.action == "sync"
                         and runner.vmos_transfer is False and runner.vmos_download is False
@@ -295,13 +304,13 @@ class Rental:
                         and runner.recheck_home is False and runner.resume_login is False
                         and runner.operator_receipt is None and runner.calendar_receipt is None
                         and type(runner.worker_until) in (int, float) and runner.worker_until > time.monotonic() + seconds
-                        and ("resultClaimed" in job.options) == self.result_claimed
+                        and ("resultClaimed" in job.options) is self.result_claimed is runner.result_claimed
                         and not MasterImage.blocked() and pool.result_granted(t, job, seconds))
                 if claim_result:
                     require(not self.result_claimed)
                     job.options["resultClaimed"] = True
                     job.save(update_fields=["options", "updated"])
-                    self.result_claimed = True
+                    self.result_claimed = runner.result_claimed = True
                 return
             if (not record and (self.stop.is_set() or not job.active or job.stop or not job.actor
                     or job.result != "running" or not job.execution
@@ -649,7 +658,7 @@ def handset(rental, *, deadline=None):
                 break
             except (InventoryError, OSError, subprocess.SubprocessError) as exc:
                 stage = getattr(rental.client, "connection_stage", "連線")
-                if (not rental.t.pool or getattr(runner, "result_from", None) is not None
+                if (not rental.t.pool or _returning(runner)
                         or attempt == 2 or rental.stop.is_set()
                         or stage not in ("開啟連線", "取得連線資料", "ADB 啟動", "SSH 連線", "ADB 連線")
                         or not getattr(rental.client, "adb_closed", False)):
@@ -808,12 +817,13 @@ class VMOS:
                     or args.quest == "grass" and args.quest_entry != CATALOGUE["grass"]):
                 raise SetupError("未能核對角色或關卡，已停止。")
             home = getattr(runner, "recheck_home", False) is True
-            returning = getattr(runner, "result_from", None) is not None
+            returning = _returning(runner)
             if getattr(runner, "resume_login", False) is True:
                 require(home)
             if returning:
                 from .vmos_visit import VmosVisit
-                require(settings.CLOUD and runner.action == "sync" and self.t.pool and self.t.signature
+                require(settings.CLOUD and runner.action == "sync" and type(runner.result_from) is str
+                        and self.t.pool and self.t.signature
                         and runner.same_slot and runner.tenant is self.t and runner.stop is stop
                         and not hasattr(runner, "_worker_session") and not runner.allow_codex
                         and not runner.allow_restart and not runner.allow_resource
@@ -896,7 +906,7 @@ class VMOS:
         first = not hasattr(runner, "_worker_session")
         runner._worker_session = None
         rental.update()
-        if getattr(runner, "result_from", None) is not None:
+        if _returning(runner):
             from .game_memory import game_version
             from .result_return import return_results
 

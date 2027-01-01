@@ -323,6 +323,26 @@ class SettlementReplay(TestCase):
             self.assertIsNone(split_tap_point(memory, anchor, moved, moved, opposite))
         self.assertEqual(memory.counts, counts)
 
+    def test_split_diagnostic_preserves_the_current_selection_and_omits_positions(self):
+        from .replay_frame import _split_status
+        from .settlement import split_candidate
+
+        memory, _, anchor, _ = self.split_fixture()
+        with (patch("portal.replay_frame.Memory", return_value=memory),
+              patch("portal.result_return._split_rejection", return_value="marker")):
+            self.assertEqual(_split_status(None, self.unknown),
+                             {"split_current_only": "matched", "split_guard_current_only": "pre_marker"})
+        point = anchor[1]
+        wide = dict(anchor[0])
+        choices = [(wide, point, "menu"), (*anchor, "menu")]
+        with (patch("portal.settlement._result_matches", return_value=(choices, {point})),
+              patch("portal.settlement.bounds", side_effect=lambda edge, _: (
+                  (490, 915, 840, 963) if edge is wide else (628, 915, 841, 963)))):
+            self.assertEqual(split_candidate(memory, self.unknown), (None, "crossing_with_same_point_alternative"))
+            self.assertIsNone(split_next(memory, self.unknown))
+            choices.pop()
+            self.assertEqual(split_candidate(memory, self.unknown), (None, "crossing_only"))
+
     def test_split_requires_one_current_unborrowed_next_to_menu(self):
         from django.utils import timezone
 

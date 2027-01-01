@@ -21,7 +21,7 @@ from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
 from drapo.stamina import READER, reader_available
 from drapo.trial import (REFILL_DISMISSALS, REFILL_PANEL_ERRORS, REFILL_PRECHECKS, SAMPLED_PAIRS,
-                         revisit_evidence, reward_caption_evidence)
+                         RETURN_LOCKED_STATES, RETURN_PRE_STATES, RETURN_STATES, revisit_evidence, reward_caption_evidence)
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -42,8 +42,8 @@ gate = Lock()
 closing = False
 SINGLE_RUN_MODES = ("videoProbe", "seekShortage", "liveVideo", "tierRevisitCheck", "refillDone")
 
-RETURN_STATES = frozenset(("checking", "already_menu", "returned", "session", "foreground", "identity",
-                           "unsafe", "changed", "target", "model", "claim", "ack", "unverified"))
+LEGACY_RETURN_VERSION = "469404378c881d552238caa4b716af92a0ef4d312b1048348b65dbdb38fe3bcf"
+RETURN_FAILURE = "未能核實原機結算返回，沒有重送。"
 
 RECOVERY_STATUS = {
     "checking": "已遮去其他區域，正請 Codex 判讀提示",
@@ -1126,10 +1126,15 @@ def persist_pool(job, runner, kind, detail, device, profile):
     data = dict(detail, started=before["started"], count=before["count"],
                 requestedAction=before.get("requestedAction", job.action))
     data.pop("workerControl", None)
+    data.pop("returnAfter", None)
+    data.pop("returnClaim", None)
+    data.pop("resultClaimed", None)
     data.pop("returnState", None)
     data.pop("resultFrom", None)
     if "resultFrom" in before:
         data["resultFrom"] = before["resultFrom"]
+        if "returnAfter" in before:
+            data["returnAfter"] = before["returnAfter"]
         state = getattr(runner, "return_state", None)
         if type(state) is str and state in RETURN_STATES:
             data["returnState"] = state
@@ -1250,6 +1255,17 @@ def persist_pool(job, runner, kind, detail, device, profile):
                     data.update(report)
                 if report := reward_report(current, runner):
                     data.update(report)
+                if ("resultFrom" in before and data.get("phase") == "off" and not current.stop and not current.command
+                        and current.result in ("success", "incomplete") and current.execution
+                        and current.options.get("resultFrom") == getattr(runner, "result_from", None) == before["resultFrom"]
+                        and current.options.get("returnAfter") == before.get("returnAfter") == getattr(runner, "return_after", None)
+                        and "resultClaimed" not in job.options and "returnState" in data and data["returnState"] == state):
+                    claimed = getattr(runner, "result_claimed", None)
+                    if claimed is True and current.options.get("resultClaimed") is True:
+                        data["returnClaim"] = "claimed"
+                    elif (claimed is False and "resultClaimed" not in current.options
+                          and state in RETURN_PRE_STATES | RETURN_LOCKED_STATES | {"already_menu"}):
+                        data["returnClaim"] = "unclaimed"
                 current.options = {}
             current.save()
         else:
@@ -1263,7 +1279,7 @@ def persist(job, runner, kind, detail, device, profile):
         detail = dict(detail, worker_version=version if job.detail.get("worker_version", version) == version else "mixed")
     if job.options.get("pool"):
         return persist_pool(job, runner, kind, detail, device, profile)
-    restricted = ("resultFrom", "returnState", "liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
+    restricted = ("resultFrom", "returnAfter", "returnClaim", "returnState", "liveVideo", "liveVideoStats", "tierRevisitCheck", "tierRevisit", "refillDone", "refillDoneFrom",
                   *LATE_CAPTION_KEYS, *DEPARTURE_KEYS, *REWARD_FIELDS)
     if any(k in detail for k in restricted):
         detail = {k: v for k, v in detail.items() if k not in restricted}
@@ -1946,13 +1962,19 @@ def operator_receipt_probe(t, previous, receipt, current=None):
     return None
 
 
-def matches_result_request(job, result_from):
+def matches_result_request(job, result_from, return_after=None):
     if type(job.detail) is not dict or type(job.options) is not dict:
         return False
     if result_from is None:
-        return all("resultFrom" not in row and "resultClaimed" not in row for row in (job.detail, job.options))
+        return return_after is None and not any(k in row for row in (job.detail, job.options)
+                for k in ("resultFrom", "resultClaimed", "returnAfter", "returnClaim"))
+    if return_after is not None and (not isinstance(return_after, UUID) or return_after == result_from):
+        return False
+    for row in (job.detail, job.options) if job.active or job.options else (job.detail,):
+        if ("returnAfter" in row) != (return_after is not None) or return_after and row["returnAfter"] != str(return_after):
+            return False
     if (not isinstance(result_from, UUID) or job.action != "sync" or job.detail.get("resultFrom") != str(result_from)
-            or job.request_key != uuid5(result_from, "return-results")
+            or job.request_key != uuid5(return_after or result_from, "return-results")
             or any(k in row for row in (job.detail, job.options) for k in (
                 *SINGLE_RUN_MODES, "retryOf", "recheckTransfer", "recheckScan", "recheckHome", "operatorReceipt",
                 "calendarReceipt", "resumeLogin", "refillDoneFrom"))):
@@ -1997,8 +2019,120 @@ def valid_result_source(source, grant):
             and source.screen_incidents.filter(phase__in=("results", "loss_return")).count() == 1)
 
 
+def _unclaimed_return(job):
+    data = job.detail
+    version, state = data.get("worker_version"), data.get("returnState")
+    routes, usage = data.get("routes"), data.get("usage")
+    if (job.active or job.options or not job.execution or job.stop or job.command
+            or job.result != "incomplete" or data.get("result") != "incomplete" or data.get("phase") != "off"
+            or data.get("requestedAction") != "sync" or data.get("message") != RETURN_FAILURE
+            or type(version) is not str or not re.fullmatch("[0-9a-f]{64}", version)
+            or any(type(data.get(k)) is not int or data[k] != n for k, n in (
+                ("count", 1), ("sent", 0), ("verified", 0), ("done", 0), ("victories", 0)))
+            or any(data.get(k) for k in ("plays", "plays_truncated", "reuse_trace", "reuse_truncated",
+                                         "evidence_incomplete", "outcome_unknown", "moreIncidents"))
+            or type(routes) is not dict or not {"local", "recovery"} <= routes.keys()
+            or type(usage) is not dict or usage.keys() != {"0"} or type(usage["0"]) is not dict
+            or any(routes.get(key) for key in ("agentInputs", "codex"))):
+        return False
+    if version != LEGACY_RETURN_VERSION:
+        return (data.get("returnClaim") == "unclaimed" and type(state) is str
+                and state in RETURN_PRE_STATES | RETURN_LOCKED_STATES)
+    from .screen_log import JEV_KEYS, NAV_MISS_KEYS, REPLAY_KEYS, SCAN_KEYS
+
+    snapshot = {*JEV_KEYS, *SCAN_KEYS, *REPLAY_KEYS, *NAV_MISS_KEYS, "memory", "replayed", "replay_success",
+                "local_waits", "wait_success", "nav_replays"}
+    if (state != "unsafe" or "returnAfter" in data or "returnClaim" in data
+            or not snapshot <= usage["0"].keys()
+            or any(type(n) is not int or n for row in (routes, usage["0"]) for n in row.values())):
+        return False
+    rows = list(job.screen_incidents.values_list("phase", "attempts", "decisions")[:2])
+    if len(rows) != 1 or rows[0][:2] != ("unknown", 0):
+        return False
+    decisions = rows[0][2]
+    return (type(decisions) is list and len(decisions) == 1 and type(decisions[0]) is dict
+            and decisions[0].get("called") is False and [decisions[0].get(k) for k in (
+                "model", "action", "outcome", "reason")] == ["local", "stop", "failed", "menu_unverified"])
+
+
+def return_receipt(job):
+    data = job.detail
+    try:
+        source = UUID(data["resultFrom"])
+        after = UUID(data["returnAfter"]) if "returnAfter" in data else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {}
+    if (not matches_result_request(job, source, after) or "resultClaimed" in data
+            or "resultBinding" in data or job.active and "returnClaim" in data):
+        return {}
+    receipt = {"resultFrom": str(source)}
+    if after:
+        receipt["returnAfter"] = str(after)
+    if not job.active and not job.options:
+        if data.get("returnClaim") == "claimed":
+            receipt["returnClaim"] = "claimed"
+        elif (job.result == data.get("result") == "success" and data.get("phase") == "off"
+              and job.execution and not job.command and not job.stop and data.get("returnState") == "already_menu"
+              and data.get("returnClaim") == "unclaimed") or _unclaimed_return(job):
+            receipt["returnClaim"] = "unclaimed"
+    return receipt
+
+
+def _result_chain(tenant, grant, source, after, current=None, *, latest):
+    ids = grant.job_ids
+    if type(ids) is not list or ids.count(str(source)) != 1:
+        return
+    tail = ids[ids.index(str(source)):]
+    query = tenant.jobs.order_by("-created")
+    if not latest:
+        if not current or str(current.pk) not in tail:
+            return
+        tail = tail[:tail.index(str(current.pk)) + 1]
+        query = query.filter(created__lte=current.created)
+    if (len(tail) < 1 + bool(after) + bool(current) or tail[-1] != str(current.pk if current else after or source)
+            or any(type(key) is not str for key in tail) or len(set(tail)) != len(tail)):
+        return
+    chain = list(query[:len(tail)])[::-1]
+    if [str(row.pk) for row in chain] != tail or not valid_result_source(chain[0], grant):
+        return
+    if current:
+        chain[-1] = current
+    previous = chain[0]
+    for row in chain[1:]:
+        expected = None if previous.pk == source else previous.pk
+        if (row.actor_id != grant.user_id or row.tenant_id != grant.tenant_id or not previous.created <= previous.updated <= row.created
+                or not matches_result_request(row, source, expected)):
+            return
+        if row is current:
+            if after != expected:
+                return
+            break
+        if (row.result != "incomplete" or return_receipt(row).get("returnClaim") != "unclaimed"
+                or expected and previous.detail["worker_version"] == row.detail["worker_version"]):
+            return
+        previous = row
+    return previous
+
+
+def result_history(grant, job):
+    receipt = return_receipt(job)
+    if not receipt:
+        return False
+    after = UUID(receipt["returnAfter"]) if "returnAfter" in receipt else None
+    return bool(_result_chain(grant.tenant, grant, UUID(receipt["resultFrom"]), after, job, latest=False))
+
+
+def valid_result_chain(tenant, grant, source, after, *, current=None, slot=None):
+    from .worker_version import worker_version
+
+    previous = _result_chain(tenant, grant, source, after, current, latest=True)
+    return bool(previous and (not slot or previous.created <= slot.updated <= previous.updated)
+                and (not after or previous.detail["worker_version"] != worker_version()))
+
+
 def start_test_operation(grant, action, nonce, previous=None, *, checked_job=None, observed_at=None, proof=None,
-                         home_only=False, resume_login=False, calendar_proof=None, result_from: UUID | None = None):
+                         home_only=False, resume_login=False, calendar_proof=None, result_from: UUID | None = None,
+                         return_after: UUID | None = None):
     if result_from is not None and any(v is not None for v in (previous, checked_job, observed_at, proof, calendar_proof)):
         raise Problem("結算返回不能混用其他核對資料。", 400)
     if not settings.CLOUD or action not in ("sync", "events") or action not in grant.actions:
@@ -2018,7 +2152,7 @@ def start_test_operation(grant, action, nonce, previous=None, *, checked_job=Non
     data = dict(action=action, nonce=nonce, confirmed=True)
     return _launch(SimpleNamespace(user=grant.user, data=data), grant.tenant_id, grant=grant, recheck=previous,
                    operator_receipt=receipt, home_only=home_only, resume_login=resume_login, calendar_receipt=calendar,
-                   result_from=result_from)
+                   result_from=result_from, return_after=return_after)
 
 
 def matches_home_request(job, home_only, origin, resume_login=False):
@@ -2047,7 +2181,7 @@ def matches_home_request(job, home_only, origin, resume_login=False):
 
 def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_receipt=None, home_only=False,
             resume_login=False, calendar_receipt=None, video_probe=False, seek_shortage=False, live_video=False,
-            tier_revisit=False, refill_done_from=None, result_from: UUID | None = None):
+            tier_revisit=False, refill_done_from=None, result_from: UUID | None = None, return_after: UUID | None = None):
     data = request.data
     action = data.get("action")
     transfer = str(recheck) if action == "sync" and recheck is not None else None
@@ -2057,10 +2191,12 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
     if any(type(flag) is not bool for flag in flags) or sum(flags) > 1:
         raise Problem("只可指定一種單局測試模式。", 403)
     pinned_run = any(flags)
+    if return_after is not None and (not isinstance(return_after, UUID) or not result_from or return_after == result_from):
+        raise Problem("未能核對結算返回來源。", 403)
     if result_from is not None and (
             not settings.CLOUD or not grant or not grant.pool_grant or not request.user.is_superuser
             or grant.user_id != request.user.pk or grant.tenant_id != tid or action != "sync" or action not in grant.actions
-            or not isinstance(result_from, UUID) or data.get("nonce") != uuid5(result_from, "return-results")
+            or not isinstance(result_from, UUID) or data.get("nonce") != uuid5(return_after or result_from, "return-results")
             or set(data) != {"action", "confirmed", "nonce"} or data.get("confirmed") is not True
             or pinned_run or retry_run is not None or recheck is not None or operator_receipt is not None
             or home_only or resume_login or calendar_receipt is not None):
@@ -2167,7 +2303,7 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
             previous = Job.objects.filter(tenant=t, request_key=key).first()
             if previous:
                 if (previous.actor_id != request.user.pk or not matches_home_request(previous, home_only, transfer, resume_login) or
-                        not matches_result_request(previous, result_from) or
+                        not matches_result_request(previous, result_from, return_after) or
                         not matches_video_request(previous, video_probe) or
                         not matches_shortage_request(previous, seek_shortage) or
                         not matches_live_request(previous, live_video) or
@@ -2189,11 +2325,11 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
             automatic_pool = grant and grant.pool_grant
             recovery = None
             if result_from is not None:
-                source = t.jobs.select_for_update().first()
+                source = t.jobs.select_for_update().filter(pk=result_from).first()
                 recovery = test_slots(t).select_for_update().first()
-                if (test_pool_grant(t, request.user) != grant.pool_grant or grant.job_ids[-1:] != [str(result_from)]
-                        or not source or source.pk != result_from or not valid_result_source(source, grant)
-                        or not recovery or not _single_run_slot(recovery, t) or not source.created <= recovery.updated <= source.updated):
+                if (test_pool_grant(t, request.user) != grant.pool_grant or not source
+                        or not recovery or not _single_run_slot(recovery, t)
+                        or not valid_result_chain(t, grant, result_from, return_after, slot=recovery)):
                     raise Problem("未能核對原機最近一局的結算狀態。", 409)
             if transfer is not None:
                 from .pool import transfer_retry_slot
@@ -2326,6 +2462,8 @@ def _launch(request, tid, *, grant=None, recheck=None, retry_run=None, operator_
                 if not binding or not constant_time_compare(grant.auth_hash, request.user.get_session_auth_hash()):
                     raise Problem("測試授權已變更，未啟動手機。", 403)
                 first["resultFrom"] = mode_options["resultFrom"] = str(result_from)
+                if return_after is not None:
+                    first["returnAfter"] = mode_options["returnAfter"] = str(return_after)
                 mode_options.update(resultBinding=binding, vmosTransfer=False, vmosDownload=False, rentVmos=False)
             if pinned_run:
                 from django.utils.crypto import constant_time_compare

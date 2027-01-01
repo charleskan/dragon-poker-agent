@@ -9,6 +9,7 @@ import numpy as np
 from django.test import SimpleTestCase
 
 from drapo.device import Frame, PACKAGE
+from drapo.trial import RETURN_LOCKED_STATES, RETURN_POST_STATES, RETURN_PRE_STATES, RETURN_STATES
 from drapo.vision_agent import RecoveryDecision, SPLIT_RESULTS_GOAL
 from . import result_return as worker
 from .screen_log import ScreenLog
@@ -37,7 +38,7 @@ class ResultReturnTests(SimpleTestCase):
         self.mock("game_visible", return_value=True)
         self.mock("split_next", side_effect=lambda m, image: anchor if image is self.result else None)
         self.point = self.mock("split_tap_point", return_value=anchor[1])
-        self.safe = self.mock("_safe_screen", return_value=True)
+        self.screen = self.mock("_screen_rejection", return_value=None)
         self.mock("menu_vector", side_effect=lambda image: int(image[500, 300, 0]))
         self.mock("similar", side_effect=lambda a, b, whole: a == b)
         self.seen = self.mock("seen", side_effect=lambda image, key: image is self.menu and key == "home")
@@ -74,6 +75,13 @@ class ResultReturnTests(SimpleTestCase):
         with self.assertRaises(worker.NavigationIncomplete):
             self.run_return()
         self.assertEqual(self.runner.return_state, state)
+        self.assertIn(state, RETURN_STATES)
+        if state in RETURN_LOCKED_STATES | RETURN_PRE_STATES:
+            self.assertFalse(self.rental.result_claimed)
+            self.assertFalse(self.inputs)
+        if state in RETURN_POST_STATES:
+            self.assertTrue(self.rental.result_claimed)
+            self.assertEqual(len(self.inputs), 1)
         self.assertEqual(len(self.inputs), inputs)
         self.assertIs(self.phone.screen_log, self.log)
 
@@ -107,7 +115,7 @@ class ResultReturnTests(SimpleTestCase):
 
     def test_model_stop_charged_no_claim(self):
         self.model.return_value = replace(self.decision, choice="stop")
-        self.refused("model")
+        self.refused("pre_model")
         self.assertEqual(self.log.usage["0"]["outcome_micro_usd"], 12)
         self.runner.claim_return.assert_not_called()
 
@@ -116,21 +124,41 @@ class ResultReturnTests(SimpleTestCase):
         self.refused("session")
         self.rental.lease["verified"] = True
         self.frames = [self.result, self.menu]
-        self.refused("changed")
+        self.refused("pre_anchor")
         self.frames = [self.result, self.result]
-        self.safe.side_effect = [True, False]
-        self.refused("unsafe")
+        self.screen.side_effect = [None, "marker"]
+        self.refused("pre_marker")
         self.model.assert_not_called()
         self.runner.claim_return.assert_not_called()
 
+    def test_no_split_match_is_not_a_menu_and_pair_interval_is_bounded(self):
+        self.frames = [self.menu, self.result, self.result]
+        self.screen.side_effect = ["no_split_match", None]
+        self.refused("pre_no_split_match")
+        with patch.object(worker, "monotonic", return_value=monotonic()):
+            self.refused("pre_interval")
+        self.runner.claim_return.assert_not_called()
+        self.model.assert_not_called()
+
     def test_changed_under_lock_and_foreign_owner(self):
         self.point.side_effect = [(245, 930), None]
-        self.refused("changed")
+        self.refused("locked_target")
         self.frames = [self.result, self.result]
         self.point.side_effect = None
         self.args.identity.owns.side_effect = [True, True, False]
-        self.refused("identity")
+        self.refused("locked_identity")
         self.runner.claim_return.assert_not_called()
+
+    def test_screen_rejection_before_and_after_claim(self):
+        self.screen.side_effect = [None, None, "side_cross"]
+        self.refused("locked_side_cross")
+        self.runner.claim_return.assert_not_called()
+        self.frames = [self.result, self.result, self.menu]
+        self.screen.side_effect = [None, None, None, "prompt"]
+        self.refused("post_prompt", 1)
+        self.runner.claim_return.assert_called_once_with()
+        self.assertTrue((RETURN_PRE_STATES | RETURN_LOCKED_STATES).isdisjoint(
+            RETURN_POST_STATES | {"claim", "claimed", "ack", "unsafe", "session", "returned", "already_menu"}))
 
     def test_conflict_and_post_claim_expiry(self):
         self.runner.claim_return.side_effect = None
@@ -139,7 +167,7 @@ class ResultReturnTests(SimpleTestCase):
         self.frames = [self.result, self.result]
         self.runner.claim_return.side_effect = self.claim
         self.runner.return_allowed.side_effect = lambda seconds: not self.rental.result_claimed
-        self.refused("session")
+        self.refused("claimed")
 
     def test_no_ack_and_no_retry(self):
         self.phone.act = lambda *a, **kw: self.act(*a, **kw) and {}
@@ -148,13 +176,13 @@ class ResultReturnTests(SimpleTestCase):
 
     def test_unchanged_or_unverified_return(self):
         self.frames = [self.result] * 3
-        self.refused("unverified", 1)
+        self.refused("post_unchanged", 1)
 
     def test_no_menu_proof(self):
         self.frames = [self.menu, self.menu]
         self.seen.return_value = False
         self.seen.side_effect = None
-        self.refused("unverified")
+        self.refused("pre_menu")
         self.assertTrue(all(control is None for _, control in self.classify.call_args.kwargs["options"].values()))
         self.model.assert_not_called()
 
@@ -173,11 +201,18 @@ class SplitSafetyTests(SimpleTestCase):
         rows.return_value = [dict(text="再戦", x=340, w=100), dict(text="次へ", x=100, w=100)]
         self.assertTrue(worker.safe_split_result(image, (250, 925)))
         self.assertFalse(worker.safe_split_result(image, (750, 925)))
+        self.assertEqual(worker._screen_rejection(image, None), "no_split_match")
+        self.assertEqual(worker._split_rejection(image, (750, 925)), "retry_side")
+        rows.return_value = [dict(text="次へ", x=340, w=100)]
+        self.assertEqual(worker._split_rejection(image, (250, 925)), "next_side")
+        rows.return_value = [dict(text="次へ再戦", x=100, w=340)]
+        self.assertEqual(worker._split_rejection(image, (250, 925)), "side_cross")
         for text in ("パスワード", "購入", "復活", "キャンセル", "OK", "再戦"):
             rows.return_value = [dict(text=text, x=100, w=100)]
             self.assertFalse(worker.safe_split_result(image, (250, 925)))
         rows.return_value = [dict(text="次へ", x=100, w=100)]
         board.detail = {"marker": .58}
+        self.assertEqual(worker._split_rejection(image, (250, 925)), "marker")
         self.assertFalse(worker.safe_split_result(image, (250, 925)))
         board.detail = {"marker": .1}
         hud.return_value["cpu_seats"] = 1

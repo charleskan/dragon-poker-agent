@@ -80,47 +80,49 @@ def _transfer_grant(t, user, previous, current):
 
 
 def result_request(job):
-    return any(key in row for row in (job.options, job.detail) for key in ("resultFrom", "resultClaimed", "resultBinding"))
+    return any(key in row for row in (job.options, job.detail)
+               for key in ("resultFrom", "returnAfter", "returnClaim", "resultClaimed", "resultBinding"))
 
 
 def result_granted(t, job, seconds=0):
     from django.utils.crypto import constant_time_compare
-    from .jobs import _grant_binding, _single_run_slot, matches_result_request, test_pool_grant, valid_result_source
+    from .jobs import _grant_binding, _single_run_slot, matches_result_request, test_pool_grant, valid_result_chain
 
     opts = job.options
     try:
         previous = UUID(opts.get("resultFrom"))
+        after = UUID(opts["returnAfter"]) if "returnAfter" in opts else None
     except (TypeError, AttributeError, ValueError):
         return False
     pending = not job.execution
-    if (not matches_result_request(job, previous) or t.provider != "vmos" or not t.pool
+    if (not matches_result_request(job, previous, after) or t.provider != "vmos" or not t.pool
             or not job.active or job.stop or job.command or job.result != ("pending" if pending else "running")
             or job.tenant_id != t.pk or opts.get("revision") != t.revision
             or job.detail.get("requestedAction") != "sync" or "resultClaimed" in job.detail or "resultBinding" in job.detail
+            or "returnClaim" in opts or "returnClaim" in job.detail
             or type(opts.get("resultBinding")) is not str
             or "resultClaimed" in opts and (pending or opts["resultClaimed"] is not True)
             or any(opts.get(k) is not False for k in ("resources", "restart", "afterLink"))
             or test_pool_grant(t, job.actor) != opts["pool"]):
         return False
     checked = _transfer_grant(t, job.actor, previous, job.pk)
-    if not checked or checked[1] != [str(previous), str(job.pk)]:
+    if not checked:
         return False
     grant = checked[0]
     until = timezone.now() + timedelta(seconds=seconds)
     if grant.expires and grant.expires <= until:
         return False
-    source = t.jobs.filter(pk=previous).first()
     slot = PoolSlot.objects.filter(tenant=t, device=t.device).first()
     if (not slot or str(slot.pk) != opts["sameSlot"] or not _single_run_slot(slot, t)
-            or slot.expires <= until or not valid_result_source(source, grant)):
+            or slot.expires <= until or not valid_result_chain(t, grant, previous, after, current=job,
+                                                               slot=slot if pending else None)):
         return False
-    binding = _grant_binding(grant, job.actor, job.request_key, "resultFrom", source.detail["id"],
-                             str(slot.pk), str(source.pk))
+    stage = t.jobs.filter(pk=previous).values_list("detail__id", flat=True).first()
+    binding = _grant_binding(grant, job.actor, job.request_key, "resultFrom", stage, str(slot.pk), str(previous))
     if not binding or not constant_time_compare(opts["resultBinding"], binding):
         return False
     if pending:
-        return ("slot" not in opts and slot.state == "idle" and not slot.job_id
-                and source.created <= slot.updated <= source.updated)
+        return "slot" not in opts and slot.state == "idle" and not slot.job_id
     return (opts.get("slot") == opts["sameSlot"] and slot.state == "busy" and slot.job_id == job.pk)
 
 

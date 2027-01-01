@@ -21,14 +21,14 @@ from pydantic import StrictInt
 
 from drapo.quests import CATALOGUE
 from drapo.semantic import GROUPS, HANDLERS
-from drapo.trial import scan_costs
+from drapo.trial import RETURN_STATES, scan_costs
 from scripts.dashboard import PAGES, SP, STOPS, catalogue
 from . import jobs
 from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import (RECOVERY_STATUS, REFILL_STOPS, RETURN_STATES, catalogue_for, departure_report, independent_clear_row,
+from .jobs import (RECOVERY_STATUS, REFILL_STOPS, catalogue_for, departure_report, independent_clear_row,
                    late_caption_report, matches_home_request, matches_refill_parent, matches_result_request, reward_report,
                    tier_revisit_report, valid_calendar_receipt, valid_operator_receipt, verified_plays)
 from .mcp_access import authenticate, authenticate_test
@@ -691,9 +691,18 @@ def _grant_jobs(grant):
     return Job.objects.filter(tenant_id=grant.tenant_id, actor_id=grant.user_id, action__in=grant.actions, pk__in=grant.job_ids)
 
 
-def _result_status(job):
+def _result_status(grant, job):
+    receipt = jobs.return_receipt(job)
+    if not receipt or not _result_source(grant, UUID(receipt["resultFrom"])):
+        return {}
+    status = {"resultFrom": receipt["resultFrom"]}
+    if ("returnAfter" in receipt or "returnClaim" in receipt) and not jobs.result_history(grant, job):
+        return {}
+    if "returnAfter" in receipt:
+        status["returnAfter"] = receipt["returnAfter"]
+    if receipt.get("returnClaim") in ("unclaimed", "claimed"):
+        status["returnClaim"] = receipt["returnClaim"]
     state = job.detail.get("returnState")
-    status = {"resultFrom": job.detail["resultFrom"]}
     if type(state) is str and state in RETURN_STATES:
         status["returnState"] = state
     return status
@@ -780,11 +789,19 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
             or panel_proof is not None and (checked_job is None or not jobs.valid_panel_proof(panel_proof))
             or checked_job is not None and (action != "sync" or previous is None or home_only)):
         raise HTTPException(409, "Operator check requires a transfer retry and both observation fields")
-    if result_from is not None and (action != "sync" or previous is not None or stage_id is not None or rounds is not None
-                                    or home_only or resume_login or not isinstance(result_from, UUID)
-                                    or nonce != uuid5(result_from, "return-results") or not _result_source(grant, result_from)):
-        raise HTTPException(409, "Invalid results return")
     history = _grant_jobs(grant)
+    return_after = None
+    if result_from is not None:
+        if (action != "sync" or previous is not None or stage_id is not None or rounds is not None
+                or home_only or resume_login or not isinstance(result_from, UUID)
+                or nonce != uuid5(result_from, "return-results")):
+            raise HTTPException(409, "Invalid results return")
+        if not _result_source(grant, result_from):
+            parent = history.filter(pk=result_from, action="sync", active=False, result="incomplete").first()
+            if (not parent or not (status := _result_status(grant, parent))
+                    or parent.detail.get("phase") != "off" or status.get("returnClaim") != "unclaimed"):
+                raise HTTPException(409, "Invalid prior results return")
+            return_after, result_from = parent.pk, UUID(status["resultFrom"])
     if (type(home_only) is not bool or home_only and action != "sync"
             or type(resume_login) is not bool or resume_login and not home_only):
         raise HTTPException(409, "Invalid home verification request")
@@ -803,7 +820,7 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
     prior = history.filter(request_key=nonce).first()
     if prior:
         origin = str(previous) if previous else None
-        if (prior.action != action or not matches_result_request(prior, result_from)
+        if (prior.action != action or not matches_result_request(prior, result_from, return_after)
                 or not matches_home_request(prior, home_only, origin, resume_login=resume_login)
                 or action == "sync" and (prior.detail.get("recheckTransfer") != origin
                                          or prior.detail.get("calendarReceipt") != calendar
@@ -831,8 +848,9 @@ def _start(grant, stage_id, nonce, action="run", previous=None, rounds=None, *, 
         if not _matches_run_modes(job, *modes, refill_done_from):
             raise HTTPException(409, "Test run options mismatch")
     elif result_from is not None:
-        job = jobs.start_test_operation(grant, action, nonce, result_from=result_from)
-        if not matches_result_request(job, result_from):
+        options = {"return_after": return_after} if return_after is not None else {}
+        job = jobs.start_test_operation(grant, action, nonce, result_from=result_from, **options)
+        if not matches_result_request(job, result_from, return_after):
             raise HTTPException(409, "Results return mismatch")
     elif home_only:
         options = {"resume_login": True} if resume_login else {}
@@ -857,10 +875,14 @@ def _mutate(request, operation, *args, **kwargs):
     close_old_connections()
     try:
         with transaction.atomic():
-            job = operation(_grant(request, lock=True), *args, **kwargs)
+            grant = _grant(request, lock=True)
+            job = operation(grant, *args, **kwargs)
             summary = _summary(job)
             if kwargs.get("result_from") is not None:
-                return {**{k: summary[k] for k in ("job_id", "action", "active", "result", "phase")}, **_result_status(job)}
+                status = _result_status(grant, job)
+                if not status:
+                    raise HTTPException(409, "Invalid results receipt")
+                return {**{k: summary[k] for k in ("job_id", "action", "active", "result", "phase")}, **status}
             return summary
     except Problem as exc:
         raise HTTPException(exc.status, exc.message) from exc
@@ -1173,10 +1195,10 @@ def tools(*, test=False):
             return _mutate(request, _start, None, nonce, "sync")
 
         @service.post("/results/{job_id}/return", operation_id="return_test_results",
-                      description="Leave the granted run's existing results on its original phone. Never rent or start a run. Repeating the same ID returns the same job.")
+                      description="Leave existing results on the original phone. Pass the run ID or a closed unclaimed return ID after a version change. Same ID retrieves the same job. Never rent or start a run.")
         def return_results(request: Request, job_id: UUID):
             if request.query_params:
-                raise HTTPException(400, "Only the original job ID is accepted")
+                raise HTTPException(400, "Only the job ID is accepted")
             return _mutate(request, _start, None, uuid5(job_id, "return-results"), "sync", result_from=job_id)
 
         @service.post("/sync/{job_id}/retry/{nonce}", operation_id="retry_test_transfer",
@@ -1318,12 +1340,7 @@ def tools(*, test=False):
                 elif job.action == "run" and (grant.all_stages or job.detail.get("id") in grant.stage_ids):
                     result.update(trial_evidence(job.action, job.detail))
             if test and job.action == "sync" and isinstance(job.detail, dict) and "resultFrom" in job.detail:
-                try:
-                    source = UUID(job.detail["resultFrom"])
-                except (ValueError, TypeError, AttributeError):
-                    source = None
-                if source and matches_result_request(job, source) and _result_source(_grant(request), source):
-                    result.update(_result_status(job))
+                result.update(_result_status(_grant(request), job))
             recheck = (test and job.action == "sync" and isinstance(job.detail, dict) and "resultFrom" not in job.detail
                        and isinstance(origin := job.detail.get("recheckTransfer"), str)
                        and origin in (grant := _grant(request)).job_ids

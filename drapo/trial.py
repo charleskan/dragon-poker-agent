@@ -1,6 +1,20 @@
 import re
 
 
+_RETURN_SCREEN = ("session", "foreground", "identity", "stale", "frame", "fields", "panel", "battle",
+                  "marker", "ocr", "sensitive", "prompt", "results", "error")
+_RETURN_PAIR = ("sequence", "interval", "anchor", "no_split_match", "menu_header", "menu")
+_RETURN_SPLIT = ("target", "side_cross", "retry_side", "next_side")
+RETURN_PRE_STATES = frozenset("pre_" + k for k in (*_RETURN_SCREEN, *_RETURN_PAIR, *_RETURN_SPLIT, "motion", "model"))
+RETURN_LOCKED_STATES = frozenset("locked_" + k for k in (*_RETURN_SCREEN, *_RETURN_SPLIT))
+RETURN_POST_STATES = frozenset("post_" + k for k in (*_RETURN_SCREEN, *_RETURN_PAIR, "unchanged"))
+RETURN_STATES = frozenset((
+    "checking", "already_menu", "returned", "session", "foreground", "identity", "unsafe", "changed",
+    "target", "model", "claim", "claimed", "ack", "unverified", *RETURN_PRE_STATES, *RETURN_LOCKED_STATES,
+    *RETURN_POST_STATES,
+))
+
+
 REFILL_PANEL_ERRORS = {
     "empty": "未找到回體完成提示框。",
     "multiple": "出現多個回體完成提示框。",

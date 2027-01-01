@@ -10,6 +10,7 @@ from drapo.vision_agent import MODEL
 from . import jobs
 from .models import Job, MCPTestGrant, PoolSlot, ScreenIncident
 from .pool_api import new_pool
+from .screen_log import ScreenLog
 from .tests import FAST, STRONG, fixtures
 
 
@@ -166,6 +167,7 @@ class ResultReturn(TransactionTestCase):
             memory.assert_not_called()
         claimed.refresh_from_db()
         self.slot.refresh_from_db()
+        self.assertEqual(claimed.detail["returnClaim"], "claimed")
         self.assertEqual((claimed.active, claimed.result, claimed.detail["returnState"]), (False, "success", "returned"))
         self.assertEqual((self.slot.state, self.slot.tenant_id, self.slot.job_id), ("idle", self.t.pk, None))
 
@@ -206,17 +208,23 @@ class ResultReturn(TransactionTestCase):
             jobs.persist_pool(job, runner, "end", detail, {}, {})
         job.refresh_from_db()
         self.assertEqual((job.result, job.detail["returnState"]), ("incomplete", "unverified"))
+        self.assertNotIn("returnClaim", job.detail)
 
     def test_already_on_menu_requires_no_claim(self):
         job = self.launch()
         job.execution = "return"
         job.save()
-        runner = SimpleNamespace(result_from=str(self.source.pk), return_state="already_menu")
+        runner = SimpleNamespace(result_from=str(self.source.pk), return_state="already_menu", result_claimed=False)
         detail = dict(phase="off", result="success", done=0)
         with patch("portal.pool.finish", return_value=False):
             jobs.persist_pool(job, runner, "end", detail, {}, {})
         job.refresh_from_db()
         self.assertEqual((job.result, job.detail["returnState"]), ("success", "already_menu"))
+        self.assertEqual(jobs.return_receipt(job)["returnClaim"], "unclaimed")
+        self.grant.job_ids.append(str(job.pk))
+        self.assertFalse(jobs.valid_result_chain(self.t, self.grant, self.source.pk, job.pk))
+        job.detail.pop("returnClaim")
+        self.assertNotIn("returnClaim", jobs.return_receipt(job))
 
     def test_no_fallback_for_mixed_options_changed_source_or_invalid_review(self):
         with self.assertRaises(jobs.Problem):
@@ -240,3 +248,102 @@ class ResultReturn(TransactionTestCase):
             self.launch()
         self.assertEqual(self.t.jobs.count(), 1)
         self.wake.assert_not_called()
+
+    def failed_return(self):
+        job = self.launch()
+        self.grant.job_ids.append(str(job.pk))
+        self.grant.save()
+        self.slot.save()
+        job.options = {}
+        job.execution = "worker"
+        job.active = False
+        job.result = "incomplete"
+        job.detail.update(phase="off", result="incomplete", returnState="unsafe", victories=0,
+                          message=jobs.RETURN_FAILURE, worker_version=jobs.LEGACY_RETURN_VERSION,
+                          routes=dict(local=0, recovery=0),
+                          usage=ScreenLog(job.pk, job.execution).snapshot())
+        job.save()
+        ScreenIncident.objects.create(job=job, phase="unknown", decisions=[
+            dict(model="local", called=False, action="stop", outcome="failed", reason="menu_unverified")])
+        return job
+
+    def test_legacy_failure_requires_complete_pre_input_evidence(self):
+        job = self.failed_return()
+        self.assertEqual(jobs.return_receipt(job), dict(resultFrom=str(self.source.pk), returnClaim="unclaimed"))
+        self.assertNotIn("returnClaim", job.detail)
+        for change in (dict(worker_version="c"*64), dict(returnState="ack"), dict(returnClaim="unclaimed"),
+                       dict(usage={}), dict(usage={"0": {}}), dict(routes={}), dict(reuse_truncated=True),
+                       dict(routes=dict(local=0, recovery=0, vision=1)), dict(phase="paused"), dict(sent=1),
+                       dict(usage={"0": dict(job.detail["usage"]["0"], calls=1)}), dict(resultClaimed=False)):
+            with self.subTest(change=change), patch.dict(job.detail, change):
+                self.assertNotEqual(jobs.return_receipt(job).get("returnClaim"), "unclaimed")
+        ScreenIncident.objects.create(job=job, phase="unknown")
+        self.assertNotIn("returnClaim", jobs.return_receipt(job))
+
+    def test_only_new_version_may_continue_an_adjacent_unclaimed_return(self):
+        job = self.failed_return()
+        key = uuid5(job.pk, "return-results")
+
+        def resume():
+            return jobs.start_test_operation(self.grant, "sync", key, result_from=self.source.pk, return_after=job.pk)
+
+        with patch("portal.worker_version.worker_version", return_value=jobs.LEGACY_RETURN_VERSION):
+            with self.assertRaises(jobs.Problem):
+                resume()
+        with self.assertRaises(jobs.Problem):
+            self.launch(return_after=job.pk)
+        next_job = resume()
+        self.grant.job_ids.append(str(next_job.pk))
+        self.grant.save()
+        self.assertTrue(jobs.result_history(self.grant, next_job))
+        self.assertEqual(jobs.return_receipt(next_job), dict(resultFrom=str(self.source.pk), returnAfter=str(job.pk)))
+        self.assertEqual(resume(), next_job)
+        self.assertEqual(self.launch(), job)
+        self.assertEqual(self.t.jobs.count(), 3)
+        job.detail.update(returnClaim="claimed")
+        job.save()
+        self.assertFalse(jobs.result_history(self.grant, next_job))
+
+    def test_new_receipt_requires_locked_claim_agreement(self):
+        job = self.launch()
+        job.execution = "worker"
+        job.save()
+        state = sorted(jobs.RETURN_PRE_STATES)[0]
+        runner = SimpleNamespace(result_from=str(self.source.pk), return_state=state, result_claimed=False)
+        detail = dict(phase="off", result="incomplete", done=0, message=jobs.RETURN_FAILURE, worker_version="d"*64,
+                      routes=dict(local=0, recovery=0),
+                      usage=ScreenLog(job.pk, job.execution).snapshot())
+        ScreenIncident.objects.create(job=job, phase="unknown", decisions=[
+            dict(model="local", called=False, action="stop", outcome="failed", reason="menu_unverified")])
+        with patch("portal.pool.finish", return_value=False):
+            jobs.persist_pool(job, runner, "end", detail, {}, {})
+        job.refresh_from_db()
+        self.assertEqual(jobs.return_receipt(job)["returnClaim"], "unclaimed")
+        job.detail["returnState"] = "ack"
+        self.assertNotIn("returnClaim", jobs.return_receipt(job))
+
+    def test_billed_model_before_claim_preserves_cost_and_can_be_rechecked(self):
+        job = self.failed_return()
+        job.detail.update(worker_version="d"*64, returnState="locked_target", returnClaim="unclaimed")
+        job.detail["routes"]["vision"] = 1
+        job.detail["usage"]["0"].update(calls=1, navigation=1, micro_usd=51)
+        job.save()
+        ScreenIncident.objects.create(job=job, phase="results", attempts=1, decisions=[
+            dict(model=MODEL, called=True, action="tap", outcome="proposed")])
+        for state in ("pre_model", "locked_target"):
+            with patch.dict(job.detail, returnState=state):
+                self.assertEqual(jobs.return_receipt(job)["returnClaim"], "unclaimed")
+        for change in (dict(returnClaim="claimed"), dict(returnClaim=None), dict(returnState="claim"),
+                       dict(returnState="ack"), dict(returnState="post_target"), dict(phase="paused"),
+                       dict(routes=dict(job.detail["routes"], agentInputs=1))):
+            with self.subTest(change=change), patch.dict(job.detail, change):
+                self.assertNotEqual(jobs.return_receipt(job).get("returnClaim"), "unclaimed")
+        key = uuid5(job.pk, "return-results")
+        with patch("portal.worker_version.worker_version", return_value=job.detail["worker_version"]):
+            with self.assertRaises(jobs.Problem):
+                jobs.start_test_operation(self.grant, "sync", key, result_from=self.source.pk, return_after=job.pk)
+        child = jobs.start_test_operation(self.grant, "sync", key, result_from=self.source.pk, return_after=job.pk)
+        self.assertEqual(child.detail["returnAfter"], str(job.pk))
+        self.assertNotIn("usage", child.detail)
+        job.refresh_from_db()
+        self.assertEqual(job.detail["usage"]["0"]["micro_usd"], 51)
