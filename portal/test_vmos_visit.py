@@ -324,6 +324,34 @@ class VisitTests(TestCase):
                                 local if im.shape[1] == 480 else rows if im[0, 0, 0] == 0 else []))
         return rows, local, taps
 
+    def test_only_attested_calendar_uses_the_native_tap_glyph_strip(self):
+        from .vmos_panels import _login_tap_visible
+
+        _, _, taps = self.calendar_receipt()
+        taps.side_effect = _login_tap_visible
+        image = self.v.capture().image
+        image[715:746, 305:489:2] = (12, 48, 69)
+        image[715:746, 306:489:2] = (120, 177, 200)
+        strip = cv.cvtColor(image[715:746, 305:489], cv.COLOR_BGR2GRAY)
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity)
+        with patch("portal.vmos_panels.line", side_effect=["TAP", "TAP!SCREEN!"]) as read:
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            first, second = read.call_args_list
+            self.assertEqual((first.args[1], second.args[1]), ("eng", "eng"))
+            np.testing.assert_array_equal(first.args[0], 255-strip)
+            np.testing.assert_array_equal(second.args[0], np.where(strip < 100, 255, 0))
+        with patch("portal.vmos_panels.line", return_value="tapSCREEN") as read:
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            read.assert_called_once()
+        with patch("portal.vmos_panels.line", side_effect=["TAPSCREEN?", "TAPSCREENTAPSCREEN"]):
+            self.assertEqual(login_prompt(image, **options), "tap_wait")
+        with patch("portal.vmos_panels.line", return_value="") as read:
+            self.assertFalse(_login_tap_visible(image))
+            first, second = read.call_args_list
+            region = image[680:759, 288:522]
+            np.testing.assert_array_equal(first.args[0], cv.cvtColor(region, cv.COLOR_BGR2GRAY))
+            np.testing.assert_array_equal(second.args[0], 255-cv.inRange(region, (145,)*3, (255,)*3))
+
     def test_calendar_receipt_requires_two_matching_visible_prompts_and_only_taps_bonus(self):
         _, _, taps = self.calendar_receipt()
         taps.side_effect = [False, True, True, False, False]

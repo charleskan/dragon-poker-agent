@@ -257,11 +257,15 @@ def login_identity_changed(image, identity):
     return (tag > 160).sum() >= 45 and tag.std() >= 22 and not identity.matches(tag)
 
 
-def _login_tap_visible(image):
-    region = crop(image, (288, 680, 234, 79))
-    if re.fullmatch(r"TAP!?SCREEN!?", line(cv.cvtColor(region, cv.COLOR_BGR2GRAY), "eng"), re.I):
+def _login_tap_visible(image, *, calendar=False):
+    region = crop(image, BOXES["bonus"][0] if calendar else (288, 680, 234, 79))
+    gray = cv.cvtColor(region, cv.COLOR_BGR2GRAY)
+    if re.fullmatch(r"TAP!?SCREEN!?", line(255-gray if calendar else gray, "eng"), re.I):
         return True
-    ink = 255-cv.inRange(region, (145,)*3, (255,)*3)
+    if calendar:
+        _, ink = cv.threshold(gray, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)
+    else:
+        ink = 255-cv.inRange(region, (145,)*3, (255,)*3)
     return bool(re.fullmatch(r"TAP!?SCREEN!?", line(ink, "eng"), re.I))
 
 
@@ -338,7 +342,7 @@ def _calendar_rows(image, receipt, identity, checks):
     checks["role_match"] = bool(identity and identity.owns(image))
     if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
         return None, None
-    checks["tap_crop"] = _login_tap_visible(image)
+    checks["tap_crop"] = _login_tap_visible(image, calendar=True)
     if not checks["tap_crop"]:
         return [], None
     with ThreadPoolExecutor(max_workers=1) as pool:
