@@ -13,7 +13,7 @@ import requests
 
 from drapo.jev import Box, Decision
 from drapo.openrouter_agent import API, OpenRouterAgent
-from drapo.vision_agent import MODEL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
+from drapo.vision_agent import MODEL, REFILL_GOAL, VisionAgent, VisionError, check, configured, decide, get_agent, recover
 
 
 def tool(name="notice", **args):
@@ -54,10 +54,51 @@ class VisionAgentTests(TestCase):
         return [SimpleNamespace(at=t, first_at=t-.25, duplicates=1, image=np.full_like(self.frame, n)) for t, n in (
             (12.5, 120), (13.25, 180))]
 
-    def recover(self, *calls, timeout=30, frames=None, phase="event_list"):
+    def recover(self, *calls, timeout=30, frames=None, phase="event_list", goal="Find an activity."):
         self.response._content = json.dumps(answer(*calls)).encode()
-        return recover(self.history() if frames is None else frames, goal="Find an activity.",
+        return recover(self.history() if frames is None else frames, goal=goal,
                        phase=phase, last_action="special", hint="tap -> event_list", timeout=timeout)
+
+    def test_restoration_notice_only_accepts_exact_free_dismissal_or_stop(self):
+        context = dict(phase="event_run", goal=REFILL_GOAL, frames=self.history()[-1:])
+        reply = self.recover(tool("stop"), **context)
+        self.assertEqual((reply.choice, reply.input_tokens, reply.cost), ("stop", 412, .001))
+        body = json.loads(self.send.call_args.args[0].body)
+        tools = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        self.assertEqual(set(tools), {"tap", "stop"})
+        self.assertNotIn("teach future runs", body["messages"][0]["content"])
+        self.assertNotIn("enter the requested dungeon", body["messages"][0]["content"])
+        args = dict(x=500, y=555, state="refill_done", shared=False, target_box=[400, 535, 600, 575],
+                    intent="dismiss_only", target="OK")
+        self.assertEqual(set(tools["tap"]["required"]), set(args))
+        self.assertFalse(tools["tap"]["additionalProperties"])
+        for target in ("OK", "閉じる", "とじる", "クローズ", "CLOSE", "message"):
+            intent = "tap_anywhere" if target == "message" else "dismiss_only"
+            reply = self.recover(tool("tap", **dict(args, intent=intent, target=target)), **context)
+            self.assertEqual((reply.state, reply.shared, reply.intent, reply.target), ("refill_done", False, intent, target))
+            self.assertEqual((reply.points, reply.target_box, reply.cost), ((500, 555), (400, 535, 600, 575), .001))
+        invalid = [tool("tap", **{k: v for k, v in args.items() if k != key}) for key in args]
+        invalid += [tool("tap", **dict(args, **change)) for change in (
+            dict(shared=True), dict(shared=0), dict(state="refill"), dict(intent="purchase"), dict(target="復活"),
+            dict(target="message"), dict(intent="tap_anywhere"), dict(x=700), dict(target_box=[0, True, 540, 555]))]
+        for call in (*invalid, tool("finish"), tool("wait", ms=1), tool("back"), tool("screenshot")):
+            with self.subTest(call=call), self.assertRaises(VisionError) as caught:
+                self.recover(call, **context)
+            self.assertEqual((caught.exception.input_tokens, caught.exception.cost), (412, .001))
+        with self.assertRaises(VisionError) as caught:
+            self.recover(tool("tap", **args), tool("stop"), **context)
+        self.assertEqual((caught.exception.reason, caught.exception.cost), ("tool_count", .001))
+        for phase, goal in (("event_run", REFILL_GOAL + "x"), ("events", REFILL_GOAL)):
+            self.assertEqual(self.recover(tool("back"), phase=phase, goal=goal).choice, "back")
+
+    def test_restoration_rejection_does_not_guess_price_or_take_another_models_usage(self):
+        for payload, expected in ((dict(usage=dict(prompt_tokens=4)), (4, None)),
+                                  (dict(usage=dict(prompt_tokens=True, cost=-1)), (0, None)),
+                                  (dict(model="other"), (0, None))):
+            self.response._content = json.dumps(answer(tool("tap", x=1, y=2)) | payload).encode()
+            with self.assertRaises(VisionError) as caught:
+                recover(self.history()[-1:], phase="event_run", goal=REFILL_GOAL, last_action=None, hint="", timeout=10)
+            self.assertEqual((caught.exception.input_tokens, caught.exception.cost), expected)
 
     def test_navigation_tools_do_not_depend_on_page_or_button_names(self):
         for phase in ("event_run", "results", "login", "home", "sync", "difficulty", "event_list", "return_home", "menu"):

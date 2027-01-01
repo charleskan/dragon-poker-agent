@@ -884,6 +884,27 @@ class TestClosedRefill(TestCase):
         self.assertEqual(request.call_args_list, [call("get_test_diagnostics"), start])
         phone.touch.assert_not_called()
 
+    def dismissal(self):
+        menu = dict(self.original["incidents"][0], attempts=0, created=self.run["updated"],
+                    decisions=[dict(model="local", action="stop", outcome="failed", called=False, reason="menu_unverified")])
+        event = dict(menu, phase="event_run", attempts=1, incident_id=2,
+                     decisions=[dict(model="agent", action="tap", outcome="proposed", called=True, reason="")])
+        return dict(refill_stop="dismissal", incidents=[menu, event], moreIncidents=False,
+                    usage_total=dict(calls=1, navigation=1, images_sent=1, micro_usd=12339, unpriced=0))
+
+    def test_paid_proposal_only_resumes_when_rejected_before_any_input(self):
+        failed = self.dismissal()
+        for stop in stp.REFILL_DISMISSALS:
+            self.assertTrue(stp._unspent_stop(dict(failed, refill_stop=stop)))
+        menu, event = failed["incidents"]
+        for bad in (dict(refill_stop="panel"), dict(refill_stop="pre_input"), dict(moreIncidents=True),
+                    dict(incidents=[menu]), dict(incidents=[menu, event, event]),
+                    dict(incidents=[menu, dict(event, decisions=[dict(event["decisions"][0], outcome="sent")])]),
+                    dict(incidents=[dict(menu, attempts=1), event])):
+            self.assertFalse(stp._unspent_stop(dict(failed, **bad)))
+        for counts in (dict(calls=2), dict(images_sent=0), dict(unpriced=1), dict(navigation=0)):
+            self.assertFalse(stp._unspent_stop(dict(failed, usage_total=failed["usage_total"] | counts)))
+
     def test_explicit_worker_resume_requires_a_stable_unspent_panel_and_reuses_one_intent(self):
         nonce, child = uuid4(), str(uuid4())
         self.run.update(result="incomplete", worker_version="a"*64, worker_control="vmos_session_v1",
@@ -949,7 +970,7 @@ class TestClosedRefill(TestCase):
         self.assertEqual(receipt["sent"], state["sent"])
         self.assertEqual(receipt["handoffs"][self.resume]["after"], full)
         self.assertNotIn("after", receipt)
-        next_run.update(active=False)
+        next_run.update(active=False, **self.dismissal())
         newer = str(uuid4())
         start.return_value = dict(next_run, job_id=newer, active=True)
         with patch.object(stp, "_refill_view", side_effect=view.side_effect):
@@ -1109,6 +1130,36 @@ class TestClosedRefill(TestCase):
                                    ((None, None), "rejected"), ((ValueError(),), "unavailable")):
                 detect.side_effect = pair
                 self.assertEqual(stp._worker_panel(self.frame, self.frame), expected)
+
+    def test_live_overflow_reference_on_latest_unspent_worker_is_bound_to_original_receipt(self):
+        self.run.update(result="incomplete", worker_version="a"*64, worker_control="vmos_session_v1",
+                        done=0, victories=0, sent=0, verified=0, recovery_inputs=0, **self.dismissal())
+        self.scope["device_proof"] = dict(salt="a"*32, digest=stp.device_digest("a"*32, "original"))
+        self.scope["stages"][0].update(level="甲")
+        self.phone.return_value.base = self.frame
+        full = dict(self.state["before"], stp=105)
+        middle = str(uuid4())
+        self.status["recent"].insert(1, dict(self.run, job_id=middle))
+        state = dict(self.state, named_shortage=self.source, refill_done_from=self.source, pre_departure=full,
+                     level="甲", header_band="preview", attaching=True, after=full, handoffs={middle: dict(job_id=self.resume)})
+        self.path.write_text(json.dumps(state))
+        with (patch.object(stp, "observed_balance", return_value=None), patch.object(stp, "save") as save,
+              patch.object(stp, "_refill_view", return_value=("dialog", True, "prompt", {}))):
+            def inspect(reference=full):
+                self.balance.side_effect = [reference, full, full]
+                return stp.live_view(self.request, self.root, self.scope, self.run)
+
+            self.assertEqual(inspect()["stp"], 105)
+            self.assertEqual(inspect(dict(full, stp=104))["error"], "stp_unclear")
+            with patch.dict(self.run, recovery_inputs=1):
+                self.assertIn("error", inspect())
+            with patch.dict(self.status["recent"][1], id="different"):
+                self.assertIn("error", inspect())
+            for change in (dict(job_id=middle), dict(after=dict(full, stones=19)), dict(device="other")):
+                self.path.write_text(json.dumps(dict(state, **change)))
+                self.assertIn("error", inspect())
+            save.assert_not_called()
+            self.phone.return_value.touch.assert_not_called()
 
     def test_live_overflow_requires_original_ack_and_identical_balance_without_any_input(self):
         self.original.update(victories=0)

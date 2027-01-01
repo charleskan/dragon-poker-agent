@@ -13,8 +13,9 @@ from drapo.quests import CATALOGUE, Quest
 from drapo.registration import active_period
 from drapo.semantic import Router
 from drapo.stream import process
+from drapo.trial import REFILL_DISMISSALS
 from drapo.vision import Board
-from drapo.vision_agent import RecoveryDecision
+from drapo.vision_agent import REFILL_GOAL, RecoveryDecision
 from .test_event_scan import banner
 from .transfer_screen import refill_panel
 from .vmos_route import NavigationIncomplete, V08Route
@@ -143,6 +144,7 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
         self.assertFalse(picture[:440].any() or picture[760:].any() or picture[:, :65].any())
         self.assertTrue(picture[570:599].any())
         self.assertEqual(self.model.call_args.kwargs["phase"], "event_run")
+        self.assertEqual(self.model.call_args.kwargs["goal"], REFILL_GOAL)
         self.assertEqual(self.log.counts["vision"], 1)
         self.phone.act.assert_called_once()
         self.assertEqual(self.phone.act.call_args.args[0], dict(op="tap", x=540, y=1332))
@@ -170,17 +172,50 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
         self.memory.learn.assert_not_called()
 
     async def test_rejects_unconfirmed_choice_background_or_shared_target(self):
-        for proposal in (tool("finish"), tool("wait"), tool("back"), replace(self.tap, target="YES"),
-                         replace(self.tap, state="confirm"), replace(self.tap, intent="buy"),
-                         replace(self.tap, shared=True), replace(self.tap, target_box=()),
-                         replace(self.tap, target_box=(10, 535, 600, 575)), replace(self.tap, points=(300, 555))):
-            with self.subTest(proposal=proposal):
-                self.select(self.route.quest)
-                self.model.return_value = proposal
-                with self.assertRaises(NavigationIncomplete):
-                    await self.run_stream()
-                self.phone.act.assert_not_called()
-                self.memory.recommend.assert_not_called()
+        rejected = {
+            "dismiss_semantics": (tool("finish"), tool("wait"), tool("back"), replace(self.tap, target="YES"),
+                                  replace(self.tap, state="confirm"), replace(self.tap, intent="buy"),
+                                  replace(self.tap, shared=True)),
+            "dismiss_bounds": (replace(self.tap, target_box=()), replace(self.tap, target_box=(10, 535, 600, 575)),
+                               replace(self.tap, points=(300, 555))),
+            "dismiss_target": (replace(self.tap, points=(500, 517), target_box=(400, 510, 600, 525)),),
+        }
+        for reason, proposals in rejected.items():
+            for proposal in proposals:
+                with self.subTest(proposal=proposal):
+                    self.select(self.route.quest)
+                    self.model.return_value = proposal
+                    with self.assertRaises(NavigationIncomplete) as failure:
+                        await self.run_stream()
+                    self.assertEqual(str(failure.exception), REFILL_DISMISSALS[reason])
+                    self.phone.act.assert_not_called()
+                    self.memory.recommend.assert_not_called()
+
+    async def test_expired_proposal_reports_frame_before_attempting_input(self):
+        with patch("portal.menu_session.MENU_MAX_AGE", 0), self.assertRaises(NavigationIncomplete) as failure:
+            await self.run_stream()
+        self.assertEqual(str(failure.exception), REFILL_DISMISSALS["dismiss_frame"])
+        self.phone.act.assert_not_called()
+
+    def test_proposal_rechecks_each_part_of_the_fixed_reference(self):
+        image = self.frame.image
+        frame = SimpleNamespace(image=image, number=1, captured=1.)
+        _, reference = self.route.refill_request(image, frame, float("inf"))
+        check = self.route.refill_tap_rejection
+        self.assertIsNone(check(image, reference, self.tap))
+        for reason, rows, columns, value in (
+                ("dismiss_title", slice(108, 190), slice(88, 445), 0),
+                ("dismiss_region", slice(570, 599), slice(130, 410), 30),
+                ("dismiss_panel", slice(260, 300), slice(100, 410), 240),
+                ("dismiss_control", slice(644, 696), slice(220, 320), (0, 0, 220))):
+            changed = image.copy()
+            changed[rows, columns] = value
+            self.assertEqual(check(changed, reference, self.tap), reason)
+        self.identity.owns.return_value = False
+        self.assertEqual(check(image, reference, self.tap), "dismiss_identity")
+        self.route.menu_session.review_source = "local"
+        self.assertEqual(check(image, reference, self.tap), "dismiss_session")
+        self.model.assert_not_called()
 
     async def test_wrong_owner_missing_dialog_and_multiple_buttons_never_reach_model(self):
         self.identity.owns.return_value = False
@@ -281,8 +316,9 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
                 self.last = altered, self.now
                 before_input()
                 self.fail("changed frame accepted")
-            with self.assertRaises(NavigationIncomplete):
+            with self.assertRaises(NavigationIncomplete) as failure:
                 await self.run_stream(act=change)
+            self.assertEqual(str(failure.exception), "回體提示已改變，沒有操作。")
             self.phone.act.assert_called_once()
             self.assertFalse(self.events[-1]["sent"])
 

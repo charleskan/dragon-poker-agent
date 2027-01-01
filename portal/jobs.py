@@ -20,7 +20,7 @@ from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
 from drapo.stamina import READER, reader_available
-from drapo.trial import REFILL_PANEL_ERRORS, REFILL_PRECHECKS, revisit_evidence, reward_caption_evidence
+from drapo.trial import REFILL_DISMISSALS, REFILL_PANEL_ERRORS, REFILL_PRECHECKS, revisit_evidence, reward_caption_evidence
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -1618,7 +1618,7 @@ REFILL_STOPS = {
     "未能核實首次回體提示，沒有重試。": "first_review",
     "回體提示核對期間畫面中斷，沒有重試。": "interrupted",
     "回體提示核對期間出現其他操作或戰鬥。": "activity",
-    "未能確認唯一免費關閉方式，沒有操作。": "dismissal",
+    **{message: code for code, message in REFILL_DISMISSALS.items()},
     "回體提示已改變，沒有操作。": "pre_input",
     "未確認完成提示已關閉，沒有重按。": "not_closed",
 }
@@ -1645,14 +1645,61 @@ def _refill_unplayed(job, stage):
                     and not row.get("outcome") for row in usage.values()))
 
 
+def _refill_rejected(data, incident):
+    from drapo.vision_agent import MODEL
+
+    phase, attempts, decisions = incident
+    if (phase != "event_run" or attempts != 1 or type(decisions) is not list or len(decisions) != 1
+            or type(decisions[0]) is not dict or data["usage"].keys() != {"0", "1"}):
+        return False
+    proposal = decisions[0]
+    frames = proposal.get("frame_ids")
+    cost, elapsed, tokens = (proposal.get(k) for k in ("cost", "elapsed_ms", "input_tokens"))
+    if (proposal.get("model") != MODEL or proposal.get("called") is not True or proposal.get("reason") != ""
+            or proposal.get("action") != "tap" or proposal.get("outcome") != "proposed"
+            or proposal.get("target_box_supplied") is not True
+            or type(frames) is not list or len(frames) != 1 or type(frames[0]) is not int or not 0 < frames[0] < 2**53
+            or proposal.get("frame_ages_ms") != [0] or type(proposal["frame_ages_ms"][0]) is not int
+            or type(cost) not in (int, float) or not 0 <= cost < 2**31 / 1_000_000
+            or type(elapsed) is not int or not 0 < elapsed <= 600_000 or type(tokens) is not int or not 0 < tokens < 2**31):
+        return False
+    price = round(cost * 1_000_000)
+    expected = dict(calls=1, navigation=1, images_sent=1, images_repeated=0, unpriced=0, input_tokens=tokens,
+                    elapsed_ms=elapsed, micro_usd=price, navigation_micro_usd=price)
+    passive = ("nav_window_rejected", "nav_menu_wait_window", "nav_menu_wait_motion", "nav_menu_wait_identity",
+               "nav_menu_wait_header", "nav_menu_motion_confirmed")
+    for row, required in ((data["routes"], {"vision": 1}), (data["usage"]["0"], {}), (data["usage"]["1"], expected)):
+        if not required.keys() <= row.keys():
+            return False
+        for key, value in row.items():
+            if type(value) is not int or value < 0:
+                return False
+            if key in passive or row is data["routes"] and key in ("local", "recovery"):
+                continue
+            if value != required.get(key, 0):
+                return False
+    return True
+
+
 def _refill_unsent(job):
     data = job.detail
     message, routes = data.get("message"), data.get("routes")
-    if (type(message) is not str or REFILL_STOPS.get(message) not in REFILL_PRECHECKS
+    reason = REFILL_STOPS.get(message) if type(message) is str else None
+    if (reason not in REFILL_PRECHECKS and reason not in REFILL_DISMISSALS
             or type(data.get("worker_version")) is not str or not re.fullmatch("[0-9a-f]{64}", data["worker_version"])
             or type(routes) is not dict or data.get("plays_truncated") or data.get("reuse_trace") or data.get("reuse_truncated")
             or not data["usage"].keys() <= {"0", "1"}):
         return False
+    rows = list(job.screen_incidents.order_by("pk").values_list("phase", "attempts", "decisions")[:3])
+    if not rows or rows[-1][:2] != ("menu", 0):
+        return False
+    decisions = rows[-1][2]
+    if (type(decisions) is not list or len(decisions) != 1 or type(decisions[0]) is not dict
+            or decisions[0].get("called") is not False or [decisions[0].get(k) for k in ("model", "action", "outcome", "reason")]
+            != ["local", "stop", "failed", "menu_unverified"]):
+        return False
+    if reason in REFILL_DISMISSALS:
+        return len(rows) == 2 and _refill_rejected(data, rows[0])
     activity = ("agentInputs", "codex", "vision", "jev", "calls", "jev_calls", "jev_nano_usd",
                 "jev_unpriced", "navigation", "wait", "input_tokens", "images_sent", "micro_usd", "unpriced",
                 "navigation_micro_usd", "outcome_micro_usd", "wait_micro_usd", "images_repeated",
@@ -1660,13 +1707,7 @@ def _refill_unsent(job):
                 "deal_sent", "deal_verified", "first_sent")
     if any(type(row.get(k, 0)) is not int or row.get(k, 0) for row in (routes, *data["usage"].values()) for k in activity):
         return False
-    rows = list(job.screen_incidents.values_list("phase", "attempts", "decisions")[:2])
-    if len(rows) != 1 or rows[0][:2] != ("menu", 0):
-        return False
-    decisions = rows[0][2]
-    return (type(decisions) is list and len(decisions) == 1 and type(decisions[0]) is dict
-            and decisions[0].get("called") is False and [decisions[0].get(k) for k in ("model", "action", "outcome", "reason")]
-            == ["local", "stop", "failed", "menu_unverified"])
+    return len(rows) == 1
 
 
 def _refill_source(t, grant, source, key, stage, slot):

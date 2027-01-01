@@ -2630,6 +2630,59 @@ class TestRunTransport(TransactionTestCase):
         self.assertEqual(Job.objects.filter(tenant=self.t, result="incomplete").count(), len(history)+1)
         self.wake.assert_called_once()
 
+    def test_refill_dismissal_requires_one_unexecuted_proposal_and_matching_cost(self):
+        from drapo.trial import REFILL_DISMISSALS
+        from drapo.vision_agent import MODEL
+
+        args, retry = self.verified_test_phone()
+        root = Job.objects.get(pk=retry["job_id"])
+        root.detail.update(phase="off", workerControl="vmos_session_v1")
+        root.save()
+        proposal = dict(model=MODEL, action="tap", outcome="proposed", called=True, reason="", target_box_supplied=True,
+                        frame_ids=[17], frame_ages_ms=[0], cost=.012339, input_tokens=2223, elapsed_ms=6726)
+        stop = dict(model="local", action="stop", outcome="failed", reason="menu_unverified", called=False)
+        usage = dict(calls=1, navigation=1, images_sent=1, images_repeated=0, unpriced=0, elapsed_ms=6726,
+                     input_tokens=2223, micro_usd=12339, navigation_micro_usd=12339)
+        data = dict(root.detail, refillDone=True, refillDoneFrom=str(root.pk), worker_version="a"*64,
+                    routes=dict(local=1, recovery=1, vision=1), usage={"0": {}, "1": usage},
+                    message=REFILL_DISMISSALS["dismissal"])
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="incomplete",
+                                 execution="worker", request_key=uuid5(root.request_key, "stp"), detail=data)
+        first = ScreenIncident.objects.create(job=job, phase="event_run", attempts=1, decisions=[proposal])
+        last = ScreenIncident.objects.create(job=job, phase="menu", decisions=[stop])
+        PoolSlot.objects.get(tenant=self.t).save()
+        job.save()
+        self.grant.job_ids.append(str(job.pk))
+        self.grant.save()
+        args.update(refill_done_from=str(job.pk), nonce=str(uuid5(job.request_key, "stp")))
+        for message in REFILL_DISMISSALS.values():
+            job.detail = dict(data, message=message)
+            self.assertTrue(jobs._refill_unsent(job))
+        for change in (dict(message="回體提示核對期間畫面中斷，沒有重試。"), dict(message="未能核實唯一的回體完成提示。"),
+                       dict(routes={"vision": True}), dict(routes={"vision": 1, "agentInputs": 1}),
+                       dict(usage={"0": {"calls": 1}, "1": usage}), dict(usage={"1": usage})):
+            job.detail = dict(data, **change)
+            self.assertFalse(jobs._refill_unsent(job))
+        for key in (*usage, "replayed", "jev_calls", "neutral_next_sent"):
+            job.detail = dict(data, usage={"0": {}, "1": dict(usage, **{key: usage.get(key, 0)+1})})
+            self.assertFalse(jobs._refill_unsent(job), key)
+        job.detail = data
+        for change in (dict(cost=True), dict(input_tokens=2224), dict(elapsed_ms=6727), dict(frame_ids=[1, 2]),
+                       dict(called=False), dict(target_box_supplied=False), dict(outcome="acknowledged"), dict(action="wait")):
+            ScreenIncident.objects.filter(pk=first.pk).update(decisions=[dict(proposal, **change)])
+            self.assertFalse(jobs._refill_unsent(job))
+        ScreenIncident.objects.filter(pk=first.pk).update(phase="menu", attempts=0, decisions=[stop])
+        ScreenIncident.objects.filter(pk=last.pk).update(phase="event_run", attempts=1, decisions=[proposal])
+        self.assertFalse(jobs._refill_unsent(job))
+        first.save()
+        ScreenIncident.objects.filter(pk=last.pk).update(phase="menu", attempts=0, decisions=[dict(stop, action="tap", outcome="acknowledged"), stop])
+        self.call("start_test_run", **args, error=True)
+        last.save()
+        task = self.call("start_test_run", **args)
+        self.assertEqual(self.call("start_test_run", **args), task)
+        self.assertEqual(Job.objects.get(pk=job.pk).detail, data)
+        self.wake.assert_called_once()
+
     def test_refill_stop_is_exact_and_scoped_to_historical_handoffs(self):
         _, retry = self.verified_test_phone()
         source = Job.objects.get(pk=retry["job_id"])

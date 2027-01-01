@@ -541,6 +541,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     discarded_hand = False
     if navigating:
         from .stream_menu import ScreenObserver, MenuStep
+        from .trial import REFILL_DISMISSALS
         from .window import menu_pixels
         from portal.vmos_hud import battle_hud
         from portal.vmos_observer import same_menu
@@ -666,7 +667,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
         video, captured = latest.last
         current = _game_frame(video, initial, seq, screen_log)
         if (latest.error or not frame.captured <= captured <= time.monotonic()
-                or not learning.refill_tap_allowed(current.image, refill_view, decision)
+                or learning.refill_tap_rejection(current.image, refill_view, decision) is not None
                 or time.monotonic() - captured > window.max_age or phone.sequence != seq
                 or screen_log.refill_done_from != refill_from or menu_step.connection != restarts):
             raise NavigationIncomplete("回體提示已改變，沒有操作。")
@@ -1514,11 +1515,13 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                 if not menu_step.task.done():
                     continue
                 proposal = menu_step.task.result()
-                if refill_from is not None and (
-                        menu_step.connection != restarts or menu_step.check_menu
-                        or not session.frames or not 0 < at - session.frames[-1].at <= MENU_MAX_AGE
-                        or not learning.refill_tap_allowed(frame.image, refill_view, proposal)):
-                    raise NavigationIncomplete("未能確認唯一免費關閉方式，沒有操作。")
+                if refill_from is not None:
+                    if (menu_step.connection != restarts or menu_step.check_menu
+                            or not session.frames or not 0 < at - session.frames[-1].at <= MENU_MAX_AGE):
+                        raise NavigationIncomplete(REFILL_DISMISSALS["dismiss_frame"])
+                    rejection = learning.refill_tap_rejection(frame.image, refill_view, proposal)
+                    if rejection is not None:
+                        raise NavigationIncomplete(REFILL_DISMISSALS[rejection])
                 if session.neutral_return:
                     if proposal.choice == 'tap':
                         if (not runs.returning or session.neutral_epoch != window.epoch or menu_step.check_menu

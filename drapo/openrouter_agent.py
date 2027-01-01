@@ -13,7 +13,7 @@ import requests
 from .jev import Box, Decision, _image_url
 from .jev_engine import model_image
 from .provider_errors import failure_reason, response_error
-from .vision_agent import GESTURES, MODEL, RecoveryDecision, VisionError, completion_tool
+from .vision_agent import GESTURES, MODEL, REFILL_GOAL, RecoveryDecision, VisionError, completion_tool
 
 
 API = "https://openrouter.ai/api/v1/chat/completions"
@@ -65,7 +65,7 @@ _RUN = _COMMON + _SINGLE_CALL + (
 )
 
 
-def _tool(name, *, single=False, phase=None):
+def _tool(name, *, single=False, phase=None, refill=False):
     coordinate = dict(type="integer", minimum=0, maximum=1000)
     props = {}
     if single and name in _SINGLE:
@@ -96,6 +96,15 @@ def _tool(name, *, single=False, phase=None):
             required.extend(("target_box", "target"))
             props["target_box"]["description"] = "Tight [left,top,right,bottom] around the result button including the tap."
             props["target"]["description"] = "Visible result button label."
+        elif phase == "event_run" and refill:
+            props.update(
+                shared=dict(type="boolean", enum=[False]),
+                state=dict(type="string", enum=["refill_done"]),
+                intent=dict(type="string", enum=["dismiss_only", "tap_anywhere"]),
+                target=dict(type="string", enum=["OK", "閉じる", "とじる", "クローズ", "CLOSE", "message"],
+                            description="Exact free close button for dismiss_only. Use message only for explicit tap_anywhere."))
+            props["target_box"]["description"] = "Tight [left,top,right,bottom] around the button or sentence. Tap its center."
+            required = list(props)
     if phase == "results" and name in ("tap", "victory"):
         props["win_box"] = dict(type="array", items=coordinate, minItems=4, maxItems=4,
             description="Tight [left,top,right,bottom] around explicit victory or stage clear words ONLY. "
@@ -176,6 +185,9 @@ def _recovery_request(history, *, goal, last_action, hint, phase):
     context = dict(phase=phase, goal=goal, last_action=last_action, verified_hint=hint,
                    frame_ages_ms=[round(1000 * (now - f.at)) for f in history],
                    span_ms=round(1000 * (now - history[0].first_at)), duplicates=sum(f.duplicates for f in history))
+    if phase == "event_run" and goal == REFILL_GOAL:
+        return _body(_SYSTEM, json.dumps(context, ensure_ascii=False), urls,
+                     tools=[_tool("tap", phase=phase, refill=True), _tool("stop")])
     gestures = ("tap",) if phase == "loss_return" else GESTURES
     tools = [_tool(name, phase=phase) for name in ("screenshot", *gestures, "wait", completion, "stop")]
     if phase == "results":
@@ -252,14 +264,19 @@ def _parse(payload, body, elapsed):
             raise ValueError
         return obj["page"]
     tools = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
-    if (choice["finish_reason"] not in ("tool_calls", "stop") or not calls
-            or len(calls) > 1 and "record_event" not in tools):
-        raise VisionError("tool_count", called=True)
     usage = payload.get("usage") or {}
     tokens, cost = usage.get("prompt_tokens"), usage.get("cost")
     tokens = tokens if type(tokens) is int and tokens >= 0 else 0
     cost = cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None
-    decisions = [_parse_call(call, tools, elapsed, tokens, cost) for call in calls]
+    try:
+        if (choice["finish_reason"] not in ("tool_calls", "stop") or not calls
+                or len(calls) > 1 and "record_event" not in tools):
+            raise VisionError("tool_count", called=True)
+        decisions = [_parse_call(call, tools, elapsed, tokens, cost) for call in calls]
+    except VisionError as exc:
+        if tools.keys() == {"tap", "stop"}:
+            exc.input_tokens, exc.cost = tokens, cost
+        raise
     if len(decisions) == 1:
         return decisions[0]
     actions = [d for d in decisions if d.choice != "record_event"]
@@ -279,6 +296,10 @@ def _parse_call(call, tools, elapsed, tokens, cost):
         fields = tools[action]["properties"]
         if not set(tools[action]["required"]) <= args.keys() <= fields.keys():
             raise ValueError
+        if "state" in tools[action]["required"]:
+            if (any(args[k] not in fields[k]["enum"] for k in ("shared", "state", "intent", "target"))
+                    or (args["intent"] == "tap_anywhere") != (args["target"] == "message")):
+                raise ValueError
         shared = args.pop("shared", False)
         if type(shared) is not bool:
             raise ValueError
@@ -373,6 +394,7 @@ class OpenRouterAgent:
             raise VisionError("unavailable", called=False, diagnostics={"provider_message": "未設定有效的 API 金鑰"})
         called = False
         diagnostics = {}
+        usage = (0, None)
         start = monotonic()
         try:
             body = build(*args, **kwargs)
@@ -400,6 +422,7 @@ class OpenRouterAgent:
                 reason = failure_reason(diagnostics)
         except VisionError as exc:
             reason = exc.reason
+            usage = exc.input_tokens, exc.cost
         except requests.Timeout:
             diagnostics = {"provider_message": "連線或讀取逾時"}
             reason = "timeout"
@@ -410,4 +433,4 @@ class OpenRouterAgent:
             reason = "unavailable"
         except Exception:
             reason = "invalid"
-        raise VisionError(reason, called=called, diagnostics=diagnostics)
+        raise VisionError(reason, called=called, diagnostics=diagnostics, usage=usage)

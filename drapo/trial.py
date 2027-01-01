@@ -9,6 +9,20 @@ REFILL_PANEL_ERRORS = {
     "controls": "回體完成提示控制不符。",
 }
 REFILL_PRECHECKS = ("source", "identity", "panel", "changed", "first_review", *REFILL_PANEL_ERRORS)
+_DISMISSAL = "未能確認唯一免費關閉方式，沒有操作。"
+REFILL_DISMISSALS = {
+    "dismissal": _DISMISSAL,
+    "dismiss_frame": _DISMISSAL + "觀測幀或連線已改變。",
+    "dismiss_session": _DISMISSAL + "決策來源不符。",
+    "dismiss_semantics": _DISMISSAL + "關閉意圖與目標不符。",
+    "dismiss_panel": _DISMISSAL + "完成提示框不符。",
+    "dismiss_identity": _DISMISSAL + "角色未核實。",
+    "dismiss_title": _DISMISSAL + "關卡標題改變。",
+    "dismiss_region": _DISMISSAL + "提示內容改變。",
+    "dismiss_bounds": _DISMISSAL + "目標位置不符。",
+    "dismiss_target": _DISMISSAL + "目標內容不符。",
+    "dismiss_control": _DISMISSAL + "關閉按鈕不符。",
+}
 
 
 _SCAN_GROUPS = ("scan_new_", "scan_repeat_", "scan_action_", "scan_other_", "scan_same_", "scan_changed_")

@@ -5,6 +5,15 @@ from .jev import Decision, JevError
 
 MODEL = "google/gemini-4-neon"
 GESTURES = {"tap": ("x", "y"), "swipe": ("x1", "y1", "x2", "y2"), "back": ()}
+REFILL_GOAL = (
+    "Only inspect the visible dialog. Stop unless it clearly says stamina was ALREADY restored, "
+    "with exactly one free dismissal and no other choice, purchase, use, recovery, revive, start "
+    "or confirmation. Never act on the background. For a visible OK or close button, tap its center "
+    "with its exact target label and intent=dismiss_only. ONLY if explicitly told to tap anywhere "
+    "to dismiss, tap the center of the completed restoration sentence with target=message and "
+    "intent=tap_anywhere. In both cases give state=refill_done, shared=false and a tight target_box "
+    "around the button or sentence. Stop on ambiguity."
+)
 
 
 def completion_tool(phase):
@@ -37,11 +46,12 @@ class RecoveryDecision(Decision):
 
 
 class VisionError(JevError):
-    def __init__(self, reason, *, called, diagnostics=None):
+    def __init__(self, reason, *, called, diagnostics=None, usage=(0, None)):
         super().__init__("Vision fallback unavailable")
         self.reason = reason
         self.called = called
         self.diagnostics = diagnostics or {}
+        self.input_tokens, self.cost = usage
 
 
 @runtime_checkable

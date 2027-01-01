@@ -6,7 +6,7 @@ import numpy as np
 from drapo.device import Frame, PACKAGE
 from drapo.jev import Decision
 from drapo.registration import Unrecognized
-from drapo.vision_agent import RecoveryDecision, VisionError
+from drapo.vision_agent import REFILL_GOAL, RecoveryDecision, VisionError
 from .menu_session import MenuSession, Observation, _landmarks
 from .vmos_unknown import consult, recover
 
@@ -134,6 +134,21 @@ class MenuRecovery(SimpleTestCase):
     def ask(self, phase="event_list"):
         return recover(self.frames, goal="Inspect the list",
                        last_action="special", hint="", phase=phase, screen_log=self.log, timeout=10.)
+
+    def test_rejected_refill_tool_records_one_failed_call_with_its_actual_usage(self):
+        from .screen_log import ScreenLog
+
+        for cost, charge, unknown in ((.001, 1000, 0), (0., 0, 0), (None, 0, 1)):
+            log = ScreenLog("test", "worker")
+            self.agent.side_effect = VisionError("tool_args", called=True, usage=(412, cost))
+            result = recover(self.frames[-1:], goal=REFILL_GOAL, phase="event_run", last_action=None,
+                             hint="", screen_log=log, timeout=10.)
+            self.assertEqual(result.choice, "rescan")
+            self.assertEqual(log.counts, {"vision": 1})
+            self.assertEqual(log._recent[-1]["outcome"], "failed")
+            row = log.snapshot()["0"]
+            self.assertEqual((row["calls"], row["navigation"], row["input_tokens"], row["micro_usd"], row["unpriced"]),
+                             (1, 1, 412, charge, unknown))
 
     def test_recovery_reports_only_evidence_sent_and_permitted_actions(self):
         self.assertEqual(self.ask(), self.close)

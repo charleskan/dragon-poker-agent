@@ -938,6 +938,8 @@ class TestReplay(TestCase):
         with patch.object(harness, "request") as request:
             for reason in ("source", "identity", "panel", "changed", "first_review", "interrupted",
                            "empty", "multiple", "rectangles", "geometry", "controls",
+                           "dismiss_frame", "dismiss_session", "dismiss_semantics", "dismiss_panel", "dismiss_identity",
+                           "dismiss_title", "dismiss_region", "dismiss_bounds", "dismiss_target", "dismiss_control",
                            "activity", "dismissal", "pre_input", "not_closed", "other"):
                 request.reset_mock()
                 request.return_value = dict(data, refill_stop=reason)

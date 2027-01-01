@@ -5,7 +5,7 @@ import cv2 as cv
 from drapo.linux_ocr import single_line
 from drapo.registration import Unrecognized, clean, recognize
 from drapo.trial import REFILL_PANEL_ERRORS
-from drapo.vision_agent import RecoveryDecision
+from drapo.vision_agent import REFILL_GOAL, RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
 from .identity import Identity
@@ -260,54 +260,54 @@ class V08Route(CloudRoute):
         masked = screen.copy()
         masked.fill(0)
         masked[y:y+h, x:x+w] = screen[y:y+h, x:x+w]
-        goal = ("Only inspect the visible dialog. Stop unless it clearly says stamina was ALREADY restored, "
-                "with exactly one free dismissal and no other choice, purchase, use, recovery, revive, start "
-                "or confirmation. Never act on the background. For a visible OK or close button, tap its center "
-                "with its exact target label and intent=dismiss_only. ONLY if explicitly told to tap anywhere "
-                "to dismiss, tap the center of the completed restoration sentence with target=message and "
-                "intent=tap_anywhere. In both cases give state=refill_done, shared=false and a tight target_box "
-                "around the button or sentence. Stop on ambiguity.")
-        session.read(masked, phase="event_run", goal=goal, options={}, seq=frame.number, at=frame.captured,
+        session.read(masked, phase="event_run", goal=REFILL_GOAL, options={}, seq=frame.number, at=frame.captured,
                      memory=None, rows=(), reader=None, screen_log=self.screen_log, deadline=deadline)
         return session.recovery(), (anchor, title.copy(), patch.copy())
 
-    def refill_tap_allowed(self, image, reference, decision):
+    def refill_tap_rejection(self, image, reference, decision):
         session = self.menu_session
         if (session.phase != "event_run" or session.review_source != "model" or session.memory is not None
-                or session.replay is not None or session.learned is not None or len(session.frames) != 1
-                or not isinstance(decision, RecoveryDecision) or decision.choice != "tap"
-                or decision.state != "refill_done" or decision.shared is not False
-                or len(decision.points) != 2 or len(decision.target_box) != 4
-                or any(type(n) is not int or not 0 <= n <= 1000 for n in decision.points + decision.target_box)):
-            return False
+                or session.replay is not None or session.learned is not None or len(session.frames) != 1):
+            return "dismiss_session"
+        if (not isinstance(decision, RecoveryDecision) or decision.choice != "tap"
+                or decision.state != "refill_done" or decision.shared is not False):
+            return "dismiss_semantics"
         message = decision.intent == "tap_anywhere" and decision.target == "message"
         if not message and (decision.intent != "dismiss_only"
                             or decision.target not in ("OK", "閉じる", "とじる", "クローズ", "CLOSE")):
-            return False
+            return "dismiss_semantics"
+        if (len(decision.points) != 2 or len(decision.target_box) != 4
+                or any(type(n) is not int or not 0 <= n <= 1000 for n in decision.points + decision.target_box)):
+            return "dismiss_bounds"
         screen = normalize(image)
         anchor, title, patch = reference
         current, reason = check_refill_panel(screen, anchor)
         if reason:
-            return False
+            return "dismiss_control" if reason == "controls" else "dismiss_panel"
         box, hole, controls = anchor
+        if self.identity.owns(screen) is not True:
+            return "dismiss_identity"
+        if not same_menu(title, screen[108:190, 88:445]):
+            return "dismiss_title"
+        if not same_menu(patch, _refill_patch(screen, box)):
+            return "dismiss_region"
         _, _, w, h = box
         before = session.frames[-1].image
         l, t, r, b = (round(n*s) for n, s in zip(decision.target_box, (.54, 1.2, .54, 1.2)))
         tap = decision.gesture()
         px, py = tap["x"], tap["y"]
-        if (self.identity.owns(screen) is not True or not same_menu(title, screen[108:190, 88:445])
-                or not same_menu(patch, _refill_patch(screen, box))
-                or not (l < px < r and t < py < b and 8 <= r-l < w and 8 <= b-t < h/2)
+        if (not (l < px < r and t < py < b and 8 <= r-l < w and 8 <= b-t < h/2)
                 or abs(2*px-l-r) > (r-l)/2 or abs(2*py-t-b) > (b-t)/2
                 or message and not 490 < py < 711
                 or any(not inside(contour, l, t, r-l, b-t) or not inside(contour, px, py, 1, 1)
-                       for contour in (hole, current[1]))
-                or not _same_refill_region(before[t:b, l:r], screen[t:b, l:r])):
-            return False
-        if controls:
-            return not message and all(abs(a-px) < width/2 and abs(c-py) < height/2
-                                       for a, c, width, height in (controls[0], current[2][0]))
-        return True
+                       for contour in (hole, current[1]))):
+            return "dismiss_bounds"
+        if not _same_refill_region(before[t:b, l:r], screen[t:b, l:r]):
+            return "dismiss_target"
+        if controls and (message or any(abs(a-px) >= width/2 or abs(c-py) >= height/2
+                                       for a, c, width, height in (controls[0], current[2][0]))):
+            return "dismiss_control"
+        return None
 
     def refill_closed(self, image, reference):
         screen = normalize(image)

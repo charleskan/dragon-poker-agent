@@ -17,7 +17,7 @@ import numpy as np
 
 from drapo.skills import SkillReader
 from drapo.stamina import text_lines
-from drapo.trial import REFILL_PRECHECKS
+from drapo.trial import REFILL_DISMISSALS, REFILL_PRECHECKS
 from drapo.vision import Reader
 from portal.scan_stars import badge_rows
 from portal.vmos import Inventory, device_digest, device_key
@@ -755,12 +755,6 @@ def observed_balance(frame, stats=None):
         return dict(stp=values[0], maximum=values[1], stones=stats["stones"])
 
 
-def checked_reading(frame):
-    values = balance(frame)
-    require(0 <= values["stp"] <= values["maximum"] and 10 <= values["maximum"] <= 9999, "stp_unclear")
-    return values
-
-
 def _refill_center(frame, rows):
     from portal.transfer_screen import completion_panels
 
@@ -966,14 +960,39 @@ def _worker_panel(first, second):
         return "unavailable"
 
 
-def _live_overflow(call, directory, scope, job, phone, frame, current):
+def _overflow_receipt(call, directory, job, reference):
+    prior = job["job_id"]
+    path = directory / f"stp-{prior}.json"
+    if path.exists():
+        state = json.loads(path.read_text())
+        require(reference is None and state["named_shortage"] == prior and not state.get("attaching")
+                and not state.get("job_id"), "stp_unclear")
+        return state
+    recent = call("get_test_diagnostics").get("recent", [])
+    require(recent and recent[0]["job_id"] == prior, "job_changed")
+    for run in recent[1:10]:
+        require(run["id"] == job["id"] and run["action"] == "run" and run["count"] == 1 and run.get("active") is False
+                and run["phase"] == "off" and run["result"] == "incomplete", "stp_unclear")
+        source = run["job_id"]
+        path = directory / f"stp-{UUID(source)}.json"
+        if not path.exists():
+            continue
+        require(not path.is_symlink() and path.stat().st_size <= 4096, "stp_unclear")
+        state = json.loads(path.read_text())
+        require(valid_pre_departure(state, source) and state["job_id"] == prior and state["stage"] == job["id"]
+                and reference in (None, state["pre_departure"]), "stp_unclear")
+        _unspent_worker(call, state, prior)
+        return state
+    raise Halt("stp_unclear")
+
+
+def _live_overflow(call, directory, scope, job, phone, frame, current, reference):
     try:
-        state = json.loads((directory / f"stp-{job['job_id']}.json").read_text())
+        state = _overflow_receipt(call, directory, job, reference)
         before = state["before"]
         stage, = [s for s in scope["stages"] if s["id"] == job["id"] and not s.get("expired") and not s.get("unlock")]
         require(job["action"] == "run" and job["count"] == 1 and job["result"] == "incomplete"
-                and state["named_shortage"] == job["job_id"] and state["sent"] == ["shortage", "free"]
-                and not any(state.get(k) for k in ("task", "uncertain", "attaching", "job_id"))
+                and state["sent"] == ["shortage", "free"] and not state.get("task") and not state.get("uncertain")
                 and state["stage"] == stage["id"] and state["level"] == stage["level"]
                 and state["header_band"] in ("preview", "departure") and scope.get("all_stages")
                 and sum(norm(_literal(s.get("level") or "")) == norm(_literal(stage["level"])) for s in scope["stages"]) == 1
@@ -1020,6 +1039,7 @@ def live_view(call, directory, scope, latest):
                     break
 
         candidates = []
+        overflow_reference = None
         for ref in references():
             ref_id = ref["incident_id"]
             context.update(ref_id=ref_id, error_stage="reference")
@@ -1037,7 +1057,11 @@ def live_view(call, directory, scope, latest):
             for ref, base in candidates:
                 ref_id = context["ref_id"] = ref["incident_id"]
                 try:
-                    maximum = checked_reading(base)["maximum"]
+                    reading = balance(base)
+                    maximum = reading["maximum"]
+                    require(0 <= reading["stp"] <= 9999 and 10 <= maximum <= 9999, "stp_unclear")
+                    if reading["stp"] > maximum:
+                        overflow_reference = reading
                     break
                 except subprocess.TimeoutExpired:
                     timeout_ref = ref_id
@@ -1062,8 +1086,9 @@ def live_view(call, directory, scope, latest):
         current = observed_balance(frame) or balance(frame)
         require(0 <= current["stp"] <= 9999 and 10 <= current["maximum"] <= 9999, "stp_unclear")
         require(current["maximum"] == maximum, "role_changed")
+        require(overflow_reference is None or overflow_reference == current, "stp_unclear")
         if current["stp"] > maximum:
-            details = _live_overflow(call, directory, scope, job, phone, frame, current)
+            details = _live_overflow(call, directory, scope, job, phone, frame, current, overflow_reference)
             check(call, job["job_id"], job["id"])
             require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
             return dict(observed_at=observed.isoformat(timespec="seconds"), ref_id=ref_id,
@@ -1215,8 +1240,29 @@ def _confirm_completion(call, phone, frames, stage, state, latest, observed):
     require(time.monotonic() - observed < 12, "stale_frame")
 
 
-def _resume_worker(call, result, state, path, prior):
-    source, stage_id = result["source_job"], state["stage"]
+def _unspent_stop(failed):
+    stop = failed.get("refill_stop")
+    usage = failed.get("usage_total", {})
+    if stop in REFILL_PRECHECKS:
+        return not usage.get("calls") and not usage.get("micro_usd")
+    if type(stop) is not str or stop not in REFILL_DISMISSALS or failed.get("moreIncidents") is not False:
+        return False
+    rows = failed.get("incidents")
+    if not (type(rows) is list and len(rows) == 2 and all(len(row.get("decisions", [])) == 1 for row in rows)):
+        return False
+    menu, event = rows
+    local, proposal = (row["decisions"][0] for row in rows)
+    return (menu.get("phase") == "menu" and menu.get("attempts") == 0 and local.get("called") is False
+            and [local.get(k) for k in ("model", "action", "outcome", "reason")] == ["local", "stop", "failed", "menu_unverified"]
+            and event.get("phase") == "event_run" and event.get("attempts") == 1 and proposal.get("called") is True
+            and proposal.get("action") == "tap" and proposal.get("outcome") == "proposed"
+            and proposal.get("reason") == "" and proposal.get("model") not in (None, "", "local")
+            and all(type(usage.get(k)) is int and usage[k] == 1 for k in ("calls", "navigation", "images_sent"))
+            and type(usage.get("micro_usd")) is int and usage["micro_usd"] > 0 and not usage.get("unpriced"))
+
+
+def _unspent_worker(call, state, prior):
+    source, stage_id = state["named_shortage"], state["stage"]
     require(prior == state["job_id"] != source and state.get("after", state["pre_departure"]) == state["pre_departure"]
             and state.get("entry", "unknown") == state.get("charge", "unknown") == "unknown"
             and state.get("resume_pending", prior) == prior and prior not in state.get("handoffs", {}), "resume_unconfirmed")
@@ -1227,7 +1273,12 @@ def _resume_worker(call, result, state, path, prior):
             and not failed.get("evidence_incomplete") and "operatorReceipt" not in failed
             and failed.get("worker_control") == "vmos_session_v1" and re.fullmatch("[0-9a-f]{64}", failed.get("worker_version") or "")
             and all(type(failed.get(k)) is int and failed[k] == 0 for k in ("sent", "done", "verified", "victories", "recovery_inputs"))
-            and failed.get("refill_stop") in REFILL_PRECHECKS, "resume_unconfirmed")
+            and _unspent_stop(failed), "resume_unconfirmed")
+
+
+def _resume_worker(call, result, state, path, prior):
+    source, stage_id = result["source_job"], state["stage"]
+    _unspent_worker(call, state, prior)
     status = call("get_test_diagnostics")
     recent = status.get("recent", [])
     require(recent, "not_available")

@@ -74,7 +74,7 @@ def recover(history, *, goal, last_action, hint, phase, screen_log, timeout, mem
         else:
             outcome, reason = "proposed", ""
     except vision_agent.VisionError as exc:
-        result = RecoveryDecision("unknown", 0, 0, None)
+        result = RecoveryDecision("unknown", 0, 0, None, input_tokens=exc.input_tokens, cost=exc.cost)
         called, outcome = exc.called, "failed"
         diagnostics = exc.diagnostics
         reason = "model_timeout" if exc.reason == "timeout" else exc.reason
