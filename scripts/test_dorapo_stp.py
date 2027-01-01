@@ -464,6 +464,36 @@ class TestNamedTiers(TestCase):
             with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
                 stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
 
+    def test_named_free_requires_complete_ordered_phrases_with_only_two_literal_ones(self):
+        stage = dict(self.stage, title="別の祭")
+        state = dict(named_shortage="job", sent=["shortage"], header_band="preview")
+        header = [dict(text=stage["level"], y=160, h=20)]
+        daily, left, restore = "1日全回復無料", "残り1回", "スタミナを全回復させて"
+
+        def panel(*parts):
+            rows = self.refill_rows()
+            return header + rows[:1] + [dict(text=text, y=y) for text, y in zip(parts, (550, 566, 585))] + rows[1:]
+
+        for parts in ((daily + "！（" + left + "）", restore), (daily, left, restore),
+                      (daily + left + "、" + restore,), ("１日全回復無料：", "残り１回。", restore)):
+            rows = panel(*parts)
+            self.read.side_effect = [rows, header]
+            self.assertEqual(stp.choose(self.frame, self.frame, stage, self.stages, state.copy()), ("free", rows[-1]))
+            self.assertTrue(stp._inspect_refill(rows)["free_body"])
+        for parts in (("①日全回復無料" + left, restore), (daily, "残り-1回", restore),
+                      (daily, "残り１．０回", restore), (daily, "残り１ １回", restore),
+                      (daily, "残り①回", restore), (daily + "（" + left + ")", restore),
+                      (daily, "残り", "1回" + restore), (daily, restore, left), (daily, left, restore + "竜石"),
+                      (daily, left, restore + "チケット"), (daily, left, restore + "商品")):
+            rows = panel(*parts)
+            self.read.side_effect = [rows]
+            with self.assertRaisesRegex(stp.Halt, "unrecognized_refill"):
+                stp.choose(self.frame, self.frame, stage, self.stages, state.copy())
+            self.assertNotIn("free_body", stp._inspect_refill(rows))
+        checks = stp._inspect_refill(self.refill_rows(daily + "★" + left, restore))
+        self.assertTrue(all(checks[k] for k in ("free_daily", "free_remaining", "free_restore", "free_legacy")))
+        self.assertNotIn("free_body", checks)
+
     def test_refill_inspection_distinguishes_ticket_counts_from_other_units(self):
         rows = self.refill_rows("全回復チケット残り３枚", "全回復チケット１枚でスタミナを全回復させて")
         checks = stp._inspect_refill(rows)

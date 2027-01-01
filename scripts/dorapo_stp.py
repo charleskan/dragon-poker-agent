@@ -382,8 +382,22 @@ def _literal(text):
     return re.sub(r"\s+", "", normalize("NFKC", text))
 
 
+def _free_panel(panel):
+    if not 6 <= len(panel) <= 8 or not (490 < panel[0]["y"] < 550 and 600 < panel[-4]["y"] < 620
+            and 620 < panel[-3]["y"] < 645 and all(640 < r["y"] < 711 for r in panel[-2:])):
+        return False
+    body = panel[1:-4]
+    if not all(540 < r["y"] < 600 for r in body):
+        return False
+    text = "\n".join(r["text"] for r in body)
+    return bool(re.fullmatch(
+        r"[1１]日全回復無料[!！、。:：]?\n?(?:残り[1１]回|（残り[1１]回）|\(残り[1１]回\))"
+        r"[!！、。]?\n?スタミナを全回復させて[、。]?", re.sub(r"[ \t　]", "", text)))
+
+
 def _inspect_refill(rows):
     checks = _refill_checks(rows)
+    mode = _named_panel(rows, True)
     panel = [_literal(r["text"]).rstrip("。、?") for r in rows if 490 < r["y"] < 711]
     text = "\n".join(panel)
     units = sum(bool(re.search(pattern, text)) for pattern in ("無料", "チケット", "[竜龍]石", "コイン", "メダル"))
@@ -391,13 +405,22 @@ def _inspect_refill(rows):
         panel_title=panel.count("スタミナ不足") == 1,
         panel_buttons=panel.count("YES") == panel.count("NO") == 1,
         start_pair=panel.count("ダンジョンを開始します") == panel.count("よろしいですか") == 1,
-        extra_rows=len(panel) > 7,
+        extra_rows=len(panel) > 7 and mode != "free",
         free_unit="無料" in text, ticket_unit="チケット" in text,
-        free_body="1日全回復無料残り1回" in panel and "スタミナを全回復させて" in panel,
+        free_body=mode == "free",
         ticket_body="全回復チケット1枚でスタミナを全回復させて" in panel,
         other_price=units > 1 or "payment" in checks,
-        named_panel=_named_panel(rows, True),
+        named_panel=mode,
     )
+    if flags["free_unit"]:
+        body = "\n".join(_literal(r["text"]) for r in rows if 540 < r["y"] < 600)
+        flags.update(free_daily="1日全回復無料" in body, free_remaining="残り1回" in body,
+                     free_restore="スタミナを全回復させて" in body,
+                     free_legacy=all(sum(low < r["y"] < high and norm(r["text"]) == value for r in rows) == 1
+                                     for low, high, value in ((540, 575, "1日全回復無料残り1回"),
+                                                              (575, 600, "スタミナを全回復させて"),
+                                                              (600, 620, "ダンジョンを開始します"),
+                                                              (620, 645, "よろしいですか"))))
     checks.update({key: True for key, present in flags.items() if present})
     return checks
 
@@ -410,12 +433,13 @@ def _named_panel(rows, refill):
     body = text[1:-2]
     if not refill:
         return body == ["スタミナがありません", "スタミナを回復させますか"]
-    if len(body) != 4 or body[2:] != ["ダンジョンを開始します", "よろしいですか"]:
+    if body[-2:] != ["ダンジョンを開始します", "よろしいですか"]:
         return False
-    return (body[:2] == ["1日全回復無料残り1回", "スタミナを全回復させて"]
-            or (re.fullmatch(r"全回復チケット残り[1-9][0-9]*枚", body[0])
-                and not re.search(r"\d\s+\d", panel[1]["text"])
-                and body[1] == "全回復チケット1枚でスタミナを全回復させて"))
+    if _free_panel(panel):
+        return "free"
+    return (len(body) == 4 and re.fullmatch(r"全回復チケット残り[1-9][0-9]*枚", body[0])
+            and not re.search(r"\d\s+\d", panel[1]["text"])
+            and body[1] == "全回復チケット1枚でスタミナを全回復させて")
 
 
 def _check_named_header(image, rows, stage, stages, state, diagnostics, source):
@@ -527,7 +551,8 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
             require(ordinary(original) and _named_panel(original, False)
                     and matches(frame[125:1070], base[125:1070], .96), "unrecognized_shortage")
             _check_named_header(base, original, stage, stages, state, diagnostics, "base")
-        require(_named_panel(rows, bool(sent)), "unrecognized_refill" if sent else "unrecognized_shortage")
+        panel = _named_panel(rows, bool(sent))
+        require(panel, "unrecognized_refill" if sent else "unrecognized_shortage")
         rows = [dict(r, text=_literal(r["text"])) for r in rows]
         require(find("スタミナ不足", 490, 550), "unrecognized_shortage")
 
@@ -562,7 +587,8 @@ def choose(frame, base, stage, stages, state, diagnostics=None, *, recheck=False
             require(route in (["tier", "intro"], ["tier", "intro", "shortage"])
                     and state.get("level") == stage["level"] and state.get("subtitle") in header, "stage_changed")
         if find("ダンジョンを開始します", 600, 620) and find("よろしいですか", 620, 645):
-            if find("1日全回復無料残り1回", 540, 575) and find("スタミナを全回復させて", 575, 600):
+            if (panel == "free" if named else
+                    find("1日全回復無料残り1回", 540, 575) and find("スタミナを全回復させて", 575, 600)):
                 return "free", yes
             tickets = [int(m[1]) for r in rows if 540 < r["y"] < 575
                        and (m := re.fullmatch(r"全回復チケット残り([1-9][0-9]*)枚", norm(r["text"])))]
