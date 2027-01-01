@@ -178,6 +178,21 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
         message = replace(other, intent="tap_anywhere", target="message")
         self.assertEqual(check(image, reference, message), "dismiss_control_message")
 
+    def test_heading_center_must_stay_in_both_red_bands_and_middle_is_not_a_button(self):
+        button, _ = self.headed_prompt()
+        image = self.frame.image
+        frame = SimpleNamespace(image=image, number=1, captured=1.)
+        with patch("portal.transfer_screen.red_boxes", return_value=[(270, 512, 160, 46)]):
+            _, reference = self.route.refill_request(image, frame, float("inf"))
+        edge = replace(button, heading_box=(300, 412, 407, 440))
+        with patch("portal.transfer_screen.red_boxes", return_value=[(272, 512, 160, 46)]):
+            self.assertEqual(self.route.refill_tap_rejection(image, reference, edge), "dismiss_header")
+        self.select(self.route.quest)
+        with patch("portal.transfer_screen.red_boxes", return_value=[(270, 600, 160, 50)]):
+            _, reference = self.route.refill_request(image, frame, float("inf"))
+            middle = replace(self.tap, points=(500, 490), target_box=(400, 475, 600, 505))
+            self.assertEqual(self.route.refill_tap_rejection(image, reference, middle), "dismiss_header")
+
     async def test_only_masked_prompt_reaches_model_once_and_unchanged_stops_without_learning(self):
         acknowledgements = []
 
