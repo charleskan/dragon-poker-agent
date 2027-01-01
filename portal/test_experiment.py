@@ -14,7 +14,7 @@ from .game_memory import stage_key
 from .models import Knowledge, StageKnowledge, Tenant
 from .targets import digest
 from .visual_memory import Memory
-from .vmos_scan import Exploration, scan_family
+from .vmos_scan import Exploration, activity_snapshot, scan_family
 
 
 class MemoryStartTests(TestCase):
@@ -114,5 +114,64 @@ class MemoryStartTests(TestCase):
                 scan.baseline(title, end.isoformat(), ["low"])
         self.assertEqual(start["listed"], [scan_family("Other")])
         self.assertEqual(start["seen"], [scan_family(t) for t in ("Learned", "Cached", "Tier")])
+        self.assertEqual(start["specific"], [])
+        self.assertEqual(start["cached"], [scan_family("Tier"), scan_family("Other")])
         self.assertNotIn("Cached", json.dumps(start))
         self.assertNotEqual(start["scan_cache"], self.start()["scan_cache"])
+
+    def test_pre_scan_tiers_are_distinct_from_specific_actions_and_new_reads(self):
+        for target, title, bound in (("$event", "Event", digest("$eventEvent")),
+                                      ("$difficulty", "Tier", digest("$difficultyLow")),
+                                      ("common", "Button", "common")):
+            row = self.peer.transitions.create(scope="g:"+title, cue="home", action="tap", successor="cards",
+                                               game_version="101", vector=b"test")
+            Knowledge.objects.create(transition=row, target=target, bound=bound, example=digest(title))
+        self.peer.activities = dict(build="101", scanCache=dict(pages={"shared": [
+            dict(title="Event", levels=[dict(name="Low")]), dict(title="Title", levels=[]),
+            dict(title="Unobserved", levels=[dict(name="Low")])]}))
+        self.peer.save()
+        self.tenant.activities = dict(build="101", observations=[dict(title="Prior", levels=[dict(name="Low")])])
+        runner = self.runner()
+        start_memory(runner)
+        cache, observe = runner.memory_scan
+        cache.observe("fresh", dict(title="Fresh", levels=[dict(name="Low")]))
+        built_in = next(q.jp for q in CATALOGUE.values() if q.event)
+        for title in ("Event", "Title", "Tier", "Button", "Prior", "Fresh", "Event", built_in):
+            observe(title, None, ["Low"])
+        start = runner.current["memory_start"]
+        self.assertEqual(start["cached"], [scan_family(t) for t in ("Event", "Prior")])
+        self.assertEqual(start["specific"], [scan_family(t) for t in ("Event", "Tier", built_in)])
+        self.assertIn(scan_family("Title"), start["seen"])
+        self.assertIn(scan_family("Button"), start["seen"])
+        self.assertNotIn(scan_family("Fresh"), start["seen"])
+
+    def test_scan_cost_without_a_tap_is_cached_even_when_the_title_is_seen_first(self):
+        quest = Quest("known", "known", "Known", 0, difficulty="Low", vmos_event=True)
+        tier = dict(name="Low", stp=9, access="open")
+        self.runner().memory.game.flush(activity_snapshot({("Known", None): {"Low": tier}}, "101"))
+        self.assertEqual(StageKnowledge.objects.get(game_version="101", stage=stage_key(quest)).stp, 9)
+        self.tenant.activities = dict(build="101", observations=[dict(title="Known", levels=[])])
+        runner = self.runner()
+        start_memory(runner)
+        _, observe = runner.memory_scan
+        start = runner.current["memory_start"]
+        observe("Known", None, [])
+        self.assertEqual(start["seen"], [scan_family("Known")])
+        self.assertEqual(start["specific"], [])
+        self.assertEqual(start["cached"], [])
+        observe("Known", None, ["Low"])
+        self.assertEqual(start["specific"], [])
+        self.assertEqual(start["cached"], [scan_family("Known")])
+
+    def test_pending_cost_in_catalogue_does_not_establish_an_action(self):
+        quest = Quest("pending", "pending", "Pending", 0, difficulty="Low", vmos_event=True)
+        StageKnowledge.objects.create(game_version="101", stage=stage_key(quest), pending_stp=9)
+        runner = self.runner()
+        runner.quests[quest.key] = quest
+        start_memory(runner)
+        _, observe = runner.memory_scan
+        observe("Pending", None, ["Low"])
+        start = runner.current["memory_start"]
+        self.assertEqual(start["seen"], [scan_family("Pending")])
+        self.assertEqual(start["cached"], [scan_family("Pending")])
+        self.assertEqual(start["specific"], [])

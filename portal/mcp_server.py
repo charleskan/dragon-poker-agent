@@ -1255,6 +1255,22 @@ def tools(*, test=False):
                     result["reuse_trace"] = _reuse_trace(trace, result.get("count", 0))
                     result["reuse_truncated"] = job.detail.get("reuse_truncated") is True or len(trace) > len(result["reuse_trace"])
             closed_run = test and inspect_frames and job.action == "run" and not job.active
+            if (closed_run and metadata_only and result.get("count") == 1 and "worker_version" in result
+                    and job.result in ("success", "incomplete", "stopped", "error")):
+                routes = job.detail.get("routes")
+                if (type(routes) is dict and type(inputs := routes.get("agentInputs", 0)) is int
+                        and 0 <= inputs < 2**31):
+                    result["recovery_inputs"] = inputs
+                if "retryOf" in job.detail:
+                    origin = job.detail["retryOf"]
+                    grant = _grant(request)
+                    if (type(origin) is str and origin != str(job.pk) and origin in grant.job_ids and result["id"]
+                            and _grant_jobs(grant).filter(pk=origin, action="run", active=False, detail__id=result["id"],
+                                                          result__in=("success", "incomplete", "stopped", "error"),
+                                                          updated__lt=job.created).exists()):
+                        result["retry_of"] = origin
+                    else:
+                        result["retry_unverified"] = True
             if (test and job.action == "run" and not job.active and _matches_run_modes(job, seek_shortage=True)
                     and job.tenant.provider == "vmos"):
                 result["seek_shortage"] = True

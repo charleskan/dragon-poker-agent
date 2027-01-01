@@ -1,6 +1,7 @@
 from datetime import datetime
 from hashlib import sha256
 import json
+import re
 
 from django.db import DatabaseError
 from django.utils import timezone
@@ -34,7 +35,7 @@ def _transition(row):
                                   edge.template, edge.variation, edge.offset, edge.duration_ms))
 
 
-def _scan(runner, start, examples, stages):
+def _scan(runner, start, examples, stages, bindings):
     from .cloud_vision import event_quests
     from .vmos_scan import scan_family
 
@@ -44,23 +45,42 @@ def _scan(runner, start, examples, stages):
         prior = {}
     cache = ScanCache(runner.tenant, version, prior)
     pages = cache.local, cache.pending, cache.shared
-    catalogue = {scan_family(q.jp) for q in runner.quests.values() if q.event}
+    quests = [q for q in runner.quests.values() if q.event]
+    catalogue = {scan_family(q.jp) for q in quests}
     known = {scan_family(q.jp) for q in CATALOGUE.values() if q.event}
-    known.update(scan_family(q.jp) for q in event_quests(prior, vmos=True))
-    known.update(scan_family(r["title"]) for r in prior.get("observations", ()))
-    known.update(scan_family(title) for title, *_ in prior.get("exploring", ()))
-    known.update(scan_family(r["title"]) for data in pages for reports in data.values() for r in reports)
-    start.update(scan_cache=_fingerprint(prior, pages, sorted(cache.visited)), seen=[], listed=[])
+    specific = {scan_family(q.jp) for q in CATALOGUE.values() if q.event and not q.scanned and not q.vmos_event}
+    saved = list(event_quests(prior, vmos=True))
+    known.update(scan_family(q.jp) for q in saved)
+    cached = {scan_family(q.jp) for q in quests + saved if (q.scanned or q.vmos_event) and q.difficulty}
+    cached.update(scan_family(q.jp) for q in quests + saved if stage_key(q) in stages)
+    reports = list(prior.get("observations", ()))
+    reports.extend(r for data in pages for page in data.values() for r in page)
+    for report in reports:
+        family = scan_family(report["title"])
+        known.add(family)
+        if report.get("levels"):
+            cached.add(family)
+    for title, _, *tiers in prior.get("exploring", ()):
+        family = scan_family(title)
+        known.add(family)
+        if tiers and tiers[0]:
+            cached.add(family)
+    start.update(scan_cache=_fingerprint(prior, pages, sorted(cache.visited)),
+                 seen=[], listed=[], specific=[], cached=[])
 
     def observe(title, until, levels):
         family = scan_family(title)
         if family in catalogue and family not in start["listed"]:
             start["listed"].append(family)
-        if family in start["seen"]:
-            return
         end = datetime.fromisoformat(until) if until else None
-        if (family in known or family in examples or digest(title) in examples or digest("$event"+title) in examples
-                or any(stage_key(Quest("", title, title, 0, difficulty=level, until=end)) in stages for level in levels)):
+        cost = any(stage_key(Quest("", title, title, 0, difficulty=level, until=end)) in stages for level in levels)
+        if family not in start["cached"] and (family in cached or cost):
+            start["cached"].append(family)
+        name, event = digest(title), digest("$event"+title)
+        bound = ("$event", event) in bindings or ("$difficulty", name) in bindings
+        if family not in start["specific"] and (family in specific or bound):
+            start["specific"].append(family)
+        if family not in start["seen"] and (family in known or cost or not examples.isdisjoint((family, name, event))):
             start["seen"].append(family)
 
     return cache, observe
@@ -78,11 +98,15 @@ def start_memory(runner):
         now = timezone.now()
         rows = (VisualTransition.active(runner.tenant, now, version=version)
                 | VisualTransition.active(None, now, version=version, shared=True))
-        available, examples = {}, set()
+        available, examples, bindings = {}, set(), set()
         for row in rows.select_related("knowledge").order_by("pk").iterator(chunk_size=128):
             available[row.pk] = _transition(row)
             if edge := getattr(row, "knowledge", None):
                 examples.update((edge.example, edge.bound))
+                if row.action == "tap" and edge.target == "$event":
+                    bindings.add((edge.target, edge.bound))
+                elif row.action == "tap" and edge.target == "$difficulty" and re.fullmatch("[a-f0-9]{64}", edge.bound):
+                    bindings.add((edge.target, edge.example))
         stages = {s.stage: (s.stp, s.pending_stp, s.expires_at, s.updated)
                   for s in StageKnowledge.objects.filter(game_version=version)}
         prior = memory.game.prior
@@ -99,7 +123,7 @@ def start_memory(runner):
                      loaded=_fingerprint([(pk, available[pk]) for pk in sorted(loaded)], sorted(memory.general),
                                          sorted(memory.entries), memory.game.hints, expected))
         if runner.action == "events":
-            runner.memory_scan = _scan(runner, start, examples, stages)
+            runner.memory_scan = _scan(runner, start, examples, stages, bindings)
         runner.current["memory_start"] = start
     except (AttributeError, DatabaseError, KeyError, TypeError, ValueError, OverflowError, OSError):
         return

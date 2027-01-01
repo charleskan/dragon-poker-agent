@@ -612,6 +612,41 @@ class VisitTests(TestCase):
             rows[1].pop("_row_raw")
             self.assertEqual(login_prompt(image, receipt=receipt, **options), "at_mark")
 
+    def test_calendar_gauge_receipt_excludes_clock_pixels_without_clearing_other_marks(self):
+        from .vmos_panels import _CALENDAR_HUD, crop
+
+        rows, region, image, _ = self.gauge_receipt()
+        nonce, proof = self.v.rental.operator_calendar
+        options = dict(receipt=(nonce, proof), identity=self.v.identity)
+        prior = sha256(b"dorapo-calendar-v3-gauge\0" + nonce.encode() + b"\0")
+        prior.update(image[114:680, 25:515].tobytes())
+        for box in _CALENDAR_HUD:
+            prior.update(crop(image, box).tobytes())
+        prior.update(image[40:100, 137:446].tobytes())
+        self.assertEqual(login_prompt(image, identity=self.v.identity, receipt=(nonce, prior.hexdigest())),
+                         "calendar_mismatch")
+        with patch("portal.vmos_hud.read_stats", return_value={"stp": 4, "capacity": 50}):
+            for y, x in ((42, 320), (83, 197), (84, 500), (80, 20), (235, 410), (610, 67), (17, 61)):
+                changed = image.copy()
+                changed[y, x] ^= 1
+                self.assertEqual(login_prompt(changed, **options), "calendar_mismatch")
+            image[14:22, 126:138] ^= 1
+            image[10:28, 210:220] ^= 1
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            rows[1]["text"] = "別"
+            rows[0]["words_complete"] = True
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            rows.append(dict(x=190, y=5, w=50, h=22, text="購入", confidence=.9))
+            self.assertNotEqual(login_prompt(image, **options), "bonus")
+            rows.pop()
+            rows[0].update(x=201, y=10, text="役@名")
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            rows[0].update(x=24, y=45, _row_raw=(48, 90, 164, 122, 1080, 2400),
+                           _at_raw=(130, 90, 164, 122, 1080, 2400))
+            region[:] = [dict(text="役@名", words_complete=True, _row_raw=(48, 10, 164, 42, 1080, 120),
+                              _at_raw=(130, 10, 164, 42, 1080, 120))]
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+
     def test_calendar_gauge_must_remain_in_the_same_field_on_both_reads(self):
         from .vmos_panels import _known_calendar_field
 

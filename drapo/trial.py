@@ -14,8 +14,11 @@ def trial_evidence(action, data, *, allowed=None, settled=False):
     scan = action == "events"
     memory = data.get("memory_start")
     keys = {"game_version", "jev", "vision", "hints", "loaded", "available"}
+    groups = ("seen", "listed")
     if scan:
-        keys.update(("scan_cache", "seen", "listed"))
+        if type(memory) is dict and "specific" in memory:
+            groups += ("specific", "cached")
+        keys.update(("scan_cache", *groups))
     if (type(memory) is not dict or memory.keys() != keys or memory["jev"] != jev or memory["vision"] != vision
             or type(memory["game_version"]) is not str or not re.fullmatch("[1-9][0-9]{0,9}", memory["game_version"])
             or type(memory["hints"]) is not bool or not _digest(memory["loaded"]) or not _digest(memory["available"])):
@@ -24,7 +27,8 @@ def trial_evidence(action, data, *, allowed=None, settled=False):
         return {"memory_start": memory} if type(data.get("count")) is int and data["count"] == 1 else {}
     if not _digest(memory["scan_cache"]):
         return {}
-    for hits in (memory["seen"], memory["listed"]):
+    for group in groups:
+        hits = memory[group]
         if (type(hits) is not list or len(hits) > 512
                 or not all(_digest(family) for family in hits) or len(set(hits)) != len(hits)):
             return {}
@@ -62,7 +66,6 @@ def trial_evidence(action, data, *, allowed=None, settled=False):
         rows.append(dict(ordinal=index, family=family, stage=stage, source=row["source"], access=row["access"]))
     visible = {r["family"] for r in rows}
     complete = bool(settled and rows and not filtered and report["complete"] and report["home"] and not report["error"])
-    return dict(memory_start=dict(memory, seen=[f for f in memory["seen"] if f in visible],
-                                  listed=[f for f in memory["listed"] if f in visible]),
+    return dict(memory_start={**memory, **{k: [f for f in memory[k] if f in visible] for k in groups}},
                 scan_observations=dict(complete=complete, home=report["home"], error=report["error"],
                                        filtered=filtered, rows=rows))

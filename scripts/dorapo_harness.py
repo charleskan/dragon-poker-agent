@@ -846,7 +846,7 @@ def dorapo_resolve_interrupted(job_id: UUID, step: Literal["close", "resume", "r
         return {"error": "unavailable"}
 
 
-@server.tool(description="Read the pre-task memory digests, models and ordered observations. Pages start at zero. Match the digest across pages. Listed and seen apply to this page only and absence does not prove novelty.")
+@server.tool(description="Read pre-task memory digests, models and ordered observations. Pages start at zero. Match digests across pages. Listed, seen, specific experience and cached tiers apply to visible families only. Missing fields are unknown. Absence does not prove novelty.")
 def dorapo_trial(job_id: UUID, page: StrictInt = 0) -> dict:
     from hashlib import sha256
 
@@ -861,16 +861,19 @@ def dorapo_trial(job_id: UUID, page: StrictInt = 0) -> dict:
                    and data.get("scanPartial") is False)
         evidence = trial_evidence(data.get("action"), data, settled=settled)
         if scan := evidence.get("scan_observations"):
-            start = page * 8
+            memory = evidence["memory_start"]
+            width = 5 if "specific" in memory else 8
+            start = page * width
             total = len(scan["rows"])
             if page and start >= total:
                 return {"error": "invalid_page"}
             digest = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            scan["rows"] = scan["rows"][start:start+8]
+            scan["rows"] = scan["rows"][start:start+width]
             visible = {r["family"] for r in scan["rows"]}
-            for key in ("seen", "listed"):
-                evidence["memory_start"][key] = [v for v in evidence["memory_start"][key] if v in visible]
-            result.update(page=page, total=total, has_more=start+8 < total, digest=digest)
+            for key in ("seen", "listed", "specific", "cached"):
+                if key in memory:
+                    memory[key] = [v for v in memory[key] if v in visible]
+            result.update(page=page, total=total, has_more=start+width < total, digest=digest)
         elif page:
             return {"error": "invalid_page"}
         result.update(evidence)
@@ -1139,7 +1142,24 @@ def dorapo_compare_trials(first: UUID, second: UUID, third: UUID) -> dict:
         if row.get("job_id") != str(key) or row.get("active") is not False:
             return {"error": "job_unavailable_or_active", "job_id": str(key)}
         rows.append(row)
-    return bounded(compare_trials(*rows, outcome_review=_outcome_review))
+    report = compare_trials(*rows, outcome_review=_outcome_review)
+    provenance = []
+    for row in rows:
+        item = {}
+        if type(n := row.get("recovery_inputs")) is int and 0 <= n < 2**31:
+            item["recovery_inputs"] = n
+        if row.get("retry_unverified") is True:
+            item["retry_unverified"] = True
+        elif "retry_unverified" not in row and type(source := row.get("retry_of")) is str:
+            try:
+                if str(UUID(source)) == source and source != row["job_id"]:
+                    item["retry_of"] = source
+            except ValueError:
+                pass
+        provenance.append(item)
+    if any(provenance):
+        report["provenance"] = provenance
+    return bounded(report)
 
 
 @server.tool(description="Read 1–6 retained card choices per page. Restart at page 1 after changing page_size. Only seen_on_field confirms play. Policy decisions alone do not prove learned reuse.")

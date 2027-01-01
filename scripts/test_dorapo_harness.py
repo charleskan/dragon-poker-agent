@@ -26,6 +26,18 @@ class TestTrial(TestCase):
                 self.assertEqual(harness.dorapo_compare_trials(*ids)["error"], "job_unavailable_or_active")
                 read.assert_called_once()
 
+    def test_comparison_distinguishes_recovery_inputs_from_verified_retry_parent(self):
+        ids = [uuid4() for _ in range(3)]
+        rows = [dict(job_id=str(key), active=False) for key in ids]
+        rows[0].update(recovery_inputs=False, retry_of="private")
+        rows[1].update(recovery_inputs=0, retry_of=str(ids[0]))
+        rows[2].update(recovery_inputs=2, retry_of=str(ids[1]), retry_unverified=True)
+        with patch.object(harness, "request", side_effect=rows):
+            report = harness.dorapo_compare_trials(*ids)
+        self.assertEqual(report["provenance"], [{}, dict(recovery_inputs=0, retry_of=str(ids[0])),
+                                                 dict(recovery_inputs=2, retry_unverified=True)])
+        self.assertNotIn("private", str(report))
+
     def test_trial_requires_the_requested_job_and_typed_memory_and_scan_evidence(self):
         from drapo import jev, vision_agent
 
@@ -62,12 +74,50 @@ class TestTrial(TestCase):
             self.assertEqual((first["total"], first["has_more"], last["has_more"]), (9, True, False))
             self.assertEqual(first["digest"], last["digest"])
             self.assertEqual(first["memory_start"]["seen"], families[:8])
+            self.assertNotIn("specific", first["memory_start"])
+            self.assertNotIn("cached", first["memory_start"])
             self.assertEqual(last["memory_start"]["listed"], families[8:])
             self.assertEqual(last["scan_observations"]["rows"][0]["ordinal"], 9)
             scan["rows"][0]["access"] = "locked"
             self.assertNotEqual(harness.dorapo_trial(key, 1)["digest"], last["digest"])
             for page in (-1, True, 2):
                 self.assertEqual(harness.dorapo_trial(key, page), {"error": "invalid_page"})
+
+    def test_trial_filters_all_pre_scan_groups_by_grant_and_page(self):
+        from drapo import jev, vision_agent
+        from drapo.trial import trial_evidence
+
+        key = uuid4()
+        rows = [dict(source="model", access="unknown", family=f"{i:064x}", stage=f"scan-{i:024x}")
+                for i in range(12)]
+        families = [r["family"] for r in rows]
+        groups = ("seen", "listed", "specific", "cached")
+        memory = dict(available="a"*64, loaded="b"*64, jev=jev.MODEL, vision=vision_agent.MODEL,
+                      game_version="12345", hints=True, scan_cache="d"*64, **dict.fromkeys(groups, families))
+        data = dict(job_id=str(key), action="events", active=False, result="success", scanPartial=False,
+                    worker_version="c"*64, memory_start=memory,
+                    scan_observations=dict(complete=True, home=True, error=False, rows=rows))
+        allowed = {r["stage"]: r["family"] for r in rows[1:]}
+        report = trial_evidence("events", data, allowed=allowed, settled=True)
+        self.assertTrue(report["scan_observations"]["filtered"])
+        self.assertFalse(report["scan_observations"]["complete"])
+        for group in groups:
+            self.assertEqual(report["memory_start"][group], families[1:])
+        with patch.object(harness, "request", return_value={**data, **report}):
+            pages = [harness.dorapo_trial(key, i) for i in range(3)]
+            self.assertEqual(len({page["digest"] for page in pages}), 1)
+            self.assertEqual([page["has_more"] for page in pages], [True, True, False])
+            for i, page in enumerate(pages):
+                self.assertLessEqual(len(json.dumps(page).encode()), 4096)
+                for group in groups:
+                    self.assertEqual(page["memory_start"][group], families[1+5*i:6+5*i])
+            self.assertEqual(harness.dorapo_trial(key, 3), {"error": "invalid_page"})
+        for group in ("specific", "cached"):
+            partial = memory.copy()
+            del partial[group]
+            for bad in (partial, {**memory, group: None}, {**memory, group: ["private"]},
+                        {**memory, group: [families[0]] * 2}):
+                self.assertEqual(trial_evidence("events", dict(data, memory_start=bad), allowed=allowed), {})
 
 
 class TestSeekShortage(IsolatedAsyncioTestCase):

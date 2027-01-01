@@ -2767,6 +2767,61 @@ class TestRunTransport(TransactionTestCase):
             self.grant.save()
             self.assertNotIn("memory_start", self.call("get_job_log", **opts))
 
+    def test_metadata_counts_recovery_inputs_only_from_explicit_single_run_routes(self):
+        detail = dict(id="grass", count=1, worker_version="b"*64)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                 result="success", detail=detail)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True, metadata_only=True)
+        for change in ({}, dict(routes=None), dict(routes=[]), dict(routes={}, count=True), dict(routes={}, count=2),
+                       dict(routes={}, worker_version="mixed"),
+                       *(dict(routes={"agentInputs": n}) for n in (None, True, -1, 2**31, 1.5, "3"))):
+            job.detail = detail | change
+            job.save()
+            self.assertNotIn("recovery_inputs", self.call("get_job_log", **args))
+        for routes, expected in (({}, 0), ({"agentInputs": 4}, 4)):
+            job.detail = dict(detail, routes=routes)
+            job.save()
+            log = self.call("get_job_log", **args)
+            self.assertEqual(log["recovery_inputs"], expected)
+            self.assertNotIn("retry_of", log)
+            self.assertNotIn("retry_unverified", log)
+        for flag in ("inspect_frames", "metadata_only"):
+            self.assertNotIn("recovery_inputs", self.call("get_job_log", **(args | {flag: False})))
+        job.active = True
+        job.save()
+        self.assertNotIn("recovery_inputs", self.call("get_job_log", **args))
+
+    def test_retry_origin_requires_an_earlier_closed_run_in_the_same_grant_and_stage(self):
+        prior = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False,
+                                   result="incomplete", detail=dict(id="grass", count=1))
+        origin = str(prior.pk)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", active=False, result="success",
+                                 detail=dict(id="grass", count=1, retryOf=origin, worker_version="a"*64, routes={}))
+        self.grant.job_ids = [origin, str(job.pk)]
+        self.grant.save()
+        args = dict(job_id=str(job.pk), inspect_frames=True, metadata_only=True)
+        log = self.call("get_job_log", **args)
+        self.assertEqual(log["retry_of"], origin)
+        self.assertNotIn("retry_unverified", log)
+        original = dict(tenant=self.t, actor=self.owner, action="run", active=False, updated=prior.updated, detail=prior.detail)
+        for change in (dict(tenant=self.other), dict(actor=self.u), dict(action="events"), dict(active=True),
+                       dict(detail={"id": "stage2"}), dict(updated=job.created)):
+            Job.objects.filter(pk=prior.pk).update(**(original | change))
+            log = self.call("get_job_log", **args)
+            self.assertIs(log["retry_unverified"], True)
+            self.assertNotIn(origin, str(log))
+        Job.objects.filter(pk=prior.pk).update(**original)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        for source in (origin, str(job.pk), "invalid", None):
+            job.detail["retryOf"] = source
+            job.save()
+            log = self.call("get_job_log", **args)
+            self.assertIs(log["retry_unverified"], True)
+            self.assertNotIn("retry_of", log)
+
     def test_scope_retry_and_log(self):
         args = dict(stage_id="grass", nonce=str(uuid4()))
         self.t.provider, self.t.device, self.t.label, self.t.signature = "vmos", "v08", "phone", b"role"

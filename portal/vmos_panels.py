@@ -340,17 +340,16 @@ def _login_calendar(image, checks):
 
 
 _CALENDAR_HUD = ((0, 0, 108, 40), (144, 0, 396, 40), (0, 40, 540, 60))
+_GAUGE_HUD = (_CALENDAR_HUD[0], (144, 0, 22, 40), _CALENDAR_HUD[2])
 _CONTACT = re.compile(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]|[\w.+%-]+@[\w.-]+\.\w+")
 
 
 def calendar_digest(image, nonce, *, gauges=False):
-    domain = b"dorapo-calendar-v3-gauge\0" if gauges else b"dorapo-calendar-v2\0"
+    domain = b"dorapo-calendar-v4-gauge\0" if gauges else b"dorapo-calendar-v2\0"
     digest = sha256(domain + nonce.encode("ascii") + b"\0")
     digest.update(image[114:680, 25:515].tobytes())
-    for box in _CALENDAR_HUD:
+    for box in (_GAUGE_HUD if gauges else _CALENDAR_HUD):
         digest.update(crop(image, box).tobytes())
-    if gauges:
-        digest.update(image[40:100, 137:446].tobytes())
     return digest.hexdigest()
 
 
@@ -380,7 +379,7 @@ def _calendar_mark(mark, text, checks):
     checks["at_fixed"] = (all(type(n) is int for n in (x, y, w, h)) and 0 <= x < x+w <= 540 and 0 <= y < y+h <= 100
                           and (y >= 40 or x+w <= 108 or x >= 144))
     checks["at_contact"] = bool(_CONTACT.search(text))
-    return checks["at_complete"] and checks["at_fixed"] and not checks["at_contact"]
+    return not checks["gauge_match"] and checks["at_complete"] and checks["at_fixed"] and not checks["at_contact"]
 
 
 def _calendar_bounds(row, key, area=(0, 0, 540, 1200)):
@@ -450,6 +449,12 @@ def _known_calendar_field(image, word, second, identity, checks):
     def inside(left, top, right, bottom):
         return left <= x < r <= right and top <= y < b <= bottom
 
+    if checks.get("gauge_match") is True:
+        checks["at_gauge"] = inside(137, 40, 446, 100)
+        if not checks["at_gauge"]:
+            return False
+        checks["gauge_stp"] = evidence_balance(image, read_stats(image)) is not None
+        return checks["gauge_stp"]
     hud = cv.cvtColor(image[:100], cv.COLOR_BGR2GRAY)
     checks["at_role_field"] = inside(18, 43, 126, 63)
     if checks["at_role_field"] and _same_hud_field(identity.label, hud[43:63, 18:126]):
@@ -472,9 +477,6 @@ def _known_calendar_field(image, word, second, identity, checks):
         if not inside(left, top, right, bottom):
             continue
         checks[key] = True
-        if key == "at_gauge" and checks.get("gauge_match") is True:
-            checks["gauge_stp"] = evidence_balance(image, read_stats(image)) is not None
-            return checks["gauge_stp"]
         return False
     checks["at_cross_field"] = True
     return False
@@ -483,6 +485,8 @@ def _known_calendar_field(image, word, second, identity, checks):
 def _calendar_region(image, rows, mark, checks, identity):
     checks["at_row_contact"] = bool(_CONTACT.search(clean(mark["text"])))
     x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
+    if checks["gauge_match"] and y < 40:
+        return False
     for area in _CALENDAR_HUD:
         left, top, width, height = area
         if not (left <= x and x+w <= left+width and top <= y and y+h <= top+height):
@@ -517,11 +521,14 @@ def _calendar_region(image, rows, mark, checks, identity):
         checks["at_separated"] = checks.get("at_full_separated") is True and checks["at_region_separated"]
         ordered = sorted(region, key=lambda r: (r["_row_raw"][1], r["_row_raw"][0]))
         checks["at_region_clear"] = _clear_hud(region) and _clear_hud(ordered)
-        if (not checks["at_bounded"] or not checks["at_aligned"] or not checks["at_contact"]
+        if (not checks["at_bounded"] or not checks["at_aligned"]
+                or not (checks["gauge_match"] or checks["at_contact"])
                 or checks["at_row_contact"] or checks["at_region_contact"] or not checks["at_region_clear"]
                 or checks.get("at_full_missing") is not False or checks.get("at_region_missing") is not False):
             return False
-        return checks["at_separated"] or _known_calendar_field(image, word, second, identity, checks)
+        if checks["at_separated"] and not checks["gauge_match"]:
+            return True
+        return _known_calendar_field(image, word, second, identity, checks)
     return False
 
 
