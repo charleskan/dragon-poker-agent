@@ -331,11 +331,14 @@ class VisitTests(TestCase):
             self.assertEqual(login_prompt(image, after_bonus=True), "spend")
 
     def test_gift_notice_requires_both_public_regions_prior_reward_and_no_conflicting_controls(self):
-        from .vmos_panels import _gift_notice, seen
+        from .vmos_panels import BOXES, _gift_control, _ink_profile, crop, feature, patterns, same, seen
 
         im = np.zeros((1200, 540, 3), np.uint8)
-        im[515:553, 108:431:5] = 230
+        im[515:555, 108:408:5] = 230
         im[580:602, 249:291:4] = 228
+        box, button = BOXES["reward_ack"]
+        message = crop(im, box)
+        ref = dict(visual=feature(message), ink=_ink_profile(message, 220).tolist(), control=_gift_control(im))
         heading = dict(x=125, y=424, w=290, h=32, text="ログインボーナス", confidence=.92)
         gift = dict(heading, y=529, text="プレゼントから受け取ってね")
         control = dict(heading, x=250, w=40, y=574, text="OK")
@@ -344,19 +347,33 @@ class VisitTests(TestCase):
         def detect(frame, key):
             return seen(frame, key) if key == "reward_ack" else key in conflicts
 
-        with (patch("portal.vmos_panels._GIFT_NOTICE", _gift_notice(im)),
+        with (patch("portal.vmos_panels.patterns", return_value=dict(patterns(), reward_ack=ref)),
               patch("portal.vmos_panels.login_rows", return_value=rows),
               patch("portal.vmos_panels.seen", side_effect=detect),
-              patch("portal.vmos_panels.same", return_value=False),
               patch("portal.vmos_panels.rectangles", return_value=[]),
               patch("portal.vmos_panels._login_tap_visible", return_value=False) as tap):
             self.assertEqual(login_prompt(im, home=True), "unknown")
             opts = dict(after_reward=True, checks=checks)
             self.assertEqual(login_prompt(im, **opts), "reward_ack")
             self.assertTrue(checks["gift_notice"] and checks.keys() <= LOGIN_CHECKS)
-            for y, x in ((520, 108), (590, 249)):
+            self.assertEqual(sum(ref["ink"]), 4800)
+            for changed, allowed in ((4, True), (24, True), (25, False)):
                 other = im.copy()
-                other[y, x] = 0
+                other[520:520+changed, 108] = 0
+                self.assertTrue(same(feature(crop(other, box)), ref["visual"]))
+                self.assertEqual(login_prompt(other, **opts), "reward_ack" if allowed else "calendar")
+                self.assertIs(checks["gift_notice"], allowed)
+            shifted = im.copy()
+            region = crop(shifted, box)
+            region[region == 0] = 60
+            self.assertEqual(_ink_profile(region, 220).tolist(), ref["ink"])
+            self.assertFalse(same(feature(region), ref["visual"]))
+            changed_button = im.copy()
+            changed_button[590, 249] = 0
+            blank_message, blank_button = im.copy(), im.copy()
+            crop(blank_message, box)[:] = 0
+            crop(blank_button, button)[:] = 0
+            for other in (changed_button, shifted, blank_message, blank_button, np.zeros_like(im)):
                 self.assertEqual(login_prompt(other, **opts), "calendar")
                 self.assertFalse(checks["gift_notice"])
             for key in ("ticket", "reminder", "milestone", "notice", "reward"):

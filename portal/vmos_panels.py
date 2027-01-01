@@ -31,6 +31,7 @@ BOXES = {
     "title": ((272, 670, 189, 24), (86, 580, 327, 84)),
     "bonus": ((305, 715, 184, 31), (44, 140, 449, 47), (160, 215, 143, 31)),
     "reward": ((73, 418, 390, 61), (155, 516, 206, 92), (155, 618, 201, 90), (149, 759, 235, 83)),
+    "reward_ack": ((55, 490, 430, 75), (194, 565, 152, 58)),
     "ticket": ((80, 515, 379, 25), (90, 461, 345, 48), (155, 565, 241, 86),
                (251, 622, 47, 26), (150, 708, 231, 83)),
     "notice": ((118, 391, 291, 111), (120, 668, 277, 129), (473, 353, 42, 41)),
@@ -97,6 +98,12 @@ def _ink_profile(region, threshold):
     return np.concatenate([np.count_nonzero(mask, axis=axis) for axis in (0, 1)])
 
 
+def _ink_matches(region, threshold, expected):
+    total = sum(expected)
+    profile = _ink_profile(region, threshold)
+    return total > 0 and len(profile) == len(expected) and 100 * int(np.abs(profile - expected).sum()) <= total
+
+
 def download_reference(im):
     return dict(heading=_download_heading(im),
                 controls=[feature(crop(im, box)) for box in _DOWNLOAD_CONTROLS],
@@ -117,9 +124,7 @@ def download_point(im):
         region = crop(im, (x + dx, y + dy, w, h))
         if i < 3 and not same(feature(region), ref["controls"][i]):
             return None
-        expected = ref["text"][i]
-        profile = _ink_profile(region, 221 if i < 3 else 251)
-        if np.abs(profile - expected).sum() > .01 * sum(expected):
+        if not _ink_matches(region, 221 if i < 3 else 251, ref["text"][i]):
             return None
     x, y, w, h = _DOWNLOAD_CONTROLS[-1]
     return x + w // 2 + dx, y + (h + 1) // 2 + dy
@@ -247,7 +252,10 @@ def seen(im, name):
     if name == "download":
         return download_point(im) is not None
     if name == "reward_ack":
-        return compare_digest(_gift_notice(im), _GIFT_NOTICE)
+        ref = patterns()[name]
+        message = crop(im, BOXES[name][0])
+        return (compare_digest(_gift_control(im), ref["control"])
+                and same(feature(message), ref["visual"]) and _ink_matches(message, 220, ref["ink"]))
     boxes, expected = BOXES[name], patterns()[name]
     if not boxes or len(boxes) != len(expected):
         return False
@@ -539,14 +547,11 @@ def _calendar_region(image, rows, mark, checks, identity):
 
 
 _REWARD_CONTROL = "44757a9f3835fdd6c202477a1ecbeafe6bd1d7f7d301a8034dbc067e2632a915"
-_GIFT_NOTICE = "db9ac564d941d34620ff877fbdd06bda68e6d80b2f51bcebca2a1255159d3d79"
 
 
-def _gift_notice(image):
-    digest = sha256(b"dorapo-gift-notice-v1-ink220")
-    for box in ((55, 490, 430, 75), (194, 565, 152, 58)):
-        digest.update(cv.inRange(crop(image, box), (220,)*3, (255,)*3).tobytes())
-    return digest.hexdigest()
+def _gift_control(image):
+    button = crop(image, BOXES["reward_ack"][1])
+    return sha256(cv.inRange(button, (220,)*3, (255,)*3).tobytes()).hexdigest()
 
 
 def _reward_control(image):
