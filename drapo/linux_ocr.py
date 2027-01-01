@@ -34,8 +34,6 @@ def _mark_words(row, source, key, words, width, height):
             and not any(c.isspace() for c in text)
             and all(a[0] < b[0] for a, b in zip(boxes, boxes[1:]))):
         row["_word_boxes"] = tuple(boxes)
-        if len(raw) == 1 and raw[0][-1] == "OK":
-            row["_literal_ok"] = True
     row["words_complete"] = disjoint
     if disjoint and words[0][5] in ("@", "＠") and text.count("@") == 1:
         row["coin_mark_box"] = boxes[0]

@@ -12,8 +12,8 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import (OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line,
-                              rectangles, red_ok, reject, title_button)
+from .transfer_screen import (BLOCKED, OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page,
+                              central_words, classify, completion_phrases, line, rectangles, red_ok, reject, title_button)
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
@@ -37,7 +37,29 @@ def keyboard(phone):
     return bool(re.search(rb"\bmInputShown=true\b", details) and b"packageName=" + PACKAGE.encode() in details)
 
 
+def _labels(rows):
+    return [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2) for r in rows if r["confidence"] >= .5]
+
+
+def _triple_checks(im, original):
+    gray = cv.imdecode(cv.imencode(".png", im)[1], cv.IMREAD_GRAYSCALE)
+    rows = recognize(cv.resize(gray, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC), mark_words=True)
+    labels = _labels(rows)
+    trial = {"triple": True}
+    page = classify(labels, (), labels, False, image=im, rows=rows, submitted=True, probe=trial)
+    phrases = completion_phrases(central_words(original))
+    result = dict(triple_complete=page.kind == "complete",
+                  triple_same=len(phrases) == 1 and phrases == completion_phrases(central_words(labels)),
+                  triple_crossing=trial.get("reason") == "panel_crossing", triple_error=False)
+    checks = trial.get("checks", {})
+    for key in ("frame_ok", "frame_conflict", "band_ok", "button_ok"):
+        if type(checks.get(key)) is bool:
+            result["triple_" + ("conflict" if key == "frame_conflict" else key)] = checks[key]
+    return result
+
+
 def read_page(image, *, form_only=False, submitted=False, probe=None):
+    started = time.perf_counter() if submitted and probe is not None else None
     im = normalize(image).copy()
     bars = rectangles(im)
     if submitted and bars:
@@ -64,9 +86,16 @@ def read_page(image, *, form_only=False, submitted=False, probe=None):
                 target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
             return Page("form", target, fields, "canvas")
     rows = recognize(im, mark_words=True) if submitted and probe is not None else recognize(im)
-    labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
-              for r in rows if r["confidence"] >= .5]
-    return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
+    labels = _labels(rows)
+    page = classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
+    if (started is not None and page is BLOCKED and probe.get("reason") == "panel_crossing"
+            and probe.get("checks", {}).get("body_phrase") is True):
+        try:
+            extra = _triple_checks(im, labels)
+        except Exception:
+            extra = {"triple_error": True}
+        probe["checks"].update(extra, triple_timely=0 <= time.perf_counter()-started < 8)
+    return page
 
 
 def editor(phone, frame):

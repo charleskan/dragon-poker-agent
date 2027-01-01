@@ -16,24 +16,6 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
-    @patch.dict("os.environ", DRAPO_OCR="tesseract")
-    @patch("drapo.linux_ocr.subprocess.run")
-    def test_literal_ok_requires_one_complete_raw_ascii_word(self, run):
-        image = np.zeros((1200, 540, 3), np.uint8)
-        for words in ((word(1, "OK"),), (word(1, "ＯＫ"),), (word(1, "O K"),), (word(1, " OK "),),
-                      (word(1, "O"), word(2, "K", 60)), (word(1, "OK"), word(2, "", 60)),
-                      (word(1, "OK", w=1),), (word(2, "OK"),)):
-            with self.subTest(words=words):
-                run.return_value.stdout = "\n".join(("header", *words)).encode()
-                row, = recognize(image, mark_words=True)
-                self.assertEqual(row["text"], "OK")
-                if words == (word(1, "OK"),):
-                    self.assertIs(row["_literal_ok"], True)
-                else:
-                    self.assertNotIn("_literal_ok", row)
-        self.assertNotIn("_literal_ok", marked(word(1, "ok"))[0])
-        self.assertNotIn("_literal_ok", lines("header\n"+word(1, "OK"), 1080, 2400)[0])
-
     def test_marking_adds_only_coordinates_for_the_original_words(self):
         for symbol in ("@", "＠"):
             words = word(1, symbol), word(2, "12345678", 60, 192)
@@ -114,8 +96,8 @@ class WordEvidenceTests(TestCase):
     @patch.dict("os.environ", DRAPO_COMPONENT="", DRAPO_OCR="")
     @patch("drapo.stamina.subprocess.run")
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
-        run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,"_literal_ok":true,'
+        run.return_value.stdout = (b'[{"text":"123","single_word":false,"words_complete":true,'
                                    b'"coin_mark_box":[1,2,3,4],"_word_boxes":[[1,2,3,4]]}]')
         screen = np.zeros((16, 16, 3), np.uint8)
-        self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
-        self.assertTrue({"_word_boxes", "_literal_ok"}.isdisjoint(recognize(screen)[0]))
+        self.assertEqual(recognize(screen, mark_words=True), [dict(text="123")])
+        self.assertNotIn("_word_boxes", recognize(screen)[0])
