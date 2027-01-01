@@ -54,16 +54,12 @@ def recognize(screen, *, mark_words=False):
     data=cv.imencode('.png',screen)[1].tobytes()
     try:
         rows = text_lines(data, mark_words=True) if mark_words else text_lines(data)
-        result = []
-        for source in rows:
-            row = dict(source, text=clean(source["text"]))
-            if not mark_words or "single_word" not in row:
-                row.pop("_word_boxes", None)
-                if mark_words:
+        if mark_words:
+            for row in rows:
+                if "single_word" not in row:
                     row.pop("words_complete", None)
                     row.pop("coin_mark_box", None)
-            result.append(row)
-        return result
+        return [dict(r,text=clean(r['text'])) for r in rows]
     except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
         raise Unrecognized('無法辨認畫面，請核對文字辨認程式。') from exc
 

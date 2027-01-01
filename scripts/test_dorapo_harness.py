@@ -274,15 +274,7 @@ class TestTransfer(TestCase):
                            frame_other_symbol=False, frame_layout=True)]
             row["transfer_checks"] = checks
             self.assertEqual(harness.dorapo_job(key, inspect_frames=True)["transfer_checks"], checks)
-            body = dict(body_phrase=True, body_boxes=True, body_crossing=False, body_mixed=True,
-                        body_outside=False, body_inside=False, native_valid=True, native_surface=True,
-                        native_text=True, native_complete=False, native_ok=False)
-            row.update(transfer_probe="panel_crossing", transfer_checks=[body])
-            result = harness.dorapo_job(key, inspect_frames=True)
-            self.assertEqual((result["transfer_probe"], result["transfer_checks"]), ("panel_crossing", [body]))
-            for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)],
-                            [dict(body, body_boxes=1)], [dict(body, _word_boxes=True)],
-                            [dict(body, native_text="private")], [dict(body, native_ok=1)]):
+            for invalid in ([], [{}], [dict(fresh=0)], checks + [dict(text="private")], checks * 3, [dict(private=False)]):
                 row["transfer_checks"] = invalid
                 self.assertNotIn("transfer_checks", harness.dorapo_job(key, inspect_frames=True))
             for probe in ("row_conflict", "row_external", "row_multiple", "row_strong", "row_digit", "row_control",

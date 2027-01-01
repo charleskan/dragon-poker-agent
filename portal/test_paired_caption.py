@@ -37,9 +37,6 @@ class ResourceWordTests(TestCase):
                 run.return_value = self.tsv(parts, x, w)
                 self.assertEqual(read_image(image), [plain])
                 marked = dict(plain, single_word=single, words_complete=parts != ("@1234 5678",))
-                if marked["words_complete"]:
-                    step = w // len(parts)
-                    marked["_word_boxes"] = tuple((x + i * step, 1044, step, 16) for i in range(len(parts)))
                 if parts[0] == "＠":
                     marked["coin_mark_box"] = (12, 1044, 57, 16)
                 self.assertEqual(read_checked(image), [marked])

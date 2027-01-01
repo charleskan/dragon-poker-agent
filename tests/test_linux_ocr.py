@@ -16,31 +16,13 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
-    def test_marking_adds_only_coordinates_for_the_original_words(self):
+    def test_marking_adds_only_the_original_first_symbol_box(self):
         for symbol in ("@", "＠"):
             words = word(1, symbol), word(2, "12345678", 60, 192)
             plain, = lines("\n".join(("header", *words)), 1080, 2400)
             self.assertEqual(plain, dict(x=12, y=1044, w=114, h=16, confidence=.95, text=symbol+"12345678"))
             self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=True,
-                                                    _word_boxes=((12, 1044, 16, 16), (30, 1044, 96, 16)),
                                                     coin_mark_box=(12, 1044, 16, 16))])
-
-    def test_overlapping_words_keep_diagnostic_geometry_without_resource_proof(self):
-        row, = marked(word(1, "連"), word(2, "続", 54))
-        self.assertEqual(row["_word_boxes"], ((12, 1044, 16, 16), (27, 1044, 16, 16)))
-        self.assertIs(row["words_complete"], False)
-        self.assertNotIn("coin_mark_box", row)
-        for x in (24, 22):
-            self.assertNotIn("_word_boxes", marked(word(1, "連"), word(2, "続", x))[0])
-
-    def test_individually_normalized_words_must_reconstruct_the_line(self):
-        row, = marked(word(1, "ｶ"), word(2, "ﾞ", 60))
-        self.assertIs(row["words_complete"], True)
-        self.assertNotIn("_word_boxes", row)
-        tsv = "\n".join(("header", word(1, "12"), word(2, "34", 60)))
-        row, = lines(tsv, 1080, 2400, preserve_number_boundaries=True, mark_words=True)
-        self.assertEqual(row["text"], "12 34")
-        self.assertNotIn("_word_boxes", row)
 
     def test_omitted_or_malformed_words_invalidate_only_their_line(self):
         for bad in (word(3, ""), word(3, "   "), word(3, "x", w=0), word(3, "x", x=1070),
@@ -50,10 +32,8 @@ class WordEvidenceTests(TestCase):
                 row, other = marked(word(1, "@"), word(2, "123", 60), bad, word(1, "CPU", line=2))
                 self.assertIs(row["words_complete"], False)
                 self.assertIs(row["single_word"], False)
-                self.assertNotIn("_word_boxes", row)
                 self.assertNotIn("coin_mark_box", row)
                 self.assertIs(other["words_complete"], True)
-                self.assertEqual(other["_word_boxes"], ((12, 1044, 16, 16),))
                 self.assertIs(other["single_word"], True)
 
     def test_a_joined_repeated_or_late_mark_is_not_isolated(self):
@@ -74,9 +54,7 @@ class WordEvidenceTests(TestCase):
                       (word(1, "@"), word(2, "123", 60), word(3, "123", 60))):
             with self.subTest(words=words):
                 plain, = lines("\n".join(("header", *words)), 1080, 2400)
-                row, = marked(*words)
-                row.pop("_word_boxes", None)
-                self.assertEqual(row, dict(plain, single_word=False, words_complete=False))
+                self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=False)])
         touching, = marked(word(1, "1234", 60), word(2, "5678", 92))
         self.assertIs(touching["words_complete"], True)
 
@@ -85,7 +63,6 @@ class WordEvidenceTests(TestCase):
             row, = marked(*words)
             self.assertIs(row["single_word"], True)
             self.assertIs(row["words_complete"], False)
-            self.assertNotIn("_word_boxes", row)
             self.assertNotIn("coin_mark_box", row)
 
     def test_malformed_coordinates_still_fail_recognition(self):
@@ -96,8 +73,5 @@ class WordEvidenceTests(TestCase):
     @patch.dict("os.environ", DRAPO_COMPONENT="", DRAPO_OCR="")
     @patch("drapo.stamina.subprocess.run")
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
-        run.return_value.stdout = (b'[{"text":"123","single_word":false,"words_complete":true,'
-                                   b'"coin_mark_box":[1,2,3,4],"_word_boxes":[[1,2,3,4]]}]')
-        screen = np.zeros((16, 16, 3), np.uint8)
-        self.assertEqual(recognize(screen, mark_words=True), [dict(text="123")])
-        self.assertNotIn("_word_boxes", recognize(screen)[0])
+        run.return_value.stdout = b'[{"text":"123","single_word":false,"words_complete":true,"coin_mark_box":[1,2,3,4]}]'
+        self.assertEqual(recognize(np.zeros((16, 16, 3), np.uint8), mark_words=True), [dict(text="123")])

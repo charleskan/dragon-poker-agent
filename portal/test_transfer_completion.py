@@ -5,12 +5,11 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
-from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_android import V08
 from .screen_log import ScreenLog
 from .transfer_screen import TRANSFER_CHECKS, TRANSFER_PROBES, Field, Page, classify
-from .vmos_transfer import Transfer, _native_checks, read_page
+from .vmos_transfer import Transfer, read_page
 
 
 OK = ("OK", 270, 640)
@@ -661,137 +660,6 @@ class TransferCompletion(TestCase):
         self.band.assert_not_called()
         self.body.assert_not_called()
         line.assert_not_called()
-
-    def test_body_crossing_only_reports_word_ownership_and_local_checks_after_refusal(self):
-        image, rows, _ = self.panel()
-        outside = (30, 486, 35, 14)
-        inside = (120, 486, 30, 14)
-        crossing = (30, 486, 470, 14)
-        extra = dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2)
-        for boxes, flag in (((outside, inside), "body_mixed"), ((crossing,), "body_crossing"),
-                            ((inside,), "body_inside"), ((outside, (470, 486, 30, 14)), "body_outside"),
-                            ((), None), ((inside, (470, 486, 31, 14)), None), (((30, 486, True, 14),), None)):
-            with (self.subTest(boxes=boxes), patch("portal.vmos_transfer.recognize",
-                  return_value=rows + [dict(extra, _word_boxes=boxes)]) as reader):
-                self.band.reset_mock()
-                check, = self.refused(image, "panel_crossing")
-                reader.assert_called_once()
-                self.assertEqual(reader.call_args.kwargs, {"mark_words": True})
-                self.assertEqual([call.args[0][-2] for call in self.band.call_args_list], ["7", "8"])
-                self.assertTrue(check["band_ok"] and check["button_ok"])
-                expected = dict(body_phrase=True, body_boxes=flag is not None)
-                if flag:
-                    for key in ("body_inside", "body_outside", "body_crossing", "body_mixed"):
-                        expected[key] = key == flag
-                self.assertEqual({k: v for k, v in check.items() if k.startswith("body_")}, expected)
-        self.body.assert_not_called()
-        with patch("portal.vmos_transfer.recognize", return_value=rows) as reader:
-            self.assertEqual(read_page(image, submitted=True).kind, "blocked")
-            self.assertEqual(reader.call_args.kwargs, {})
-
-    def test_body_crossing_without_a_phrase_keeps_each_failed_local_read_unknown(self):
-        image, rows, _ = self.panel()
-        rows.pop(1)
-        rows.append(dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2))
-        for reads, unknown, known in (([subprocess.TimeoutExpired("ocr", 1.8), tsv(CORE)], "band_", "button_ok"),
-                                      ([tsv(TOKEN), OSError()], "button_", "band_ok")):
-            with self.subTest(unknown=unknown):
-                self.band.side_effect = reads
-                check, = self.refused(image, "panel_crossing")
-                self.assertFalse(check["body_phrase"] or check["body_boxes"])
-                self.assertTrue(check[known])
-                self.assertFalse(any(k.startswith(unknown) for k in check))
-        self.body.assert_not_called()
-        self.band.reset_mock()
-        rows[-1]["text"] = "購入"
-        self.assertEqual(self.refused(image, "danger"), [])
-        self.band.assert_not_called()
-
-    def native_recheck(self, image):
-        transfer = self.resume()
-        visit = transfer.visit
-        phone = visit.phone = transfer.phone = V08("offline", "test")
-        phone.check_game = Mock()
-        phone.deadline = visit.args.vmos_until = float("inf")
-        phone.cmd = Mock(return_value=b"")
-        visit.runner.action = "sync"
-        visit.runner.recheck_transfer = "original"
-        visit.runner.same_slot = RECEIPT["job"]
-        visit.runner.vmos_transfer = visit.runner.recheck_home = False
-        visit.runner.vmos_download = True
-        visit.rental.just_restored = False
-        visit.rental.t.device = "original"
-        visit.rental.lease.update(assigned="original", order="dp" + RECEIPT["job"].replace("-", ""))
-        visit.capture.return_value = Mock(image=image)
-        return transfer
-
-    def native_refusal(self, transfer):
-        visit = transfer.visit
-        with self.assertRaises(Unrecognized):
-            transfer.resume_complete()
-        self.assertEqual(visit.runner.current["transfer_probe"], "panel_crossing")
-        visit.capture.assert_called_once()
-        visit.tap.assert_not_called()
-        visit.rental.receive.assert_not_called()
-        self.assertNotIn("transfer_ack_sent", visit.rental.lease)
-        check, = visit.runner.current["transfer_checks"]
-        return {k: v for k, v in check.items() if k.startswith("native_")}
-
-    def test_native_dump_only_observes_one_refusal_and_checks_access_again(self):
-        image, rows, _ = self.panel()
-        rows.append(dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2))
-        transfer = self.native_recheck(image)
-        transfer.phone.cmd.return_value = (
-            f'<?xml version="1.0"?><hierarchy><node package="{PACKAGE}" class="android.view.SurfaceView" password="false">'
-            f'<node package="{PACKAGE}" class="android.widget.TextView" text="{PHRASE}。" password="false"/>'
-            f'<node package="{PACKAGE}" class="android.widget.Button" text="OK" enabled="true" clickable="true" '
-            'password="false"/></node></hierarchy>UI hierchary dumped to: /dev/tty\r\n').encode()
-        self.assertEqual(self.native_refusal(transfer), dict(native_valid=True, native_surface=True,
-                         native_text=True, native_complete=True, native_ok=True))
-        transfer.phone.cmd.assert_called_once_with("shell", "-tt", "uiautomator", "dump", "/dev/tty")
-        self.assertEqual(transfer.phone.check_game.call_count, 2)
-        self.assertEqual(transfer.visit.rental.update.call_count, 3)
-        self.assertEqual(self.keyboard.call_count, 3)
-
-    def test_missing_permission_deadline_and_failed_native_reads_never_replace_the_rejection(self):
-        image, rows, _ = self.panel()
-        rows.append(dict(text="枠", x=30, y=486, w=470, h=14, confidence=.2))
-        for failure in ("wrong_slot", "late", "foreground", "keyboard", "revoked", "timeout", "no_xml"):
-            transfer = self.native_recheck(image)
-            self.keyboard.side_effect = None
-            if failure == "wrong_slot":
-                transfer.visit.runner.same_slot = "other"
-            elif failure == "late":
-                transfer.phone.deadline = 0
-            elif failure == "foreground":
-                transfer.phone.check_game.side_effect = [None, RuntimeError("changed")]
-            elif failure == "keyboard":
-                self.keyboard.side_effect = [False, False, True]
-            elif failure == "revoked":
-                transfer.visit.rental.update.side_effect = [None, None, Unrecognized("revoked")]
-            elif failure == "timeout":
-                transfer.phone.cmd.side_effect = subprocess.TimeoutExpired("dump", 8)
-            with self.subTest(failure=failure):
-                self.assertEqual(self.native_refusal(transfer), {"native_valid": False} if failure == "no_xml" else {})
-                self.assertEqual(transfer.phone.cmd.call_count, int(failure not in ("wrong_slot", "late")))
-
-    def test_native_hierarchy_requires_only_game_nodes_and_unique_visible_labels(self):
-        def xml(body):
-            return f"<hierarchy>{body}</hierarchy>".encode()
-
-        node = f'<node package="{PACKAGE}" class="android.widget.Button" password="false" '
-        ok = node + 'text="OK" enabled="true" clickable="true"/>'
-        phrase = node + f'text="{PHRASE}"/>'
-        for data in (b"", b"<!DOCTYPE hierarchy>" + xml(ok), xml(ok * 501), xml(ok + ok.replace(PACKAGE, "other")),
-                     xml(ok.replace("Button", "EditText")), xml(ok.replace("Button", "InputMethod")),
-                     xml(ok.replace("false", "true")), xml(ok) + b"x" * 131072):
-            self.assertEqual(_native_checks(data), {"native_valid": False})
-        for other in (ok * 2, ok.replace('enabled="true"', 'enabled="false"'),
-                      ok.replace('clickable="true"', 'clickable="false"'), ok.replace("OK", "ok")):
-            result = _native_checks(xml(phrase * 2 + other))
-            self.assertTrue(result["native_valid"] and result["native_text"])
-            self.assertFalse(result["native_complete"] or result["native_ok"] or result["native_surface"])
-        self.assertFalse(_native_checks(xml(node + 'visible-to-user="false" text="OK"/>'))["native_text"])
 
     def test_panel_requires_one_native_ok_and_a_closed_unchanged_outline(self):
         image, _, line = self.panel()
