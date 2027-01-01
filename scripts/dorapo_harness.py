@@ -24,7 +24,8 @@ LOGIN_PROBES = frozenset(("identity protected ambiguous unknown calendar tap_wai
 LOGIN_CHECKS = frozenset(("header bonus_template day day_template gift tap_exact tap_crop at_single at_isolated "
                           "at_hud at_body crop_login crop_day crop_bonus crop_gift crop_match crop_risk "
                           "at_word at_day at_gift at_tap at_template at_other at_flat calendar_match at_name "
-                          "at_icon role_match at_fixed at_complete at_contact tap_seen tap_pair").split())
+                          "at_icon role_match at_fixed at_complete at_contact at_row_contact at_region_mark "
+                          "at_region_contact at_region_complete tap_seen tap_pair").split())
 TRANSFER_CHECKS = frozenset(("panel red rim wings glyphs text external crossing control strong digit center "
                              "fragment words crop1 crop2 pair fresh wing_far band_single band_ok band_center "
                              "band_covers frame_single frame_button frame_covers frame_ok frame_bracket "

@@ -352,7 +352,8 @@ class TestTransfer(TestCase):
     def test_calendar_check_requires_a_pair_and_never_echoes_the_proof(self):
         source, nonce, proof, at = uuid4(), uuid4(), "ab"*32, 1800000000
         checks = dict(calendar_match=False, role_match=True, at_icon=False, at_name=True,
-                      at_fixed=False, at_complete=True, at_contact=False, tap_seen=True, tap_pair=False)
+                      at_fixed=False, at_complete=True, at_contact=False, at_row_contact=True,
+                      at_region_mark=False, at_region_contact=False, at_region_complete=True, tap_seen=True, tap_pair=False)
         reply = dict(action="sync", resume_login=True, calendar_checked=True, calendar_proof=proof, observed_at=at,
                      login_probe="calendar_mismatch", login_checks=checks)
         with patch.object(harness, "request", return_value=reply) as send:
@@ -368,7 +369,8 @@ class TestTransfer(TestCase):
             self.assertFalse({"calendar_proof", "observed_at"}.intersection(result))
             reply["calendar_checked"] = 1
             self.assertNotIn("calendar_checked", harness.dorapo_job(source))
-            for invalid in (dict(checks, at_contact="private"), dict(checks, tap_pair=1)):
+            for invalid in (dict(checks, at_contact="private"), dict(checks, at_region_mark="private"),
+                            dict(checks, at_region_complete=None), dict(checks, tap_pair=1)):
                 reply["login_checks"] = invalid
                 self.assertNotIn("login_checks", harness.dorapo_job(source))
 

@@ -400,6 +400,54 @@ class VisitTests(TestCase):
         self.assertTrue(self.v.runner.current["login_checks"]["tap_seen"])
         self.v.phone.login_tap.assert_not_called()
 
+    def test_calendar_rejected_mark_only_rereads_its_attested_region(self):
+        rows, _, _ = self.calendar_receipt()
+        image = self.v.capture().image
+        checks = {}
+        options = dict(receipt=self.v.rental.operator_calendar, identity=self.v.identity, checks=checks)
+        regions = []
+
+        def read(im, **kw):
+            if im.shape == image.shape:
+                return rows
+            if im.shape[1] == 480:
+                return []
+            regions.append((im, kw))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with patch("portal.vmos_panels.login_rows", side_effect=read):
+            self.assertEqual(login_prompt(image, **options), "bonus")
+            rows[0].update(x=30, y=30, text="a@b")
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            self.assertFalse(regions)
+            for x, y, region in ((50, 10, image[:40, :108]), (144, 12, image[:40, 144:]), (110, 40, image[40:100])):
+                rows[0].update(x=x, y=y, words_complete=False)
+                result = [dict(text="役@名", words_complete=True)]
+                self.assertEqual(login_prompt(image, **options), "at_mark")
+                self.assertEqual(len(regions), 1)
+                actual, kwargs = regions.pop()
+                self.assertEqual(kwargs, dict(mark_words=True))
+                np.testing.assert_array_equal(actual, region)
+                self.assertTrue(checks["at_contact"] and checks["at_row_contact"] and checks["at_region_mark"])
+                self.assertTrue(checks["at_region_complete"])
+                self.assertFalse(checks["at_complete"] or checks["at_region_contact"])
+                self.assertTrue(checks.keys() <= LOGIN_CHECKS and all(type(v) is bool for v in checks.values()))
+            rows[0].update(text="a@")
+            rows.append(dict(rows[0], text="b"))
+            result = [dict(text="a@b", words_complete=False)]
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            self.assertTrue(checks["at_contact"] and checks["at_region_contact"])
+            self.assertFalse(checks["at_row_contact"] or checks["at_region_complete"])
+            result = [dict(text="名")]
+            self.assertEqual(login_prompt(image, **options), "at_mark")
+            self.assertFalse(checks["at_region_mark"] or checks["at_region_contact"])
+            self.assertNotIn("at_region_complete", checks)
+            for result in ([], [dict(text=" ")], Unrecognized("private")):
+                self.assertEqual(login_prompt(image, **options), "at_mark")
+                self.assertFalse(any(k.startswith("at_region_") for k in checks))
+
     def test_calendar_tap_ocr_error_is_not_a_dark_frame(self):
         _, _, taps = self.calendar_receipt()
         taps.side_effect = Unrecognized("ocr")

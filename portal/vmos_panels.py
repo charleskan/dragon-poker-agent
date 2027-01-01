@@ -51,6 +51,7 @@ LOGIN_CHECKS = frozenset(("header", "bonus_template", "day", "day_template", "gi
                           "at_tap", "at_template", "at_other", "at_flat", "crop_login", "crop_day",
                           "crop_bonus", "crop_gift", "crop_match", "crop_risk", "calendar_match",
                           "at_name", "at_icon", "role_match", "at_fixed", "at_complete", "at_contact",
+                          "at_row_contact", "at_region_mark", "at_region_contact", "at_region_complete",
                           "tap_seen", "tap_pair"))
 
 
@@ -333,11 +334,16 @@ def _login_calendar(image, checks):
     return risks.pop() if len(risks) == 1 else "protected" if risks else None
 
 
+_CALENDAR_HUD = ((0, 0, 108, 40), (144, 0, 396, 40), (0, 40, 540, 60))
+_CONTACT = re.compile(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]|[\w.+%-]+@[\w.-]+\.\w+")
+
+
 def _calendar_rows(image, receipt, identity, checks):
     nonce, proof = receipt
     digest = sha256(b"dorapo-calendar-v2\0" + nonce.encode("ascii") + b"\0")
-    for region in (image[114:680, 25:515], image[:40, :108], image[:40, 144:], image[40:100]):
-        digest.update(region.tobytes())
+    digest.update(image[114:680, 25:515].tobytes())
+    for box in _CALENDAR_HUD:
+        digest.update(crop(image, box).tobytes())
     checks["calendar_match"] = compare_digest(digest.hexdigest(), proof)
     checks["role_match"] = bool(identity and identity.owns(image))
     if not checks["role_match"] or not checks["calendar_match"] or not checks["day_template"]:
@@ -360,8 +366,25 @@ def _calendar_mark(mark, text, checks):
     checks["at_complete"] = mark.get("words_complete") is True
     checks["at_fixed"] = (all(type(n) is int for n in (x, y, w, h)) and 0 <= x < x+w <= 540 and 0 <= y < y+h <= 100
                           and (y >= 40 or x+w <= 108 or x >= 144))
-    checks["at_contact"] = bool(re.search(r"[A-Za-z0-9.+_%-]@[A-Za-z0-9.-]|[\w.+%-]+@[\w.-]+\.\w+", text))
+    checks["at_contact"] = bool(_CONTACT.search(text))
     return checks["at_complete"] and checks["at_fixed"] and not checks["at_contact"]
+
+
+def _calendar_mark_diagnostics(image, mark, checks):
+    checks["at_row_contact"] = bool(_CONTACT.search(clean(mark["text"])))
+    x, y, w, h = (mark[k] for k in ("x", "y", "w", "h"))
+    for left, top, width, height in _CALENDAR_HUD:
+        if left <= x and x+w <= left+width and top <= y and y+h <= top+height:
+            try:
+                rows = login_rows(crop(image, (left, top, width, height)), mark_words=True)
+                text = "".join(clean(r["text"]) for r in rows)
+                if text:
+                    checks.update(at_region_mark="@" in text, at_region_contact=bool(_CONTACT.search(text)))
+                    if all(type(r.get("words_complete")) is bool for r in rows):
+                        checks["at_region_complete"] = all(r["words_complete"] for r in rows)
+            except Exception:
+                pass
+            return
 
 
 def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None):
@@ -418,6 +441,8 @@ def login_prompt(image, *, home=False, checks=None, receipt=None, identity=None)
             scrubbed = [dict(r, text=clean(r["text"]).replace("@", "")) for r in rows]
             risk = _login_risk(scrubbed, text.replace("@", ""), panel)
     if local_risk or risk:
+        if receipt is not None and checks.get("at_fixed") and risk == "at_mark":
+            _calendar_mark_diagnostics(image, mark, checks)
         return "protected" if local_risk and risk and risk != local_risk else risk or local_risk
     if len(hits) > 1:
         return "ambiguous"
