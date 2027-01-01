@@ -1074,6 +1074,57 @@ def _live_overflow(call, directory, scope, job, phone, frame, current, reference
     return dict(observed=first[0], header_match=first[1], control=first[2], **_worker_panel(frame, second, diagnostic), **stable)
 
 
+def _result_markers(frame, rows, markers):
+    from portal.vmos_hud import battle_hud
+    from portal.vmos_panels import BOXES, crop, feature, patterns, same
+
+    labels = [(_literal(r["text"]), r) for r in rows if _literal(r["text"])]
+    require(labels, "unreadable")
+    boxes = BOXES["results"]
+    first, central, third = (same(feature(crop(frame, box)), ref) for box, ref in zip(boxes, patterns()["results"]))
+    left, top, width, height = boxes[1]
+
+    def side(row):
+        x, y = row["x"] + row["w"]/2, row["y"] + row["h"]/2
+        if not top <= y < top + height:
+            return "unknown"
+        if left <= x < left + width:
+            return "central"
+        return "left" if x < left else "right"
+
+    text = "".join(t for t, _ in labels)
+    levelup = any(norm(t) == "レベルアップまで" for t, _ in labels)
+    items = any(t in ("入手カード", "入手アイテム", "獲得アイテム", "獲得カード") for t, _ in labels)
+    targets = [side(r) for t, r in labels if t == "次へ"]
+    position = targets[0] if len(targets) == 1 else "multiple" if targets else "none"
+    retries = [side(r) for t, r in labels if re.search(r"再挑戦|再戦|リトライ|もう一度", t)]
+    return dict(result_anchor=("none", "first", "third", "both")[int(first) + 2*int(third)],
+                result_central=bool(central), result_page=("unknown", "levelup", "items", "both")[int(levelup) + 2*int(items)],
+                result_next=position, result_retry=bool(retries),
+                result_opposite_retry={"left": "right", "right": "left"}.get(position) in retries,
+                result_revive=bool(re.search(r"復活|蘇生|コンティニュー", text)),
+                result_payment=bool(re.search(r"購入|課金|支払|決済|有償|[竜龍]石|[¥$円]", text)),
+                result_confirm=bool(re.search(r"確認|よろし|ますか|ですか|承認|同意|[?]", text))
+                    or any(t in ("YES", "NO", "OK", "はい", "いいえ", "キャンセル") for t, _ in labels),
+                result_depart=bool(re.search(r"出発|部屋作成|冒険開始", text)),
+                result_battle=bool(markers["hand_detected"] or battle_hud(markers)))
+
+
+def _result_pair(phone, frame, lines, markers):
+    try:
+        first = _result_markers(frame, lines, markers)
+        time.sleep(.35)
+        second = phone.frame(inspect=True)
+        last = _result_markers(second, read(second), marker_evidence(second))
+        if first == last:
+            return dict(result_pair="stable", **first)
+        return dict(result_pair="changed")
+    except Halt as exc:
+        return dict(result_pair="changed" if str(exc) == "role_changed" else "unknown")
+    except Exception:
+        return dict(result_pair="unknown")
+
+
 def live_view(call, directory, scope, latest):
     context = {}
     try:
@@ -1160,12 +1211,14 @@ def live_view(call, directory, scope, latest):
         tiers = visible_tiers(frame, scope["stages"], lines) if scope.get("all_stages") and view == "unknown" else []
         if tiers:
             view = "tiers"
+        markers = marker_evidence(frame)
+        details = _result_pair(phone, frame, lines, markers) if view == "results" else {}
         recent = call("get_test_diagnostics").get("recent", [])
         require(recent and recent[0].get("job_id") == job["job_id"] and recent[0].get("active") is False,
                 "job_changed")
         require((datetime.now(timezone.utc) - observed).total_seconds() < 12, "stale_frame")
         return dict(observed_at=observed.isoformat(timespec="seconds"), ref_id=ref_id, view=view, **current, tiers=tiers,
-                    live_jpeg=marker_evidence(frame))
+                    live_jpeg=markers, **details)
     except Halt as exc:
         return {"error": str(exc), **context}
 
