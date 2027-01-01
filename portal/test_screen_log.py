@@ -382,6 +382,48 @@ class ScreenLogTests(TestCase):
         log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=connection)
         return log
 
+    def test_gap_observation_only_counts_the_pair_present_at_the_matching_review(self):
+        band = np.zeros((50, 444), np.uint8)
+        for case, expected in (
+                ("fresh", (1, 1, 1)), ("stale", (1, 1, 0)), ("single", (1, 0, 0)), ("split", (1, 0, 0)),
+                ("no_selection", (1, 0, 0)), ("invalidated", (1, 0, 0)), ("backward", (0, 0, 0)),
+                ("ack", None), ("connection", None), ("snapshot", None), ("disconnect", None)):
+            log = self.paired_log(0, selected=case != "no_selection")
+            with (self.subTest(case=case), self.assertNumQueries(0),
+                  patch.object(log, "_flush_selections"), patch.object(log, "_store_caption") as store,
+                  patch("portal.vmos_panels.seen", return_value=False),
+                  patch("portal.vmos_panels.caption_candidate", return_value=[(1, band)]),
+                  patch("portal.vmos_panels.caption_views") as read,
+                  patch("portal.vmos_panels.paired_caption") as paired):
+                log.observe_clear(1.5, self.public, epoch=1, frame_number=11, seq=4, connection=0)
+                if case != "single":
+                    log.observe_clear(2.6 if case == "stale" else 2., self.public, epoch=2 if case == "split" else 1,
+                                      frame_number=12, seq=4, connection=0)
+                snapshot = log.caption_at_review(0 if case == "backward" else 3)
+                self.assertEqual(snapshot, ("gap_before_review", True))
+                self.assertFalse(log.snapshot()["1"].keys() & set(screen_log.GAP_OBSERVATION_KEYS))
+                log.observe_clear(3., self.public, epoch=3, frame_number=13, seq=4, connection=0)
+                if case == "single":
+                    log.observe_clear(3.5, self.public, epoch=3, frame_number=14, seq=4, connection=0)
+                if case == "invalidated":
+                    log.invalidate_pair()
+                if case == "disconnect":
+                    log.observe_clear(None)
+                if case == "snapshot":
+                    snapshot = (snapshot[0], snapshot[1])
+                self.assertIs(log.seal_caption(snapshot, True, seq=6 if case == "ack" else 5,
+                                               connection=int(case == "connection")), False)
+                log.note_pair_return(5, 0)
+                self.assertIsNone(log.flush_selections())
+                self.assertIsNone(log.pair_decision)
+                self.assertEqual(log.paired_caption, "unpaired" if expected else None)
+                row = log.snapshot()["1"]
+                self.assertEqual(row["neutral_caption_gap_before_review"], 1)
+                self.assertEqual(tuple(row.get(k) for k in screen_log.GAP_OBSERVATION_KEYS), expected or (None,) * 3)
+                read.assert_not_called()
+                paired.assert_not_called()
+                store.assert_not_called()
+
     def test_pair_decision_requires_a_verified_selection_and_an_unbroken_final_hand(self):
         from drapo.registration import Unrecognized
         from .menu_session import MenuSession, Step

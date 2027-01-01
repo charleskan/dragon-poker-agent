@@ -1191,6 +1191,22 @@ class TestRunTransport(TransactionTestCase):
             job.save()
             self.assertNotIn(key, str(self.call("get_job_log", **args)))
 
+    def test_gap_observation_has_a_complete_ordered_chain(self):
+        flags = dict(gap_had_candidate=1, gap_same_pair=1, gap_fresh_peer=0)
+        job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False)
+        self.grant.job_ids = [str(job.pk)]
+        self.grant.save()
+        for change in ({}, dict(gap_same_pair=True), dict(gap_fresh_peer=2), dict(gap_had_candidate=0),
+                       dict(neutral_return_reconnect=1), dict(neutral_caption_defeat=1)):
+            row = flags | dict(neutral_caption_gap_before_review=1) | change
+            job.detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True,
+                              usage={"1": row})
+            job.save()
+            result = self.call("get_job_log", job_id=str(job.pk), inspect_frames=True)
+            observed = result["usage"]["1"]
+            self.assertEqual({k: observed[k] for k in flags if k in observed}, {} if change else flags)
+            self.assertTrue(result["outcome_unknown"])
+
     def test_gap_pair_only_describes_one_pre_review_reconnect_on_a_verified_unknown_run(self):
         row = dict(clear_gaps=1, neutral_play_gap=1, neutral_caption_unknown=1)
         detail = dict(id="grass", count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True)

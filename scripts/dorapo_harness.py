@@ -67,7 +67,7 @@ DEFER_KEYS = ("black_waits black_expiries entry_waits entry_hands entry_resumed 
               "transition_deferred transition_settled transition_expired "
               "nav_strokes_deferred nav_mixed_strokes_deferred "
               "nav_next_gap nav_next_guard nav_next_menu nav_next_point nav_next_rechecked "
-              "nav_next_identity nav_next_hud nav_next_changed "
+              "nav_next_identity nav_next_hud nav_next_changed nav_return_deferred nav_return_expired "
               "load_rotations load_recorded_ms load_resume_ms first_verified_ms last_verified_ms "
               "neutral_review_ms return_confirmed_ms "
               "live_prepares live_check_ms live_auth_ms live_frames live_frame_ms live_hand_expired "
@@ -1033,6 +1033,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
             if (verified and inspect_frames is True and "1" in rounds and data["usage"].keys() <= {"0", "1"}
                     and "outcome_source" not in data):
                 row = data["usage"]["1"]
+                if data.get("neutral_caption") == "gap_before_review" and "neutral_return_reconnect" not in data:
+                    flags = fields(row, "gap_had_candidate gap_same_pair gap_fresh_peer")
+                    if (len(flags) == 3 and all(type(n) is int for n in flags.values())
+                            and 0 <= flags["gap_fresh_peer"] <= flags["gap_same_pair"] <= flags["gap_had_candidate"] <= 1):
+                        rounds["1"].update(flags)
                 entries = [k for k in row if k.startswith("tier_return_")]
                 counters = [k for k in row if k.startswith("tier_counter_")]
                 if (len(entries) == len(counters) == 1

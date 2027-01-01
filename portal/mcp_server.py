@@ -34,7 +34,7 @@ from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
 from .screen_api import _has_image
 from .selection import selections as _selections
-from .screen_log import (CAPTION_CLOSE_KEYS, DEFER_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
+from .screen_log import (CAPTION_CLOSE_KEYS, DEFER_KEYS, GAP_OBSERVATION_KEYS, JEV_KEYS, MAX_DECISIONS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_REUSE,
                          NAV_MISS_KEYS, NEUTRAL_CAPTIONS, NEUTRAL_LOCAL_REJECTIONS, NEUTRAL_PAIRS, NEUTRAL_PAIR_BLOCKS,
                          NEUTRAL_PRIVATE_KINDS, NEUTRAL_REJECTIONS, NEUTRAL_RESOURCE_BLOCKS, NEUTRAL_RESOURCES,
                          NEUTRAL_SAFETY, REPLAY_KEYS, SCAN_KEYS, normalize_phase, recent_decisions)
@@ -1360,6 +1360,11 @@ def tools(*, test=False):
                         if match and counter:
                             result["usage"]["1"].update({"tier_return_" + match: 1, "tier_counter_" + counter: 1})
                     if verified_unknown and "neutral_return_reconnect" not in row:
+                        if _neutral_mark(row, "neutral_caption_", NEUTRAL_CAPTIONS) == "gap_before_review":
+                            flags = _counts(row, GAP_OBSERVATION_KEYS)
+                            if (len(flags) == 3 and flags["gap_fresh_peer"] <= flags["gap_same_pair"]
+                                    <= flags["gap_had_candidate"] <= 1):
+                                result["usage"]["1"].update(flags)
                         if any(k.startswith(("gap_pair_", "gap_block_")) for k in row):
                             label = _neutral_mark(row, "gap_pair_", NEUTRAL_PAIRS)
                             block = _neutral_mark(row, "gap_block_", NEUTRAL_PAIR_BLOCKS)

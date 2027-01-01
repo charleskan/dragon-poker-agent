@@ -25,6 +25,7 @@ JEV_MODEL = "typesafe/jev-1.16"
 NEUTRAL_CAPTIONS = ("clear", "defeat", "unknown", "no_play", "no_candidate", "gap_before_review", "gap_after_review")
 CAPTION_CLOSE_KEYS = ("caption_close_board_same", "caption_close_board_changed", "caption_close_board_unknown",
                       "caption_close_pending", "caption_close_assist", "caption_board_checked", "caption_board_ready")
+GAP_OBSERVATION_KEYS = ("gap_had_candidate", "gap_same_pair", "gap_fresh_peer")
 NEUTRAL_PAIRS = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")
 NEUTRAL_RESOURCES = ("token", "position", "anchor", "aligned")
 NEUTRAL_RESOURCE_BLOCKS = ("resource_numbers", "resource_symbol", "resource_mixed")
@@ -43,7 +44,7 @@ DEFER_KEYS = ("black_waits", "black_expiries", "entry_waits", "entry_hands", "en
               "transition_deferred", "transition_settled", "transition_expired",
               "nav_strokes_deferred", "nav_mixed_strokes_deferred",
               "nav_next_gap", "nav_next_guard", "nav_next_menu", "nav_next_point", "nav_next_rechecked",
-              "nav_next_identity", "nav_next_hud", "nav_next_changed",
+              "nav_next_identity", "nav_next_hud", "nav_next_changed", "nav_return_deferred", "nav_return_expired",
               "hud_waits", "hud_hands", "hud_resumed", "hud_expiries", "same_hand_blocked",
               "load_rotations", "load_recorded_ms", "load_resume_ms", "first_verified_ms", "last_verified_ms",
               "neutral_review_ms", "return_confirmed_ms",
@@ -415,6 +416,10 @@ class ScreenLog:
             snapshot = self._caption, play_gap
         if self._pair_play is not None and type(play_gap) is bool:
             self._pair_review = snapshot, self._pair_peer if type(snapshot[0]) is tuple else None, self._pair_fresh
+            if snapshot[0] == "gap_before_review":
+                held = (self._caption is not None and self._caption[4] is False
+                        and type(epoch) is int and self._play_epoch <= self._caption_epoch < epoch)
+                self._pair_review += (held, held and self._pair_peer is not None and self._pair_last is not None)
         return snapshot
 
     def seal_caption(self, snapshot, gap, *, seq=None, connection=None):
@@ -432,6 +437,11 @@ class ScreenLog:
                          and play_gap is True and type(candidate) is tuple and candidate[4] is True))
                     and self.trace_selection is True and self.review_outcome is True):
                 self._pair_sealed = seq, connection, self._pair_review[1]
+                if candidate == "gap_before_review":
+                    held, paired = self._pair_review[3:]
+                    paired = paired and self._pair_last is not None
+                    flags = int(held), int(paired), int(paired and self._pair_review[2])
+                    self.usage.setdefault("1", {}).update(zip(GAP_OBSERVATION_KEYS, flags))
                 if not self._pair_review[2]:
                     self.invalidate_pair()
             self._pair_play = self._pair_best = self._pair_peer = self._pair_review = None

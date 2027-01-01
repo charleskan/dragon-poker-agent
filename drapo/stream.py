@@ -495,6 +495,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     finish=getattr(args,'finish_round',None)
     entry_session = None
     first_next = None
+    return_ack = None
     sealed_seq = None
     central_proof = None
     first_board = None
@@ -772,6 +773,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     fault = "video_lost" if isinstance(error, VideoLost) else "timeout"
             if rotate or fault:
                 first_board = None
+                return_ack = None
                 ticket = None
                 if clear_probe:
                     with suppress(Exception):
@@ -1227,6 +1229,19 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                              and getattr(screen_log, "round", None) == "1")
                     request = await asyncio.to_thread(learning.request, frame, in_round, deadline)
                     if request and not stop.is_set() and not finished() and (requested := time.monotonic()) < deadline:
+                        ack, return_ack = return_ack, None
+                        if (ack and runs.returning and not in_round and not learning.recheck_return
+                                and session.neutral_return and not learning.loss_return and session.phase == "loss_return"
+                                and session.pending is ack[0] and session.review_source == "model"
+                                and type(current := getattr(phone, "sequence", None)) is int
+                                and current == seq == frame.seq == ack[1]
+                                and len(session.frames) == 1 and session.frames[-1].seq == number and not session.duplicates):
+                            if requested < observer.review_at < deadline:
+                                nav_count("nav_return_deferred")
+                                session.frames.pop()
+                                observer.transition_until = observer.review_at
+                                continue
+                            nav_count("nav_return_expired")
                         menu_step = MenuStep(seq, request)
                         menu_step.review_caption = None
                         menu_step.next_epoch = window.epoch
@@ -1439,6 +1454,9 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                     sealed_seq = seq
                     await asyncio.to_thread(session.acknowledge, decision)
                     if session.neutral_return:
+                        if (session.phase == "loss_return" and session.pending and session.pending.source == "loss_return"
+                                and session.pending.action == "tap" and seq == frame.seq + 1):
+                            return_ack = (session.pending, seq)
                         runs.in_battle = learning.battle_seen = False
                         runs.returning = True
                         pending = watching = locked_hand = None

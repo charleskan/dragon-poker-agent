@@ -772,6 +772,51 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
         self.memory.learn.assert_called_once()
 
+    async def test_second_next_gets_one_passive_return_review_before_model_fallback(self):
+        from drapo.stream_menu import ScreenObserver
+
+        original = self.get
+        for case in ("match", "fallback", "already_matched", "wrong_seq", "reconnect", "recheck"):
+            with self.subTest(case=case):
+                self.select(self.route.quest)
+                self.log.counts = {}
+                self.frame.image.fill(0)
+                reviews = []
+                disconnected = False
+
+                async def stream(number, timeout):
+                    nonlocal disconnected
+                    if self.phone.act.call_count == 4:
+                        self.phone.sequence = 12 if case == "wrong_seq" else 11
+                        if case == "reconnect" and not disconnected:
+                            disconnected = True
+                            raise asyncio.TimeoutError()
+                        if case == "recheck":
+                            self.route.recheck_return = True
+                    return await original(number, timeout)
+
+                async def reopen():
+                    return self
+
+                def match(memory, session):
+                    if session.pending.source == "loss_return":
+                        reviews.append(session.frames[-1])
+                        if case == "already_matched" or case == "match" and len(reviews) == 2:
+                            return ("scope", "cue", "finish", "menu")
+
+                with patch.object(self, "get", stream), patch("portal.vmos_route.return_menu_match", side_effect=match):
+                    self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1, reopen=reopen), 1)
+                self.assertEqual(self.phone.act.call_count, 4)
+                self.assertEqual(self.route.menu_session.neutral_waits, 0)
+                self.assertEqual(self.neutral_model.call_count, 2 if case in ("match", "already_matched") else 3)
+                self.assertEqual(self.log.counts.get("nav_return_deferred", 0), int(case in ("match", "fallback")))
+                self.assertEqual(len(reviews), 2 if case in ("match", "fallback") else int(case != "recheck"))
+                if len(reviews) == 2:
+                    self.assertGreater(reviews[1].seq, reviews[0].seq)
+                    self.assertEqual(reviews[1].at - reviews[0].at, ScreenObserver.NAV_REVIEW)
+                    self.assertEqual(reviews[1].duplicates, 0)
+                self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+
     async def test_shifted_next_records_only_the_acknowledged_device_points(self):
         self.log.trace_selection = True
         self.log.usage = {}

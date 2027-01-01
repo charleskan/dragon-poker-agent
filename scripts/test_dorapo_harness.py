@@ -848,6 +848,16 @@ class TestReplay(TestCase):
                         dict(caption_close_board_unknown=1, caption_board_ready=1), dict(caption_close_private=1)):
             self.assertEqual(harness._caption_counts(invalid), {})
 
+    def test_gap_counts_preserve_zero_and_omit_incomplete_observations(self):
+        flags = dict(gap_had_candidate=1, gap_same_pair=0, gap_fresh_peer=0)
+        for row in (flags, dict(gap_had_candidate=1), dict(flags, gap_fresh_peer=1), dict(flags, gap_had_candidate=True)):
+            data = dict(action="run", active=False, result="success", count=1, done=1, sent=1, verified=1, victories=0,
+                        neutral_caption="gap_before_review", outcome_unknown=True, usage={"1": row})
+            with patch.object(harness, "request", return_value=data):
+                log = harness.dorapo_job(uuid4(), inspect_frames=True)
+                expected = flags if row is flags else {}
+                self.assertEqual(log["rounds"]["1"], expected | dict(micro_usd=0))
+
     def test_independent_clear_only_reaches_the_inspected_unknown_round(self):
         key, job = "neutral_independent_clear", uuid4()
         data = dict(action="run", active=False, count=1, done=1, result="success", sent=2, verified=2,
