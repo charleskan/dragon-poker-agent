@@ -954,7 +954,7 @@ def _refill_view(frame, stage, stages, state, *, evidence=None, diagnostic=None)
     return ("header_unavailable" if not header else "other" if control == "none" else band), header, control, details
 
 
-def _red_region(frame, control, bands):
+def _red_region(frame, control, bands, panel):
     from portal.transfer_screen import _control_edges
 
     left, top, right, bottom = _control_edges(control)
@@ -963,18 +963,30 @@ def _red_region(frame, control, bands):
         l, t, r, b = _control_edges(box)
         if l < right and r > left and t < bottom and b > top:
             hits.append(name)
+    if "title" not in bands:
+        header = "missing"
+    elif len(hits) > 1:
+        header = "mixed"
+    elif not (left <= bands["title"][0] < right and top <= bands["title"][1] < bottom):
+        header = "off_center"
+    elif bottom > _control_edges(bands["done"])[1]:
+        header = "body"
+    elif 2*(bottom-panel[1]) > panel[3]:
+        header = "below_midline"
+    else:
+        header = "matched"
     mask = cv.inRange(frame[top:bottom, left:right], (0, 0, 116), (95, 100, 255))
     _, _, w, h = control
     parts = cv.connectedComponentsWithStats(mask)[2][1:]
     large = sum(rw >= .75*w and rh >= .75*h and abs(x+rw//2-w//2) <= w//8 for x, _, rw, rh, _ in parts)
-    return dict(red_overlap="mixed" if len(hits) > 1 else hits[0] if hits else "other",
+    return dict(red_header=header, red_overlap="mixed" if len(hits) > 1 else hits[0] if hits else "other",
                 red_fill="solid" if large == 1 else "scattered" if len(parts) and not large else "unknown")
 
 
 def _worker_panel(first, second, diagnostic):
     from portal.transfer_screen import check_refill_panel, inside, red_boxes
 
-    result = dict(worker_panel="unavailable", worker_red="unknown")
+    result = dict(worker_panel="unavailable", worker_red="unknown", red_header="unknown")
     try:
         anchor, reason = check_refill_panel(first)
         current, error = check_refill_panel(second, anchor)
@@ -987,16 +999,19 @@ def _worker_panel(first, second, diagnostic):
                         w >= 45 and h >= 20 and inside(hole, x-w//2, y-h//2, w, h)
                         for x, y, w, h in red_boxes(im)) > 1 for im, (hole, _) in zip((first, second), diagnostic))):
                 result["worker_red"] = "multiple"
+            result["red_header"] = result["worker_red"]
             return result
         result["worker_panel"] = "ready"
         if len(diagnostic) != 2 or not all(np.array_equal(panel[1], row[0])
                                            for panel, row in zip((anchor, current), diagnostic)):
             return result
         if not anchor[2]:
-            return dict(result, worker_red="none")
-        a, b = [_red_region(im, panel[2][0], row[1])
+            return dict(result, worker_red="none", red_header="none")
+        a, b = [_red_region(im, panel[2][0], row[1], panel[0])
                 for im, panel, row in zip((first, second), (anchor, current), diagnostic)]
-        return dict(result, worker_red="one", **a) if a == b else dict(result, worker_red="changed")
+        if a == b:
+            return dict(result, worker_red="one", **a)
+        return dict(result, worker_red="changed", red_header=a["red_header"] if a["red_header"] == b["red_header"] else "changed")
     except Exception:
         return result
 

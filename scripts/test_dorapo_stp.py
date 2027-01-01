@@ -1139,13 +1139,25 @@ class TestClosedRefill(TestCase):
             evidence = []
             stp._completion_control(frame, rows, evidence=evidence, diagnostic=diagnostic)
             self.assertEqual((len(evidence), len(diagnostic)), (1, 2))
-            self.assertEqual(stp._worker_panel(frame, frame, diagnostic), dict(worker_panel="ready", worker_red="none"))
+            self.assertEqual(stp._worker_panel(frame, frame, diagnostic), dict(worker_panel="ready", worker_red="none", red_header="none"))
             for y, expected in ((531, "title"), (575, "done"), (651, "hint"), (702, "other")):
                 red.return_value = [(270, y, 90, 24)]
                 frame.fill(0)
                 frame[y-12:y+12, 225:315, 2] = 230
                 self.assertEqual(stp._worker_panel(frame, frame, diagnostic),
-                                 dict(worker_panel="ready", worker_red="one", red_overlap=expected, red_fill="solid"))
+                                 dict(worker_panel="ready", worker_red="one", red_overlap=expected, red_fill="solid",
+                                      red_header="matched" if expected == "title" else "off_center"))
+                if expected == "title":
+                    broken = frame.copy()
+                    broken[:, ::3] = 0
+                    self.assertEqual(stp._worker_panel(frame, broken, diagnostic)["red_header"], "matched")
+                    for bands, reason in (({}, "missing"), (dict(title=(344, 531, 80, 24)), "off_center"),
+                                          (dict(title=(270, 531, 80, 24), done=(118, 540, 24, 20)), "body")):
+                        altered = (hole, bands)
+                        self.assertEqual(stp._worker_panel(frame, frame, [altered]*2)["red_header"], reason)
+                        self.assertEqual(stp._worker_panel(frame, frame, [diagnostic[0], altered])["red_header"], "changed")
+            below = (hole, dict(title=(270, 702, 80, 24), done=(270, 725, 80, 10)))
+            self.assertEqual(stp._worker_panel(frame, frame, [below]*2)["red_header"], "below_midline")
             scattered = frame.copy()
             scattered[:, ::3] = 0
             self.assertEqual(stp._worker_panel(scattered, scattered, diagnostic)["red_fill"], "scattered")
@@ -1153,12 +1165,13 @@ class TestClosedRefill(TestCase):
             self.assertEqual(stp._worker_panel(frame, frame, [(hole+1, {})]*2)["worker_red"], "unknown")
             red.return_value = [(270, 552, 90, 40)]
             self.assertEqual(stp._worker_panel(frame, frame, diagnostic)["red_overlap"], "mixed")
+            self.assertEqual(stp._worker_panel(frame, frame, diagnostic)["red_header"], "mixed")
             red.return_value = [(270, 531, 90, 24), (270, 651, 90, 24)]
             self.assertEqual(stp._worker_panel(frame, frame, diagnostic)["worker_red"], "multiple")
             red.side_effect = [[(270, 531, 90, 24)], [(270, 535, 90, 24)]]
             self.assertEqual(stp._worker_panel(frame, frame, diagnostic)["worker_red"], "changed")
             red.side_effect = ValueError()
-            self.assertEqual(stp._worker_panel(frame, frame, diagnostic), dict(worker_panel="unavailable", worker_red="unknown"))
+            self.assertEqual(stp._worker_panel(frame, frame, diagnostic), dict(worker_panel="unavailable", worker_red="unknown", red_header="unknown"))
 
     def test_live_overflow_reference_on_latest_unspent_worker_is_bound_to_original_receipt(self):
         self.run.update(result="incomplete", worker_version="a"*64, worker_control="vmos_session_v1",
