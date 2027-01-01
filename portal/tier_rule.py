@@ -90,6 +90,34 @@ def inspect_tier_counts(image, point):
     return _inspect_tier_counts(image, point, None)
 
 
+_PRICE_LINE = re.compile(r"STP(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費(?:全[0-9]+戦|\(全[0-9]+戦\))?")
+_NUMERIC = str.maketrans("０１２３４５６７８９ＳＴＰ（）", "0123456789STP()")
+
+
+def _confirm_tier_price(image, anchors, i, expected):
+    from drapo.linux_ocr import read
+
+    y = anchors[i]
+    end = min(y+72, anchors[i+1]-35 if i+1 < len(anchors) else 1098)
+    crop = image[y:end, 252:]
+    lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
+    if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
+        return False
+    costs = []
+    for line in lines:
+        text = line["text"].strip().translate(_NUMERIC)
+        if re.fullmatch(r"クリアー?回数\s*(0|[1-9][0-9]{0,5})\s*回", text):
+            continue
+        match = _PRICE_LINE.fullmatch(text)
+        x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
+        if not match or not (0 < x < x+w < 540 and 0 < top < top+h < 1200):
+            return False
+        costs.append((y + top*(end-y)/1200, y + (top+h)*(end-y)/1200, int(match[1])))
+    issues = set()
+    assigned = _assign_tier_values(anchors, costs, 5, 36, "price", issues)
+    return not issues and assigned[y] == [expected]
+
+
 def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
     from drapo.linux_ocr import read
     from drapo.registration import clean
@@ -148,13 +176,16 @@ def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
         if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
             return reject("ocr")
         names = Counter(clean(q.difficulty) for q in tiers)
-        labels, prices = [], []
-        title_outside = price_outside = False
+        fragments, prices = [], []
+        title_outside = price_outside = price_edge = split_price = False
         for line in lines:
             x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
             if not (0 <= x < x+w <= 540 and 0 <= top < top+h <= 1200):
                 return reject("box")
             text = clean(line["text"])
+            if "STP" in text and re.search(r"\d\s+\d", line["text"]):
+                split_price = True
+                continue
             prices.extend(int(n) for n in re.findall(r"STP(?:最大)?([0-9]+)", text))
             left = round(x * width / 540) - pad
             right = round((x+w) * width / 540) - pad
@@ -163,22 +194,39 @@ def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
             inside = 0 < left < right < region.shape[1] and start < top < bottom < end
             center = (top+bottom)/2 - y
             if re.fullmatch(r"STP(?:最大)?[0-9]+消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
-                if not inside or not 5 < center < 36 or bottom-top > 31:
+                if not 5 < center < 36 or not 0 < bottom-top <= 31:
+                    price_outside = True
+                elif not inside:
+                    price_edge = left < right and bool(_PRICE_LINE.fullmatch(line["text"].strip().translate(_NUMERIC)))
                     price_outside = True
             elif inside and -35 < center < 11 and bottom-top <= 46:
-                labels.append(text)
+                fragments.append((x, x+w, line["y"], line["y"]+h, text))
             elif text in names:
                 title_outside = True
         if quest.stp is not None and any(n != quest.stp for n in prices):
             return reject("price", "mismatch")
-        if price_outside:
+        if split_price:
+            return reject("both_bounds" if title_outside else "price_bounds")
+        fragments.sort()
+        labels = [part[4] for part in fragments]
+        if len(labels) > 1:
+            hits = sum(names[label] for label in labels)
+            joined = "".join(labels)
+            tops, bottoms = zip(*[part[2:4] for part in fragments])
+            if (not hits and names[joined] and len(lines) == len(labels) + len(prices)
+                    and all(labels) and max(tops) < min(bottoms)
+                    and all(0 <= (b[0]-a[1])*width/540 <= 10 for a, b in zip(fragments, fragments[1:]))
+                    and all((max(row)-min(row))*height/1200 <= 5 for row in (tops, bottoms))):
+                labels = [joined]
+        if price_outside and not (price_edge and not title_outside and prices == [quest.stp]
+                                  and labels == [clean(quest.difficulty)] and names[labels[0]] == 1
+                                  and _confirm_tier_price(image, anchors, i, quest.stp)):
             return reject("both_bounds" if title_outside else "price_bounds")
         if title_outside:
             return reject("title_bounds")
         if len(prices) > 1:
             return reject("duplicate_prices", "ambiguous")
         if len(labels) > 1:
-            hits = sum(names[label] for label in labels)
             return reject(("titles_no_exact", "titles_one_exact", "titles_many_exact")[min(hits, 2)], "ambiguous")
         if not labels:
             return reject("empty")
@@ -235,14 +283,13 @@ def _inspect_tier_counts(image, point, glyphs, *, layout=None):
         return []
     labels, costs, counts = [], [], []
     issues = set()
-    numeric = str.maketrans("０１２３４５６７８９ＳＴＰ（）", "0123456789STP()")
     for line in lines:
         if not _ocr_line(line):
             return []
         x, y, w, h = (line[k] for k in ("x", "y", "w", "h"))
         inside = 0 < x < x+w < 540 and 0 < y < y+h < 1200
-        text = line["text"].strip().translate(numeric)
-        if match := re.fullmatch(r"STP(?:最大)?\s*(0|[1-9][0-9]{0,3})\s*消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
+        text = line["text"].strip().translate(_NUMERIC)
+        if match := _PRICE_LINE.fullmatch(text):
             kind, items = "price", costs
         elif match := re.fullmatch(r"クリアー?回数\s*(0|[1-9][0-9]{0,5})\s*回", text):
             kind, items = "count", counts
