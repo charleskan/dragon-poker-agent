@@ -17,6 +17,7 @@ import numpy as np
 
 from drapo.skills import SkillReader
 from drapo.stamina import text_lines
+from drapo.trial import REFILL_PRECHECKS
 from drapo.vision import Reader
 from portal.scan_stars import badge_rows
 from portal.vmos import Inventory, device_digest, device_key
@@ -1226,7 +1227,7 @@ def _resume_worker(call, result, state, path, prior):
             and not failed.get("evidence_incomplete") and "operatorReceipt" not in failed
             and failed.get("worker_control") == "vmos_session_v1" and re.fullmatch("[0-9a-f]{64}", failed.get("worker_version") or "")
             and all(type(failed.get(k)) is int and failed[k] == 0 for k in ("sent", "done", "verified", "victories", "recovery_inputs"))
-            and failed.get("refill_stop") in ("source", "first_review", "identity", "changed", "panel"), "resume_unconfirmed")
+            and failed.get("refill_stop") in REFILL_PRECHECKS, "resume_unconfirmed")
     status = call("get_test_diagnostics")
     recent = status.get("recent", [])
     require(recent, "not_available")

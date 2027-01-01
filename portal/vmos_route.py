@@ -4,6 +4,7 @@ import cv2 as cv
 
 from drapo.linux_ocr import single_line
 from drapo.registration import Unrecognized, clean, recognize
+from drapo.trial import REFILL_PANEL_ERRORS
 from drapo.vision_agent import RecoveryDecision
 from .cloud_vision import CloudRoute
 from .game import header, record
@@ -15,7 +16,7 @@ from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next,
                          next_page_point, result_tap_matches, return_menu_match, taught_alternate, taught_next,
                          terminal_tap, verified_return)
 from .sync import Snapshot
-from .transfer_screen import completion_panels, inside, rectangles, refill_panel
+from .transfer_screen import check_refill_panel, completion_panels, inside, rectangles
 from .vmos_hud import read_stats
 from .vmos_observer import same_menu
 from .vmos_panels import fraction, header_image, name_strip, reward_panel, seen
@@ -39,11 +40,16 @@ def _heading(text):
     return re.sub(r"[【】「」〔〕()\[\]]", "", clean(text))
 
 
-def _refill_panel(screen):
-    panel = refill_panel(screen)
-    if panel is None:
-        raise NavigationIncomplete("未能核實唯一的回體完成提示。")
+def _refill_panel(screen, anchor=None, *, allow_empty=False):
+    panel, reason = check_refill_panel(screen, anchor)
+    if reason and not (allow_empty and reason == "empty"):
+        raise NavigationIncomplete(REFILL_PANEL_ERRORS[reason])
     return panel
+
+
+def _refill_patch(screen, box):
+    x, y, w, h = box
+    return screen[max(0, y-6):y+h+6, max(0, x-6):x+w+6]
 
 
 def _same_refill_region(before, current):
@@ -238,12 +244,17 @@ class V08Route(CloudRoute):
                 or session.pending or session.completed or self.identity.owns(before) is not True
                 or self.identity.owns(screen) is not True):
             raise NavigationIncomplete("未能確認原角色的首次回體完成提示。")
-        original, _, _ = _refill_panel(before)
-        box, _, _ = _refill_panel(screen)
+        anchor = _refill_panel(before, allow_empty=True)
+        observed = _refill_panel(screen, anchor)
+        if anchor is None:
+            anchor = observed
+            _refill_panel(before, anchor)
+        box = anchor[0]
         x, y, w, h = box
         title = screen[108:190, 88:445]
-        if (any(abs(a-b) > 2 for a, b in zip(original, box))
-                or not _same_refill_region(before[108:190, 88:445], title)
+        patch = _refill_patch(screen, box)
+        if (not _same_refill_region(before[108:190, 88:445], title)
+                or not _same_refill_region(_refill_patch(before, box), patch)
                 or not _same_refill_region(before[y:y+h, x:x+w], screen[y:y+h, x:x+w])):
             raise NavigationIncomplete("關卡或回體提示已改變。")
         masked = screen.copy()
@@ -258,7 +269,7 @@ class V08Route(CloudRoute):
                 "around the button or sentence. Stop on ambiguity.")
         session.read(masked, phase="event_run", goal=goal, options={}, seq=frame.number, at=frame.captured,
                      memory=None, rows=(), reader=None, screen_log=self.screen_log, deadline=deadline)
-        return session.recovery(), (box, title.copy(), masked[y:y+h, x:x+w].copy())
+        return session.recovery(), (anchor, title.copy(), patch.copy())
 
     def refill_tap_allowed(self, image, reference, decision):
         session = self.menu_session
@@ -274,32 +285,38 @@ class V08Route(CloudRoute):
                             or decision.target not in ("OK", "閉じる", "とじる", "クローズ", "CLOSE")):
             return False
         screen = normalize(image)
-        box, hole, controls = _refill_panel(screen)
-        x, y, w, h = box
+        anchor, title, patch = reference
+        current, reason = check_refill_panel(screen, anchor)
+        if reason:
+            return False
+        box, hole, controls = anchor
+        _, _, w, h = box
         before = session.frames[-1].image
         l, t, r, b = (round(n*s) for n, s in zip(decision.target_box, (.54, 1.2, .54, 1.2)))
         tap = decision.gesture()
         px, py = tap["x"], tap["y"]
-        if (self.identity.owns(screen) is not True or any(abs(a-b) > 2 for a, b in zip(box, reference[0]))
-                or not same_menu(reference[1], screen[108:190, 88:445])
-                or not same_menu(before[y+3:y+h-3, x+3:x+w-3], screen[y+3:y+h-3, x+3:x+w-3])
+        if (self.identity.owns(screen) is not True or not same_menu(title, screen[108:190, 88:445])
+                or not same_menu(patch, _refill_patch(screen, box))
                 or not (l < px < r and t < py < b and 8 <= r-l < w and 8 <= b-t < h/2)
                 or abs(2*px-l-r) > (r-l)/2 or abs(2*py-t-b) > (b-t)/2
                 or message and not 490 < py < 711
-                or not inside(hole, l, t, r-l, b-t) or not inside(hole, px, py, 1, 1)
+                or any(not inside(contour, l, t, r-l, b-t) or not inside(contour, px, py, 1, 1)
+                       for contour in (hole, current[1]))
                 or not _same_refill_region(before[t:b, l:r], screen[t:b, l:r])):
             return False
         if controls:
-            a, c, width, height = controls[0]
-            return not message and abs(a-px) < width/2 and abs(c-py) < height/2
+            return not message and all(abs(a-px) < width/2 and abs(c-py) < height/2
+                                       for a, c, width, height in (controls[0], current[2][0]))
         return True
 
     def refill_closed(self, image, reference):
         screen = normalize(image)
-        x, y, w, h = reference[0]
+        anchor, title, patch = reference
+        current = _refill_patch(screen, anchor[0])
         return (self.identity.owns(screen) is True and not completion_panels(screen, (270, 600, 1, 1))
-                and not rectangles(screen) and _same_refill_region(reference[1], screen[108:190, 88:445])
-                and not _same_refill_region(reference[2], screen[y:y+h, x:x+w]))
+                and not rectangles(screen) and _same_refill_region(title, screen[108:190, 88:445])
+                and not _same_refill_region(patch, current)
+                and not _same_refill_region(patch[9:-9, 9:-9], current[9:-9, 9:-9]))
 
     @staticmethod
     def loadout_key(groups):

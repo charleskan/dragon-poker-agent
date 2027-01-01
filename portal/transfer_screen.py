@@ -287,16 +287,45 @@ def completion_panels(image, box):
 
 
 def refill_panel(screen):
+    return check_refill_panel(screen)[0]
+
+
+def _control_edges(control):
+    x, y, w, h = control
+    l, t = x-w//2, y-h//2
+    return l, t, l+w, t+h
+
+
+def check_refill_panel(screen, anchor=None):
     panels = completion_panels(screen, (270, 600, 1, 1))
-    if len(panels) != 1 or rectangles(screen):
-        return
-    (_, box), hole, _ = panels[0]
+    if rectangles(screen):
+        return None, "rectangles"
+    if len(panels) > 1:
+        return None, "multiple"
+    if panels:
+        (_, box), hole, _ = panels[0]
+    elif anchor is not None:
+        box, hole, _ = anchor
+    else:
+        return None, "empty"
     x, y, w, h = box
-    controls = [(a, b, width, height) for a, b, width, height in red_boxes(screen)
-                if width >= 45 and height >= 20 and inside(hole, a-width//2, b-height//2, width, height)]
-    if (150 <= w <= 510 and 70 <= h <= 420 and abs(x+w/2-270) <= 45
-            and abs(y+h/2-600) <= 80 and len(controls) <= 1):
-        return box, hole, controls
+    if (not (150 <= w <= 510 and 70 <= h <= 420 and abs(x+w/2-270) <= 45 and abs(y+h/2-600) <= 80)
+            or anchor is not None and any(abs(a-b) > 2 for a, b in zip(box, anchor[0]))):
+        return None, "geometry"
+    controls = []
+    for a, b, width, height in red_boxes(screen):
+        left, top = a-width//2, b-height//2
+        if (width < 45 or height < 20 or left >= x+w or top >= y+h or left+width <= x or top+height <= y):
+            continue
+        if controls or not inside(hole, left, top, width, height):
+            return None, "controls"
+        controls.append((a, b, width, height))
+    if anchor is not None:
+        prior = anchor[2]
+        if (len(controls) != len(prior) or controls and any(
+                abs(a-b) > 2 for a, b in zip(_control_edges(controls[0]), _control_edges(prior[0])))):
+            return None, "controls"
+    return (box, hole, controls), None
 
 
 def button_text_issue(row):

@@ -20,7 +20,7 @@ from drapo.semantic import Router
 from drapo.quests import CATALOGUE
 from drapo.registration import discover, Unrecognized
 from drapo.stamina import READER, reader_available
-from drapo.trial import revisit_evidence
+from drapo.trial import REFILL_PANEL_ERRORS, REFILL_PRECHECKS, revisit_evidence
 from scripts.dashboard import Panel, exclusive, keep_awake
 from scripts.farm import options
 from .providers import PROVIDERS
@@ -1549,6 +1549,7 @@ REFILL_STOPS = {
     "未能核實回體完成提示的單局來源。": "source",
     "未能確認原角色的首次回體完成提示。": "identity",
     "未能核實唯一的回體完成提示。": "panel",
+    **{message: code for code, message in REFILL_PANEL_ERRORS.items()},
     "關卡或回體提示已改變。": "changed",
     "未能核實首次回體提示，沒有重試。": "first_review",
     "回體提示核對期間畫面中斷，沒有重試。": "interrupted",
@@ -1583,7 +1584,7 @@ def _refill_unplayed(job, stage):
 def _refill_unsent(job):
     data = job.detail
     message, routes = data.get("message"), data.get("routes")
-    if (type(message) is not str or REFILL_STOPS.get(message) not in ("source", "identity", "panel", "changed", "first_review")
+    if (type(message) is not str or REFILL_STOPS.get(message) not in REFILL_PRECHECKS
             or type(data.get("worker_version")) is not str or not re.fullmatch("[0-9a-f]{64}", data["worker_version"])
             or type(routes) is not dict or data.get("plays_truncated") or data.get("reuse_trace") or data.get("reuse_truncated")
             or not data["usage"].keys() <= {"0", "1"}):

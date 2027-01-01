@@ -2628,6 +2628,11 @@ class TestRunTransport(TransactionTestCase):
                        dict(refillDone=False), dict(refillDoneFrom=str(uuid4())), dict(phase="paused")):
             Job.objects.filter(pk=job.pk).update(detail=dict(data, **change))
             self.assertNotIn("refill_stop", self.call("get_job_log", **args))
+        for reason, code in (("未找到回體完成提示框。", "empty"), ("出現多個回體完成提示框。", "multiple"),
+                             ("回體完成提示出現輸入欄。", "rectangles"), ("回體完成提示框位置不符。", "geometry"),
+                             ("回體完成提示控制不符。", "controls")):
+            Job.objects.filter(pk=job.pk).update(detail=dict(data, message=reason))
+            self.assertEqual(self.call("get_job_log", **args)["refill_stop"], code)
         Job.objects.filter(pk=job.pk).update(detail=dict(data, message="未確認完成提示已關閉，沒有重按。"))
         self.assertEqual(self.call("get_job_log", **args)["refill_stop"], "not_closed")
         self.grant.job_ids.remove(str(source.pk))

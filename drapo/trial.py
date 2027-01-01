@@ -1,6 +1,16 @@
 import re
 
 
+REFILL_PANEL_ERRORS = {
+    "empty": "未找到回體完成提示框。",
+    "multiple": "出現多個回體完成提示框。",
+    "rectangles": "回體完成提示出現輸入欄。",
+    "geometry": "回體完成提示框位置不符。",
+    "controls": "回體完成提示控制不符。",
+}
+REFILL_PRECHECKS = ("source", "identity", "panel", "changed", "first_review", *REFILL_PANEL_ERRORS)
+
+
 _SCAN_GROUPS = ("scan_new_", "scan_repeat_", "scan_action_", "scan_other_", "scan_same_", "scan_changed_")
 _SCAN_METRICS = ("calls", "unpriced", "micro_usd")
 SCAN_COST_KEYS = tuple(group + metric for group in _SCAN_GROUPS for metric in _SCAN_METRICS) + ("scan_candidates",)

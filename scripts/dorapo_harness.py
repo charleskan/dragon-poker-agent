@@ -1030,9 +1030,11 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                       and re.fullmatch("[0-9a-f]{64}", data["worker_version"]))
             if (worker and data.get("job_id") == str(job_id) and data.get("phase") == "off"
                     and data.get("result") == "incomplete" and data.get("id") and not data.get("evidence_incomplete")):
+                project_path()
+                from drapo.trial import REFILL_PRECHECKS
                 stop = data.get("refill_stop")
-                if type(stop) is str and stop in ("source", "identity", "panel", "changed", "first_review",
-                                                   "interrupted", "activity", "dismissal", "pre_input", "not_closed", "other"):
+                if type(stop) is str and stop in (*REFILL_PRECHECKS, "interrupted", "activity", "dismissal",
+                                                   "pre_input", "not_closed", "other"):
                     result["refill_stop"] = stop
             inspected_worker = worker and success
             identity, seq = data.get("departure_identity"), data.get("departure_seq")

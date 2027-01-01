@@ -16,6 +16,7 @@ from drapo.stream import process
 from drapo.vision import Board
 from drapo.vision_agent import RecoveryDecision
 from .test_event_scan import banner
+from .transfer_screen import refill_panel
 from .vmos_route import NavigationIncomplete, V08Route
 
 
@@ -115,6 +116,7 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
 
     async def get(self, *args):
         number, image, at = await super().get(*args)
+        image = getattr(self, "stream_image", image)
         self.last = image, at
         return number, image, at
 
@@ -194,6 +196,81 @@ class RefillDoneInput(OfflineStream, SimpleTestCase):
             await self.run_stream()
         self.model.assert_not_called()
         self.phone.act.assert_not_called()
+
+    async def test_one_broken_rim_in_either_source_keeps_the_original_panel_through_input(self):
+        whole = self.frame.image
+        broken = whole.copy()
+        broken[450:460, 180:196] = 0
+        self.assertIsNotNone(refill_panel(whole))
+        self.assertIsNone(refill_panel(broken))
+        for initial, video in ((whole, broken), (broken, whole)):
+            self.select(self.route.quest)
+            self.model.reset_mock()
+            self.frame.image, self.stream_image = initial, video
+            with self.assertRaisesRegex(NavigationIncomplete, "沒有重按"):
+                await self.run_stream(act=self.ack)
+            self.model.assert_called_once()
+            self.phone.act.assert_called_once()
+            self.memory.recommend.assert_not_called()
+
+    async def test_losing_only_the_rim_after_ack_does_not_prove_dismissal(self):
+        def lose_rim(*args, **kwargs):
+            result = self.ack(*args, **kwargs)
+            self.frame.image = self.frame.image.copy()
+            self.frame.image[450:460, 70:470] = self.frame.image[740:750, 70:470] = 30
+            self.frame.image[460:740, 70:80] = self.frame.image[460:740, 460:470] = 30
+            return result
+
+        with self.assertRaisesRegex(NavigationIncomplete, "沒有重按"):
+            await self.run_stream(act=lose_rim)
+        self.model.assert_called_once()
+        self.phone.act.assert_called_once()
+        self.memory.recommend.assert_not_called()
+
+    async def test_red_control_edges_have_two_pixel_tolerance_and_must_both_contain_tap(self):
+        self.stream_image = self.frame.image.copy()
+        for x, shift, reason, sent in ((270, 2, "沒有重按", 1), (270, 3, "控制不符", 0), (309, 2, "免費關閉", 0)):
+            with self.subTest(x=x, shift=shift):
+                self.select(self.route.quest)
+                def controls(screen):
+                    return [(x + (shift if screen is self.stream_image else 0), 666, 80, 42)]
+
+                with (patch("portal.transfer_screen.red_boxes", side_effect=controls),
+                      self.assertRaisesRegex(NavigationIncomplete, reason)):
+                    await self.run_stream(act=self.ack)
+                self.assertEqual(self.phone.act.call_count, sent)
+
+    async def test_invalid_or_changed_panel_cannot_borrow_a_good_contour(self):
+        whole = self.frame.image
+        broken = whole.copy()
+        broken[450:460, 180:196] = 0
+        field = broken.copy()
+        field[260:300, 100:410] = 240
+        button = broken.copy()
+        button[644:696, 220:320] = (0, 0, 220)
+        multiple = whole.copy()
+        multiple[410:790, 30:510] = 240
+        multiple[420:780, 40:500] = 30
+        multiple[450:750, 70:470] = whole[450:750, 70:470]
+        large = whole.copy()
+        large[340:860, 20:520] = 240
+        large[351:850, 31:510] = 30
+        changed = broken.copy()
+        changed[570:599] = 30
+        absent = broken.copy()
+        absent[450:750, 70:470] = 30
+        absent[460:740, 80:460] = whole[460:740, 80:460]
+        for initial, video, reason in ((broken, broken, "未找到"), (whole, field, "輸入欄"),
+                                       (whole, button, "控制不符"), (button, whole, "控制不符"),
+                                       (whole, large, "位置不符"), (whole, multiple, "多個"),
+                                       (whole, changed, "已改變"), (whole, absent, "已改變")):
+            with self.subTest(reason=reason):
+                self.select(self.route.quest)
+                self.frame.image, self.stream_image = initial, video
+                with self.assertRaisesRegex(NavigationIncomplete, reason):
+                    await self.run_stream()
+                self.phone.act.assert_not_called()
+        self.model.assert_not_called()
 
     async def test_latest_panel_or_header_change_under_device_lock_vetoes_input(self):
         for top, bottom in ((108, 190), (654, 677)):
