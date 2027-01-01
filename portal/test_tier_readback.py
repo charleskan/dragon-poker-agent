@@ -68,7 +68,11 @@ class TierReadbackTests(SimpleTestCase):
                 ([name, price, wrong], "mismatch", "price"), ([dict(name, text="乙【初級】"), price], "mismatch", "other_tier"),
                 ([dict(name, text="甲"), price], "unreadable", "no_exact"),
                 ([dict(name, text="【初級】"), price], "unreadable", "no_exact"),
-                ([price], "unreadable", "empty"), ([name, name], "ambiguous", "duplicate"),
+                ([price], "unreadable", "empty"), ([name, name], "ambiguous", "titles_many_exact"),
+                ([name, dict(name, text="乙【初級】")], "ambiguous", "titles_many_exact"),
+                ([name, dict(name, text="甲")], "ambiguous", "titles_one_exact"),
+                ([dict(name, text="乙【初級】"), dict(name, text="甲")], "ambiguous", "titles_one_exact"),
+                ([name, price, price], "ambiguous", "duplicate_prices"),
                 ([dict(name, y=800)], "unreadable", "title_bounds"), ([dict(name, x=0)], "unreadable", "title_bounds"),
                 ([dict(name, y=540)], "matched", None), ([dict(name, x=-1)], "unreadable", "box"),
                 ([dict(name, h=True)], "unreadable", "ocr")):
@@ -94,7 +98,12 @@ class TierReadbackTests(SimpleTestCase):
         key = event_key(data, vmos=True)
         tenant.activities["events"][key] = data
         tenant.activities["keys"].append(key)
-        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point), "ambiguous")
+        details = {}
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), "ambiguous")
+        self.assertEqual(details, dict(tier_identity_reason="duplicate_catalogue"))
+        self.ocr.return_value.append(dict(self.ocr.return_value[0], text="甲"))
+        self.assertEqual(inspect_tier_identity(tenant, quest, image, self.point, diagnostics=details), "ambiguous")
+        self.assertEqual(details, dict(tier_identity_reason="titles_many_exact"))
 
     def test_tier_identity_separates_price_and_bounded_title_without_joining_fragments(self):
         tenant, quest = self.identity_scope()
@@ -108,9 +117,11 @@ class TierReadbackTests(SimpleTestCase):
                 ([dict(name, x=7)], "unreadable", "title_bounds"),
                 ([dict(name, y=56)], "unreadable", "title_bounds"),
                 ([dict(name, h=660)], "unreadable", "title_bounds"),
-                ([name, dict(price, y=635, h=450)], "unreadable", "title_bounds"),
-                ([name, dict(price, y=864)], "unreadable", "title_bounds"),
-                ([dict(name, text="甲"), dict(name, text="【初級】", y=410)], "ambiguous", "duplicate")):
+                ([name, dict(price, y=635, h=450)], "unreadable", "price_bounds"),
+                ([name, dict(price, y=864)], "unreadable", "price_bounds"),
+                ([dict(name, x=7), dict(price, y=864)], "unreadable", "both_bounds"),
+                ([dict(name, x=7), dict(price, y=864, text="STP36消費")], "mismatch", "price"),
+                ([dict(name, text="甲"), dict(name, text="【初級】", y=410)], "ambiguous", "titles_no_exact")):
             with self.subTest(lines=lines):
                 self.ocr.reset_mock()
                 self.ocr.return_value = lines

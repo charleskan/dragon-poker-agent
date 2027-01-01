@@ -1,5 +1,6 @@
 import json
 import re
+from collections import Counter
 from itertools import combinations
 from subprocess import CalledProcessError, TimeoutExpired
 from time import monotonic
@@ -21,8 +22,10 @@ from .vmos_observer import same_menu
 SELECTED_COUNTERS = ("readable", "no_selection", "no_glyph", "unreadable", "conflict", "other_conflict")
 TIER_IDENTITIES = ("matched", "mismatch", "ambiguous", "unreadable")
 TIER_IDENTITY_REASONS_BY_STATE = {
-    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds", "empty", "no_exact"),
-    "ambiguous": ("duplicate",),
+    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds",
+                   "price_bounds", "both_bounds", "empty", "no_exact"),
+    "ambiguous": ("duplicate", "duplicate_prices", "duplicate_catalogue", "titles_no_exact",
+                  "titles_one_exact", "titles_many_exact"),
     "mismatch": ("price", "other_tier"),
 }
 TIER_IDENTITY_REASONS = tuple(reason for group in TIER_IDENTITY_REASONS_BY_STATE.values() for reason in group)
@@ -144,9 +147,9 @@ def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
         lines = read(cv.imencode(".png", crop)[1].tobytes(), preserve_number_boundaries=True)
         if not isinstance(lines, list) or not all(_ocr_line(line) for line in lines):
             return reject("ocr")
-        names = {clean(q.difficulty) for q in tiers}
+        names = Counter(clean(q.difficulty) for q in tiers)
         labels, prices = [], []
-        outside = False
+        title_outside = price_outside = False
         for line in lines:
             x, top, w, h = (line[k] for k in ("x", "y", "w", "h"))
             if not (0 <= x < x+w <= 540 and 0 <= top < top+h <= 1200):
@@ -161,24 +164,29 @@ def inspect_tier_identity(tenant, quest, image, point, *, diagnostics=None):
             center = (top+bottom)/2 - y
             if re.fullmatch(r"STP(?:最大)?[0-9]+消費(?:全[0-9]+戦|\(全[0-9]+戦\))?", text):
                 if not inside or not 5 < center < 36 or bottom-top > 31:
-                    outside = True
+                    price_outside = True
             elif inside and -35 < center < 11 and bottom-top <= 46:
                 labels.append(text)
             elif text in names:
-                outside = True
+                title_outside = True
         if quest.stp is not None and any(n != quest.stp for n in prices):
             return reject("price", "mismatch")
-        if outside:
+        if price_outside:
+            return reject("both_bounds" if title_outside else "price_bounds")
+        if title_outside:
             return reject("title_bounds")
-        if len(labels) > 1 or len(prices) > 1:
-            return reject("duplicate", "ambiguous")
+        if len(prices) > 1:
+            return reject("duplicate_prices", "ambiguous")
+        if len(labels) > 1:
+            hits = sum(names[label] for label in labels)
+            return reject(("titles_no_exact", "titles_one_exact", "titles_many_exact")[min(hits, 2)], "ambiguous")
         if not labels:
             return reject("empty")
         matches = [q for q in tiers if clean(q.difficulty) == labels[0]]
         if not matches:
             return reject("no_exact")
         if len(matches) != 1:
-            return reject("duplicate", "ambiguous")
+            return reject("duplicate_catalogue", "ambiguous")
         return "matched" if matches[0] == quest else reject("other_tier", "mismatch")
     except (OSError, ValueError, TypeError, AttributeError, CalledProcessError, TimeoutExpired, cv.error):
         return reject(stage)

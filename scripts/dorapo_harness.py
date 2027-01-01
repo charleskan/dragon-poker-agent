@@ -1334,8 +1334,10 @@ def dorapo_compare_home(job_id: UUID, incident_id: int) -> dict:
 
 
 TIER_IDENTITY_REASONS_BY_STATE = {
-    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds", "empty", "no_exact"),
-    "ambiguous": ("duplicate",),
+    "unreadable": ("role", "catalogue", "quest", "anchors", "point", "ocr", "box", "title_bounds",
+                   "price_bounds", "both_bounds", "empty", "no_exact"),
+    "ambiguous": ("duplicate", "duplicate_prices", "duplicate_catalogue", "titles_no_exact",
+                  "titles_one_exact", "titles_many_exact"),
     "mismatch": ("price", "other_tier"),
 }
 TIER_ISSUES = frozenset(("geometry", "price_ocr", "price_value", "count_ocr", "target_delta", "target_ink", "other_value",
