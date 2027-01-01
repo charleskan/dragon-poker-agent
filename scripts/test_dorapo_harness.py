@@ -1311,6 +1311,28 @@ class TestReplay(TestCase):
                 request.return_value = row | change
                 self.assertNotIn("neutral_clear_qualified", harness.dorapo_job(key, inspect_frames=True))
 
+    def test_split_review_only_projects_known_symbol_categories(self):
+        row = dict.fromkeys("gray contrast angled_gray angled_contrast verdict".split(), "unknown")
+        row.update(elapsed_ms=1, next_after_results_position="shifted", split_current_only="matched")
+        review = dict(split_mark="merged", split_region="controls", split_isolation="contact",
+                      split_slot="icon", split_extra="retry_conflict")
+        with patch.object(harness, "request") as call:
+            for guard in ("pre_symbol", "pre_symbol_joined"):
+                expected = dict(row, split_guard_current_only=guard, **review)
+                call.return_value = {"outcome": dict(expected, split_text="private", split_xy=[1, 2])}
+                self.assertEqual(harness.dorapo_replay(uuid4(), 1, inspect_outcome=True)["outcome"], expected)
+
+    def test_split_review_rejects_unrelated_or_invalid_fields(self):
+        row = dict.fromkeys("gray contrast angled_gray angled_contrast verdict".split(), "unknown")
+        row.update(elapsed_ms=1, next_after_results_position="shifted", split_current_only="matched",
+                   split_guard_current_only="pre_symbol", split_mark="prefix", split_region=["body"], split_extra="private")
+        with patch.object(harness, "request") as call:
+            for change in (dict(next_after_results_position="central"), dict(split_current_only="missing"),
+                           dict(split_guard_current_only="pre_panel"), dict(split_mark="unknown")):
+                call.return_value = {"outcome": row | change}
+                result = harness.dorapo_replay(uuid4(), 1, inspect_outcome=True)["outcome"]
+                self.assertFalse({"split_mark", "split_region", "split_extra"}.intersection(result))
+
     def test_caption_qualification_only_passes_explicit_booleans(self):
         row = dict.fromkeys("gray contrast angled_gray angled_contrast verdict".split(), "unknown")
         row["elapsed_ms"] = 1

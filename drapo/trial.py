@@ -14,6 +14,13 @@ RETURN_STATES = frozenset((
     "target", "model", "claim", "claimed", "ack", "unverified", *RETURN_PRE_STATES, *RETURN_LOCKED_STATES,
     *RETURN_POST_STATES,
 ))
+SPLIT_REVIEW = {
+    "split_mark": ("multiple", "standalone", "prefix", "merged", "uncertain"),
+    "split_region": ("controls", "resource", "body", "unknown"),
+    "split_isolation": ("contact", "adjacent", "separate", "unknown"),
+    "split_slot": ("icon", "shape", "none", "unknown"),
+    "split_extra": ("prompt", "retry_conflict", "other", "none"),
+}
 
 
 REFILL_PANEL_ERRORS = {

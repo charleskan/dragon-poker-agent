@@ -1578,11 +1578,14 @@ def dorapo_replay(job_id: UUID, incident_id: StrictInt, compare_stage_id: str | 
                 and row.get("split_current_only") in ("matched", "missing", "ambiguous", "central", "crossing_only",
                                                        "crossing_with_same_point_alternative", "ordinary", "unavailable")):
             project_path()
-            from drapo.trial import RETURN_PRE_STATES
+            from drapo.trial import RETURN_PRE_STATES, SPLIT_REVIEW
             summary["split_current_only"] = row["split_current_only"]
             guard = row.get("split_guard_current_only")
             if row["split_current_only"] == "matched" and type(guard) is str and (guard == "ready" or guard in RETURN_PRE_STATES):
                 summary["split_guard_current_only"] = guard
+                if guard in ("pre_symbol", "pre_symbol_joined"):
+                    summary.update({k: row[k] for k, values in SPLIT_REVIEW.items()
+                                    if type(row.get(k)) is str and row[k] in values})
         if row.get("caption_direction") == "none":
             summary["caption_direction"] = "none"
         elif (row.get("caption_direction") in ("flat", "angled") and type(row.get("caption_score")) in (int, float)

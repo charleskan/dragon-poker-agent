@@ -356,6 +356,16 @@ class SettlementReplay(TestCase):
               patch("portal.result_return._split_rejection", return_value="marker")):
             self.assertEqual(_split_status(None, self.unknown),
                              {"split_current_only": "matched", "split_guard_current_only": "pre_marker"})
+        def rejected(image, selected, *, diagnostic):
+            diagnostic.update(split_mark="prefix", split_isolation="unknown", split_region=selected,
+                              split_slot="unrecognized", other=999)
+            return "symbol_joined"
+
+        with (patch("portal.replay_frame.Memory", return_value=memory),
+              patch("portal.result_return._split_rejection", side_effect=rejected)):
+            self.assertEqual(_split_status(None, self.unknown),
+                             dict(split_current_only="matched", split_guard_current_only="pre_symbol_joined",
+                                  split_mark="prefix", split_isolation="unknown"))
         point = anchor[1]
         wide = dict(anchor[0])
         choices = [(wide, point, "menu"), (*anchor, "menu")]
@@ -407,6 +417,16 @@ class SettlementReplay(TestCase):
             duplicate = self.unknown.copy()
             duplicate[720:769, left:left+135] = duplicate[1103:1152, left:left+135]
             self.assertIsNone(split_tap_point(memory, anchor, duplicate, duplicate, tap))
+
+    def test_split_rejects_late_overlay_inside_the_reviewed_view_only(self):
+        memory, _, anchor, tap = self.split_fixture()
+        changed = self.unknown.copy()
+        changed[72:96, 210:330] = 0
+        changed[1176:, 210:330] = 0
+        self.assertEqual(split_tap_point(memory, anchor, self.unknown, changed, tap), anchor[1])
+        changed[96:120, 210:330] = 0
+        self.assertEqual(split_next(memory, changed)[1], anchor[1])
+        self.assertIsNone(split_tap_point(memory, anchor, self.unknown, changed, tap))
 
     def test_intermediate_next_cannot_supply_the_anchor_or_change_the_shared_points(self):
         from .settlement import next_consensus

@@ -162,6 +162,15 @@ class ResultReturnTests(SimpleTestCase):
         self.runner.claim_return.assert_not_called()
         self.model.assert_not_called()
 
+    def test_motion_at_top_of_model_view_prevents_request(self):
+        second = self.result.copy()
+        second[96:120] = 210
+        self.frames = [self.result, second]
+        with patch.object(worker, "split_next", return_value=(object(), (245, 930))):
+            self.refused("pre_motion")
+        self.model.assert_not_called()
+        self.runner.claim_return.assert_not_called()
+
     def test_changed_under_lock_and_foreign_owner(self):
         self.point.side_effect = [(245, 930), None]
         self.refused("locked_target")
@@ -212,6 +221,45 @@ class ResultReturnTests(SimpleTestCase):
 
 
 class SplitSafetyTests(SimpleTestCase):
+    @staticmethod
+    def row(text, x=55, y=320, w=60, h=16):
+        raw = (2*x, 2*y, 2*(x+w), 2*(y+h), 1080, 2400)
+        return dict(text=text, x=x, y=y, w=w, h=h, _row_raw=raw, _at_raw=raw,
+                    single_word=True, words_complete=True)
+
+    def test_symbol_review_resource_and_control_word_bounds(self):
+        point = (245, 930)
+        row = self.row("@12", 10, 1042, h=11)
+        review = worker._symbol_review([row], point)
+        self.assertEqual(review, dict(split_mark="merged", split_region="resource", split_slot="shape",
+                                      split_isolation="adjacent", split_extra="none"))
+        row = self.row("@12", 10, 1044)
+        row.update(single_word=False, coin_mark_box=(10, 1044, 10, 16),
+                   _at_raw=(20, 2088, 40, 2120, 1080, 2400))
+        self.assertEqual(worker._symbol_review([row], point),
+                         dict(split_mark="prefix", split_region="controls", split_slot="icon",
+                              split_isolation="separate", split_extra="none"))
+        row = self.row("再戦@", 90, 1098)
+        row["_at_raw"] = (192, 2202, 290, 2220, 1080, 2400)
+        review = worker._symbol_review([row], point)
+        self.assertEqual((review["split_region"], review["split_extra"]), ("controls", "retry_conflict"))
+        row.pop("_at_raw")
+        self.assertEqual(worker._symbol_review([row], point)["split_region"], "unknown")
+
+    def test_symbol_review_contact_and_incomplete_geometry(self):
+        point = (245, 930)
+        mark = self.row("@")
+        self.assertEqual(worker._symbol_review([mark], point),
+                         dict(split_mark="standalone", split_region="body", split_slot="none",
+                              split_isolation="separate", split_extra="none"))
+        for others, expected in (([self.row("!", x=120)], "adjacent"), ([self.row("!", y=920)], "separate"),
+                                 ([dict(text="!")], "unknown"), ([self.row("電話")], "contact")):
+            self.assertEqual(worker._symbol_review([mark, *others], point)["split_isolation"], expected)
+        contact = worker._symbol_review([self.row("x"), mark, self.row("y")], point)
+        self.assertEqual(contact["split_isolation"], "contact")
+        multiple = worker._symbol_review([mark, self.row("@"), self.row("復活")], point)
+        self.assertEqual((multiple["split_mark"], multiple["split_extra"]), ("multiple", "prompt"))
+
     def test_opposite_retry_only_and_screen_risks(self):
         image = np.ones((1200, 540, 3), np.uint8)
         for key in ("_blocked", "rectangles", "seen", "reward_panel"):
@@ -237,6 +285,20 @@ class SplitSafetyTests(SimpleTestCase):
         self.assertEqual(worker._split_rejection(image, (250, 925)), "symbol")
         rows.return_value = [dict(text="1@")]
         self.assertEqual(worker._split_rejection(image, (250, 925)), "symbol_joined")
+        self.assertFalse(rows.call_args.kwargs)
+        rows.reset_mock()
+        diagnostic = {}
+        self.assertEqual(worker._split_rejection(image, (250, 925), diagnostic=diagnostic), "symbol_joined")
+        rows.assert_called_once()
+        self.assertEqual(rows.call_args.kwargs, dict(mark_words=True, calendar_bounds=True))
+        self.assertEqual(diagnostic["split_mark"], "uncertain")
+        diagnostic.clear()
+        with patch.object(worker, "_symbol_review", side_effect=ValueError):
+            self.assertEqual(worker._split_rejection(image, (250, 925), diagnostic=diagnostic), "symbol_joined")
+        self.assertFalse(diagnostic)
+        rows.return_value = [dict(text="購入@")]
+        self.assertEqual(worker._split_rejection(image, (250, 925), diagnostic=diagnostic), "charge")
+        self.assertFalse(diagnostic)
         for text in ("パスワード", "購入", "復活", "キャンセル", "OK", "再戦"):
             rows.return_value = [dict(text=text, x=100, w=100)]
             self.assertFalse(worker.safe_split_result(image, (250, 925)))

@@ -58,17 +58,22 @@ def _current_button(tenant, image):
 
 
 def _split_status(tenant, image):
-    from drapo.trial import RETURN_PRE_STATES
+    from drapo.trial import RETURN_PRE_STATES, SPLIT_REVIEW
     from .result_return import _split_rejection
     from .settlement import split_candidate
 
     match, state = split_candidate(Memory(tenant, {}), image)
     if not match:
         return dict(split_current_only=state)
-    reason = _split_rejection(image, match[1])
+    diagnostic = {}
+    reason = _split_rejection(image, match[1], diagnostic=diagnostic)
     guard = "pre_" + reason if reason else "ready"
-    return dict(split_current_only=state,
-                split_guard_current_only=guard if guard == "ready" or guard in RETURN_PRE_STATES else "pre_error")
+    result = dict(split_current_only=state,
+                  split_guard_current_only=guard if guard == "ready" or guard in RETURN_PRE_STATES else "pre_error")
+    if state == "matched" and reason in ("symbol", "symbol_joined"):
+        result.update({k: diagnostic[k] for k, choices in SPLIT_REVIEW.items()
+                       if type(diagnostic.get(k)) is str and diagnostic[k] in choices})
+    return result
 
 
 def replay_outcome(raw, tenant):

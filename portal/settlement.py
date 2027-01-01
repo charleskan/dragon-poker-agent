@@ -193,7 +193,7 @@ def split_tap_point(memory, anchor, before, current, decision):
         if not match or match[0] is not anchor[0] or match[1] != anchor[1]:
             return
     before, current = menu_image(before), menu_image(current)
-    if not contains(bounds(*anchor), decision.points) or not same_menu(before[120:1176], current[120:1176]):
+    if not contains(bounds(*anchor), decision.points) or not same_menu(before[96:1176], current[96:1176]):
         return
     center = ((retry[0]+retry[2])//2, (retry[1]+retry[3])//2)
     other = RecoveryDecision("tap", None, None, None, points=center, target_box=retry)

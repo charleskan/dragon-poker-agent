@@ -1,9 +1,10 @@
 import re
+from contextlib import suppress
 from dataclasses import replace
 from time import monotonic
 
 from drapo.device import PACKAGE
-from drapo.registration import recognize
+from drapo.registration import clean, recognize
 from drapo.skills import SkillReader
 from drapo.trial import RETURN_STATES
 from drapo.vision import Reader
@@ -34,7 +35,75 @@ def _result_view(image):
     return view
 
 
-def _screen_rejection(image, point):
+def _side_rejection(rows, point):
+    left = point[0] < 500
+    for row in rows:
+        if _RETRY.search(row["text"]) and (row["x"] < 270 if left else row["x"] + row["w"] > 270):
+            return "side_cross" if row["x"] < 270 < row["x"] + row["w"] else "retry_side"
+        if "次へ" in row["text"] and (row["x"] + row["w"] > 270 if left else row["x"] < 270):
+            return "side_cross" if row["x"] < 270 < row["x"] + row["w"] else "next_side"
+
+
+def _symbol_review(rows, point):
+    from .diagnostic_image import _observed_slot, _resource_shape
+    from .vmos_panels import BOXES, _CONTACT, _calendar_bounds
+
+    labels = [clean(row["text"]) for row in rows]
+    text = "".join(labels)
+    count = text.count("@")
+    contact = _CONTACT.search(text) or re.search(r"mail|tel|contact|アドレス|電話|\d{1,4}-\d{2,4}-\d{3,4}", text, re.I)
+    report = dict(split_mark="multiple" if count > 1 else "uncertain", split_region="unknown",
+                  split_slot="unknown", split_isolation="contact" if contact else "unknown", split_extra="other")
+    if _PROMPT.search(text) or any(label.upper() in ("OK", "YES", "NO") for label in labels):
+        report["split_extra"] = "prompt"
+    elif point:
+        with suppress(KeyError, TypeError, ValueError):
+            report["split_extra"] = "retry_conflict" if _side_rejection(rows, point) else "none"
+    if count != 1:
+        return report
+    label, row = next((s, r) for s, r in zip(labels, rows) if "@" in s)
+    if label == "@":
+        report["split_mark"] = "standalone"
+    box = _calendar_bounds(row, "_row_raw")
+    word = _calendar_bounds(row, "_at_raw")
+    if not (box and word and box[0] <= word[0] < word[2] <= box[2]
+            and 96 <= box[1] <= word[1] < word[3] <= box[3] <= 1176):
+        return report
+    if label != "@":
+        prefix = (label.startswith("@") and row.get("single_word") is False
+                  and row.get("words_complete") is True and row.get("coin_mark_box"))
+        report["split_mark"] = "prefix" if prefix else "merged"
+    shape = _resource_shape(label, row) == "coin_icon"
+    slot = _observed_slot(label, row) == "coin_icon"
+    report["split_slot"] = "icon" if slot else "shape" if shape else "none"
+    _, top, _, height = BOXES["results"][1]
+    controls = word[1] < min(1176, top + 2*height) and word[3] > top - height
+    report["split_region"] = "controls" if controls else "resource" if shape else "body"
+    if contact:
+        return report
+    if not slot and re.search(r"[\w.+%-]@|@[\w.+%-]", label):
+        report["split_isolation"] = "adjacent"
+        return report
+    missing = row.get("words_complete") is not True or report["split_mark"] == "merged"
+    x, y, right, bottom = box
+    for other in rows:
+        if other is row:
+            continue
+        bounds = _calendar_bounds(other, "_row_raw") or _calendar_bounds(other, "_extent_raw")
+        if not bounds:
+            missing = True
+            continue
+        x2, y2, r2, b2 = bounds
+        h = max(bottom-y, b2-y2)
+        if max(y2-bottom, y-b2) < h and max(x2-right, x-r2) < 2*h:
+            report["split_isolation"] = "adjacent"
+            return report
+    if not missing:
+        report["split_isolation"] = "separate"
+    return report
+
+
+def _screen_rejection(image, point, *, diagnostic=None):
     if image.shape != (1200, 540, 3):
         return "frame"
     if rectangles(image):
@@ -48,7 +117,8 @@ def _screen_rejection(image, point):
     if reader.detail.get("marker", 1) >= .58:
         return "marker"
     try:
-        rows = recognize(_result_view(image))
+        view = _result_view(image)
+        rows = recognize(view, mark_words=True, calendar_bounds=True) if type(diagnostic) is dict else recognize(view)
     except Exception:
         return "ocr"
     text = "".join(row["text"] for row in rows)
@@ -56,6 +126,9 @@ def _screen_rejection(image, point):
         return "ocr"
     reason = result_content_risk(rows)
     if reason is not None:
+        if type(diagnostic) is dict and reason in ("symbol", "symbol_joined"):
+            with suppress(Exception):
+                diagnostic.update(_symbol_review(rows, point))
         return reason
     if _PROMPT.search(text) or any(row["text"].upper() in ("OK", "YES", "NO") for row in rows):
         return "prompt"
@@ -67,18 +140,15 @@ def _screen_rejection(image, point):
         return None if menu_header(read_stats(image), indicators) else "menu_header"
     if reward_panel(image) or any(seen(image, key) for key in (*_MENUS, "results", "clear")):
         return "results"
-    left = point[0] < 500
-    for row in rows:
-        if _RETRY.search(row["text"]) and (row["x"] < 270 if left else row["x"] + row["w"] > 270):
-            return "side_cross" if row["x"] < 270 < row["x"] + row["w"] else "retry_side"
-        if "次へ" in row["text"] and (row["x"] + row["w"] > 270 if left else row["x"] < 270):
-            return "side_cross" if row["x"] < 270 < row["x"] + row["w"] else "next_side"
+    return _side_rejection(rows, point)
 
 
-def _split_rejection(image, point):
+def _split_rejection(image, point, *, diagnostic=None):
     try:
         if not (isinstance(point, tuple) and len(point) == 2 and all(0 < x < 1000 for x in point) and point[0] != 500):
             return "target"
+        if type(diagnostic) is dict:
+            return _screen_rejection(image, point, diagnostic=diagnostic)
         return _screen_rejection(image, point)
     except Exception:
         return "error"
@@ -179,7 +249,7 @@ def return_results(phone, rental, args, stop):
         before = None
         if anchor:
             first, last = frames
-            require(same_menu(first.image[120:1176], last.image[120:1176]), "motion")
+            require(same_menu(first.image[96:1176], last.image[96:1176]), "motion")
             before = menu_vector(menu_image(last.image))
             check(20, last)
             mark("model")
