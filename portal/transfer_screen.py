@@ -1,4 +1,5 @@
 from base64 import b64decode
+from contextlib import suppress
 from dataclasses import dataclass
 import re
 import subprocess
@@ -8,11 +9,13 @@ import cv2 as cv
 import numpy as np
 
 from drapo.device import PACKAGE, decode
+from drapo.linux_ocr import BRACKET_OK
 from drapo.registration import Unrecognized, clean, recognize
 from .menus import CHARGE, CREDENTIALS, SESSION_CONFLICT, Labels
 from .menus import UNSAFE as MENU_UNSAFE
 
 OPERATOR_RECHECK = object()
+OPERATOR_HEADING = object()
 TRANSFER_CHECKS = frozenset((
     "panel", "red", "rim", "wings", "glyphs", "text", "external", "crossing",
     "control", "strong", "digit", "center", "fragment", "words", "crop1", "crop2",
@@ -25,6 +28,7 @@ TRANSFER_CHECKS = frozenset((
     "crop_marks", "crop_letters", "crop_numeric_or_jp", "crop_danger",
     "frame_rim", "frame_pair", "frame_print", "frame_control", "frame_opposed",
     "frame_ordered_ok", "frame_other_letter", "frame_other_text", "frame_other_symbol", "frame_layout",
+    "heading_title", "heading_body", "heading_local", "heading_button", "heading_ready",
 ))
 TRANSFER_PROBES = frozenset((
     "keyboard", "fields", "ocr_timeout", "ocr_error", "no_completion", "duplicate_completion",
@@ -55,7 +59,8 @@ COMPLETE = re.compile(
 )
 SUBMIT = re.compile(r"OK|引き?継ぐ|機種変更(?:を行う|する)|移行する", re.I)
 BUTTON_CONTROL = re.compile(r"yes|no|cancel|close|back|はい|戻る|閉じる|次へ|決定|同意|[xyn×✕]", re.I)
-BRACKET_OK = frozenset(("(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"))
+SUCCESS_TITLE = re.compile(r"ユーザー情報の?変更完了")
+SUCCESS_BODY = re.compile(r"(ユーザー情報の?変更(?:が|は)?完了(?:致しました|いたしました|しました))[。!！]?")
 PANEL_MARKS = "-_=|()[]{}.,:;'\"`"
 PANEL_LAYOUT = PANEL_MARKS + "─━―·•。【】「」『』〈〉《》"
 IME = {
@@ -273,7 +278,7 @@ def completion_panels(image, box):
             continue
 
         if inside(hole, x-w//2, y-h//2, w, h):
-            found.append((((a, b, width, height), inner), hole))
+            found.append((((a, b, width, height), inner), hole, outer))
     return found
 
 
@@ -593,9 +598,8 @@ def row_completions(rows):
     return COMPLETE.findall("".join(r["text"] for r in rows if r["confidence"] >= .5))
 
 
-def panel_phrase(image, rows, panel, hole, top, phrase):
+def panel_phrase(image, body, panel, hole, top, phrase):
     p, q, pw, _ = panel[1]
-    body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
     if any(not inside(hole, r["x"], r["y"], r["w"], r["h"]) for r in body):
         return None, "panel_crossing"
     found = row_completions(body)
@@ -625,6 +629,70 @@ def panel_phrase(image, rows, panel, hole, top, phrase):
     if any(r["confidence"] >= .5 and r["text"] not in trusted for r in body):
         return None, "phrase_position"
     return found[0], None
+
+
+def heading_lines(rows):
+    return (all(.5 <= r["confidence"] <= 1 and r["text"] and 0 <= r["x"] < r["x"]+r["w"] <= 540
+                and 0 <= r["y"] < r["y"]+r["h"] <= 1200 for r in rows)
+            and all(a["y"]+a["h"] <= b["y"] for a, b in zip(rows, rows[1:])))
+
+
+def heading_dialog(image, rows, body, panel, hole, outer, box, phrase, button, bounds, glyphs, face, probe):
+    crossed = [r for r in body if not inside(hole, r["x"], r["y"], r["w"], r["h"])]
+    if not crossed:
+        return
+    checks = probe["checks"]
+    checks.update(heading_title=False, heading_body=False, heading_local=False, heading_button=False, heading_ready=False)
+    (a, b, width, height), (p, q, pw, _) = panel
+    top = box[1]-box[3]//2
+    mask = np.zeros(image.shape[:2], np.uint8)
+    cv.drawContours(mask, [outer], 0, 1, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 2, cv.FILLED)
+    cv.drawContours(mask, [hole], 0, 1, 1)
+
+    def pixels(r):
+        return mask[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]]
+
+    title = crossed[0]
+    inner = [r for r in body if r not in crossed]
+    text = "".join(r["text"] for r in inner)
+    match = SUCCESS_BODY.fullmatch(text)
+    checks["heading_title"] = bool(len(crossed) == 1 and heading_lines(crossed)
+                                   and SUCCESS_TITLE.fullmatch(title["text"])
+                                   and p <= title["x"] and title["x"]+title["w"] <= p+pw
+                                   and b <= title["y"] <= q < title["y"]+title["h"]
+                                   and pixels(title).all() and (pixels(title) == 2).any())
+    checks["heading_body"] = bool(match and (not phrase or phrase == match[1]) and heading_lines(inner)
+                                  and title["y"]+title["h"] <= inner[0]["y"]
+                                  and (not bounds or inner[-1]["y"]+inner[-1]["h"] <= bounds[1])
+                                  and all((pixels(r) == 2).all() for r in inner))
+    with suppress(Exception):
+        local = recognize(image[b:top, a:a+width])
+        checks["heading_local"] = bool(len(local) >= 2 and heading_lines(local) and SUCCESS_TITLE.fullmatch(title["text"])
+                                       and match and local[0]["text"] == title["text"]
+                                       and "".join(r["text"] for r in local[1:]) == text)
+    location = word = ()
+    if button and button.get("_literal_button") is True and (button["text"] == "OK" or button["text"] in BRACKET_OK):
+        with suppress(Exception):
+            location = check_button_row(image, panel, box, bounds, glyphs, checks)
+        with suppress(Exception):
+            word = check_button_word(image, face, glyphs, checks)
+    checks["heading_button"] = bool(location and word)
+    if not all(checks[k] for k in ("heading_title", "heading_body", "heading_local", "heading_button")):
+        return
+    others = [r for r in rows if r is not button and r not in body]
+    if any(r["x"] < a+width and a < r["x"]+r["w"] and r["y"] < b+height and b < r["y"]+r["h"] for r in others):
+        return
+    words = [r["text"] for r in others]
+    rest = "".join(words)
+    if (completion_risk(words) or MENU_UNSAFE.search(rest) or panel_control(rest) or SUBMIT.search(rest)
+            or re.search(r"完了|[←→↑↓▶◀<>¥$€£]", rest) or any(panel_control(s) for s in words)):
+        return
+    checks["heading_ready"] = True
+    if probe.get("operator") is OPERATOR_HEADING:
+        return Page("complete", box[:2], completion=match[1], completion_box=box,
+                    completion_panel=(*panel, bounds, tuple(glyphs), location, word, "heading", title["text"], text,
+                                      button["text"]))
 
 
 def completed_dialog(image, labels, rows, phrase, probe=None):
@@ -661,9 +729,10 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
             return BLOCKED
     else:
         panels = completion_panels(image, boxes[0])
-        if len(panels) > 1 or not panels and probe.get("operator") is OPERATOR_RECHECK:
+        heading = probe.get("operator") is OPERATOR_HEADING
+        if len(panels) > 1 or not panels and (heading or probe.get("operator") is OPERATOR_RECHECK):
             return reject(probe, "panel_missing")
-        panel, hole = panels[0] if panels else ((), None)
+        panel, hole, outer = panels[0] if panels else ((), None, None)
         top = y - h // 2
         band = [r for r in rows if r["y"] < top + h and r["y"] + r["h"] > top]
         checks = probe["checks"] = {"panel": bool(panel)}
@@ -686,11 +755,22 @@ def completed_dialog(image, labels, rows, phrase, probe=None):
                          and checks["frame_covers"] and checks["frame_print"])
             if reason in ("panel_crossing", "panel_control") or not phrase and reason and not ambiguous:
                 return reject(probe, reason)
-            phrase, failure = panel_phrase(image, rows, panel, hole, top, phrase)
+            p, q, pw, _ = panel[1]
+            body = [r for r in rows if q < r["y"]+r["h"] <= top and r["x"] < p+pw and r["x"]+r["w"] > p]
+            found, failure = panel_phrase(image, body, panel, hole, top, phrase)
             if failure:
                 if failure == "panel_missing":
                     checks["panel"] = False
+                if failure == "panel_crossing":
+                    with suppress(Exception):
+                        page = heading_dialog(image, rows, body, panel, hole, outer, boxes[0], phrase,
+                                              band[0] if not reason and same_ok else None, bounds, glyphs, face, probe)
+                        if page:
+                            return page
                 return reject(probe, failure)
+            if heading:
+                return reject(probe, "panel_missing")
+            phrase = found
             if not phrase:
                 probe["missing_phrase"] = True
                 return UNKNOWN

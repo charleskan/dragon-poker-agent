@@ -16,6 +16,31 @@ def marked(*words):
 
 
 class WordEvidenceTests(TestCase):
+    def test_literal_button_requires_one_complete_raw_word(self):
+        for text in ("OK", "(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"):
+            with self.subTest(text=text):
+                plain, = lines("header\n"+word(1, text), 1080, 2400)
+                self.assertNotIn("_literal_button", plain)
+                self.assertEqual(marked(word(1, text)), [dict(plain, single_word=True, words_complete=True,
+                                                              _literal_button=True)])
+        for words in ((word(1, "O"), word(2, "K", 60)), (word(1, "OK"), word(2, "", 60)),
+                      (word(1, "OK", w=1),), (word(2, "OK"),), (word(1, "OK", confidence=101),)):
+            with self.subTest(words=words):
+                self.assertNotIn("_literal_button", marked(*words)[0])
+
+    @patch.dict("os.environ", DRAPO_OCR="tesseract")
+    @patch("drapo.linux_ocr.subprocess.run")
+    def test_normalization_cannot_create_a_literal_button(self, run):
+        screen = np.zeros((1200, 540, 3), np.uint8)
+        for text in ("OK", "【OK】", "ＯＫ", "O K", " OK ", "（OK）", "【ＯＫ】", "ok", "<OK>", "「OK】"):
+            with self.subTest(text=text):
+                run.return_value.stdout = ("header\n"+word(1, text)).encode()
+                row, = recognize(screen, mark_words=True)
+                if text in ("OK", "【OK】"):
+                    self.assertIs(row["_literal_button"], True)
+                else:
+                    self.assertNotIn("_literal_button", row)
+
     def test_marking_adds_only_the_original_first_symbol_box(self):
         for symbol in ("@", "＠"):
             words = word(1, symbol), word(2, "12345678", 60, 192)
@@ -105,5 +130,8 @@ class WordEvidenceTests(TestCase):
     @patch.dict("os.environ", DRAPO_COMPONENT="", DRAPO_OCR="")
     @patch("drapo.stamina.subprocess.run")
     def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
-        run.return_value.stdout = b'[{"text":"123","single_word":false,"words_complete":true,"coin_mark_box":[1,2,3,4]}]'
-        self.assertEqual(recognize(np.zeros((16, 16, 3), np.uint8), mark_words=True), [dict(text="123")])
+        run.return_value.stdout = (b'[{"text":"OK","single_word":true,"words_complete":true,'
+                                   b'"_literal_button":true,"coin_mark_box":[1,2,3,4]}]')
+        screen = np.zeros((16, 16, 3), np.uint8)
+        self.assertEqual(recognize(screen, mark_words=True), [dict(text="OK")])
+        self.assertNotIn("_literal_button", recognize(screen)[0])

@@ -12,8 +12,8 @@ from drapo.device import PACKAGE
 from drapo.registration import Unrecognized, recognize
 from scripts.vmos_clipboard import clipboard
 from .menus import normalize
-from .transfer_screen import (OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field, Page, classify, line,
-                              rectangles, red_ok, reject, title_button)
+from .transfer_screen import (OPERATOR_HEADING, OPERATOR_RECHECK, TRANSFER_CHECKS, TRANSFER_PROBES, UNKNOWN, Field,
+                              Page, classify, line, rectangles, red_ok, reject, title_button)
 from .vmos_delivery import Delivery
 from .vmos_panels import BUTTONS, crop, seen
 
@@ -63,7 +63,7 @@ def read_page(image, *, form_only=False, submitted=False, probe=None):
             if all(f.filled for f in fields):
                 target = (340, 660) if matches(im, SUBMIT, (290, 634, 99, 53)) else red_ok(im, 610)
             return Page("form", target, fields, "canvas")
-    rows = recognize(im)
+    rows = recognize(im, mark_words=True) if submitted and probe is not None else recognize(im)
     labels = [(r["text"], r["x"] + r["w"]//2, r["y"] + r["h"]//2)
               for r in rows if r["confidence"] >= .5]
     return classify(labels, (), labels, False, image=im, bars=bars, rows=rows, submitted=submitted, probe=probe)
@@ -154,6 +154,12 @@ class Transfer:
                         probe["pair"] = True
                         probe["until"] = until
                     return frame, page
+                if page.kind == "complete" and probe is not None and probe.get("operator") is OPERATOR_HEADING:
+                    try:
+                        self.visit.check_frame(frame)
+                    except Unrecognized:
+                        probe["fresh"] = False
+                        raise
                 last = page
             else:
                 last = None
@@ -198,7 +204,10 @@ class Transfer:
         self.visit.update("正在核對原機的引繼完成提示，不會重送。", phase="transfer")
         probe = {}
         if type(getattr(self.visit.runner, "operator_receipt", None)) is dict:
-            probe["operator"] = OPERATOR_RECHECK
+            route = getattr(self.visit.rental, "operator_probe", None)
+            if route not in ("button_text", "panel_crossing"):
+                raise Unrecognized("未能核對原機引繼回執，沒有操作。")
+            probe["operator"] = OPERATOR_HEADING if route == "panel_crossing" else OPERATOR_RECHECK
         try:
             pair = self.stable({"complete"}, 65, probe=probe)
             self.acknowledge_complete(*pair, probe=probe)

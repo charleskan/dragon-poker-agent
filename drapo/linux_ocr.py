@@ -4,6 +4,8 @@ from unicodedata import normalize
 
 import cv2 as cv
 
+BRACKET_OK = frozenset(("(OK)", "[OK]", "{OK}", "【OK】", "「OK」", "『OK』", "〈OK〉", "《OK》"))
+
 
 def _box(x, y, right, bottom, width, height):
     return round(540*x/width), round(1200*y/height), round(540*(right-x)/width), round(1200*(bottom-y)/height)
@@ -39,6 +41,8 @@ def _mark_words(row, source, key, words, width, height):
             for left, top, r, bottom, *_ in words)):
         return
     row["words_complete"] = True
+    if len(raw) == 1 and (raw[0][-1] == "OK" or raw[0][-1] in BRACKET_OK):
+        row["_literal_button"] = True
     if words[0][5] in ("@", "＠") and marks == 1:
         row["coin_mark_box"] = first_box
 
