@@ -1131,8 +1131,10 @@ class TestRunTransport(TransactionTestCase):
         self.t.provider = "vmos"
         self.t.save()
         key = "neutral_independent_clear"
-        row = dict(neutral_caption_clear=1, neutral_pair_blocked=1, neutral_block_numbers=1, neutral_independent_clear=1)
-        detail = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row})
+        row = dict(neutral_caption_clear=1, neutral_pair_blocked=1, neutral_block_resource_mixed=1,
+                   neutral_resource_token=1, neutral_independent_clear=1)
+        plays = [dict(round=1, seq=i, outcome="seen_on_field") for i in (1, 2)]
+        detail = dict(count=1, done=1, sent=2, verified=2, victories=0, outcome_unknown=True, usage={"1": row}, plays=plays)
         job = Job.objects.create(tenant=self.t, actor=self.owner, action="run", result="success", active=False, detail=detail)
         self.grant.job_ids = [str(job.pk)]
         self.grant.save()
@@ -1143,9 +1145,11 @@ class TestRunTransport(TransactionTestCase):
         self.assertNotIn(key, data["usage_total"])
         self.assertEqual((data["victories"], data["outcome_unknown"]), (0, True))
         for change in (dict(verified=1), dict(routes={"agentInputs": 1}), dict(outcome_source="paired_hud"),
+                       dict(plays_truncated=True), dict(plays=plays[::-1]), dict(plays=plays[:1]),
+                       dict(plays=[plays[0], dict(plays[1], outcome="unverified")]),
                        *(dict(usage={"1": row | extra}) for extra in (
                            {key: True}, dict(neutral_caption_defeat=1), dict(gap_pair_clear=1),
-                           dict(neutral_return_reconnect=1), dict(neutral_resource_token=1)))):
+                           dict(neutral_return_reconnect=1), dict(neutral_resource_anchor=1)))):
             job.detail = detail | change
             job.save()
             self.assertNotIn(key, str(self.call("get_job_log", **args)))

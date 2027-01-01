@@ -1,0 +1,77 @@
+from unittest import TestCase
+from unittest.mock import patch
+
+import numpy as np
+
+from drapo.linux_ocr import lines
+from drapo.registration import recognize
+
+
+def word(n, text, x=24, w=32, confidence=95, line=1):
+    return f"5\t1\t3\t2\t{line}\t{n}\t{x}\t2088\t{w}\t32\t{confidence}\t{text}"
+
+
+def marked(*words):
+    return lines("\n".join(("header", *words)), 1080, 2400, mark_words=True)
+
+
+class WordEvidenceTests(TestCase):
+    def test_marking_adds_only_the_original_first_symbol_box(self):
+        for symbol in ("@", "＠"):
+            words = word(1, symbol), word(2, "12345678", 60, 192)
+            plain, = lines("\n".join(("header", *words)), 1080, 2400)
+            self.assertEqual(plain, dict(x=12, y=1044, w=114, h=16, confidence=.95, text=symbol+"12345678"))
+            self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=True,
+                                                    coin_mark_box=(12, 1044, 16, 16))])
+
+    def test_omitted_or_malformed_words_invalidate_only_their_line(self):
+        for bad in (word(3, ""), word(3, "   "), word(3, "x", w=0), word(3, "x", x=1070),
+                    word(3, "x", confidence=-1), "5\t1\t3\t2\t1\t3", word(3, "1 2"), word(3, "1\t2"),
+                    word(3, "x", confidence=101), word(4, "x"), word(2, "x"), word("bad", "x")):
+            with self.subTest(bad=bad):
+                row, other = marked(word(1, "@"), word(2, "123", 60), bad, word(1, "CPU", line=2))
+                self.assertIs(row["words_complete"], False)
+                self.assertIs(row["single_word"], False)
+                self.assertNotIn("coin_mark_box", row)
+                self.assertIs(other["words_complete"], True)
+                self.assertIs(other["single_word"], True)
+
+    def test_a_joined_repeated_or_late_mark_is_not_isolated(self):
+        for words in ((word(1, "@123"),), (word(1, "123"), word(2, "@", 60)),
+                      (word(1, "@"), word(2, "1＠", 60))):
+            with self.subTest(words=words):
+                row, = marked(*words)
+                self.assertIs(row["words_complete"], True)
+                self.assertIs(row["single_word"], len(words) == 1)
+                self.assertNotIn("coin_mark_box", row)
+
+    def test_word_boxes_must_be_ordered_and_disjoint_at_both_scales(self):
+        for words in ((word(1, "1234", 60, 80), word(2, "1234", 60, 80)),
+                      (word(1, "1234", 96), word(2, "5678", 60)),
+                      (word(1, "1234", 60), word(2, "5678", 91)),
+                      (word(1, "1234", 63, 31), word(2, "5678", 94)),
+                      (word(1, "@"), word(2, "123", 54)),
+                      (word(1, "@"), word(2, "123", 60), word(3, "123", 60))):
+            with self.subTest(words=words):
+                plain, = lines("\n".join(("header", *words)), 1080, 2400)
+                self.assertEqual(marked(*words), [dict(plain, single_word=False, words_complete=False)])
+        touching, = marked(word(1, "1234", 60), word(2, "5678", 92))
+        self.assertIs(touching["words_complete"], True)
+
+    def test_a_truncated_group_or_collapsed_box_cannot_prove_completeness(self):
+        for words in ((word(1, "@"), "5\t1\t3\t2"), (word(1, "@", w=1),)):
+            row, = marked(*words)
+            self.assertIs(row["single_word"], True)
+            self.assertIs(row["words_complete"], False)
+            self.assertNotIn("coin_mark_box", row)
+
+    def test_malformed_coordinates_still_fail_recognition(self):
+        for mark in (False, True):
+            with self.assertRaises(ValueError):
+                lines("header\n"+word(1, "@", x="bad"), 1080, 2400, mark_words=mark)
+
+    @patch.dict("os.environ", DRAPO_COMPONENT="", DRAPO_OCR="")
+    @patch("drapo.stamina.subprocess.run")
+    def test_non_tsv_reader_cannot_supply_word_metadata(self, run):
+        run.return_value.stdout = b'[{"text":"123","single_word":false,"words_complete":true,"coin_mark_box":[1,2,3,4]}]'
+        self.assertEqual(recognize(np.zeros((16, 16, 3), np.uint8), mark_words=True), [dict(text="123")])

@@ -371,6 +371,7 @@ class ScreenLogTests(TestCase):
                      "stale", "backward_frame", "backward_time", "loss_proposal", "win_proposal", "win_box", "no_win_box",
                      "peer_clear", "blocked_conflict", "loss_hard", "loss_split", "hud", "hud_loss", "hud_veto", "hud_opposed",
                      "hud_mixed", "hud_shift", "hud_clean", "hud_anchor", "hud_stale", "hud_resume",
+                     "hud_token", "hud_token_anchor", "hud_token_prior_gap", "hud_token_bad_selection",
                      "clear_seen", "blocked", "sensitive_peer", "missing", "ocr_error", "weak_hud"):
             loss = case in ("defeat", "win_proposal", "win_box", "no_win_box", "clear_seen", "peer_clear",
                             "blocked_conflict", "loss_hard", "loss_split", "hud_loss")
@@ -415,21 +416,25 @@ class ScreenLogTests(TestCase):
                 peer[1042:1065, 29:130] = 210
                 peer[1062:1085, 205:386] = 220
                 peer[1042:1065, 446:533] = 225
-                icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
+                icon = dict(text="@12345678", x=10, y=1044, w=114, h=16, single_word=not case.startswith("hud_token"),
+                            words_complete=True, coin_mark_box=(10, 1044, 16, 16))
+                digits = dict(text="12345678", x=30, y=1044, w=96, h=16, single_word=True, words_complete=True)
                 first = [*safe, icon]
                 second = [*safe, dict(icon, text="@87654321")]
                 if case == "hud_veto":
                     second.append(dict(text="購入"))
                 if case == "hud_mixed":
-                    second = [*safe, dict(icon, text="12345678", x=449, w=80)]
+                    second = [*safe, dict(digits, x=449, w=80)]
                 if case == "hud_shift":
-                    exp = dict(icon, text="123456", x=215, y=1065, w=72)
+                    exp = dict(digits, text="123456", x=215, y=1065, w=72)
                     first.extend([*safe, exp])
                     second.extend([*safe, dict(exp, x=305)])
                 if case == "hud_clean":
                     second = safe
-                if case == "hud_anchor":
+                if case in ("hud_anchor", "hud_token_anchor"):
                     peer[1042:1065, 409:445] = 0
+                if case == "hud_token_bad_selection":
+                    log._pending_selections[0][0][0]["frame"] = 0
                 if case == "loss_split":
                     coin = dict(icon, text="12345678", x=30, w=96)
                     first = [*safe, coin]
@@ -444,7 +449,7 @@ class ScreenLogTests(TestCase):
                   patch("portal.vmos_panels._strong_caption_hud", side_effect=[True, case != "weak_hud"]),
                   patch("drapo.linux_ocr.single_line", side_effect=read)):
                 log.observe_clear(1., played=True, epoch=1, frame_number=10, seq=4, connection=0)
-                connection = int(case in ("resume", "hud_resume", "reverified"))
+                connection = int(case in ("resume", "hud_resume", "reverified", "hud_token_prior_gap"))
                 if connection:
                     ticket = log.gap_ticket(4, 0)
                     log.observe_clear(None)
@@ -452,6 +457,7 @@ class ScreenLogTests(TestCase):
                     if case in ("resume", "hud_resume"):
                         log.resume_gap(ticket, 1)
                     else:
+                        log.remember(frame, "battle")
                         log.observe_clear(2., played=True, epoch=2, frame_number=1, seq=4, connection=1)
                 source = dict(epoch=2 if connection or case == "window_reset" else 1, seq=4, connection=connection)
                 log.observe_clear(3., frame, frame_number=15, **source)
@@ -474,7 +480,9 @@ class ScreenLogTests(TestCase):
                 expected = {"clear": "clear", "defeat": "defeat", "no_win_box": "defeat", "reverified": "clear",
                             "window_reset": "clear", "save_error": "clear", "hud": "clear", "hud_loss": "defeat"}
                 self.assertEqual(log.pair_decision, expected.get(case))
-                self.assertIs(log.independent_clear, case in ("hud_mixed", "hud_shift", "hud_clean", "hud_anchor"))
+                self.assertIs(log.independent_clear, case in ("hud_mixed", "hud_shift", "hud_clean", "hud_token", "hud_token_prior_gap"))
+                if case.startswith("hud_token"):
+                    self.assertEqual((log.paired_block, log.paired_resource), ("resource_mixed", "token"))
                 self.assertFalse(any("independent" in key for key in log.usage["1"]))
                 self.assertEqual(log.pair_source, ("paired_hud" if case.startswith("hud") else "paired_caption")
                                  if case in expected else None)

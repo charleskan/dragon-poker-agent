@@ -26,7 +26,7 @@ from .accounts import visible
 from .audience import PHASES
 from .game import value
 from .http import Problem
-from .jobs import RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request
+from .jobs import RECOVERY_STATUS, catalogue_for, independent_clear_row, matches_home_request, verified_plays
 from .mcp_access import authenticate, authenticate_test
 from .models import Job, ScreenIncident
 from .pool import LOST, pending_removals
@@ -1232,7 +1232,8 @@ def tools(*, test=False):
                                     result["neutral_resource"] = tag
                                 if (type(row.get("neutral_independent_clear")) is int and row["neutral_independent_clear"] == 1
                                         and job.tenant.provider == "vmos" and not job.stop and not job.command
-                                        and "outcome_source" not in job.detail and independent_clear_row(row, block)):
+                                        and "outcome_source" not in job.detail and verified_plays(job.detail)
+                                        and independent_clear_row(row, block)):
                                     result["usage"]["1"]["neutral_independent_clear"] = 1
                 steps = _counts(usage.get("1"), ("neutral_from_x", "neutral_from_y", "neutral_to_x", "neutral_to_y",
                                                   "neutral_next_seq", "neutral_next_sent", "neutral_next_returned"))

@@ -1,17 +1,45 @@
 import subprocess
 from collections import defaultdict
+from unicodedata import normalize
 
 import cv2 as cv
 
 
+def _box(x, y, right, bottom, width, height):
+    return round(540*x/width), round(1200*y/height), round(540*(right-x)/width), round(1200*(bottom-y)/height)
+
+
+def _mark_words(row, source, key, words, width, height):
+    raw = source[key]
+    row["single_word"] = len(raw) == 1 and len(raw[0][-1].split()) == 1
+    row["words_complete"] = False
+    if len(raw) != len(words) or any(key[:i] in source for i in range(len(key))):
+        return
+    right = scaled_right = 0
+    for index, (fields, word) in enumerate(zip(raw, words), 1):
+        if (not all(v.isascii() and v.isdecimal() for v in fields[1:10]) or fields[5] != str(index)
+                or not 0 <= word[4] <= 100 or not fields[-1].isprintable() or len(fields[-1].split()) != 1):
+            return
+        x, y, w, h = _box(*word[:4], width, height)
+        if not (right <= word[0] and scaled_right <= x
+                and row["x"] <= x < x+w <= row["x"] + row["w"] <= 540
+                and row["y"] <= y < y+h <= row["y"] + row["h"] <= 1200):
+            return
+        right, scaled_right = word[2], x+w
+        if index == 1:
+            first_box = (x, y, w, h)
+    row["words_complete"] = True
+    if words[0][5] in ("@", "＠") and normalize("NFKC", row["text"]).count("@") == 1:
+        row["coin_mark_box"] = first_box
+
+
 def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=False):
     groups = defaultdict(list)
-    single = {}
+    raw = defaultdict(list)
     for row in tsv.splitlines()[1:]:
         values = row.split("\t", 11)
         if mark_words and values[0] == "5":
-            key = tuple(values[1:5])
-            single[key] = key not in single and len(values) == 12 and len(values[-1].split()) == 1
+            raw[tuple(values[1:5])].append(values)
         if len(values) != 12 or values[0] != "5" or not values[-1].strip():
             continue
         x, y, w, h = map(int, values[6:10])
@@ -27,12 +55,12 @@ def lines(tsv, width, height, *, preserve_number_boundaries=False, mark_words=Fa
             for i in range(1, len(parts)):
                 if parts[i-1][-1].isdecimal() and parts[i][0].isdecimal():
                     parts[i] = " " + parts[i]
-        result.append(dict(x=round(540*x/width), y=round(1200*y/height),
-                           w=round(540*(right-x)/width), h=round(1200*(bottom-y)/height),
-                           confidence=sum(w[4] for w in words) / (100 * len(words)),
+        x, y, w, h = _box(x, y, right, bottom, width, height)
+        result.append(dict(x=x, y=y, w=w, h=h,
+                           confidence=sum(word[4] for word in words) / (100 * len(words)),
                            text="".join(parts)))
         if mark_words:
-            result[-1]["single_word"] = single[key]
+            _mark_words(result[-1], raw, key, words, width, height)
     return result
 
 

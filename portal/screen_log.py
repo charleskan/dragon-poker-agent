@@ -599,6 +599,10 @@ class ScreenLog:
 
     def flush_selections(self):
         self.independent_clear = False
+        selected = False
+        if self._pair_returned:
+            with suppress(Exception):
+                selected = self.tier_sample() is not None
         self.tier_prefix = None
         from .diagnostic_image import image_safety
         from .vmos_panels import caption_hud, caption_match, caption_views, unopposed_caption
@@ -738,6 +742,7 @@ class ScreenLog:
                 decision, source = label, "paired_caption"
                 permitted = safety in ("safe", "hud_unreadable") and reason in (None, "gap")
                 sensitive = safety == "blocked" and rejection.get("reason") == "sensitive" and reason in ("sensitive", "gap")
+                aligned = None
                 if label == "blocked" and block in NEUTRAL_RESOURCE_BLOCKS:
                     check = _enum(blocked.get("resource_check"), ("matched", "token", "position"), None)
                     if check == "matched":
@@ -755,11 +760,14 @@ class ScreenLog:
                         and matched and status not in self._opposed):
                     if permitted and status == decision and decision in ("clear", "defeat"):
                         self.pair_decision, self.pair_source = decision, source
-                    elif (status == "clear" and label == "blocked" and (permitted or sensitive)
+                    elif (selected and status == "clear" and label == "blocked" and (permitted or sensitive)
                           and block in ("numbers", "symbol", "mixed", *NEUTRAL_RESOURCE_BLOCKS)
                           and prior not in ("fields", "unreadable", "transaction", "prompt", "defeat")
                           and blocked.get("independent_clear") is True):
-                        self.independent_clear = True
+                        with suppress(Exception):
+                            if aligned is None:
+                                aligned = _resource_aligned(anchor, caption[1], pair[2][0])
+                            self.independent_clear = aligned is True
         self.tier_veto = (status == "defeat" or reason in ("conflict", "direction")
                           or caption is not None and rejection.get("local_reason") in (
                               "defeat", "transaction", "fields", "prompt")

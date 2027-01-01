@@ -304,7 +304,8 @@ class SharedV08Controller(SimpleTestCase):
         cases.extend([("defeat", "clear", "conflict"), ("clear", "defeat", "conflict"),
                       (None, "clear", None), (True, "unknown", None), ("PRIVATE", "unknown", None)])
         cases = [(pair, caption, expected, "masked") for pair, caption, expected in cases]
-        cases.extend(("blocked", "clear", "blocked", block) for block in ("numbers", "resource_mixed", "hard", "injected"))
+        cases.extend(("blocked", "clear", "blocked", block) for block in ("numbers", "resource_mixed", "hard", "injected",
+                                                                         "truncated", "unclosed"))
         for pair, caption, expected, block in cases:
             with (self.subTest(pair=pair, caption=caption, block=block), self.settings(TESTING=False, CLOUD=True, LOCAL=False),
                   patch("portal.jobs.keep_awake"), patch("portal.jobs.reader_available", return_value=True),
@@ -313,9 +314,11 @@ class SharedV08Controller(SimpleTestCase):
                 runner = Runner(self.tenant, "run")
                 runner.job_id, runner.execution, runner.trace_selection = uuid4(), "worker", True
                 runner.update, runner.set_device = Mock(), Mock()
-                runner.current = dict(count=1, done=0, sent=2, verified=2, victories=0)
+                runner.current = dict(count=1, done=0, sent=2, verified=2, victories=0, plays_truncated=block == "truncated",
+                                      plays=[dict(round=1, seq=i, outcome="seen_on_field") for i in (1, 2)])
 
                 def complete(args, stop):
+                    runner.pool_closed = block != "unclosed"
                     runner.report(round_start=1)
                     runner.report(returned="menu", results=1, outcome_unknown=True)
                     return 1
@@ -323,7 +326,7 @@ class SharedV08Controller(SimpleTestCase):
                 def review():
                     log = runner.screen_log
                     log.paired_caption = pair
-                    log.paired_block = "numbers" if block == "injected" else block
+                    log.paired_block = "numbers" if block in ("injected", "truncated", "unclosed") else block
                     log.independent_clear = True
                     if block == "resource_mixed":
                         log.paired_resource = "position"

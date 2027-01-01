@@ -36,7 +36,10 @@ class ResourceWordTests(TestCase):
                 run.side_effect = None
                 run.return_value = self.tsv(parts, x, w)
                 self.assertEqual(read_image(image), [plain])
-                self.assertEqual(read_checked(image), [dict(plain, single_word=single)])
+                marked = dict(plain, single_word=single, words_complete=parts != ("@1234 5678",))
+                if parts[0] == "＠":
+                    marked["coin_mark_box"] = (12, 1044, 57, 16)
+                self.assertEqual(read_checked(image), [marked])
                 self.assertEqual(read_image(image), [plain])
                 run.reset_mock()
                 run.side_effect = [run.return_value, self.tsv((token,), x, w)]
@@ -47,6 +50,24 @@ class ResourceWordTests(TestCase):
                 self.assertEqual(rejection, dict(block="resource_mixed" if x == 12 else "resource_numbers",
                                                  resource_check="matched" if single else "token"))
                 self.assertEqual(run.call_count, 2)
+
+    @patch.dict("os.environ", DRAPO_OCR="tesseract")
+    @patch("drapo.linux_ocr.subprocess.run")
+    def test_segmented_tsv_only_changes_the_independent_observation(self, run):
+        cpu = b"\n5\t1\t1\t1\t2\t1\t200\t1560\t56\t32\t95\tCPU"
+        digits = self.tsv(("1234", "5678"), 30, 96).stdout
+        icon = self.tsv(("＠",), 12, 16).stdout + b"\n5\t1\t1\t1\t1\t2\t60\t2088\t192\t32\t95\t87654321"
+        image = np.zeros((1200, 540, 3), np.uint8)
+        flat, _ = caption_bands(image[:, :, 0])
+        for page, block in ((digits, "resource_numbers"), (icon, "resource_mixed")):
+            run.reset_mock()
+            run.side_effect = [SimpleNamespace(stdout=page + cpu)] * 2
+            rejection = {}
+            with (patch("portal.vmos_panels._strong_caption_hud", return_value=True),
+                  patch("drapo.linux_ocr.single_line", side_effect=([("DUNGEON CLEAR", .99)] * 2 + [None, None]) * 2)):
+                self.assertEqual(paired_caption(image, flat, image.copy(), flat.copy(), rejection=rejection), "blocked")
+            self.assertEqual(rejection, dict(block=block, resource_check="token", independent_clear=True))
+            self.assertEqual(run.call_count, 2)
 
     @patch.dict("os.environ", DRAPO_OCR="tesseract")
     @patch("drapo.linux_ocr.subprocess.run")
@@ -146,7 +167,8 @@ class PairedCaptionTests(TestCase):
                     risk, rejection = {}, {}
                     image_safety(self.a, caption=True, pair_risk=risk)
                     self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "masked",
-                                                       "other", "missing", "numbers", "symbol", "joined", "resource"})
+                                                       "other", "missing", "numbers", "symbol", "joined", "resource",
+                                                       "independent_clear"})
                     self.assertTrue(all(type(v) is bool for v in risk.values()))
                     self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
                     expected = {"block": block}
@@ -157,7 +179,7 @@ class PairedCaptionTests(TestCase):
 
     def test_resource_check_compares_only_whole_rows_and_their_slots(self):
         def row(text, x, y, w):
-            return dict(text=text, x=x, y=y, w=w, h=16, single_word=True)
+            return dict(text=text, x=x, y=y, w=w, h=16, single_word=True, words_complete=True)
 
         cpu = row("CPU", 100, 780, 28)
         coin = row("12345678", 30, 1045, 96)
@@ -212,14 +234,15 @@ class PairedCaptionTests(TestCase):
                     self.assertTrue(all(type(value) is bool for value in risk.values()))
                     self.assertLessEqual(risk.keys(), {"dungeon", "quest", "loss", "blocked", "hard", "other",
                                                        "numbers", "symbol", "joined", "resource", "coin", "coin_icon",
-                                                       "exp_left", "exp_right", "exp_ratio", "bag", "resource_only"})
+                                                       "exp_left", "exp_right", "exp_ratio", "bag", "resource_only",
+                                                       "independent_clear"})
                     self.assertEqual(self.read(first_risk=risk, rejection=rejection), "blocked")
                     expected = {"block": block}
                     if check:
                         expected["resource_check"] = check
                     if check == "matched":
                         expected["hud_status"] = "clear"
-                    if check in ("matched", "position"):
+                    if block == "resource_numbers" and check in ("matched", "position"):
                         expected["independent_clear"] = True
                     self.assertEqual(rejection, expected)
                     self.assertEqual(self.full.call_count, 2)
@@ -239,8 +262,6 @@ class PairedCaptionTests(TestCase):
                 self.assertNotIn("hud_status", safety)
                 self.assertEqual(self.read(word, first_risk=risk, rejection=rejection), "blocked")
                 expected = dict(block="resource_mixed", resource_check="matched", hud_status=status)
-                if status == "clear":
-                    expected["independent_clear"] = True
                 self.assertEqual(rejection, expected)
                 self.assertEqual((self.line.call_count, self.hud.call_count, self.full.call_count), (8, 2, 2))
         self.full.reset_mock()
@@ -289,14 +310,29 @@ class PairedCaptionTests(TestCase):
                 self.assertEqual(self.read(rejection=rejection), "blocked")
                 expected = dict(block="resource_mixed", resource_check="matched")
                 if x == 132:
-                    expected.update(hud_status="clear", independent_clear=True)
+                    expected["hud_status"] = "clear"
                 self.assertEqual(rejection, expected)
 
     def test_independent_clear_accepts_each_page_only_on_its_own_evidence(self):
         cpu = dict(text="CPU")
-        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=True)
-        coin = dict(icon, text="12345678", x=30, w=96)
-        for peer, accepted in (([cpu], True), ([cpu, coin], True), ([cpu, dict(coin, single_word=False)], False),
+        coin = dict(text="12345678", x=30, y=1044, w=96, h=16, single_word=False, words_complete=True)
+        icon = dict(coin, text="@12345678", x=12, w=114, coin_mark_box=(12, 1044, 16, 16))
+        exp = dict(coin, text="1234567/2345678", x=211, y=1065, w=168)
+        for peer, accepted in (([cpu], True), ([cpu, coin], True), ([cpu, dict(coin, words_complete=False)], False),
+                               ([cpu, exp], True), ([cpu, dict(exp, text="1234567//2345678")], False),
+                               ([cpu, dict(exp, text="1234567/2345678", x=203)], False),
+                               ([cpu, dict(coin, text="123456")], True), ([cpu, dict(coin, text="1234567")], True),
+                               ([cpu, dict(coin, text="123456", y=370)], False),
+                               ([cpu, dict(coin, text="1234567", words_complete=1)], False),
+                               ([cpu, dict(coin, text="12345678", x=38)], False),
+                               ([cpu, dict(coin, text="ABC12345678")], False),
+                               ([cpu, dict(coin, text="123"), dict(coin, text="45678")], False),
+                               ([cpu, coin, cpu, dict(text="123456")], False),
+                               ([dict(text="CPU購"), coin, dict(text="入")], False),
+                               ([dict(text="CPU未"), coin, dict(text="クリア")], False),
+                               ([dict(text="CPUチャ"), coin, dict(text="ット")], False),
+                               ([dict(text="CPUma"), icon, dict(text="il")], False),
+                               ([cpu, dict(text="ユーザーID")], False), ([cpu, dict(text="入力")], False),
                                ([cpu, dict(text="復活")], False), ([cpu, dict(text="ログイン")], False),
                                ([cpu, dict(text="GAME OVER")], False), (Unrecognized("unavailable"), False)):
             for pages in (([cpu, icon], peer), (peer, [cpu, icon])):
@@ -309,6 +345,40 @@ class PairedCaptionTests(TestCase):
                     if accepted:
                         self.assertEqual(rejection, dict(block="mixed", independent_clear=True))
                         self.assertEqual(self.full.call_count, 2)
+
+    def test_independent_clear_rejects_contact_labels_without_an_at_sign(self):
+        cpu = dict(text="CPU")
+        coin = dict(text="12345678", x=30, y=1044, w=96, h=16, single_word=False, words_complete=True)
+        for before, after in (("TEL", ""), ("con", "tact"), ("ma", "il"), ("アド", "レス")):
+            unsafe = [cpu, dict(text=before), coin, dict(text=after)]
+            for pages in (([cpu, coin], unsafe), (unsafe, [cpu, coin])):
+                with self.subTest(before=before, after=after, first=pages[0]):
+                    self.full.side_effect = pages
+                    rejection = {"independent_clear": True}
+                    self.assertEqual(self.read(rejection=rejection), "blocked")
+                    self.assertEqual(rejection, dict(block="resource_numbers", resource_check="token"))
+
+    def test_independent_clear_requires_dungeon_and_an_isolated_coin_mark_inside_its_icon(self):
+        cpu = dict(text="CPU")
+        icon = dict(text="@12345678", x=12, y=1044, w=114, h=16, single_word=False, words_complete=True,
+                    coin_mark_box=(12, 1044, 16, 16))
+        for row, accepted in ((icon, True), (dict(icon, coin_mark_box=None), False),
+                              (dict(icon, coin_mark_box=(12, 1044, 17, 16)), False),
+                              (dict(icon, coin_mark_box=(12, 1043, 16, 16)), False),
+                              (dict(icon, coin_mark_box=(12, 1044, True, 16)), False),
+                              (dict(icon, text="@12345678.com"), False), (dict(icon, text="@@12345678"), False),
+                              (dict(icon, text="a@12345678"), False), (dict(icon, words_complete=False), False)):
+            for word in ("DUNGEON CLEAR", "QUEST CLEAR", "GAME OVER"):
+                with self.subTest(row=row, word=word):
+                    self.full.side_effect = [[cpu, icon], [cpu, row]]
+                    rejection = {}
+                    self.assertEqual(self.read(word, rejection=rejection), "blocked")
+                    self.assertIs(rejection.get("independent_clear"), True if accepted and word == "DUNGEON CLEAR" else None)
+                    self.assertNotIn("hud_status", rejection)
+        for other in (dict(icon, text="ABC", x=112, w=15), dict(text="TEL"), dict(text="contact")):
+            self.full.side_effect = [[cpu, icon], [cpu, icon, other]]
+            self.assertEqual(self.read(rejection=rejection), "blocked")
+            self.assertEqual(rejection, dict(block="resource_mixed", resource_check="token"))
 
     def test_protected_contacts_fields_and_actions_outrank_an_isolated_label(self):
         for labels in (("name", "@", "example.org"), ("パス", "チャット", "ワード"), ("ユーザーID",),

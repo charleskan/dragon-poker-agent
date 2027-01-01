@@ -773,7 +773,7 @@ def dorapo_job(job_id: UUID, inspect_frames: bool = False) -> dict:
                         and not {"gap_pair", "gap_block", "neutral_return_reconnect", "operatorReceipt"}.intersection(data)
                         and (data.get("neutral_block") in ("numbers", "symbol", "mixed") and "neutral_resource" not in data
                              or data.get("neutral_block") in ("resource_numbers", "resource_symbol", "resource_mixed")
-                             and data.get("neutral_resource") in ("position", "anchor"))):
+                             and data.get("neutral_resource") in ("position", "token"))):
                     rounds["1"]["neutral_independent_clear"] = 1
             if verified and "neutral_return_reconnect" not in data:
                 pairs = ("clear", "defeat", "unknown", "conflict", "blocked", "hud", "words", "direction", "unpaired")

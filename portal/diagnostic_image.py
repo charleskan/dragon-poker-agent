@@ -143,10 +143,14 @@ def _other_block(pair, key):
 
 
 def _resource_slot(label, row):
+    if row.get("single_word") is not True or re.search(r"\s", row["text"]):
+        return
+    return _resource_shape(label, row)
+
+
+def _resource_shape(label, row):
     x, y, w, h = (row.get(k) for k in ("x", "y", "w", "h"))
     if not (all(type(n) is int for n in (x, y, w, h)) and 4 * len(label) <= w and 8 <= h <= 26):
-        return
-    if row.get("single_word") is not True or re.search(r"\s", row["text"]):
         return
     right = x + w
     if 1040 <= y and y + h <= 1066:
@@ -166,11 +170,26 @@ def _resource_slot(label, row):
                 return "exp_right"
 
 
-def _resource_slots(labels, rows):
+def _observed_slot(label, row):
+    if row.get("words_complete") is not True:
+        return
+    slot = _resource_shape(label, row)
+    if slot == "coin_icon":
+        box = row.get("coin_mark_box")
+        if type(box) is not tuple or len(box) != 4 or not all(type(v) is int for v in box):
+            return
+        x, y, w, h = box
+        if not (x == row["x"] and 9 <= x and w >= 4 and x+w <= 28 and h >= 8
+                and max(1042, row["y"]) <= y and y+h <= min(1065, row["y"] + row["h"])):
+            return
+    return slot
+
+
+def _resource_slots(labels, rows, slot_for=_resource_slot):
     slots = {}
     for label, row in zip(labels, rows):
         if re.search(r"@|\d{6,}", label):
-            slot = _resource_slot(label, row)
+            slot = slot_for(label, row)
             if not slot or slot in slots:
                 return {}
             slots[slot] = True
@@ -212,6 +231,19 @@ def _resource_only(risk, labels, rows, slots):
         return False
     residual = _pair_risk(text, remaining, _protected([dict(text=text)], text))
     return not residual.get("blocked") and all(not risk[k] or residual[k] for k in ("dungeon", "quest", "loss"))
+
+
+def _independent_page(risk, full, labels, rows):
+    if (risk.get("dungeon") is not True or risk.get("hard") or risk.get("joined")
+            or risk.get("blocked") and not (risk.get("other") and risk.get("resource"))):
+        return False
+    remaining = "".join(s for s in labels if not re.search(r"@|\d{6,}", s))
+    if re.search(r"mail|tel|contact|アドレス|@[\w.-]+\.\w+", full + " " + remaining, re.I):
+        return False
+    slots = _resource_slots(labels, rows, _observed_slot)
+    if not slots and re.search(r"@|\d{6,}", full):
+        return False
+    return _resource_only(risk, labels, rows, slots)
 
 
 def _veto(risk, key):
@@ -264,9 +296,9 @@ def paired_veto(image, image2, word, first, rejection, *, hud_status=None):
                     if (hud_status == ("defeat" if key == "loss" else "clear")
                             and all(risk.get("resource_only") is True and risk.get(key) is True for risk in pair)):
                         rejection["hud_status"] = hud_status
-            if (hud_status == "clear" and key != "loss"
-                    and all(not (r.get("hard") or r.get("missing") or r.get("saw_defeat"))
-                            and (_veto(r, key) is None or r.get(key) is True and r.get("resource_only") is True)
+            if (hud_status == "clear" and word == "DUNGEONCLEAR"
+                    and all(r.get("independent_clear") is True and r.get(key) is True
+                            and not (r.get("hard") or r.get("missing") or r.get("saw_defeat"))
                             for r in pair)):
                 rejection["independent_clear"] = True
     return result
@@ -320,6 +352,8 @@ def image_safety(image, *, caption=False, rejection=None, pair_risk=None):
                         pair_risk.update(slots)
                         if slots and pair_risk.get("other") is True and not pair_risk.get("joined"):
                             pair_risk["resource_only"] = _resource_only(pair_risk, labels, recognized, slots)
+                if _independent_page(pair_risk, full, labels, recognized):
+                    pair_risk["independent_clear"] = True
         if rejection is not None:
             reason = _local_reason(full, protected)
             rejection.update(local_safe=reason is None, local_reason=reason)

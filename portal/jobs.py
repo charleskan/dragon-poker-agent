@@ -197,6 +197,16 @@ def validate_choice(t, data, *, live):
     return choice
 
 
+def verified_plays(data):
+    plays = data.get("plays")
+    return (data.get("plays_truncated", False) is False and type(plays) is list
+            and type(data.get("sent")) is type(data.get("verified")) is int
+            and len(plays) == data["sent"] == data["verified"] > 0
+            and all(type(p) is dict and type(p.get("round")) is int and type(p.get("seq")) is int
+                    and p["round"] == 1 and p["seq"] == i and p.get("outcome") == "seen_on_field"
+                    for i, p in enumerate(plays, 1)))
+
+
 def independent_clear_row(row, block):
     from .screen_log import NEUTRAL_CAPTIONS, NEUTRAL_RESOURCE_BLOCKS
 
@@ -208,7 +218,7 @@ def independent_clear_row(row, block):
     if block in ("numbers", "symbol", "mixed"):
         return not keys
     return (block in NEUTRAL_RESOURCE_BLOCKS and len(keys) == 1
-            and keys[0] in ("neutral_resource_position", "neutral_resource_anchor")
+            and keys[0] in ("neutral_resource_position", "neutral_resource_token")
             and type(row[keys[0]]) is int and row[keys[0]] == 1)
 
 
@@ -473,17 +483,13 @@ class Runner(Panel):
         from .tier_rule import SELECTED_COUNTERS, read_selected_counter
 
         data = self.current
-        plays = data.get("plays", ())
         if (getattr(self, "tier_preflight", False) is not True or not self._verified_return(log)
                 or getattr(self, "vmos_transfer", False) or getattr(self, "upgrade", False)
                 or log.tier_veto is not False or log.pair_decision is not None
                 or self.pool_closed is not True or self.stop.is_set() or self.finish.is_set()
                 or data["count"] != 1 or data["done"] != 1 or data.get("victories", 0) != 0
                 or data.get("outcome_unknown") is not True or "outcome_source" in data
-                or data.get("plays_truncated", False) is not False or not len(plays) == data["verified"] > 0
-                or not all(type(p.get("round")) is int and type(p.get("seq")) is int
-                           and p["round"] == 1 and p["seq"] == i and p.get("outcome") == "seen_on_field"
-                           for i, p in enumerate(plays, 1))):
+                or not verified_plays(data)):
             return
         image, point, prefix, returned = sample
         if (returned is not log._latest or identity.owns(returned) is not True
@@ -560,6 +566,7 @@ class Runner(Panel):
                     diagnostics["neutral_resource_" + resource] = 1
                 if (not injected and getattr(log, "independent_clear", None) is True
                         and log.pair_decision is None and log.pair_source is None and log.tier_veto is False
+                        and getattr(self, "pool_closed", False) is True and verified_plays(self.current)
                         and self.trace_selection is True and "outcome_source" not in self.current
                         and type(self.router.counts.get("agentInputs", 0)) is int
                         and (resource is None or block in NEUTRAL_RESOURCE_BLOCKS)
