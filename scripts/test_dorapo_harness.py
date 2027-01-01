@@ -630,7 +630,7 @@ class TestSelectionCandidate(TestCase):
             self.assertIsNone(self.evidence()["selection_candidate"])
         self.data = original
         for change in (dict(count=2), dict(frame=0), dict(seq=0), dict(x=272), dict(x=531),
-                       dict(y=501), dict(y=549), dict(target="row_context")):
+                       dict(target="row_context")):
             self.row["selections"] = [dict(self.tap, **change)]
             self.assertIsNone(self.evidence()["selection_candidate"])
         for change in (dict(source="replay"), dict(frame=32), dict(seq=3), dict(x=402), dict(y=537)):
@@ -641,6 +641,14 @@ class TestSelectionCandidate(TestCase):
             self.assertIsNone(self.evidence()["selection_candidate"])
 
         self.reader.tier_hits.assert_not_called()
+
+    def test_matching_a_complete_receipt_uses_inclusive_anchor_bounds(self):
+        match = dict(stage_id="hard", method="badge", anchor=537, target_match=True)
+        for y, expected in ((501, None), (502, match), (548, match), (549, None)):
+            with self.subTest(y=y):
+                self.row["selections"] = [dict(self.tap, y=y)]
+                self.assertEqual(self.evidence()["selection_candidate"], expected)
+        self.assertEqual(self.reader.tier_hits.call_count, 4)
 
     def test_non_selection_keeps_existing_tier_readout(self):
         self.row["phase"] = "event_run"
