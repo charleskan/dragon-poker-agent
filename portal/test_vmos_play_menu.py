@@ -984,6 +984,54 @@ class PlayMenus(OfflineStream, SimpleTestCase):
         self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
         self.assertFalse(any("victory" in e or "defeat" in e for e in self.events))
 
+    async def test_alternate_teacher_only_credits_same_connection_direct_return(self):
+        from dataclasses import replace
+
+        original = self.get
+        tap = RecoveryDecision("tap", None, None, None, points=(735, 940), target="次へ",
+                               target_box=(610, 919, 860, 960), state="results_with_retry")
+        row = {"template": b"pair"}
+        for case in ("direct", "reconnect", "wrong_source", "replay"):
+            with self.subTest(case=case):
+                self.select(self.route.quest)
+                self.frame.image.fill(0)
+                self.log.round = "1"
+                interrupted = False
+
+                async def stream(number, timeout):
+                    nonlocal interrupted
+                    if self.phone.act.call_count == 3 and not interrupted:
+                        interrupted = True
+                        if case == "reconnect":
+                            raise asyncio.TimeoutError()
+                        session = self.route.menu_session
+                        if case == "wrong_source":
+                            session.pending = replace(session.pending, source="loss_return")
+                        if case == "replay":
+                            session.pending = replace(session.pending, replay=("wrong",))
+                    return await original(number, timeout)
+
+                async def reopen():
+                    return self
+
+                with (patch.object(self, "get", stream),
+                      patch("portal.vmos_route.reward_panel", return_value=True),
+                      patch("portal.vmos_route.seen", return_value=False),
+                      patch("portal.vmos_route.alternate_next", return_value=({}, tap.points)),
+                      patch("portal.vmos_route.alternate_teacher", return_value=("key", tap, row)),
+                      patch("portal.vmos_route.taught_alternate", return_value=False),
+                      patch("portal.settlement.alternate_tap_matches", return_value=True),
+                      patch("portal.settlement.confirm_neutral_next") as confirm):
+                    self.assertEqual(await self.neutral_play(True, tool("finish"), runs=1, result=tap, reopen=reopen), 1)
+                self.assertEqual(self.phone.act.call_count, 3)
+                self.assertTrue(next(e for e in self.events if "returned" in e)["outcome_unknown"])
+                if case == "direct":
+                    confirm.assert_called_once()
+                    self.assertEqual(confirm.call_args.args[2:4], ("key", "model"))
+                    self.assertIs(confirm.call_args.kwargs["row"], row)
+                else:
+                    confirm.assert_not_called()
+
     async def test_neutral_never_sends_a_model_followup(self):
         with self.assertRaisesRegex(NavigationIncomplete, "續頁"):
             await self.neutral_play(False, tool("tap", 500, 935))

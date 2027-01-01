@@ -126,6 +126,38 @@ def central_next(memory, image):
                                  target_box=tuple(map(round, bounds(edge, point))))
 
 
+def alternate_teacher(session, image):
+    from .vmos_panels import BOXES, feature
+
+    edge, point = session.alternate_next
+    if (not session.single_battle or session.stale_result or session.pending or session.alternate_attempted
+            or not edge.get("template")):
+        return
+    box = tuple(map(round, bounds(edge, point)))
+    left, _, right, _ = box
+    if not (0 <= left < right <= 500 or 500 <= left < right <= 1000):
+        return
+    _, y, _, h = BOXES["results"][1]
+    other = image[y:y+h, round((1000-right)*.54):round((1000-left)*.54)]
+    if not other.size or not int(feature(other)[4], 16):
+        return
+    row = describe(RecoveryDecision("tap", None, None, None, points=point, target="次へ",
+                                    target_box=(0, round(y/1.2), 1000, round((y+h)/1.2))), image)
+    if not row.get("template"):
+        return
+    cue = sha256(b"split-next-v1" + _button_cue(edge).encode() + pack(">HH", *point)).hexdigest()[:24]
+    key = (session.memory._scopes(NEUTRAL_NEXT)[1], cue, "tap", "advanced")
+    return key, RecoveryDecision("tap", None, None, None, points=point, target="次へ", target_box=box), row
+
+
+def taught_alternate(memory, teacher, image, vector):
+    key, anchor, _ = teacher
+    row = memory.edges.get(key)
+    return (row and row.get("template") and key[0] == memory._scopes(NEUTRAL_NEXT)[1]
+            and taught_next(memory, key) and similar(memory.confirmed[key], vector)
+            and locate(cv.cvtColor(image, cv.COLOR_BGR2GRAY), row) == anchor.points)
+
+
 def taught_next(memory, key):
     from .models import VisualTransition
 
@@ -149,10 +181,12 @@ def central_matches(session, decision, current):
             and (session.review_source == "model" or taught_next(session.memory, key)))
 
 
-def confirm_neutral_next(memory, log, key, source, vector):
+def confirm_neutral_next(memory, log, key, source, vector, *, row=None):
     if not memory.signature or not memory.version or key[0] != memory._scopes(NEUTRAL_NEXT)[1]:
         return
     if source == "model" and any(vector):
+        if row:
+            memory._store_edge(key, row)
         memory._record(key, vector, None)
         memory.count("neutral_tap_learned")
         kind = "model_verified"
@@ -186,6 +220,7 @@ def next_consensus(matches, shared):
 
 
 def alternate_tap_matches(session, before, current, decision):
+    from .visual_memory import menu_vector
     from .vmos_observer import same_menu
     from .vmos_panels import BOXES, reward_panel, seen
 
@@ -199,7 +234,19 @@ def alternate_tap_matches(session, before, current, decision):
             or not reward_panel(current) or seen(current, "results")):
         return False
     match = alternate_next(session.memory, current)
-    return bool(match and match[0] is edge and match[1] == point and model_button_matches(before, current, decision))
+    if not (match and match[0] is edge and match[1] == point and model_button_matches(before, current, decision)):
+        return False
+    teacher = session.alternate_teacher
+    if teacher:
+        local = session.review_source == "local"
+        if (session.pending or session.stale_result or session.replay is not None or not session.single_battle
+                or not (left >= 500 if point[0] >= 500 else right <= 500)
+                or locate(cv.cvtColor(current, cv.COLOR_BGR2GRAY), teacher[2]) != point
+                or (local and (decision is not session.learned or decision is not teacher[1]
+                              or not taught_alternate(session.memory, teacher, current, menu_vector(current))))
+                or (not local and decision.state != "results_with_retry")):
+            session.alternate_teacher = None
+    return session.review_source == "model" or session.alternate_teacher is not None
 
 
 def central_next_point(point):

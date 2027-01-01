@@ -131,7 +131,7 @@ class MenuSession:
         self.frames = FrameWindow()
         self.log = None
         self.tier_attempted = False
-        self.single_battle = self.central_attempted = False
+        self.single_battle = self.central_attempted = self.alternate_attempted = False
         self.strokes_deferred = False
         self.progress()
 
@@ -176,6 +176,7 @@ class MenuSession:
         self.neutral_epoch = None
         self.central_next = None
         self.alternate_next = None
+        self.alternate_teacher = None
         self.tier_rule = None
         self.predicted = None
         self.replay_variation = None
@@ -328,6 +329,7 @@ class MenuSession:
         self.goal, self.phase = goal, phase
         self.central_next = None
         self.alternate_next = None
+        self.alternate_teacher = None
         self.last_action = previous_action
         self.memory = memory
         self.shared_key = shared_key
@@ -642,9 +644,10 @@ class MenuSession:
     def accept(self, decision):
         if self.phase == "results":
             self.result_tap = False
+            teacher = self.alternate_teacher if self.alternate_next is not None else self.central_next
             if self.alternate_next is not None and decision.choice not in ("wait", "stop", "screenshot", "rescan"):
                 if (not self.alternate_next or decision.choice != "tap" or decision.win_box or self.pending
-                        or self.review_source != "model" or self.replay or self.win_confirmed):
+                        or self.replay is not None or self.win_confirmed):
                     return RecoveryDecision("stop", None, None, None)
             if decision.choice == "tap":
                 win, gain = getattr(decision, "win_box", ()), getattr(decision, "gain_box", ())
@@ -656,8 +659,8 @@ class MenuSession:
                 if self.win_confirmed or win or (self.review_source == "local" and decision is self.learned and self.replay):
                     self.result_tap = "win"
                 elif (not self.replay and decision.target == "次へ" and decision.target_box
-                      and (self.review_source == "model" or self.review_source == "local" and self.central_next
-                           and decision is self.learned is self.central_next[1])):
+                      and (self.review_source == "model" or self.review_source == "local" and teacher
+                           and decision is self.learned is teacher[1])):
                     self.result_tap = "neutral"
                 else:
                     return RecoveryDecision("stop", None, None, None)
@@ -773,6 +776,8 @@ class MenuSession:
         from .targets import locate, variation
         import cv2 as cv
 
+        if self.alternate_next is not None and self.replay is not None:
+            return None
         if self.replay and self.replay[0] == "tier_rule":
             from .tier_rule import recheck
             rule, self.tier_rule = self.tier_rule, None
@@ -891,7 +896,7 @@ class MenuSession:
             elif isinstance(decision, RecoveryDecision):
                 image = self.frames[-1].image
                 edge = describe(decision, image)
-                if not self.central_next or self.review_source != "local":
+                if not (self.central_next or self.alternate_teacher) or self.review_source != "local":
                     source = "model" if edge.get("template") else "none"
                 if self.teach_row:
                     import cv2 as cv

@@ -11,8 +11,9 @@ from .identity import Identity
 from .menus import SESSION_CONFLICT, UNSAFE, normalize, protected_game
 from .menu_session import MENU_MAX_AGE, RESULTS_GOAL, MenuSession, NavigationIncomplete
 from .scan_context import DUNGEON_HINT
-from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next, central_next, next_page_point,
-                         result_tap_matches, return_menu_match, taught_next, terminal_tap, verified_return)
+from .settlement import (NEUTRAL_NEXT, RETURN_GOAL, RETURN_MENU, alternate_next, alternate_teacher, central_next,
+                         next_page_point, result_tap_matches, return_menu_match, taught_alternate, taught_next,
+                         terminal_tap, verified_return)
 from .sync import Snapshot
 from .transfer_screen import rectangles
 from .vmos_hud import read_stats
@@ -255,6 +256,13 @@ class V08Route(CloudRoute):
                                         "tap the unique free 次へ using its exact target and tight target_box. "
                                         "Never tap retry, revive, spend or select anything else. "
                                         "Do not report a win or defeat. Stop on ambiguity.")
+                        session.alternate_teacher = alternate_teacher(session, screen)
+                        if session.alternate_teacher:
+                            if taught_alternate(self.memory, session.alternate_teacher, screen, session.vector):
+                                session.alternate_attempted = True
+                                session.learned = session.alternate_teacher[1]
+                            else:
+                                session.goal += " Set state=results_with_retry only if the opposite button clearly says retry."
                     return session.recovery()
                 if session.win_confirmed:
                     session.goal += " Victory evidence already confirmed this round. Verify return to a usable menu."

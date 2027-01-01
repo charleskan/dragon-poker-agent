@@ -310,6 +310,116 @@ class SettlementReplay(TestCase):
             self.assertEqual(next_consensus([direct, (edge, tap.points, dest)], {tap.points}),
                              (None, "other_destination"))
 
+    def teach_alternate(self):
+        from .settlement import confirm_neutral_next
+
+        route, _, tap = self.alternate_fixture()
+        session = route.menu_session
+        session.single_battle = True
+        tap = replace(tap, state="results_with_retry")
+        with patch("drapo.vision_agent.recover", return_value=tap) as model:
+            self.assertIs(self.read(route, self.unknown, 1), tap)
+        self.assertIn(tap.state, model.call_args.kwargs["goal"])
+        self.assertIs(session.live_tap(tap, self.unknown), tap)
+        key, local, row = session.alternate_teacher
+        self.assertNotIn(key, route.memory.confirmed)
+        self.assertFalse(key[0].startswith("g:"))
+        log = Mock()
+        confirm_neutral_next(route.memory, log, key, "model", session.vector, row=row)
+        log.record_reuse.assert_called_once_with(route.memory, key, "model_verified", "tap")
+        route.memory.flush()
+        self.enterContext(patch.object(Memory, "recommend", return_value=None))
+        return key, local
+
+    def test_alternate_teacher_requires_positive_retry_evidence_without_blocking_the_model(self):
+        route, _, tap = self.alternate_fixture()
+        session = route.menu_session
+        route.identity = SimpleNamespace(owns=lambda image: True)
+        blank = self.unknown.copy()
+        blank[1100:1147, :270] = 0
+        for i, (image, single) in enumerate(((self.unknown, False), (blank, True), (self.unknown, True)), 1):
+            session.single_battle = single
+            with patch("drapo.vision_agent.recover", return_value=tap):
+                self.assertIs(self.read(route, image, i), tap)
+            self.assertEqual(bool(session.alternate_teacher), single and image is self.unknown)
+            self.assertIs(session.live_tap(tap, image), tap)
+            self.assertIsNone(session.alternate_teacher)
+
+    def test_private_alternate_teacher_survives_reload_and_only_acknowledges_neutral(self):
+        from .settlement import confirm_neutral_next
+
+        key, local = self.teach_alternate()
+        route = self.route()
+        route.identity = SimpleNamespace(owns=lambda image: True)
+        session = route.menu_session
+        session.single_battle = True
+        with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
+            decision = self.read(route, self.unknown, 1)
+        self.assertEqual(decision, local)
+        self.assertIs(decision, session.learned)
+        self.assertIsNone(session.replay)
+        self.assertEqual(session.accept(replace(decision)).choice, "stop")
+        session.replay = key
+        self.assertEqual(session.accept(decision).choice, "stop")
+        session.replay = None
+        self.assertIs(session.live_tap(session.accept(decision), self.unknown), decision)
+        self.assertEqual(session.result_tap, "neutral")
+        session.acknowledge(decision)
+        self.assertTrue(session.neutral_return)
+        self.assertFalse(session.win_confirmed)
+        self.assertIsNone(session.pending.replay)
+        self.assertIsNone(session.alternate_teacher)
+        log = Mock()
+        confirm_neutral_next(route.memory, log, key, "local", session.vector)
+        log.record_reuse.assert_called_once_with(route.memory, key, "replay_verified", "tap")
+        self.assertFalse(route.memory.changes)
+        self.tenant.signature = b"other"
+        self.assertNotIn(key, self.route().memory.confirmed)
+
+    def test_alternate_replay_checks_saved_control_row_and_each_menu_segment_twice(self):
+        key, local = self.teach_alternate()
+        other = self.unknown.copy()
+        other[1100:1147, :270] = self.menu[1100:1147, :270]
+        page = self.unknown.copy()
+        page[680:890] = 0
+        for image in (other, page):
+            for fresh in (False, True):
+                route = self.route()
+                route.identity = SimpleNamespace(owns=lambda image: True)
+                session = route.menu_session
+                session.single_battle = True
+                if fresh:
+                    with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
+                        decision = self.read(route, self.unknown, 1)
+                    self.assertEqual(decision, local)
+                    self.assertIsNone(session.live_tap(decision, image))
+                    self.assertTrue(session.alternate_attempted)
+                with patch("drapo.vision_agent.recover", return_value=local) as model:
+                    self.read(route, self.unknown if fresh else image, 2)
+                    model.assert_called_once()
+                self.assertNotIn(key, route.memory.changes)
+
+    def test_alternate_rechecks_role_and_verified_memory_before_input(self):
+        key, _ = self.teach_alternate()
+        for change in ("role", "borrowed", "streak", "vector", "replay"):
+            route = self.route()
+            route.identity = SimpleNamespace(owns=lambda image: True)
+            session, memory = route.menu_session, route.memory
+            session.single_battle = True
+            with patch("drapo.vision_agent.recover", side_effect=AssertionError("model")):
+                decision = self.read(route, self.unknown, 1)
+            if change == "role":
+                memory.signature = b"other"
+            elif change == "borrowed":
+                memory.borrowed[key] = 1
+            elif change == "streak":
+                memory.history[key].streak = 1
+            elif change == "vector":
+                memory.confirmed[key] = bytes(256) + session.vector[256:]
+            else:
+                session.replay = key
+            self.assertIsNone(session.live_tap(decision, self.unknown))
+
     def test_same_free_next_can_move_but_never_proves_a_win(self):
         from .settlement import alternate_next
         route, key, tap = self.alternate_fixture()

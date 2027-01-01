@@ -522,7 +522,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
     first_next = None
     return_ack = None
     sealed_seq = None
-    central_proof = None
+    neutral_proof = None
     first_board = None
     caption_stats = None
     next_deal = None
@@ -1325,6 +1325,7 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                                 continue
                             nav_count("nav_return_expired")
                         menu_step = MenuStep(seq, request)
+                        menu_step.connection = restarts
                         menu_step.review_caption = None
                         menu_step.next_epoch = window.epoch
                         followup = (session.neutral_return and session.review_source == "local" and session.learned
@@ -1409,10 +1410,12 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                     if single_finish and neutral and session.pending.source in (RESULTS_GOAL, "loss_return"):
                         with suppress(Exception):
                             screen_log.note_pair_return(seq - int(session.pending.source == "loss_return"), restarts)
-                    if single_finish and neutral and central_proof:
-                        first_seq, connection, key, source, vector = central_proof
-                        if restarts == connection and neutral_ack_matches(session, first_seq):
-                            confirm_neutral_next(learning.memory, screen_log, key, source, vector)
+                    if single_finish and neutral and neutral_proof:
+                        first_seq, connection, key, source, vector, row = neutral_proof
+                        if (restarts == connection and neutral_ack_matches(session, first_seq)
+                                and (row is None or session.pending.source == RESULTS_GOAL
+                                     and session.pending.replay is None and seq == first_seq)):
+                            confirm_neutral_next(learning.memory, screen_log, key, source, vector, row=row)
                     if learning.loss_return or (runs.in_battle and learning.battle_seen and entry_session is None
                                                 and runs.started == runs.finished + 1):
                         confirm_return_menu(learning.memory, session)
@@ -1513,7 +1516,11 @@ async def process(phone, latest, initial, args, stop, *, reopen=None):
                         before_input = verify_shortage_input
                     seq = await guarded_input(phone, action, frame, before_input=before_input)
                     if session.result_tap == "neutral" and session.central_next:
-                        central_proof = (seq, restarts, session.central_next[0], session.review_source, session.vector)
+                        neutral_proof = (seq, restarts, session.central_next[0], session.review_source, session.vector, None)
+                    elif (session.result_tap == "neutral" and alternate_next and session.alternate_teacher
+                          and seq == frame.seq + 1 == menu_step.seq + 1 and menu_step.connection == restarts):
+                        key, _, row = session.alternate_teacher
+                        neutral_proof = (seq, restarts, key, session.review_source, session.vector, row)
                     if session.neutral_return and session.phase == "loss_return":
                         if menu_step.next_epoch != window.epoch:
                             nav_count("nav_next_rechecked")
